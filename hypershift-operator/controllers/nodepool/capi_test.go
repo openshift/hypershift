@@ -2685,72 +2685,175 @@ func TestReconcileSelectorDropsStaleLabels(t *testing.T) {
 
 func TestPause(t *testing.T) {
 	t.Parallel()
-	g := NewWithT(t)
-
-	nodePool := &hyperv1.NodePool{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-nodepool",
-			Namespace: "test-namespace",
-		},
-		Spec: hyperv1.NodePoolSpec{
-			ClusterName: "test-cluster",
-			Replicas:    ptr.To[int32](3),
-			Management: hyperv1.NodePoolManagement{
-				UpgradeType: hyperv1.UpgradeTypeReplace,
+	t.Run("When AutoRepair is disabled and spot is not enabled, it should pause MachineDeployment and MachineSet", func(t *testing.T) {
+		g := NewWithT(t)
+		nodePool := &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-nodepool",
+				Namespace: "test-namespace",
 			},
-			Platform: hyperv1.NodePoolPlatform{
-				Type: hyperv1.AWSPlatform,
-				AWS:  &hyperv1.AWSNodePoolPlatform{},
+			Spec: hyperv1.NodePoolSpec{
+				ClusterName: "test-cluster",
+				Replicas:    ptr.To[int32](3),
+				Management: hyperv1.NodePoolManagement{
+					UpgradeType: hyperv1.UpgradeTypeReplace,
+				},
+				Platform: hyperv1.NodePoolPlatform{
+					Type: hyperv1.AWSPlatform,
+					AWS:  &hyperv1.AWSNodePoolPlatform{},
+				},
 			},
-		},
-	}
-
-	hostedCluster := &hyperv1.HostedCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-cluster",
-			Namespace: "test-namespace",
-		},
-	}
-
-	controlPlaneNamespace := "test-cp-namespace"
-
-	c := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
-	capi := &CAPI{
-		Token: &Token{
-			ConfigGenerator: &ConfigGenerator{
-				nodePool:              nodePool,
-				hostedCluster:         hostedCluster,
-				controlplaneNamespace: controlPlaneNamespace,
-				Client:                c,
+		}
+		hostedCluster := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: "test-namespace",
 			},
-		},
-		capiClusterName: "test-cluster",
-	}
+		}
+		controlPlaneNamespace := "test-cp-namespace"
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		capi := &CAPI{
+			Token: &Token{
+				ConfigGenerator: &ConfigGenerator{
+					nodePool:              nodePool,
+					hostedCluster:         hostedCluster,
+					controlplaneNamespace: controlPlaneNamespace,
+					Client:                c,
+				},
+			},
+			capiClusterName: "test-cluster",
+		}
+		md := capi.machineDeployment()
+		g.Expect(capi.Client.Create(t.Context(), md)).To(Succeed(), "failed to create MachineDeployment")
+		ms := capi.machineSet()
+		g.Expect(capi.Client.Create(t.Context(), ms)).To(Succeed(), "failed to create MachineSet")
 
-	// Create MachineDeployment and MachineSet.
-	md := capi.machineDeployment()
-	err := capi.Client.Create(t.Context(), md)
-	g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(capi.Pause(t.Context())).To(Succeed(), "failed to pause NodePool without AutoRepair")
 
-	ms := capi.machineSet()
-	err = capi.Client.Create(t.Context(), ms)
-	g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(capi.Client.Get(t.Context(), client.ObjectKeyFromObject(md), md)).To(Succeed())
+		g.Expect(md.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"))
+		g.Expect(capi.Client.Get(t.Context(), client.ObjectKeyFromObject(ms), ms)).To(Succeed())
+		g.Expect(ms.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"))
+	})
+	t.Run("When AutoRepair is enabled, it should pause the MachineHealthCheck", func(t *testing.T) {
+		g := NewWithT(t)
+		nodePool := &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-nodepool",
+				Namespace: "test-namespace",
+			},
+			Spec: hyperv1.NodePoolSpec{
+				ClusterName: "test-cluster",
+				Replicas:    ptr.To[int32](3),
+				Management: hyperv1.NodePoolManagement{
+					UpgradeType: hyperv1.UpgradeTypeReplace,
+					AutoRepair:  true,
+				},
+				Platform: hyperv1.NodePoolPlatform{
+					Type: hyperv1.AWSPlatform,
+					AWS:  &hyperv1.AWSNodePoolPlatform{},
+				},
+			},
+		}
+		hostedCluster := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: "test-namespace",
+			},
+		}
+		controlPlaneNamespace := "test-cp-namespace"
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		capi := &CAPI{
+			Token: &Token{
+				ConfigGenerator: &ConfigGenerator{
+					nodePool:              nodePool,
+					hostedCluster:         hostedCluster,
+					controlplaneNamespace: controlPlaneNamespace,
+					Client:                c,
+				},
+			},
+			capiClusterName: "test-cluster",
+		}
+		md := capi.machineDeployment()
+		g.Expect(capi.Client.Create(t.Context(), md)).To(Succeed(), "failed to create MachineDeployment")
+		ms := capi.machineSet()
+		g.Expect(capi.Client.Create(t.Context(), ms)).To(Succeed(), "failed to create MachineSet")
+		mhc := capi.machineHealthCheck()
+		g.Expect(capi.Client.Create(t.Context(), mhc)).To(Succeed(), "failed to create MachineHealthCheck")
 
-	// Test Pause
-	err = capi.Pause(t.Context())
-	g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(capi.Pause(t.Context())).To(Succeed(), "failed to pause NodePool with AutoRepair enabled")
 
-	// Verify MachineDeployment is paused.
-	err = capi.Client.Get(t.Context(), client.ObjectKeyFromObject(md), md)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(md.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"))
+		g.Expect(capi.Client.Get(t.Context(), client.ObjectKeyFromObject(mhc), mhc)).To(Succeed(), "failed to get MachineHealthCheck after pausing NodePool")
+		g.Expect(mhc.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"), "MachineHealthCheck should be paused when AutoRepair is enabled")
+		g.Expect(capi.Client.Get(t.Context(), client.ObjectKeyFromObject(md), md)).To(Succeed(), "failed to get MachineDeployment after pausing NodePool")
+		g.Expect(md.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"), "MachineDeployment should remain paused when AutoRepair is enabled")
+		g.Expect(capi.Client.Get(t.Context(), client.ObjectKeyFromObject(ms), ms)).To(Succeed(), "failed to get MachineSet after pausing NodePool")
+		g.Expect(ms.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"), "MachineSet should remain paused when AutoRepair is enabled")
+	})
+	t.Run("When spot is enabled, it should pause the spot MachineHealthCheck", func(t *testing.T) {
+		g := NewWithT(t)
+		nodePool := &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-nodepool",
+				Namespace: "test-namespace",
+				Annotations: map[string]string{
+					AnnotationEnableSpot: "true",
+				},
+			},
+			Spec: hyperv1.NodePoolSpec{
+				ClusterName: "test-cluster",
+				Replicas:    ptr.To[int32](3),
+				Management: hyperv1.NodePoolManagement{
+					UpgradeType: hyperv1.UpgradeTypeReplace,
+				},
+				Platform: hyperv1.NodePoolPlatform{
+					Type: hyperv1.AWSPlatform,
+					AWS:  &hyperv1.AWSNodePoolPlatform{},
+				},
+			},
+		}
+		hostedCluster := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: "test-namespace",
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		capi := &CAPI{
+			Token: &Token{
+				ConfigGenerator: &ConfigGenerator{
+					nodePool:              nodePool,
+					hostedCluster:         hostedCluster,
+					controlplaneNamespace: "test-cp-namespace",
+					Client:                c,
+				},
+			},
+			capiClusterName: "test-cluster",
+		}
+		md := capi.machineDeployment()
+		g.Expect(c.Create(t.Context(), md)).To(Succeed(), "failed to create MachineDeployment")
+		ms := capi.machineSet()
+		g.Expect(c.Create(t.Context(), ms)).To(Succeed(), "failed to create MachineSet")
+		spotMHC := capi.spotMachineHealthCheck()
+		g.Expect(c.Create(t.Context(), spotMHC)).To(Succeed(), "failed to create spot MachineHealthCheck")
+		// Also create the regular MHC to simulate a leftover from a previous AutoRepair=true
+		// reconciliation — with the unconditional pause it should also be paused even though
+		// desired state is AutoRepair=false.
+		regularMHC := capi.machineHealthCheck()
+		g.Expect(c.Create(t.Context(), regularMHC)).To(Succeed(), "failed to create regular MachineHealthCheck for leftover test")
 
-	// Verify MachineSet is paused
-	err = capi.Client.Get(t.Context(), client.ObjectKeyFromObject(ms), ms)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(ms.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"))
+		g.Expect(capi.Pause(t.Context())).To(Succeed(), "failed to pause NodePool")
+
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(spotMHC), spotMHC)).To(Succeed(), "failed to get spot MachineHealthCheck after pausing NodePool")
+		g.Expect(spotMHC.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"), "spot MachineHealthCheck should be paused when spot is enabled")
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(regularMHC), regularMHC)).To(Succeed(), "failed to get regular MachineHealthCheck after pausing NodePool")
+		g.Expect(regularMHC.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"), "regular MachineHealthCheck should be paused unconditionally when it exists")
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(md), md)).To(Succeed(), "failed to get MachineDeployment after pausing NodePool")
+		g.Expect(md.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"), "MachineDeployment should be paused when spot is enabled")
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(ms), ms)).To(Succeed(), "failed to get MachineSet after pausing NodePool")
+		g.Expect(ms.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"), "MachineSet should be paused when spot is enabled")
+	})
 }
-
 func TestSetMachineDeploymentMetadata(t *testing.T) {
 	testCases := []struct {
 		name                string
@@ -4250,6 +4353,7 @@ func TestPauseUnpauseCycle(t *testing.T) {
 					},
 					Management: hyperv1.NodePoolManagement{
 						UpgradeType: tc.upgradeType,
+						AutoRepair:  true,
 						Replace: &hyperv1.ReplaceUpgrade{
 							Strategy: hyperv1.UpgradeStrategyRollingUpdate,
 							RollingUpdate: &hyperv1.RollingUpdate{
@@ -4324,6 +4428,9 @@ func TestPauseUnpauseCycle(t *testing.T) {
 			}
 			g.Expect(c.Create(t.Context(), ms)).To(Succeed())
 
+			mhc := capiObj.machineHealthCheck()
+			g.Expect(c.Create(t.Context(), mhc)).To(Succeed(), "failed to create MachineHealthCheck")
+
 			// Step 1: Pause.
 			g.Expect(capiObj.Pause(t.Context())).To(Succeed())
 
@@ -4332,6 +4439,12 @@ func TestPauseUnpauseCycle(t *testing.T) {
 
 			g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(ms), ms)).To(Succeed())
 			g.Expect(ms.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"))
+
+			// Verify MachineHealthCheck is paused.
+			g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(mhc), mhc)).To(
+				Succeed(), "failed to get MachineHealthCheck after pausing NodePool")
+			g.Expect(mhc.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"),
+				"MachineHealthCheck should be paused when AutoRepair is enabled")
 
 			// Step 2: Simulate replica drift while paused (e.g. CAS decrementing via Scale subresource).
 			if tc.upgradeType == hyperv1.UpgradeTypeReplace {
@@ -4385,6 +4498,7 @@ func TestPauseUnpauseCycle(t *testing.T) {
 				g.Expect(ms.Annotations).To(HaveKeyWithValue(autoscalerMinAnnotation, fmt.Sprintf("%d", expectedMinAnnotation)))
 				g.Expect(ms.Annotations).To(HaveKeyWithValue(autoscalerMaxAnnotation, fmt.Sprintf("%d", tc.autoscalingMax)))
 			}
+
 		})
 	}
 }
@@ -4770,6 +4884,58 @@ func TestReconcileMachineHealthCheckAnnotation(t *testing.T) {
 		mhc := &capiv1.MachineHealthCheck{}
 		err := capi.reconcileSpotMachineHealthCheck(t.Context(), mhc)
 		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(mhc.Annotations).To(HaveKeyWithValue(nodePoolAnnotation, "ns/nodepool"))
+	})
+	t.Run("When reconcileMachineHealthCheck is called with paused annotation, it should remove the paused annotation", func(t *testing.T) {
+		g := NewWithT(t)
+		np := &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "nodepool"},
+			Spec:       hyperv1.NodePoolSpec{ClusterName: "cluster"},
+		}
+		hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cluster"}}
+		capi := &CAPI{
+			Token: &Token{
+				ConfigGenerator: &ConfigGenerator{
+					hostedCluster: hc,
+					nodePool:      np,
+				},
+			},
+			capiClusterName: "cluster",
+		}
+		mhc := &capiv1.MachineHealthCheck{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{capiv1.PausedAnnotation: "true"},
+			},
+		}
+		err := capi.reconcileMachineHealthCheck(t.Context(), mhc)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(mhc.Annotations).NotTo(HaveKey(capiv1.PausedAnnotation))
+		g.Expect(mhc.Annotations).To(HaveKeyWithValue(nodePoolAnnotation, "ns/nodepool"))
+	})
+	t.Run("When reconcileSpotMachineHealthCheck is called with paused annotation, it should remove the paused annotation", func(t *testing.T) {
+		g := NewWithT(t)
+		np := &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "nodepool"},
+			Spec:       hyperv1.NodePoolSpec{ClusterName: "cluster"},
+		}
+		hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "cluster"}}
+		capi := &CAPI{
+			Token: &Token{
+				ConfigGenerator: &ConfigGenerator{
+					hostedCluster: hc,
+					nodePool:      np,
+				},
+			},
+			capiClusterName: "cluster",
+		}
+		mhc := &capiv1.MachineHealthCheck{
+			ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{capiv1.PausedAnnotation: "true"},
+			},
+		}
+		err := capi.reconcileSpotMachineHealthCheck(t.Context(), mhc)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(mhc.Annotations).NotTo(HaveKey(capiv1.PausedAnnotation))
 		g.Expect(mhc.Annotations).To(HaveKeyWithValue(nodePoolAnnotation, "ns/nodepool"))
 	})
 }
