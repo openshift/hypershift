@@ -62,7 +62,6 @@ func ReconcileService(svc *corev1.Service, strategy *hyperv1.ServicePublishingSt
 	IPFamilyPolicy := corev1.IPFamilyPolicyPreferDualStack
 	svc.Spec.IPFamilyPolicy = &IPFamilyPolicy
 
-	// TODO (alberto): if this port ever need to be configurable it should come from new field in the LB publishing strategy.
 	portSpec.Port = int32(apiServerServicePort)
 	portSpec.Protocol = corev1.ProtocolTCP
 	portSpec.TargetPort = intstr.FromString("client")
@@ -118,6 +117,8 @@ func ReconcileService(svc *corev1.Service, strategy *hyperv1.ServicePublishingSt
 				svc.Spec.LoadBalancerSourceRanges = apiAllowedCIDRBlocks
 			}
 
+			applyAzurePIPAnnotation(svc, hcp, isCreate, &portSpec)
+
 			if isPrivate {
 				// AWS Private link requires endpoint and service endpoints to exist in the same underlying zone.
 				// To ensure that requirement is satisfied in Regions with more than 3 zones, managed services create subnets in all of them.
@@ -146,6 +147,18 @@ func ReconcileService(svc *corev1.Service, strategy *hyperv1.ServicePublishingSt
 	svc.Spec.Ports[0] = portSpec
 
 	return nil
+}
+
+// isAzureOrKubeVirtOnAzure returns true when the HCP runs on Azure or on a
+// KubeVirt platform whose management cluster is Azure. In both cases the Azure
+// cloud-provider manages the LoadBalancer, so a dedicated Public IP is needed
+// to avoid port 6443 collision with the management cluster's KAS.
+func isAzureOrKubeVirtOnAzure(hcp *hyperv1.HostedControlPlane) bool {
+	if hcp.Spec.Platform.Type == hyperv1.AzurePlatform {
+		return true
+	}
+	return hcp.Spec.Platform.Type == hyperv1.KubevirtPlatform &&
+		hcp.Annotations[hyperv1.ManagementPlatformAnnotation] == string(hyperv1.AzurePlatform)
 }
 
 func ReconcileServiceClusterIP(svc *corev1.Service, owner *metav1.OwnerReference) error {
@@ -223,6 +236,22 @@ func ReconcileServiceStatus(svc *corev1.Service, strategy *hyperv1.ServicePublis
 		port = 443
 	}
 	return
+}
+
+// applyAzurePIPAnnotation binds the KAS load balancer Service to a dedicated
+// Azure Public IP on CREATE and keeps the standard 6443 port whenever the
+// annotation is present. ARO-HCP is excluded because it uses Swift networking;
+// existing clusters keep 7443 until they have the dedicated PIP.
+func applyAzurePIPAnnotation(svc *corev1.Service, hcp *hyperv1.HostedControlPlane, isCreate bool, portSpec *corev1.ServicePort) {
+	if isCreate && !azureutil.IsAroHCPByHCP(hcp) && isAzureOrKubeVirtOnAzure(hcp) && hcp.Spec.InfraID != "" {
+		svc.Annotations[azureutil.PIPNameAnnotation] = hcp.Spec.InfraID + "-kas-pip"
+	}
+	// Once the annotation is present (from CREATE or a prior reconcile), always
+	// use the standard port. Later reconciliations must not revert to 7443 from
+	// the caller's apiServerServicePort default.
+	if _, hasPIP := svc.Annotations[azureutil.PIPNameAnnotation]; hasPIP {
+		portSpec.Port = int32(config.KASSVCPort)
+	}
 }
 
 func ReconcilePrivateService(svc *corev1.Service, hcp *hyperv1.HostedControlPlane, owner *metav1.OwnerReference) error {

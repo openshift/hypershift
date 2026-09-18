@@ -18,6 +18,7 @@ type CreateInfraOptions struct {
 	NetworkSecurityGroupID      string
 	ResourceGroupTags           map[string]string
 	SubnetID                    string
+	EndpointAccess              string
 	ManagedIdentitiesFile       string
 	DataPlaneIdentitiesFile     string
 	WorkloadIdentitiesFile      string
