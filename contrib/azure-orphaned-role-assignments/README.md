@@ -38,6 +38,28 @@ These orphans:
 4. In dry-run (the default) it only prints. With `-dry-run=false` it deletes the
    selected orphaned assignments (`DeleteByID`).
 
+Deletion uses a bounded worker pool, with up to **5** requests in flight by
+default. Set `-delete-concurrency=1` for sequential deletion, or another positive
+value to adjust the limit. Zero or negative values are rejected before any Azure
+call is made, including in dry-run. Each request still deletes one assignment;
+this is not a bulk-delete API. Azure SDK retries and the two-minute per-request
+timeout remain unchanged. Higher concurrency may trigger Azure throttling and does
+not guarantee a speedup. Selection, scope filters, and the min-age guard are
+unchanged, and dry-run never sends deletion requests.
+
+On cancellation (SIGINT or SIGTERM) during deletion, the tool stops scheduling new
+deletions, cancels in-flight requests, and waits for every started worker to
+return before reporting. The summary counts deleted, failed, and canceled requests
+separately, and the returned error also counts candidates not attempted, which are
+never counted as deleted. A canceled request has an unknown outcome because Azure
+may already have applied the deletion, so re-run in dry-run mode to confirm which
+orphaned assignments remain. Without cancellation, all candidates are attempted
+even if individual deletions fail.
+
+An interrupted dry-run returns the cancellation error and does not print the
+"would delete N" summary, so its partial output is not a complete survey; re-run
+it to completion.
+
 ### Safety guardrails
 
 - **Requires an explicit ownership boundary to delete broadly.** With
@@ -108,6 +130,7 @@ are not swept.
 |------|----------|---------|-------------|
 | `-subscription-id` | Yes | | Azure subscription ID |
 | `-dry-run` | No | `true` | Preview changes without deleting |
+| `-delete-concurrency` | No | `5` | Maximum concurrent deletion requests. Must be positive, including in dry-run; `1` deletes sequentially. |
 | `-all-orphans` | No | `false` | Opt in to a subscription-wide sweep. Required to delete (`-dry-run=false`) when neither `-scope-filter` nor `-role-filter` is set. |
 | `-verbose` | No | `false` | Show individual assignments and Graph batch progress |
 | `-scope-filter` | No | | Only consider assignments in this scope. A bare name (e.g. `os4-common`) matches that resource group **exactly** — it will not match `os4-common-backup`; a value containing `/` is treated as a scope path and matches that scope or anything beneath it. Case-insensitive. |

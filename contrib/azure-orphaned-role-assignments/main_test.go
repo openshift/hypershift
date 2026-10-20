@@ -1,10 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log"
+	"os"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2"
@@ -221,13 +228,67 @@ func TestSelectCandidates(t *testing.T) {
 }
 
 // fakeDeleter records DeleteByID calls and fails those whose ID is in failIDs.
+// When release is set, each call is held until it receives from release; a call
+// whose context is canceled while held records that in observedCancel and still
+// waits for release before returning ctx.Err(). calls, active, maxActive and
+// observedCancel are guarded by mutex.
 type fakeDeleter struct {
-	calls   []string
-	failIDs sets.Set[string]
+	mutex          sync.Mutex
+	calls          []string
+	failIDs        sets.Set[string]
+	entered        chan context.Context
+	release        <-chan struct{}
+	active         int
+	maxActive      int
+	observedCancel int
 }
 
-func (f *fakeDeleter) DeleteByID(_ context.Context, roleAssignmentID string, _ *armauthorization.RoleAssignmentsClientDeleteByIDOptions) (armauthorization.RoleAssignmentsClientDeleteByIDResponse, error) {
+// fakeDeleterState is a consistent snapshot of a fakeDeleter's counters.
+type fakeDeleterState struct {
+	calls          []string
+	active         int
+	maxActive      int
+	observedCancel int
+}
+
+func (f *fakeDeleter) snapshot() fakeDeleterState {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	return fakeDeleterState{
+		calls:          append([]string(nil), f.calls...),
+		active:         f.active,
+		maxActive:      f.maxActive,
+		observedCancel: f.observedCancel,
+	}
+}
+
+func (f *fakeDeleter) DeleteByID(ctx context.Context, roleAssignmentID string, _ *armauthorization.RoleAssignmentsClientDeleteByIDOptions) (armauthorization.RoleAssignmentsClientDeleteByIDResponse, error) {
+	f.mutex.Lock()
 	f.calls = append(f.calls, roleAssignmentID)
+	f.active++
+	f.maxActive = max(f.maxActive, f.active)
+	f.mutex.Unlock()
+	defer func() {
+		f.mutex.Lock()
+		f.active--
+		f.mutex.Unlock()
+	}()
+	if f.entered != nil {
+		f.entered <- ctx
+	}
+	if f.release != nil {
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			f.mutex.Lock()
+			f.observedCancel++
+			f.mutex.Unlock()
+			<-f.release
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return armauthorization.RoleAssignmentsClientDeleteByIDResponse{}, err
+	}
 	if f.failIDs.Has(roleAssignmentID) {
 		return armauthorization.RoleAssignmentsClientDeleteByIDResponse{}, fmt.Errorf("simulated delete failure for %s", roleAssignmentID)
 	}
@@ -242,7 +303,7 @@ func TestDeleteCandidates(t *testing.T) {
 
 	t.Run("When dry-run is enabled, it should not call the deleter and should succeed", func(t *testing.T) {
 		f := &fakeDeleter{}
-		if err := deleteCandidates(context.Background(), f, candidates, options{dryRun: true}); err != nil {
+		if err := deleteCandidates(context.Background(), f, candidates, options{dryRun: true, deleteConcurrency: 5}); err != nil {
 			t.Fatalf("expected no error, got %v", err)
 		}
 		if len(f.calls) != 0 {
@@ -250,9 +311,25 @@ func TestDeleteCandidates(t *testing.T) {
 		}
 	})
 
+	t.Run("When dry-run is interrupted, it should return the cancellation error without the would-delete summary", func(t *testing.T) {
+		var logs bytes.Buffer
+		log.SetOutput(&logs)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f := &fakeDeleter{}
+		err := deleteCandidates(ctx, f, candidates, options{dryRun: true, deleteConcurrency: 5})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected the cancellation error, got %v", err)
+		}
+		if strings.Contains(logs.String(), "would delete") || len(f.snapshot().calls) != 0 {
+			t.Fatalf("expected no summary and no delete calls, got calls=%v logs=%q", f.snapshot().calls, logs.String())
+		}
+	})
+
 	t.Run("When all deletions succeed, it should delete every candidate and return no error", func(t *testing.T) {
 		f := &fakeDeleter{}
-		if err := deleteCandidates(context.Background(), f, candidates, options{dryRun: false}); err != nil {
+		if err := deleteCandidates(context.Background(), f, candidates, options{deleteConcurrency: 5}); err != nil {
 			t.Fatalf("expected no error, got %v", err)
 		}
 		if !equalStringSets(f.calls, []string{"a1", "a2"}) {
@@ -260,16 +337,220 @@ func TestDeleteCandidates(t *testing.T) {
 		}
 	})
 
-	t.Run("When one deletion fails, it should still attempt every candidate and return an error", func(t *testing.T) {
-		f := &fakeDeleter{failIDs: sets.New[string]("a1")}
-		err := deleteCandidates(context.Background(), f, candidates, options{dryRun: false})
-		if err == nil {
-			t.Fatal("expected an aggregate error, got nil")
-		}
-		if !equalStringSets(f.calls, []string{"a1", "a2"}) {
-			t.Errorf("expected all candidates attempted despite failure, got %v", f.calls)
+	for _, concurrency := range []int{1, 5} {
+		t.Run(fmt.Sprintf("When one deletion fails with concurrency %d, it should still attempt every candidate", concurrency), func(t *testing.T) {
+			f := &fakeDeleter{failIDs: sets.New[string]("a1")}
+			err := deleteCandidates(context.Background(), f, candidates, options{deleteConcurrency: concurrency})
+			if err == nil || err.Error() != "1 of 2 role assignment deletions failed" {
+				t.Fatalf("expected an accurate aggregate error, got %v", err)
+			}
+			if !equalStringSets(f.calls, []string{"a1", "a2"}) {
+				t.Errorf("expected all candidates attempted despite failure, got %v", f.calls)
+			}
+		})
+	}
+
+	for _, concurrency := range []int{1, 2, 5} {
+		t.Run(fmt.Sprintf("When concurrency is %d, it should overlap requests up to the limit", concurrency), func(t *testing.T) {
+			assertDeleteConcurrency(t, concurrency)
+		})
+	}
+
+	cancellationTests := []deleteCancellationCase{
+		{
+			name:        "When cancellation occurs while every worker is busy, it should stop scheduling, wait for started calls and count them as canceled",
+			concurrency: 2,
+			wantCalls:   []string{"a1", "a2"},
+			want:        "0 deleted, 0 failed, 2 canceled, 1 not attempted",
+		},
+		{
+			name:                "When one deletion succeeds before cancellation, it should report deleted, canceled and not attempted separately",
+			concurrency:         1,
+			succeedBeforeCancel: 1,
+			wantCalls:           []string{"a1", "a2"},
+			want:                "1 deleted, 0 failed, 1 canceled, 1 not attempted",
+		},
+	}
+	for _, tc := range cancellationTests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				assertDeleteCancellation(t, append(candidates, assignmentInfo{id: "a3"}), tc)
+			})
+		})
+	}
+
+	t.Run("When already canceled, it should not start any deletions", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		fake := &fakeDeleter{}
+		err := deleteCandidates(ctx, fake, candidates, options{deleteConcurrency: 5})
+		if !errors.Is(err, context.Canceled) || len(fake.calls) != 0 {
+			t.Fatalf("expected cancellation without calls, got err=%v calls=%v", err, fake.calls)
 		}
 	})
+
+	t.Run("When no candidates exist, it should succeed without calls", func(t *testing.T) {
+		fake := &fakeDeleter{}
+		if err := deleteCandidates(context.Background(), fake, nil, options{deleteConcurrency: 5}); err != nil || len(fake.calls) != 0 {
+			t.Fatalf("expected success without calls, got %v", err)
+		}
+	})
+
+	for _, concurrency := range []int{0, -1} {
+		t.Run(fmt.Sprintf("When concurrency is %d, it should reject deletion before any calls", concurrency), func(t *testing.T) {
+			fake := &fakeDeleter{}
+			if err := deleteCandidates(context.Background(), fake, candidates, options{deleteConcurrency: concurrency}); err == nil || len(fake.calls) != 0 {
+				t.Fatalf("expected invalid concurrency without calls, got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateDeleteConcurrency(t *testing.T) {
+	for _, concurrency := range []int{-1, 0, 1, 5} {
+		t.Run(fmt.Sprintf("When concurrency is %d, it should require a positive value", concurrency), func(t *testing.T) {
+			err := validateDeleteConcurrency(concurrency)
+			if (err != nil) != (concurrency <= 0) {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+		})
+	}
+}
+
+// deleteCancellationCase describes a deleteCandidates run that is canceled while
+// DeleteByID calls are held by the fake.
+type deleteCancellationCase struct {
+	name        string
+	concurrency int
+	// succeedBeforeCancel is how many held calls are released, and complete
+	// successfully, before the parent context is canceled.
+	succeedBeforeCancel int
+	// wantCalls is the set of DeleteByID calls that must have started.
+	wantCalls []string
+	// want is the expected count summary in the cancellation error.
+	want string
+}
+
+// assertDeleteCancellation must run inside a synctest bubble: synctest.Wait is
+// used to reach quiescence while the fake holds the started calls, so the checks
+// do not depend on scheduler timing.
+func assertDeleteCancellation(t *testing.T, candidates []assignmentInfo, tc deleteCancellationCase) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	fake := &fakeDeleter{release: release}
+	result := make(chan error, 1)
+	go func() {
+		result <- deleteCandidates(ctx, fake, candidates, options{deleteConcurrency: tc.concurrency})
+	}()
+
+	// Let the successful calls complete; each worker then picks up the next
+	// candidate and is held in the fake.
+	for range tc.succeedBeforeCancel {
+		synctest.Wait()
+		release <- struct{}{}
+	}
+	synctest.Wait()
+	if state := fake.snapshot(); !equalStringSets(state.calls, tc.wantCalls) || state.active != tc.concurrency {
+		t.Fatalf("expected held calls %v with %d active before cancellation, got calls=%v active=%d",
+			tc.wantCalls, tc.concurrency, state.calls, state.active)
+	}
+
+	cancel()
+	// Every held call has observed the cancellation and is still blocked, so
+	// deleteCandidates must still be waiting for its workers.
+	synctest.Wait()
+	if state := fake.snapshot(); state.observedCancel != tc.concurrency || state.active != tc.concurrency {
+		t.Fatalf("expected %d held calls to observe cancellation, got observed=%d active=%d",
+			tc.concurrency, state.observedCancel, state.active)
+	}
+	select {
+	case err := <-result:
+		t.Fatalf("returned before started calls finished: %v", err)
+	default:
+	}
+
+	close(release)
+	synctest.Wait()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected cancellation with %q, got %v", tc.want, err)
+		}
+	default:
+		t.Fatal("expected deleteCandidates to return after started calls finished")
+	}
+	if state := fake.snapshot(); !equalStringSets(state.calls, tc.wantCalls) || state.active != 0 {
+		t.Fatalf("expected only started calls, all finished; calls=%v active=%d", state.calls, state.active)
+	}
+}
+
+func assertDeleteConcurrency(t *testing.T, concurrency int) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	watchdog, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	release := make(chan struct{})
+	defer close(release)
+	batch := make([]assignmentInfo, 8)
+	for index := range batch {
+		batch[index].id = fmt.Sprintf("assignment-%d", index)
+	}
+	fake := &fakeDeleter{entered: make(chan context.Context, len(batch)), release: release}
+	result := make(chan error, 1)
+	go func() { result <- deleteCandidates(ctx, fake, batch, options{deleteConcurrency: concurrency}) }()
+	for request := 0; request < len(batch); request++ {
+		select {
+		case callCtx := <-fake.entered:
+			deadline, ok := callCtx.Deadline()
+			if !ok || time.Until(deadline) > apiTimeout || time.Until(deadline) < apiTimeout-10*time.Second {
+				t.Error("expected a bounded request deadline")
+			}
+		case <-watchdog.Done():
+			t.Fatal("timed out waiting for delete calls")
+		}
+		if request >= concurrency-1 {
+			select {
+			case release <- struct{}{}:
+			case <-watchdog.Done():
+				t.Fatal("timed out releasing delete call")
+			}
+		}
+	}
+	for request := 1; request < concurrency; request++ {
+		select {
+		case release <- struct{}{}:
+		case <-watchdog.Done():
+			t.Fatal("timed out releasing remaining calls")
+		}
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-watchdog.Done():
+		t.Fatal("timed out waiting for workers")
+	}
+	if state := fake.snapshot(); state.maxActive != concurrency || len(state.calls) != len(batch) || state.active != 0 {
+		t.Fatalf("expected %d concurrent calls and all attempts completed, got max=%d calls=%d active=%d",
+			concurrency, state.maxActive, len(state.calls), state.active)
+	}
+}
+
+func TestRun(t *testing.T) {
+	for _, concurrency := range []int{-1, 0} {
+		for _, dryRun := range []bool{true, false} {
+			t.Run(fmt.Sprintf("When concurrency is %d and dry-run is %t, it should fail before creating Azure clients", concurrency, dryRun), func(t *testing.T) {
+				err := run(context.Background(), options{deleteConcurrency: concurrency, dryRun: dryRun})
+				if err == nil || !strings.Contains(err.Error(), "-delete-concurrency must be > 0") {
+					t.Fatalf("expected concurrency validation before Azure operations, got %v", err)
+				}
+			})
+		}
+	}
 }
 
 func equalStringSets(a, b []string) bool {
