@@ -80,6 +80,7 @@ import (
 	"github.com/openshift/hypershift/support/tracing"
 	"github.com/openshift/hypershift/support/upsert"
 	hyperutil "github.com/openshift/hypershift/support/util"
+	"github.com/openshift/hypershift/support/util/registryoverride"
 	supportvalidations "github.com/openshift/hypershift/support/validations"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -1608,7 +1609,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		// image rather than the payload; its metadata is then read with the base
 		// pull secret.
 		var cpoImagePullSecret []byte
-		controlPlaneOperatorImage, cpoImagePullSecret, err = imageregistry.ResolveControlPlaneOperatorImage(ctx, hcluster, releaseProvider, r.HypershiftOperatorImage, basePullSecretBytes, pullSecretBytes)
+		controlPlaneOperatorImage, cpoImagePullSecret, err = mirroredControlPlaneOperatorImage(ctx, hcluster, releaseProvider, r.HypershiftOperatorImage, basePullSecretBytes, pullSecretBytes)
 		if err != nil {
 			return fmt.Errorf("failed to get controlPlaneOperatorImage: %w", err)
 		}
@@ -3631,6 +3632,35 @@ func (r *HostedClusterReconciler) reconcileCAPIProvider(cpContext controlplaneco
 	}
 
 	return nil
+}
+
+// mirroredControlPlaneOperatorImage applies the release provider's registry overrides
+// to CPO images from the annotation and override table, which are returned verbatim
+// by ResolveControlPlaneOperatorImageWithSource.
+//
+// Payload images are skipped because RegistryMirrorProviderDecorator already rewrote
+// them; Replace is not idempotent, so a second pass double-rewrites when a destination
+// matches its own source (e.g. "quay.io=quay.io/cache"). The operator's own image is
+// skipped because it is the running process, not a HostedCluster-requested image.
+//
+// Annotations that already name a mirror are also left alone — setting them was the
+// pre-existing workaround, and those HostedClusters must keep resolving the same image
+// after upgrade.
+func mirroredControlPlaneOperatorImage(ctx context.Context, hcluster *hyperv1.HostedCluster, releaseProvider releaseinfo.ProviderWithRegistryOverrides, hypershiftOperatorImage string, pullSecret, controlPlaneReleasePullSecret []byte) (string, []byte, error) {
+	image, source, imagePullSecret, err := imageregistry.ResolveControlPlaneOperatorImageWithSource(ctx, hcluster, releaseProvider, hypershiftOperatorImage, pullSecret, controlPlaneReleasePullSecret)
+	if err != nil {
+		return "", nil, err
+	}
+	switch source {
+	case imageregistry.CPOImageSourceAnnotation, imageregistry.CPOImageSourceOverrideTable:
+		registryOverrides := releaseProvider.GetRegistryOverrides()
+		if registryoverride.HasMirroredPrefix(image, registryOverrides) {
+			return image, imagePullSecret, nil
+		}
+		return registryoverride.Replace(image, registryOverrides), imagePullSecret, nil
+	default:
+		return image, imagePullSecret, nil
+	}
 }
 
 // reconcileControlPlaneOperator orchestrates reconciliation of the control plane
