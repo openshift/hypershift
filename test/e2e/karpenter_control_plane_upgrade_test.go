@@ -8,9 +8,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blang/semver"
 	. "github.com/onsi/gomega"
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/azureutil"
+	"github.com/openshift/hypershift/support/supportedversion"
 	e2eutil "github.com/openshift/hypershift/test/e2e/util"
+	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	karpenterv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
@@ -18,8 +23,14 @@ import (
 
 func TestKarpenterUpgradeControlPlane(t *testing.T) {
 	e2eutil.ShouldRunKarpenterTests(t)
-	if globalOpts.Platform != hyperv1.AWSPlatform {
-		t.Skip("test only supported on platform AWS")
+	if globalOpts.Platform != hyperv1.AWSPlatform && globalOpts.Platform != hyperv1.AzurePlatform {
+		t.Skip("test only supported on platforms AWS and Azure")
+	}
+	if globalOpts.Platform == hyperv1.AzurePlatform && !azureutil.IsAroHCP() {
+		t.Skip("test only supported on Azure with ARO HCP")
+	}
+	if globalOpts.Platform == hyperv1.AzurePlatform && globalOpts.ConfigurableClusterOptions.AzureKarpenterClientID == "" {
+		t.Skip("Azure Karpenter tests require --e2e.azure-karpenter-client-id")
 	}
 	t.Parallel()
 
@@ -27,54 +38,102 @@ func TestKarpenterUpgradeControlPlane(t *testing.T) {
 	defer cancel()
 
 	clusterOpts := globalOpts.DefaultClusterOptions(t)
-	clusterOpts.AWSPlatform.AutoNode = true
-	clusterOpts.AWSPlatform.PublicOnly = false
-	clusterOpts.AWSPlatform.EndpointAccess = string(hyperv1.PublicAndPrivate)
+	switch globalOpts.Platform {
+	case hyperv1.AWSPlatform:
+		clusterOpts.AWSPlatform.AutoNode = true
+		clusterOpts.AWSPlatform.PublicOnly = false
+		clusterOpts.AWSPlatform.EndpointAccess = string(hyperv1.PublicAndPrivate)
+	case hyperv1.AzurePlatform:
+		clusterOpts.AzurePlatform.AutoNode = true
+	}
 	clusterOpts.ControlPlaneAvailabilityPolicy = string(hyperv1.HighlyAvailable)
 	clusterOpts.ReleaseImage = globalOpts.PreviousReleaseImage
 
 	e2eutil.NewHypershiftTest(t, ctx, func(t *testing.T, g Gomega, mgtClient crclient.Client, hostedCluster *hyperv1.HostedCluster) {
 		guestClient := e2eutil.WaitForGuestClient(t, ctx, mgtClient, hostedCluster)
 
-		karpenterNodePool := baseNodePool("on-demand", "default")
-		testTaint := corev1.Taint{Key: "hypershift.io/test", Value: "karpenter-test", Effect: corev1.TaintEffectNoSchedule}
-		karpenterNodePool.Spec.Template.Spec.Taints = []corev1.Taint{testTaint}
-		// TODO(maxcao13): We disable consolidation as a hack to prevent flakiness in this blocking test.
-		// Erroneous consolidation can cause the test to fail where the new Node is consolidated due to Empty or
-		// Underutilized before the old node's pods get scheduled to it. The proper fix should come from upstream
-		// Karpenter's disruption ordering/budgeting logic. Ref: https://redhat.atlassian.net/browse/OCPBUGS-91966
-		karpenterNodePool.Spec.Disruption.ConsolidateAfter = karpenterv1.MustParseNillableDuration("Never")
-
 		replicas := 1
-		nodeLabels := map[string]string{
-			karpenterv1.NodePoolLabelKey: karpenterNodePool.Name,
+		newNodePoolAndWorkload := func(nodePoolName, nodeClassName, workloadName string) (*karpenterv1.NodePool, *appsv1.Deployment) {
+			nodePool := baseNodePool(nodePoolName, nodeClassName, hostedCluster.Spec.Platform.Type)
+			// The taint keeps pods without a matching toleration off the test workers.
+			// The workload tolerates it and selects this pool so the test can track
+			// whether its worker is replaced after the control plane upgrade.
+			testTaint := corev1.Taint{Key: "hypershift.io/test", Value: "karpenter-test", Effect: corev1.TaintEffectNoSchedule}
+			nodePool.Spec.Template.Spec.Taints = []corev1.Taint{testTaint}
+			nodePool.Spec.Disruption.ConsolidateAfter = karpenterv1.MustParseNillableDuration("Never")
+			nodeLabels := map[string]string{karpenterv1.NodePoolLabelKey: nodePool.Name}
+			workload := testWorkload(workloadName, int32(replicas), nodeLabels)
+			workload.Spec.Template.Spec.Tolerations = []corev1.Toleration{{
+				Key:      testTaint.Key,
+				Operator: corev1.TolerationOpEqual,
+				Value:    testTaint.Value,
+				Effect:   testTaint.Effect,
+			}}
+			return nodePool, workload
 		}
-		workLoads := testWorkload("web-app", int32(replicas), nodeLabels)
-		workLoads.Spec.Template.Spec.Tolerations = []corev1.Toleration{{
-			Key:      testTaint.Key,
-			Operator: corev1.TolerationOpEqual,
-			Value:    testTaint.Value,
-			Effect:   testTaint.Effect,
-		}}
 
-		t.Logf("Starting Karpenter control plane upgrade. FromImage: %s, toImage: %s", globalOpts.PreviousReleaseImage, globalOpts.LatestReleaseImage)
+		// Control plane upgrades should replace unpinned workers, but must not drift
+		// or replace workers pinned to an explicit version. Use a separate
+		// NodeClass to check both behaviors in the same upgrade.
+		g.Expect(mgtClient.Get(ctx, crclient.ObjectKeyFromObject(hostedCluster), hostedCluster)).To(Succeed(), "refresh HostedCluster %s before choosing a pinned version", hostedCluster.Name)
+		cpVersion, err := semver.Parse(hostedCluster.Status.ControlPlaneVersion.Desired.Version)
+		g.Expect(err).NotTo(HaveOccurred(), "failed to parse control plane version")
 
-		defer guestClient.Delete(ctx, karpenterNodePool)
-		defer guestClient.Delete(ctx, workLoads)
-		g.Expect(guestClient.Create(ctx, karpenterNodePool)).To(Succeed())
-		t.Logf("Created Karpenter NodePool")
-		g.Expect(guestClient.Create(ctx, workLoads)).To(Succeed())
-		t.Logf("Created workloads")
+		// Use n-2 because n-1 may not be published in Cincinnati during branching.
+		prevMajor, prevMinor, err := supportedversion.PreviousMinorVersion(cpVersion, 2)
+		g.Expect(err).NotTo(HaveOccurred(), "failed to select a released NodeClass version")
+		pinnedVersion := fmt.Sprintf("%d.%d.0", prevMajor, prevMinor)
+
+		t.Logf("Creating a separate NodeClass pinned to released version %s", pinnedVersion)
+		pinnedNodeClass, err := v2util.CreateKarpenterNodeClass(ctx, guestClient, hostedCluster.Spec.Platform.Type, "pinned-upgrade", pinnedVersion)
+		g.Expect(err).NotTo(HaveOccurred(), "create NodeClass pinned to %s", pinnedVersion)
+		t.Cleanup(func() {
+			g.Expect(crclient.IgnoreNotFound(guestClient.Delete(ctx, pinnedNodeClass))).To(Succeed(), "delete pinned NodeClass %s", pinnedNodeClass.GetName())
+		})
+
+		karpenterNodePool, workload := newNodePoolAndWorkload("on-demand", "default", "web-app")
+		nodeLabels := workload.Spec.Template.Spec.NodeSelector
+		podLabels := workload.Spec.Selector.MatchLabels
+
+		pinnedNodePool, pinnedWorkload := newNodePoolAndWorkload("pinned-upgrade", pinnedNodeClass.GetName(), "pinned-web-app")
+		pinnedNodeLabels := pinnedWorkload.Spec.Template.Spec.NodeSelector
+		pinnedPodLabels := pinnedWorkload.Spec.Selector.MatchLabels
+
+		// Cleanup runs in reverse order: workloads, pools, worker removal, then the custom NodeClass.
+		t.Cleanup(func() {
+			t.Log("Waiting for Karpenter workers from both pools to disappear")
+			e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, 0, nodeLabels)
+			e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, 0, pinnedNodeLabels)
+		})
+
+		for _, nodePool := range []*karpenterv1.NodePool{karpenterNodePool, pinnedNodePool} {
+			g.Expect(guestClient.Create(ctx, nodePool)).To(Succeed(), "create Karpenter NodePool %s", nodePool.Name)
+			t.Cleanup(func() {
+				g.Expect(crclient.IgnoreNotFound(guestClient.Delete(ctx, nodePool))).To(Succeed(), "delete Karpenter NodePool %s", nodePool.Name)
+			})
+		}
+
+		for _, deployment := range []*appsv1.Deployment{workload, pinnedWorkload} {
+			g.Expect(guestClient.Create(ctx, deployment)).To(Succeed(), "create workload %s", deployment.Name)
+			t.Cleanup(func() {
+				g.Expect(crclient.IgnoreNotFound(guestClient.Delete(ctx, deployment))).To(Succeed(), "delete workload %s", deployment.Name)
+			})
+		}
 
 		nodes := e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, int32(replicas), nodeLabels)
-		nodeClaims := waitForReadyNodeClaims(t, ctx, guestClient, len(nodes))
-		waitForReadyKarpenterPods(t, ctx, guestClient, nodes, replicas, map[string]string{"app": "web-app"}, "")
+		nodeClaims := waitForReadyNodeClaims(t, ctx, guestClient, len(nodes), crclient.MatchingLabels(nodeLabels))
+		waitForReadyKarpenterPods(t, ctx, guestClient, nodes, replicas, podLabels, "")
 
 		preUpgradeNodeName := nodes[0].Name
 		t.Logf("Pre-upgrade node: %s", preUpgradeNodeName)
 
-		t.Logf("Updating cluster image. Image: %s", globalOpts.LatestReleaseImage)
-		err := e2eutil.UpdateObject(t, ctx, mgtClient, hostedCluster, func(obj *hyperv1.HostedCluster) {
+		pinnedNodes := e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, int32(replicas), pinnedNodeLabels)
+		pinnedNodeClaims := waitForReadyNodeClaims(t, ctx, guestClient, len(pinnedNodes), crclient.MatchingLabels(pinnedNodeLabels))
+		waitForReadyKarpenterPods(t, ctx, guestClient, pinnedNodes, replicas, pinnedPodLabels, "")
+		g.Expect(pinnedNodeClaims.Items[0].Status.NodeName).To(Equal(pinnedNodes[0].Name), "pinned NodeClaim %s must refer to the pinned workload node", pinnedNodeClaims.Items[0].Name)
+
+		t.Logf("Starting Karpenter control plane upgrade. FromImage: %s, toImage: %s", globalOpts.PreviousReleaseImage, globalOpts.LatestReleaseImage)
+		err = e2eutil.UpdateObject(t, ctx, mgtClient, hostedCluster, func(obj *hyperv1.HostedCluster) {
 			obj.Spec.Release.Image = globalOpts.LatestReleaseImage
 			if obj.Annotations == nil {
 				obj.Annotations = make(map[string]string)
@@ -89,7 +148,11 @@ func TestKarpenterUpgradeControlPlane(t *testing.T) {
 		// Assert NO drift during CP upgrade. Unpinned NodeClaims should not detect
 		// drift until the control plane upgrade completes, because the ignition config
 		// hash is derived from the completed release image, not the desired one.
-		expectControlPlaneRolloutWithoutDrift(t, ctx, mgtClient, guestClient, hostedCluster, globalOpts.LatestReleaseImage, nodeClaims)
+		allNodeClaims := nodeClaims.DeepCopy()
+		allNodeClaims.Items = append(allNodeClaims.Items, pinnedNodeClaims.Items...)
+		expectControlPlaneRolloutWithoutDrift(t, ctx, mgtClient, guestClient, hostedCluster, globalOpts.LatestReleaseImage, allNodeClaims)
+		finishPinnedCheck, stopPinnedCheck := v2util.MonitorPinnedKarpenterNode(ctx, guestClient, &pinnedNodes[0], &pinnedNodeClaims.Items[0], 3*time.Second, 5*time.Minute)
+		defer stopPinnedCheck()
 
 		err = mgtClient.Get(ctx, crclient.ObjectKeyFromObject(hostedCluster), hostedCluster)
 		g.Expect(err).NotTo(HaveOccurred(), "failed to get hostedcluster")
@@ -102,11 +165,16 @@ func TestKarpenterUpgradeControlPlane(t *testing.T) {
 		t.Logf("Karpenter Nodes drifted")
 
 		t.Logf("Waiting for workloads to reschedule off pre-upgrade node %s", preUpgradeNodeName)
-		newReadyPods := waitForReadyKarpenterPods(t, ctx, guestClient, nil, replicas, map[string]string{"app": "web-app"}, preUpgradeNodeName)
+		newReadyPods := waitForReadyKarpenterPods(t, ctx, guestClient, nil, replicas, podLabels, preUpgradeNodeName)
 
 		g.Expect(len(newReadyPods)).To(Equal(replicas), "expected %d new ready pods, got %d", replicas, len(newReadyPods))
 		postUpgradeNodeName := newReadyPods[0].Spec.NodeName
 		t.Logf("Workload successfully rescheduled from node: %s to node: %s", preUpgradeNodeName, postUpgradeNodeName)
+
+		t.Log("Waiting for the pinned worker to remain stable through replacement")
+		g.Expect(finishPinnedCheck()).To(Succeed(), "verify pinned worker %s stayed unchanged", pinnedNodes[0].Name)
+
+		waitForReadyKarpenterPods(t, ctx, guestClient, pinnedNodes, replicas, pinnedPodLabels, "")
 
 		t.Log("Validating AutoNode status counts are populated after upgrade")
 		e2eutil.EventuallyObject(t, ctx, fmt.Sprintf("HostedCluster %s/%s to have AutoNode status counts", hostedCluster.Namespace, hostedCluster.Name),
@@ -132,13 +200,5 @@ func TestKarpenterUpgradeControlPlane(t *testing.T) {
 			},
 			e2eutil.WithTimeout(5*time.Minute),
 		)
-
-		g.Expect(guestClient.Delete(ctx, karpenterNodePool)).To(Succeed())
-		t.Logf("Deleted Karpenter NodePool")
-		g.Expect(guestClient.Delete(ctx, workLoads)).To(Succeed())
-		t.Logf("Delete workloads")
-
-		t.Logf("Waiting for Karpenter Nodes to disappear")
-		_ = e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, 0, nodeLabels)
-	}).WithUpgradeTarget(globalOpts.LatestReleaseImage).Execute(&clusterOpts, globalOpts.Platform, globalOpts.ArtifactDir, "karpenter-upgrade-control-plane", globalOpts.ServiceAccountSigningKey)
+	}).WithUpgradeTarget(globalOpts.LatestReleaseImage).Execute(&clusterOpts, globalOpts.Platform, globalOpts.ArtifactDir, "karpenter-cp-upgrade", globalOpts.ServiceAccountSigningKey)
 }
