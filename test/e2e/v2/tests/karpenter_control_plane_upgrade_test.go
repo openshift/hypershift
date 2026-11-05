@@ -13,18 +13,22 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	karpenterutil "github.com/openshift/hypershift/support/karpenter"
+	"github.com/openshift/hypershift/support/supportedversion"
 	e2eutil "github.com/openshift/hypershift/test/e2e/util"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
 	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
 
 	configv1 "github.com/openshift/api/config/v1"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	karpenterv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+
+	"github.com/blang/semver"
 )
 
 func RegisterKarpenterControlPlaneUpgradeTests(getTestCtx internal.TestContextGetter) {
@@ -60,8 +64,8 @@ func KarpenterUpgradeTest(getTestCtx internal.TestContextGetter) {
 		// This test does not wait for CAPI worker NodePools. BaseNodePool and TestWorkload use a
 		// dedicated taint and matching tolerations so platform workloads stay off these nodes,
 		// which isolates Karpenter behavior on HyperShift. The test does not assert how many
-		// Karpenter nodes exist; it only checks that a workload running on a pre-upgrade node
-		// is rescheduled onto a replacement node after control plane upgrade and drift.
+		// Karpenter nodes exist; it checks that an unpinned workload moves to a replacement
+		// node after upgrade while a workload using a pinned NodeClass keeps its original node.
 		It("should upgrade the control plane and drift Karpenter nodes to the new version", func() {
 			tc := getTestCtx()
 			ctx := tc.Context
@@ -74,21 +78,60 @@ func KarpenterUpgradeTest(getTestCtx internal.TestContextGetter) {
 			latestImage := internal.GetEnvVarValue("E2E_LATEST_RELEASE_IMAGE")
 			Expect(latestImage).NotTo(BeEmpty(), "E2E_LATEST_RELEASE_IMAGE must be set for upgrade tests")
 			previousImage := hc.Spec.Release.Image
-			By("Starting Karpenter control plane upgrade")
-			GinkgoWriter.Printf("FromImage: %s, toImage: %s\n", previousImage, latestImage)
 
+			createNodePoolAndWorkload := func(nodePool *karpenterv1.NodePool, workload *appsv1.Deployment) {
+				Expect(hcClient.Create(ctx, nodePool)).To(Succeed(), "create Karpenter NodePool %s", nodePool.Name)
+				DeferCleanup(func() {
+					Expect(crclient.IgnoreNotFound(hcClient.Delete(ctx, nodePool))).To(Succeed(), "delete Karpenter NodePool %s", nodePool.Name)
+					Eventually(func(g Gomega, pollCtx context.Context) {
+						nodes := &corev1.NodeList{}
+						g.Expect(hcClient.List(pollCtx, nodes, crclient.MatchingLabels(workload.Spec.Template.Spec.NodeSelector))).To(Succeed(), "list workers for NodePool %s", nodePool.Name)
+						g.Expect(nodes.Items).To(BeEmpty(), "nodes from NodePool %s are still terminating", nodePool.Name)
+					}).WithContext(ctx).WithTimeout(45 * time.Minute).WithPolling(3 * time.Second).Should(Succeed())
+				})
+				Expect(hcClient.Create(ctx, workload)).To(Succeed(), "create workload %s", workload.Name)
+				DeferCleanup(func() {
+					Expect(crclient.IgnoreNotFound(hcClient.Delete(ctx, workload))).To(Succeed(), "delete workload %s", workload.Name)
+				})
+			}
+
+			// Control plane upgrades should replace unpinned workers, but must not drift
+			// or replace workers pinned to an explicit version. Use a separate
+			// NodeClass to check both behaviors in the same upgrade.
+			cpVersion, err := semver.Parse(hc.Status.ControlPlaneVersion.Desired.Version)
+			Expect(err).NotTo(HaveOccurred(), "failed to parse control plane version")
+			// Use n-2 because n-1 may not be published in Cincinnati during branching.
+			prevMajor, prevMinor, err := supportedversion.PreviousMinorVersion(cpVersion, 2)
+			Expect(err).NotTo(HaveOccurred(), "failed to select a released NodeClass version")
+			pinnedVersion := fmt.Sprintf("%d.%d.0", prevMajor, prevMinor)
+			By(fmt.Sprintf("Creating a separate NodeClass pinned to released version %s", pinnedVersion))
+			pinnedNodeClass, err := v2util.CreateKarpenterNodeClass(ctx, hcClient, hc.Spec.Platform.Type, "pinned-upgrade", pinnedVersion)
+			Expect(err).NotTo(HaveOccurred(), "create NodeClass pinned to %s", pinnedVersion)
+			DeferCleanup(func() {
+				Expect(crclient.IgnoreNotFound(hcClient.Delete(ctx, pinnedNodeClass))).To(Succeed(), "delete pinned NodeClass %s", pinnedNodeClass.GetName())
+			})
+
+			replicas := 1
 			karpenterNodePool := v2util.BaseNodePool("on-demand", "default")
 			// Disable consolidation so a drift replacement is not removed before the workload reschedules.
 			karpenterNodePool.Spec.Disruption.ConsolidateAfter = karpenterv1.MustParseNillableDuration("Never")
-
-			replicas := 1
-			podLabels := map[string]string{"app": "web-app"}
-			nodeLabels := map[string]string{
+			workload := v2util.TestWorkload("web-app", int32(replicas), map[string]string{
 				karpenterv1.NodePoolLabelKey: karpenterNodePool.Name,
-			}
-			workload := v2util.TestWorkload("web-app", int32(replicas), nodeLabels)
+			})
+			podLabels := workload.Spec.Selector.MatchLabels
 
-			v2util.CreateKarpenterNodePoolAndWorkload(Default, ctx, hcClient, hc.Spec.Platform.Type, karpenterNodePool, workload, nodeLabels, false)
+			pinnedNodePool := v2util.BaseNodePool("pinned-upgrade", pinnedNodeClass.GetName())
+			pinnedNodePool.Spec.Disruption.ConsolidateAfter = karpenterv1.MustParseNillableDuration("Never")
+			pinnedWorkload := v2util.TestWorkload("pinned-web-app", int32(replicas), map[string]string{
+				karpenterv1.NodePoolLabelKey: pinnedNodePool.Name,
+			})
+			pinnedPodLabels := pinnedWorkload.Spec.Selector.MatchLabels
+			By("Creating both NodePools and workloads before waiting for readiness")
+			createNodePoolAndWorkload(karpenterNodePool, workload)
+			createNodePoolAndWorkload(pinnedNodePool, pinnedWorkload)
+			v2util.WaitForKarpenterNodePoolReady(Default, ctx, hcClient, karpenterNodePool)
+			v2util.WaitForKarpenterNodePoolReady(Default, ctx, hcClient, pinnedNodePool)
+
 			By("Waiting for workload to run on a Karpenter node")
 			preUpgradePods := v2util.WaitForReadyKarpenterPods(Default, ctx, hcClient, nil, nil, replicas, podLabels)
 			preUpgradeNode := &corev1.Node{}
@@ -99,7 +142,13 @@ func KarpenterUpgradeTest(getTestCtx internal.TestContextGetter) {
 			preUpgradeNodeClaim := waitForReadyNodeClaim(Default, ctx, hcClient, preUpgradeNode.Name, karpenterNodePool.Name)
 			GinkgoWriter.Printf("Pre-upgrade NodeClaim: %s\n", preUpgradeNodeClaim.Name)
 
-			By(fmt.Sprintf("Updating cluster release image to %s", latestImage))
+			pinnedPods := v2util.WaitForReadyKarpenterPods(Default, ctx, hcClient, nil, nil, replicas, pinnedPodLabels)
+			pinnedNode := &corev1.Node{}
+			Expect(hcClient.Get(ctx, crclient.ObjectKey{Name: pinnedPods[0].Spec.NodeName}, pinnedNode)).To(Succeed(), "get pinned workload node %s", pinnedPods[0].Spec.NodeName)
+			pinnedNodeClaim := waitForReadyNodeClaim(Default, ctx, hcClient, pinnedNode.Name, pinnedNodePool.Name)
+
+			By("Starting Karpenter control plane upgrade")
+			GinkgoWriter.Printf("FromImage: %s, toImage: %s\n", previousImage, latestImage)
 			err = e2eutil.UpdateObject(t, ctx, tc.MgmtClient, hc, func(obj *hyperv1.HostedCluster) {
 				obj.Spec.Release.Image = latestImage
 				if obj.Annotations == nil {
@@ -113,7 +162,9 @@ func KarpenterUpgradeTest(getTestCtx internal.TestContextGetter) {
 			// drift until the control plane upgrade completes, because the ignition config
 			// hash is derived from the completed release image, not the desired one.
 			By("Waiting for control plane rollout without premature NodeClaim drift")
-			expectControlPlaneRolloutWithoutDrift(Default, ctx, tc.MgmtClient, hcClient, hc, latestImage, preUpgradeNodeClaim)
+			expectControlPlaneRolloutWithoutDrift(Default, ctx, tc.MgmtClient, hcClient, hc, latestImage, preUpgradeNodeClaim, pinnedNodeClaim)
+			finishPinnedCheck, stopPinnedCheck := v2util.MonitorPinnedKarpenterNode(ctx, hcClient, pinnedNode, pinnedNodeClaim, 3*time.Second, 5*time.Minute)
+			defer stopPinnedCheck()
 			GinkgoWriter.Println("Control plane upgrade completed")
 
 			By("Waiting for pre-upgrade NodeClaim to be drifted after control plane upgrade")
@@ -153,6 +204,12 @@ func KarpenterUpgradeTest(getTestCtx internal.TestContextGetter) {
 			By("Waiting for ready NodeClaim associated with replacement node")
 			replacementNodeClaim := waitForReadyNodeClaim(Default, ctx, hcClient, postUpgradeNode.Name, karpenterNodePool.Name)
 			GinkgoWriter.Printf("Replacement NodeClaim: %s\n", replacementNodeClaim.Name)
+
+			By("Waiting for the pinned worker to remain stable through replacement")
+			Expect(finishPinnedCheck()).To(Succeed(), "verify pinned worker %s stayed unchanged", pinnedNode.Name)
+
+			By("Checking that the pinned workload is ready on the original worker")
+			v2util.WaitForReadyKarpenterPods(Default, ctx, hcClient, []corev1.Node{*pinnedNode}, nil, replicas, pinnedPodLabels)
 
 			By("Validating AutoNode status counts are populated after upgrade")
 			Eventually(func(g Gomega, pollCtx context.Context) {
@@ -235,8 +292,8 @@ func waitForReadyNodeClaim(g Gomega, ctx context.Context, client crclient.Client
 }
 
 // expectControlPlaneRolloutWithoutDrift waits for ControlPlaneVersion to reach
-// Completed for the target image while asserting that the pre-upgrade NodeClaim
-// does not drift or get deleted before the rollout finishes. If the NodeClaim shows
+// Completed for the target image while asserting that the pre-upgrade NodeClaims
+// do not drift or get deleted before the rollout finishes. If a NodeClaim shows
 // premature drift or disappears, the failure is permanent (StopTrying).
 func expectControlPlaneRolloutWithoutDrift(
 	g Gomega,
@@ -245,7 +302,7 @@ func expectControlPlaneRolloutWithoutDrift(
 	guestClient crclient.Client,
 	hc *hyperv1.HostedCluster,
 	targetImage string,
-	nodeClaim *karpenterv1.NodeClaim,
+	nodeClaims ...*karpenterv1.NodeClaim,
 ) {
 	GinkgoHelper()
 
@@ -269,19 +326,21 @@ func expectControlPlaneRolloutWithoutDrift(
 			return
 		}
 
-		// CP rollout still in progress — any drift at this point is premature.
-		nc := &karpenterv1.NodeClaim{}
-		err = guestClient.Get(ctx, crclient.ObjectKeyFromObject(nodeClaim), nc)
-		if apierrors.IsNotFound(err) {
-			StopTrying(fmt.Sprintf("NodeClaim %s deleted before CP upgrade completed", nodeClaim.Name)).Now()
-		}
-		pollG.Expect(err).NotTo(HaveOccurred(), "failed to get NodeClaim %s", nodeClaim.Name)
+		// Any drift while the control plane rollout is in progress is premature.
+		for _, nodeClaim := range nodeClaims {
+			nc := &karpenterv1.NodeClaim{}
+			err = guestClient.Get(ctx, crclient.ObjectKeyFromObject(nodeClaim), nc)
+			if apierrors.IsNotFound(err) {
+				StopTrying(fmt.Sprintf("NodeClaim %s deleted before CP upgrade completed", nodeClaim.Name)).Now()
+			}
+			pollG.Expect(err).NotTo(HaveOccurred(), "failed to get NodeClaim %s", nodeClaim.Name)
 
-		conditions, err := e2eutil.Conditions(nc)
-		pollG.Expect(err).NotTo(HaveOccurred(), "failed to read conditions for NodeClaim %s", nodeClaim.Name)
-		for _, c := range conditions {
-			if c.Type == karpenterv1.ConditionTypeDrifted && c.Status == metav1.ConditionTrue {
-				StopTrying(fmt.Sprintf("NodeClaim %s detected drift before CP upgrade completed", nodeClaim.Name)).Now()
+			conditions, err := e2eutil.Conditions(nc)
+			pollG.Expect(err).NotTo(HaveOccurred(), "failed to read conditions for NodeClaim %s", nodeClaim.Name)
+			for _, c := range conditions {
+				if c.Type == karpenterv1.ConditionTypeDrifted && c.Status == metav1.ConditionTrue {
+					StopTrying(fmt.Sprintf("NodeClaim %s detected drift before CP upgrade completed", nodeClaim.Name)).Now()
+				}
 			}
 		}
 
