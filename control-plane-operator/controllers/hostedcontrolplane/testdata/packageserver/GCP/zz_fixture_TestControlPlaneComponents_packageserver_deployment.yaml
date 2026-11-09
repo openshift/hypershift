@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: dbee244df0efc83915ce6d7dbdfe587ff56c6236c15fef795980f94082429d80
+    hypershift.openshift.io/desired-state-hash: 2f7f5e9e297710586d7d14ab9dadfe0cf582c242d8c03d618f749bb2f777254e
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: packageserver
@@ -158,9 +158,11 @@ spec:
         readinessProbe:
           exec:
             command:
-            - /bin/bash
-            - -c
-            - curl -kfs https://kube-apiserver:6443/livez > /dev/null
+            - curl
+            - -kfs
+            - -o
+            - /dev/null
+            - https://kube-apiserver:6443/livez
           failureThreshold: 3
           periodSeconds: 10
           timeoutSeconds: 5
