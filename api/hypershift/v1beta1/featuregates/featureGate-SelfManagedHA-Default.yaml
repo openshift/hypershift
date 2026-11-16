@@ -43,9 +43,6 @@
                         "name": "AWSManagedDNS"
                     },
                     {
-                        "name": "KubeAPIServerEventTTL"
-                    },
-                    {
                         "name": "IgnitionPayloadSystem"
                     },
                     {
@@ -78,6 +75,9 @@
                     },
                     {
                         "name": "HCPUserFacingOperatorLogs"
+                    },
+                    {
+                        "name": "KubeAPIServerEventTTL"
                     }
                 ],
                 "version": ""
