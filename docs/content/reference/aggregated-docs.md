@@ -43040,7 +43040,7 @@ The metrics-proxy dynamically discovers all ServiceMonitors and PodMonitors in t
 
 | Component | Metrics port |
 |---|---|
-| cluster-api | 8080 |
+| cluster-api | 8444 |
 | cluster-autoscaler | 8085 |
 | control-plane-operator | 8080 |
 | hosted-cluster-config-operator | 8080 |
@@ -43049,6 +43049,14 @@ The metrics-proxy dynamically discovers all ServiceMonitors and PodMonitors in t
 | karpenter | 8080 |
 | karpenter-operator | 8080 |
 | cluster-image-registry-operator | 60000 |
+
+When you disable internal PKI reconciliation, provide the CAPI metrics serving
+certificate in a `cluster-api-metrics-tls` Secret in the hosted control plane
+namespace. Use `tls.crt` and `tls.key`, and sign the certificate for the
+`cluster-api` DNS name with the hosted control plane root CA. Keep the Secret
+externally managed by omitting a HostedControlPlane owner reference. The
+`metrics-client` Secret supplies the client's CA and credentials. The CAPI
+manager runs while these metrics credentials are missing.
 
 ### Controlling which metrics are forwarded
 
