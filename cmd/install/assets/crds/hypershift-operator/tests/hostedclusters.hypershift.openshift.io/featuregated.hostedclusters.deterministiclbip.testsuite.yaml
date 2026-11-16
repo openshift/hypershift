@@ -1424,7 +1424,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
             loadBalancer:
               loadBalancerClass: "metallb.io/metallb"
         - service: OAuthServer
@@ -1439,7 +1440,7 @@ tests:
           servicePublishingStrategy:
             type: Route
             route: {}
-    expectedError: "only route is allowed when type is Route"
+    expectedError: "only route is allowed when type is Route, and forbidden otherwise"
 
   - name: When the loadBalancer block is used with a NodePort strategy it should fail
     initial: |
@@ -1719,7 +1720,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -1753,7 +1755,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -1939,7 +1942,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -1977,7 +1981,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
