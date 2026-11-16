@@ -6,6 +6,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	hccomanifests "github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/controllers/resources/manifests"
+	"github.com/openshift/hypershift/support/config"
 	"github.com/openshift/hypershift/support/upsert"
 
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -107,7 +108,7 @@ func resources(isAROHCP bool) []manifestReconciler {
 		manifestAndReconcile[*rbacv1.ClusterRoleBinding]{manifest: hccomanifests.NamespaceSecurityAllocationControllerClusterRoleBinding, reconcile: ReconcileNamespaceSecurityAllocationControllerClusterRoleBinding},
 		manifestAndReconcile[*rbacv1.ClusterRoleBinding]{manifest: hccomanifests.NodeBootstrapperClusterRoleBinding, reconcile: ReconcileNodeBootstrapperClusterRoleBinding},
 		manifestAndReconcile[*rbacv1.ClusterRoleBinding]{manifest: hccomanifests.CSRRenewalClusterRoleBinding, reconcile: ReconcileCSRRenewalClusterRoleBinding},
-		manifestAndReconcile[*rbacv1.ClusterRoleBinding]{manifest: hccomanifests.MetricsClientClusterRoleBinding, reconcile: ReconcileGenericMetricsClusterRoleBinding("system:serviceaccount:hypershift:prometheus")},
+		manifestAndReconcile[*rbacv1.ClusterRoleBinding]{manifest: hccomanifests.MetricsClientClusterRoleBinding, reconcile: ReconcileGenericMetricsClusterRoleBinding(config.MetricsClientCommonName)},
 		manifestAndReconcile[*rbacv1.ClusterRole]{manifest: hccomanifests.MetricsResourcesClusterRole, reconcile: ReconcileMetricsResourcesClusterRole},
 		manifestAndReconcile[*rbacv1.ClusterRoleBinding]{manifest: hccomanifests.MetricsResourcesClusterRoleBinding, reconcile: ReconcileMetricsResourcesClusterRoleBinding},
 
@@ -449,7 +450,7 @@ func ReconcileMetricsResourcesClusterRoleBinding(r *rbacv1.ClusterRoleBinding) e
 		{
 			APIGroup: rbacv1.SchemeGroupVersion.Group,
 			Kind:     "User",
-			Name:     "system:serviceaccount:hypershift:prometheus",
+			Name:     config.MetricsClientCommonName,
 		},
 	}
 	return nil
