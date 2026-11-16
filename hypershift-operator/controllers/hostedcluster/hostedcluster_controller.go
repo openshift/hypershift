@@ -300,6 +300,9 @@ func (r *HostedClusterReconciler) SetupWithManager(mgr ctrl.Manager, createOrUpd
 		builder.WithPredicates(controlPlaneReleasePullSecretPredicate(pullsecret.SourceSecretKey(operatorNamespace, r.ControlPlaneReleasePullSecretName))),
 	)
 
+	// CPO-issued and externally managed PKI Secrets can lack the HostedCluster annotation.
+	bldr.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(enqueueHostedClusterForCAPIMetricsPKI(mgr.GetClient())))
+
 	// Watch ControlPlaneComponents separately with a predicate that filters
 	// update events to only enqueue when Available or RolloutComplete conditions
 	// change. Without this, every CPC status update (which the CPO writes
@@ -4832,6 +4835,25 @@ func hostedControlPlaneMayApplyControlPlaneRelease(ctx context.Context, c client
 		return true
 	}
 	return isControlPlaneReleasePinned(hc, hcp)
+}
+
+func enqueueHostedClusterForCAPIMetricsPKI(c client.Client) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		switch obj.GetName() {
+		case cpomanifests.RootCASecret("").Name, cpomanifests.MetricsClientCertSecret("").Name, config.CAPIMetricsServingSecretName:
+		default:
+			return nil
+		}
+		requests := hostedClusterRequestFromHCPNamespace(ctx, c, obj.GetNamespace())
+		if len(requests) == 0 {
+			return nil
+		}
+		hc := &hyperv1.HostedCluster{}
+		if err := c.Get(ctx, requests[0].NamespacedName, hc); err != nil || !reconcilerpolicy.HostedClusterIsInScope(hc) {
+			return nil
+		}
+		return requests
+	}
 }
 
 func enqueueHostedClustersFunc(metricsSet metrics.MetricsSet, operatorNamespace string, c client.Client) handler.MapFunc {
