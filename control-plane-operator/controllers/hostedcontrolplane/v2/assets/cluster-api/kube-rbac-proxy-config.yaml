@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-api-kube-rbac-proxy
+data:
+  # Static authorization avoids granting the proxy TokenReview and SubjectAccessReview permissions.
+  config.yaml: |
+    authorization:
+      static:
+      - user:
+          name: system:serviceaccount:hypershift:prometheus
+        verb: get
+        path: /metrics
+        resourceRequest: false
