@@ -43,9 +43,6 @@
                         "name": "AWSManagedDNS"
                     },
                     {
-                        "name": "IngressComponentRouteLabels"
-                    },
-                    {
                         "name": "KubeAPIServerEventTTL"
                     },
                     {
@@ -69,6 +66,9 @@
                     },
                     {
                         "name": "ExternalOIDCWithUpstreamParity"
+                    },
+                    {
+                        "name": "IngressComponentRouteLabels"
                     },
                     {
                         "name": "NetworkDiagnosticsConfig"
