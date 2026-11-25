@@ -123,7 +123,8 @@ func NewShardComponent(shard hyperv1.ManagedEtcdShardSpec) component.ControlPlan
 // state: replica count, member list construction, env var overrides, init container
 // scripts (complex bash that's easier to override wholesale in Go), volume secret
 // remapping, defrag sidecar injection, storage, and scheduling. It uses the same
-// helpers as the default StatefulSet to configure etcd startup and metrics listeners.
+// helpers as the default StatefulSet to configure etcd startup, metrics listeners,
+// and TLS security profile settings.
 func adaptStatefulSetForShard(cpContext component.WorkloadContext, sts *appsv1.StatefulSet, shard hyperv1.ManagedEtcdShardSpec) error {
 	hcp := cpContext.HCP
 	clusterNetwork := hcp.Spec.Networking.ClusterNetwork
@@ -131,6 +132,12 @@ func adaptStatefulSetForShard(cpContext component.WorkloadContext, sts *appsv1.S
 	shardName := fmt.Sprintf("etcd-%s", shard.Name)
 	discoveryService := etcdutil.DiscoveryServiceName(shardName)
 	clientService := etcdutil.ClientServiceName(shardName)
+
+	// Shards serve with the same TLS settings as the default etcd StatefulSet.
+	tlsConfig, err := newEtcdTLSConfig(cpContext)
+	if err != nil {
+		return err
+	}
 
 	// Use the explicit per-shard replica count from the API.
 	replicas := shard.Replicas
@@ -157,11 +164,19 @@ func adaptStatefulSetForShard(cpContext component.WorkloadContext, sts *appsv1.S
 			Name:  "ETCD_ADVERTISE_CLIENT_URLS",
 			Value: fmt.Sprintf("https://$(HOSTNAME).%s.$(NAMESPACE).svc:2379", discoveryService),
 		})
+		tlsConfig.applyToEtcdContainer(c)
 	})
 
 	if err := configureEtcdMetricsProxyListeners(clusterNetwork, containers); err != nil {
 		return err
 	}
+	podspec.UpdateContainer("etcd-metrics", containers, func(c *corev1.Container) {
+		c.Args = append(c.Args, tlsConfig.metricsArgs()...)
+	})
+
+	podspec.UpdateContainer("healthz", containers, func(c *corev1.Container) {
+		c.Args = append(c.Args, tlsConfig.healthzArgs()...)
+	})
 
 	podspec.UpdateContainer("ensure-dns", sts.Spec.Template.Spec.InitContainers, func(c *corev1.Container) {
 		c.Args = []string{"-c", fmt.Sprintf("exec control-plane-operator resolve-dns ${HOSTNAME}.%s.${NAMESPACE}.svc", discoveryService)}
