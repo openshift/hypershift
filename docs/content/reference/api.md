@@ -11944,6 +11944,23 @@ after the infrastructure is ready.</p>
 </tr>
 <tr>
 <td>
+<code>sharedIngressWorkerAPIEndpoint,omitempty,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.APIEndpoint">
+APIEndpoint
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>sharedIngressWorkerAPIEndpoint is the observed address workers use to reach
+the API through shared ingress. It is absent when unavailable or not applicable.
+It is set by the HyperShift operator from the shared ingress router Service.
+When set, host must not be empty and port must be between 1 and 65535.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>oauthCallbackURLTemplate</code></br>
 <em>
 string
