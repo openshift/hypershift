@@ -112,11 +112,19 @@ spec:
           - /bin/opm
           image: from:imagestream
           name: rebuild-cache
+          securityContext:
+            readOnlyRootFilesystem: true
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: FallbackToLogsOnError
           volumeMounts:
           - mountPath: /extracted-catalog
             name: catalog-content
+          # opm writes scratch files under /tmp while rebuilding the cache. The framework's
+          # enforceReadOnlyRootFilesystem only mounts the pod tmp-dir emptyDir on regular
+          # containers (e.g. registry), not init containers, so mount it explicitly here to keep
+          # a writable /tmp alongside readOnlyRootFilesystem: true, matching the registry container.
+          - mountPath: /tmp
+            name: tmp-dir
       volumes:
         - emptyDir: {}
           name: utilities
