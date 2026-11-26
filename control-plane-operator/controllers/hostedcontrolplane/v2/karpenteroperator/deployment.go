@@ -240,6 +240,7 @@ func (karp *KarpenterOperatorOptions) adaptStandaloneDeployment(cpContext compon
 	}
 
 	podspec.UpdateContainer(ComponentName, deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
+		c.Args = append(c.Args, "--leader-elect=true")
 		c.Image = operatorImage
 		if platformType == hyperv1.AWSPlatform {
 			c.VolumeMounts = append(c.VolumeMounts,
