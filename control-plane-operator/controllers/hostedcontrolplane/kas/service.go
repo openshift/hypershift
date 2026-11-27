@@ -193,12 +193,12 @@ func ReconcilePrivateService(svc *corev1.Service, hcp *hyperv1.HostedControlPlan
 	return nil
 }
 
-func ReconcileExternalPublicRoute(route *routev1.Route, owner *metav1.OwnerReference, hostname string) error {
-	return reconcileExternalRoute(route, owner, hostname)
+func ReconcileExternalPublicRoute(route *routev1.Route, owner *metav1.OwnerReference, hostname string, labelHCPRoutes bool) error {
+	return reconcileExternalRoute(route, owner, hostname, labelHCPRoutes)
 }
 
-func ReconcileExternalPrivateRoute(route *routev1.Route, owner *metav1.OwnerReference, hostname string) error {
-	if err := reconcileExternalRoute(route, owner, hostname); err != nil {
+func ReconcileExternalPrivateRoute(route *routev1.Route, owner *metav1.OwnerReference, hostname string, labelHCPRoutes bool) error {
+	if err := reconcileExternalRoute(route, owner, hostname, labelHCPRoutes); err != nil {
 		return err
 	}
 	if route.Labels == nil {
@@ -209,12 +209,18 @@ func ReconcileExternalPrivateRoute(route *routev1.Route, owner *metav1.OwnerRefe
 	return nil
 }
 
-func reconcileExternalRoute(route *routev1.Route, owner *metav1.OwnerReference, hostname string) error {
+func reconcileExternalRoute(route *routev1.Route, owner *metav1.OwnerReference, hostname string, labelHCPRoutes bool) error {
 	if hostname == "" {
 		return fmt.Errorf("route hostname is required for service APIServer")
 	}
 	util.EnsureOwnerRef(route, owner)
-	util.AddHCPRouteLabel(route)
+	if labelHCPRoutes {
+		util.AddHCPRouteLabel(route)
+	} else {
+		// Remove a label left over from a previous reconciliation so the route is
+		// served by the management cluster router instead of the HCP router.
+		delete(route.Labels, util.HCPRouteLabel)
+	}
 	route.Spec.Host = hostname
 	route.Spec.To = routev1.RouteTargetReference{
 		Kind: "Service",
