@@ -21,6 +21,7 @@ import (
 
 	"github.com/armon/go-socks5"
 	"github.com/go-logr/logr"
+	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/net/proxy"
 )
 
@@ -224,8 +225,8 @@ type konnectivityProxy struct {
 	tlsConfigOnce sync.Once
 	tlsConfig     *tls.Config
 
-	httpDialerOnce sync.Once
-	httpDialer     proxy.Dialer
+	proxyFuncOnce sync.Once
+	proxyFunc     func(reqURL *url.URL) (*url.URL, error)
 
 	excludeCloudHosts sets.Set[string]
 }
@@ -416,22 +417,40 @@ func (p *konnectivityProxy) dialDirectWithoutProxy(ctx context.Context, network,
 	return connection, nil
 }
 
-// dialDirectWithProxy directly connect to the target, respecting any local proxy settings from the environment
+// dialDirectWithProxy directly connects to the target, respecting the local proxy settings
+// from the environment. Hosts excluded by NO_PROXY are dialed directly, like any other
+// Go HTTP client would.
 func (p *konnectivityProxy) dialDirectWithProxy(network, addr string) (net.Conn, error) {
-	p.httpDialerOnce.Do(func() {
-		if proxyURLStr := os.Getenv("HTTPS_PROXY"); proxyURLStr != "" {
-			proxyURL, err := url.Parse(proxyURLStr)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Failed to parse HTTPS_PROXY(%s): %v", proxyURLStr, err)
-			} else {
-				p.httpDialer = newHTTPDialer(proxyURL)
-			}
-		}
-		if p.httpDialer == nil {
-			p.httpDialer = proxy.Direct
-		}
+	dialer, err := p.dialerForHost(addr)
+	if err != nil {
+		return nil, err
+	}
+	return dialer.Dial(network, addr)
+}
+
+// dialerForHost returns the dialer for a direct (non-konnectivity) connection to addr,
+// based on the proxy environment: a proxy dialer when HTTPS_PROXY applies to the host,
+// and a direct dialer otherwise, honoring NO_PROXY exclusions. The port of addr is
+// preserved so port-qualified NO_PROXY entries match the port actually being dialed
+// (canonicalAddr fills in 443 for portless https URLs).
+func (p *konnectivityProxy) dialerForHost(addr string) (proxy.Dialer, error) {
+	p.proxyFuncOnce.Do(func() {
+		cfg := httpproxy.FromEnvironment()
+		p.log.Info("Initialized direct-dial proxy configuration",
+			"httpsProxy", cfg.HTTPSProxy, "noProxy", cfg.NoProxy)
+		p.proxyFunc = cfg.ProxyFunc()
 	})
-	return p.httpDialer.Dial(network, addr)
+	proxyURL, err := p.proxyFunc(&url.URL{Scheme: "https", Host: addr})
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine proxy for %s: %w", addr, err)
+	}
+	if proxyURL == nil {
+		p.log.V(1).Info("Dialing cloud API host directly", "addr", addr)
+		return proxy.Direct, nil
+	}
+	p.log.V(1).Info("Dialing cloud API host through the management cluster proxy",
+		"addr", addr, "proxy", proxyURL.String())
+	return newHTTPDialer(proxyURL), nil
 }
 
 // konnectivityHealth tracks the health of the konnectivity tunnel based on DNS resolution success/failure.

@@ -11,6 +11,8 @@ import (
 
 	. "github.com/onsi/gomega"
 
+	"golang.org/x/net/proxy"
+
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -313,6 +315,62 @@ func startTCPEchoServer(t *testing.T) net.Listener {
 // startConnectProxy starts an HTTP CONNECT proxy that increments connectCount
 // for every successful tunnel. Relay goroutines are bounded by per-connection
 // deadlines so they cannot outlive the test.
+// startTCPEchoServerOnAllInterfaces is startTCPEchoServer listening on all interfaces,
+// so it is reachable through a non-loopback local address.
+func startTCPEchoServerOnAllInterfaces(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("failed to start echo server: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+					return
+				}
+				if _, err := io.Copy(conn, conn); err != nil {
+					return
+				}
+			}()
+		}
+	}()
+	return ln
+}
+
+// nonLoopbackDialAddr returns a host:port address of ln that is not loopback, or ""
+// when the host has no non-loopback local address.
+func nonLoopbackDialAddr(t *testing.T, ln net.Listener) string {
+	t.Helper()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("failed to parse echo server address: %v", err)
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatalf("failed to list interface addresses: %v", err)
+	}
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok || ipNet.IP.IsLoopback() {
+			continue
+		}
+		ip4 := ipNet.IP.To4()
+		if ip4 == nil {
+			continue
+		}
+		return net.JoinHostPort(ip4.String(), port)
+	}
+	return ""
+}
+
 func startConnectProxy(t *testing.T, connectCount *atomic.Int32) net.Listener {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -425,19 +483,25 @@ func TestBuildAddressList(t *testing.T) {
 func TestDialDirectWithProxy(t *testing.T) {
 	const testTimeout = 5 * time.Second
 
-	t.Run("When HTTPS_PROXY is set it should route through the proxy", func(t *testing.T) {
+	t.Run("When HTTPS_PROXY is set and the target is not loopback, it should route through the proxy", func(t *testing.T) {
 		g := NewGomegaWithT(t)
 		t.Setenv("HTTP_PROXY", "")
 		t.Setenv("HTTPS_PROXY", "")
 		t.Setenv("NO_PROXY", "")
-		echo := startTCPEchoServer(t)
+		echo := startTCPEchoServerOnAllInterfaces(t)
+		target := nonLoopbackDialAddr(t, echo)
+		if target == "" {
+			t.Skip("no non-loopback local address available; httpproxy never proxies loopback targets")
+		}
 		var connectCount atomic.Int32
 		proxyLn := startConnectProxy(t, &connectCount)
 		t.Setenv("HTTPS_PROXY", fmt.Sprintf("http://%s", proxyLn.Addr().String()))
 
 		p := &konnectivityProxy{}
-		conn, err := p.dialDirectWithProxy("tcp", echo.Addr().String())
-		g.Expect(err).NotTo(HaveOccurred(), "dialDirectWithProxy should succeed")
+		// httpproxy, like net/http, never proxies loopback targets, so the composition
+		// dialerForHost -> Dial is exercised against a non-loopback address.
+		conn, err := p.dialDirectWithProxy("tcp", target)
+		g.Expect(err).NotTo(HaveOccurred(), "dialDirectWithProxy should succeed through the proxy")
 		defer conn.Close()
 		g.Expect(conn.SetDeadline(time.Now().Add(testTimeout))).To(Succeed())
 
@@ -596,6 +660,85 @@ func TestIsCloudAPI(t *testing.T) {
 			got := proxy.IsCloudAPI(tt.host)
 			if got != tt.expected {
 				t.Errorf("IsCloudAPI(%q) = %v, expected %v - %s", tt.host, got, tt.expected, tt.description)
+			}
+		})
+	}
+}
+
+func TestKonnectivityProxy_DialerForHost(t *testing.T) {
+	tests := []struct {
+		name        string
+		httpsProxy  string
+		noProxy     string
+		addr        string
+		expectProxy bool
+	}{
+		{
+			name:        "When no NO_PROXY exclusion matches, it should return the proxy dialer",
+			httpsProxy:  "http://proxy.example.com:3128",
+			addr:        "dns.googleapis.com:443",
+			expectProxy: true,
+		},
+		{
+			name:        "When the host is excluded by NO_PROXY, it should return a direct dialer",
+			httpsProxy:  "http://proxy.example.com:3128",
+			noProxy:     ".googleapis.com",
+			addr:        "dns.googleapis.com:443",
+			expectProxy: false,
+		},
+		{
+			name:        "When the host is not excluded by NO_PROXY, it should return the proxy dialer",
+			httpsProxy:  "http://proxy.example.com:3128",
+			noProxy:     ".googleapis.com",
+			addr:        "example.com:443",
+			expectProxy: true,
+		},
+		{
+			name:        "When no proxy is configured, it should return a direct dialer",
+			addr:        "dns.googleapis.com:443",
+			expectProxy: false,
+		},
+		{
+			name:        "When NO_PROXY excludes only a different port, it should return the proxy dialer",
+			httpsProxy:  "http://proxy.example.com:3128",
+			noProxy:     "dns.googleapis.com:443",
+			addr:        "dns.googleapis.com:8443",
+			expectProxy: true,
+		},
+		{
+			name:        "When NO_PROXY excludes the dialed port, it should return a direct dialer",
+			httpsProxy:  "http://proxy.example.com:3128",
+			noProxy:     "dns.googleapis.com:8443",
+			addr:        "dns.googleapis.com:8443",
+			expectProxy: false,
+		},
+		{
+			name:        "When NO_PROXY is the wildcard, it should return a direct dialer",
+			httpsProxy:  "http://proxy.example.com:3128",
+			noProxy:     "*",
+			addr:        "dns.googleapis.com:443",
+			expectProxy: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			t.Setenv("HTTPS_PROXY", tt.httpsProxy)
+			t.Setenv("NO_PROXY", tt.noProxy)
+			t.Setenv("https_proxy", tt.httpsProxy)
+			t.Setenv("no_proxy", tt.noProxy)
+
+			// The proxy func is cached in a sync.Once, so a fresh instance per case.
+			p := &konnectivityProxy{}
+			dialer, err := p.dialerForHost(tt.addr)
+			g.Expect(err).NotTo(HaveOccurred(), "dialerForHost(%q) should succeed", tt.addr)
+			if tt.expectProxy {
+				httpDialer, ok := dialer.(*httpProxyDialer)
+				g.Expect(ok).To(BeTrue(), "dialerForHost(%q) should return an http proxy dialer", tt.addr)
+				g.Expect(httpDialer.proxyURL.String()).To(Equal(tt.httpsProxy), "dialerForHost(%q) should select the configured proxy", tt.addr)
+			} else {
+				g.Expect(dialer).To(Equal(proxy.Direct), "dialerForHost(%q) should return a direct dialer", tt.addr)
 			}
 		})
 	}
