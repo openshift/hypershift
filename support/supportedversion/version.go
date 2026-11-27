@@ -31,7 +31,7 @@ const (
 // NOTE: The .0 (z release) should be ignored. It's only here to support
 // semver parsing.
 var (
-	LatestSupportedVersion      = semver.MustParse("5.1.0")
+	LatestSupportedVersion      = semver.MustParse("5.2.0")
 	MinSupportedVersion         = semver.MustParse("4.14.0")
 	IBMCloudMinSupportedVersion = semver.MustParse("4.14.0")
 	// prevLatestSupportedMajor holds the value of the latest version before we updated to a new major.
@@ -55,6 +55,7 @@ var ocpVersionToKubeVersion = map[string]semver.Version{
 	"4.23.0": semver.MustParse("1.36.0"),
 	"5.0.0":  semver.MustParse("1.36.0"),
 	"5.1.0":  semver.MustParse("1.37.0"),
+	"5.2.0":  semver.MustParse("1.37.0"),
 }
 
 func GetKubeVersionForSupportedVersion(supportedVersion semver.Version) (*semver.Version, error) {
