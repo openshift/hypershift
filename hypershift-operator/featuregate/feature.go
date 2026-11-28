@@ -103,6 +103,12 @@ const (
 	// alpha: v0.1.79
 	// beta: x.y.z
 	HostedClusterAutoscalerConfiguration featuregate.Feature = "HostedClusterAutoscalerConfiguration"
+
+	// NodePoolScaleDown enables spec.scaleDown on NodePools, which sets the deletion order of the NodePool's
+	// MachineSet or MachineDeployment.
+	// owner: @roiblum1
+	// alpha: v0.1.90
+	NodePoolScaleDown featuregate.Feature = "NodePoolScaleDown"
 )
 
 // Initialize new features here
@@ -122,6 +128,7 @@ var (
 	ignitionPayloadSystemFeature                = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	configurablePKIFeature                      = featuregates.NewFeature(ConfigurablePKI, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	hostedClusterAutoscalerConfigurationFeature = featuregates.NewFeature(HostedClusterAutoscalerConfiguration, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	nodePoolScaleDownFeature                    = featuregates.NewFeature(NodePoolScaleDown, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -139,6 +146,7 @@ func init() {
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
 	allFeatures.AddFeature(configurablePKIFeature)
 	allFeatures.AddFeature(hostedClusterAutoscalerConfigurationFeature)
+	allFeatures.AddFeature(nodePoolScaleDownFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
