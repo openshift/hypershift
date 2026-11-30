@@ -43,6 +43,7 @@ import (
 	"github.com/openshift/hypershift/support/imageregistry"
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/metrics"
+	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/pullsecret"
 	"github.com/openshift/hypershift/support/releaseinfo"
 	"github.com/openshift/hypershift/support/releaseinfo/registryclient"
@@ -6208,6 +6209,298 @@ func TestKubevirtETCDEncKey(t *testing.T) {
 	}
 }
 
+func TestImageDigestsMatch(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name           string
+		pinnedImage    string
+		rewrittenImage string
+		expectMatch    bool
+	}{
+		{
+			name:           "When the digest is preserved, it should return true",
+			pinnedImage:    "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			rewrittenImage: "mirror.example.com/capi@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectMatch:    true,
+		},
+		{
+			name:           "When the digest is replaced with a tag, it should return false",
+			pinnedImage:    "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			rewrittenImage: "mirror.example.com/capi:latest",
+			expectMatch:    false,
+		},
+		{
+			name:           "When the digest changes, it should return false",
+			pinnedImage:    "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			rewrittenImage: "mirror.example.com/capi@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			expectMatch:    false,
+		},
+		{
+			name:           "When the rewritten image is empty, it should return false",
+			pinnedImage:    "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			rewrittenImage: "",
+			expectMatch:    false,
+		},
+		{
+			name:           "When the rewritten image is malformed, it should return false",
+			pinnedImage:    "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			rewrittenImage: "://invalid",
+			expectMatch:    false,
+		},
+		{
+			name:           "When the original image has no digest, it should return false",
+			pinnedImage:    "quay.io/capi:latest",
+			rewrittenImage: "mirror.example.com/capi:latest",
+			expectMatch:    false,
+		},
+		{
+			name:           "When the original image is malformed, it should return false",
+			pinnedImage:    "://invalid",
+			rewrittenImage: "mirror.example.com/capi:latest",
+			expectMatch:    false,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			match := imageDigestsMatch(tc.pinnedImage, tc.rewrittenImage)
+			if match != tc.expectMatch {
+				t.Fatalf("expected digest match: %t, got: %t", tc.expectMatch, match)
+			}
+		})
+	}
+}
+
+func TestReconcileCAPIManager(t *testing.T) {
+	t.Parallel()
+	clientRateLimitArgs := []string{
+		"--kube-api-qps=100",
+		"--kube-api-burst=200",
+		"--clustercache-client-qps=100",
+		"--clustercache-client-burst=200",
+	}
+	testCases := []struct {
+		name                      string
+		version                   string
+		registryOverrides         map[string]string
+		imageOverride             string
+		expectedImage             string
+		expectClientRateLimitArgs bool
+		expectError               string
+		expectNoDeployment        bool
+	}{
+		{
+			name:    "When version is 4.18 and a registry override is configured, it should mirror the pinned CAPI manager image",
+			version: "4.18.0",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "mirror.example.com/ocp-v4.0-art-dev",
+			},
+			expectedImage:             "mirror.example.com/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When version is 4.20 and a registry override is configured, it should mirror the pinned CAPI manager image",
+			version: "4.20.48",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "mirror.example.com/ocp-v4.0-art-dev",
+			},
+			expectedImage:             "mirror.example.com/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When version is 4.21 and a registry override is configured, it should retain the mirrored payload CAPI manager image",
+			version: "4.21.0",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "mirror.example.com/ocp-v4.0-art-dev",
+			},
+			expectedImage:             "mirror.example.com/ocp-v4.0-art-dev:cluster-capi-controllers-4.21",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When version is 4.19 prerelease and a registry override is configured, it should mirror the pinned CAPI manager image",
+			version: "4.19.0-rc.2",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "mirror.example.com/ocp-v4.0-art-dev",
+			},
+			expectedImage:             "mirror.example.com/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When version is 4.21 prerelease, it should retain the mirrored payload CAPI manager image",
+			version: "4.21.0-rc.1",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "mirror.example.com/ocp-v4.0-art-dev",
+			},
+			expectedImage:             "mirror.example.com/ocp-v4.0-art-dev:cluster-capi-controllers-4.21",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:                      "When no registry override is configured, it should retain the original pinned CAPI manager image",
+			version:                   "4.20.48",
+			expectedImage:             "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When the registry override does not match, it should retain the original pinned CAPI manager image",
+			version: "4.20.48",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-release": "mirror.example.com/ocp-release",
+			},
+			expectedImage:             "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When an explicit CAPI manager image is configured, it should take precedence over the compatibility pin",
+			version: "4.20.48",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "mirror.example.com/ocp-v4.0-art-dev",
+			},
+			imageOverride:             "mirror.example.com/custom/capi:custom",
+			expectedImage:             "mirror.example.com/custom/capi:custom",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When an explicit CAPI manager image matches a registry override, it should preserve the annotation and existing arguments",
+			version: "4.18.0",
+			registryOverrides: map[string]string{
+				"quay.io/custom": "mirror.example.com/custom",
+			},
+			imageOverride:             "quay.io/custom/capi:v1.0.0",
+			expectedImage:             "quay.io/custom/capi:v1.0.0",
+			expectClientRateLimitArgs: false,
+		},
+		{
+			name:    "When an annotation names the original compatibility pin, it should preserve the annotation and compatibility arguments",
+			version: "4.18.0",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "mirror.example.com/ocp-v4.0-art-dev",
+			},
+			imageOverride:             "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectedImage:             "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When an annotation names the mirrored compatibility pin, it should preserve the annotation and compatibility arguments",
+			version: "4.18.0",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "mirror.example.com/ocp-v4.0-art-dev",
+			},
+			imageOverride:             "mirror.example.com/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectedImage:             "mirror.example.com/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:    "When the registry mapping changes for an explicitly pinned image, it should preserve the annotation and compatibility arguments",
+			version: "4.18.0",
+			registryOverrides: map[string]string{
+				"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "other-mirror.example.com/ocp-v4.0-art-dev",
+			},
+			imageOverride:             "mirror.example.com/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectedImage:             "mirror.example.com/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:               "When an exact-match override replaces the pin with a tag, it should reject the rewrite",
+			version:            "4.18.0",
+			registryOverrides:  map[string]string{"quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac": "mirror.example.com/capi:latest"},
+			imageOverride:      "",
+			expectError:        "must preserve the pinned digest",
+			expectNoDeployment: true,
+		},
+		{
+			name:               "When an exact-match override changes the pinned digest, it should reject the rewrite",
+			version:            "4.18.0",
+			registryOverrides:  map[string]string{"quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac": "mirror.example.com/capi@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			imageOverride:      "",
+			expectError:        "must preserve the pinned digest",
+			expectNoDeployment: true,
+		},
+		{
+			name:                      "When an exact-match override preserves the pinned digest, it should use the mirrored pin with compatibility arguments",
+			version:                   "4.18.0",
+			registryOverrides:         map[string]string{"quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac": "mirror.example.com/capi@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac"},
+			imageOverride:             "",
+			expectedImage:             "mirror.example.com/capi@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectClientRateLimitArgs: true,
+		},
+		{
+			name:                      "When an annotation matches a tag replacement, it should preserve the annotation without compatibility arguments",
+			version:                   "4.18.0",
+			registryOverrides:         map[string]string{"quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac": "mirror.example.com/capi:latest"},
+			imageOverride:             "mirror.example.com/capi:latest",
+			expectedImage:             "mirror.example.com/capi:latest",
+			expectClientRateLimitArgs: false,
+		},
+		{
+			name:                      "When an annotation matches a different digest replacement, it should preserve the annotation without compatibility arguments",
+			version:                   "4.18.0",
+			registryOverrides:         map[string]string{"quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac": "mirror.example.com/capi@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			imageOverride:             "mirror.example.com/capi@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			expectedImage:             "mirror.example.com/capi@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			expectClientRateLimitArgs: false,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			hc := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "test",
+					Namespace:   "clusters",
+					Annotations: map[string]string{hyperv1.ClusterAPIManagerImage: tc.imageOverride},
+				},
+			}
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "clusters-test"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AzurePlatform, Azure: &hyperv1.AzurePlatformSpec{}},
+				},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).
+				WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: hcp.Namespace}}).
+				Build()
+			r := &HostedClusterReconciler{Client: fakeClient}
+			cpContext := controlplanecomponent.ControlPlaneContext{
+				Context: t.Context(),
+				Client:  fakeClient,
+				HCP:     hcp,
+				// Payload component images have already passed through the registry mirror provider.
+				ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion(tc.version), testutil.WithImages(map[string]string{
+					"cluster-capi-controllers": "mirror.example.com/ocp-v4.0-art-dev:cluster-capi-controllers-4.21",
+				})),
+				ApplyProvider:          upsert.NewApplyProvider(true),
+				OmitOwnerReference:     true,
+				SkipPredicate:          true,
+				SkipCertificateSigning: true,
+			}
+			err := r.reconcileCAPIManager(cpContext, upsert.New(false).CreateOrUpdate, hc, semver.MustParse(tc.version), tc.registryOverrides)
+			if len(tc.expectError) > 0 {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.expectError)))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			deployment := &appsv1.Deployment{}
+			deploymentErr := fakeClient.Get(t.Context(), crclient.ObjectKey{Namespace: hcp.Namespace, Name: "cluster-api"}, deployment)
+			if tc.expectNoDeployment {
+				g.Expect(errors2.IsNotFound(deploymentErr)).To(BeTrue())
+				return
+			}
+			g.Expect(deploymentErr).NotTo(HaveOccurred())
+			manager := podspec.FindContainer("manager", deployment.Spec.Template.Spec.Containers)
+			g.Expect(manager).NotTo(BeNil())
+			g.Expect(manager.Image).To(Equal(tc.expectedImage))
+			for _, arg := range clientRateLimitArgs {
+				if tc.expectClientRateLimitArgs {
+					g.Expect(manager.Args).To(ContainElement(arg))
+				} else {
+					g.Expect(manager.Args).NotTo(ContainElement(arg))
+				}
+			}
+		})
+	}
+}
+
 func TestReconcileComponents(t *testing.T) {
 	t.Parallel()
 	mockCtrl := gomock.NewController(t)
@@ -6290,7 +6583,7 @@ func TestReconcileComponents(t *testing.T) {
 			FeatureSet:        configv1.CustomNoUpgrade,
 		}),
 		capiproviderv2.NewComponent(capiDeploymentSpec, nil, hyperv1.AWSPlatform),
-		capimanagerv2.NewComponent(""),
+		capimanagerv2.NewComponent("", false),
 		karpenteroperatorv2.NewComponent(&karpenteroperatorv2.KarpenterOperatorOptions{
 			HyperShiftOperatorImage:   "test-image",
 			ControlPlaneOperatorImage: "cpo-image",

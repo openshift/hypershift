@@ -681,7 +681,6 @@ func setupHostedClusterController(ctx context.Context, mgr ctrl.Manager, opts *S
 		Client:                                  mgr.GetClient(),
 		ManagementClusterCapabilities:           mgmtClusterCaps,
 		HypershiftOperatorImage:                 operatorImage,
-		RegistryOverrides:                       opts.RegistryOverrides,
 		RegistryProvider:                        registryProvider,
 		EnableOCPClusterMonitoring:              opts.EnableOCPClusterMonitoring,
 		EnableCIDebugOutput:                     opts.EnableCIDebugOutput,

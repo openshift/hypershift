@@ -80,6 +80,7 @@ import (
 	"github.com/openshift/hypershift/support/tracing"
 	"github.com/openshift/hypershift/support/upsert"
 	hyperutil "github.com/openshift/hypershift/support/util"
+	"github.com/openshift/hypershift/support/util/registryoverride"
 	supportvalidations "github.com/openshift/hypershift/support/validations"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -183,8 +184,6 @@ type HostedClusterReconciler struct {
 	// 1) There is no hypershift.openshift.io/control-plane-operator-image annotation on the HostedCluster and
 	// 2) The OCP version being deployed is the latest version supported by Hypershift
 	HypershiftOperatorImage string
-
-	RegistryOverrides map[string]string
 
 	// SetDefaultSecurityContext is used to configure Security Context for containers
 	SetDefaultSecurityContext bool
@@ -2030,7 +2029,7 @@ func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Conte
 		cpoHasUtilities, certRotationScale, releaseImageVersion, releaseProvider); err != nil {
 		errs = append(errs, fmt.Errorf("failed to reconcile control plane operator: %w", err))
 	}
-	if err := r.reconcileCAPIManager(cpContext, createOrUpdate, hcluster, releaseImageVersion); err != nil {
+	if err := r.reconcileCAPIManager(cpContext, createOrUpdate, hcluster, releaseImageVersion, releaseProvider.GetRegistryOverrides()); err != nil {
 		errs = append(errs, fmt.Errorf("failed to reconcile CAPI manager: %w", err))
 	}
 	if err := r.reconcileCAPIProvider(cpContext, hcluster, hcp, p); err != nil {
@@ -3550,7 +3549,7 @@ func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hype
 }
 
 // reconcileCAPIManager orchestrates all CAPI manager components.
-func (r *HostedClusterReconciler) reconcileCAPIManager(cpContext controlplanecomponent.ControlPlaneContext, createOrUpdate upsert.CreateOrUpdateFN, hcluster *hyperv1.HostedCluster, releaseVersion semver.Version) error {
+func (r *HostedClusterReconciler) reconcileCAPIManager(cpContext controlplanecomponent.ControlPlaneContext, createOrUpdate upsert.CreateOrUpdateFN, hcluster *hyperv1.HostedCluster, releaseVersion semver.Version, registryOverrides map[string]string) error {
 	controlPlaneNamespace := manifests.HostedControlPlaneNamespaceObject(hcluster.Namespace, hcluster.Name)
 	err := r.Client.Get(cpContext, client.ObjectKeyFromObject(controlPlaneNamespace), controlPlaneNamespace)
 	if err != nil {
@@ -3578,17 +3577,43 @@ func (r *HostedClusterReconciler) reconcileCAPIManager(cpContext controlplanecom
 	}
 
 	imageOverride := hcluster.Annotations[hyperv1.ClusterAPIManagerImage]
-
-	if imageOverride == "" {
-		imageOverride = backwardcompat.GetBackwardCompatibleCAPIImage(releaseVersion)
+	backwardCompatibleImage := backwardcompat.GetBackwardCompatibleCAPIImage(releaseVersion)
+	usesBackwardCompatibleImage := false
+	if len(backwardCompatibleImage) > 0 {
+		remappedImage := registryoverride.Replace(backwardCompatibleImage, registryOverrides)
+		switch imageOverride {
+		case "":
+			// Automatic selection must preserve the compatibility pin's digest.
+			if !imageDigestsMatch(backwardCompatibleImage, remappedImage) {
+				return fmt.Errorf("registry override for CAPI manager compatibility pin %q produces %q, which must preserve the pinned digest", backwardCompatibleImage, remappedImage)
+			}
+			imageOverride = remappedImage
+			usesBackwardCompatibleImage = true
+		default:
+			// Preserve explicit images and recognize the compatibility pin by digest.
+			usesBackwardCompatibleImage = imageDigestsMatch(backwardCompatibleImage, imageOverride)
+		}
 	}
 
-	capiManager := capimanagerv2.NewComponent(imageOverride)
+	capiManager := capimanagerv2.NewComponent(imageOverride, usesBackwardCompatibleImage)
 	if err := capiManager.Reconcile(cpContext); err != nil {
 		return fmt.Errorf("failed to reconcile capi manager component: %w", err)
 	}
 
 	return nil
+}
+
+// imageDigestsMatch reports whether both image references contain the same nonempty digest.
+func imageDigestsMatch(a, b string) bool {
+	refA, err := reference.Parse(a)
+	if err != nil {
+		return false
+	}
+	refB, err := reference.Parse(b)
+	if err != nil {
+		return false
+	}
+	return len(refA.ID) > 0 && refA.ID == refB.ID
 }
 
 // reconcileCAPIProvider orchestrates reconciliation of the CAPI provider
