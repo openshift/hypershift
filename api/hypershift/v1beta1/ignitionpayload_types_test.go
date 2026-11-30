@@ -19,7 +19,6 @@ func TestIgnitionPayloadRoundTripAndDeepCopy(t *testing.T) {
 			PullSecret:               SecretReference{Name: "pull-secret"},
 			AdditionalTrustBundle:    ConfigMapReference{Name: "trust-bundle"},
 			OSImageStream:            OSImageStreamReference{Name: "rhel-9"},
-			RolloutGlobalConfig:      ConfigMapReference{Name: "np-1-rollout-global"},
 			AdditionalRolloutInputs:  "private=true;port=6443",
 			RolloutConfigMaps:        []ConfigMapReference{{Name: "user-cfg"}, {Name: "core-cfg"}},
 			ManagementConfigMaps:     []ConfigMapReference{{Name: "haproxy-cfg"}},
