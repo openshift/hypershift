@@ -16,9 +16,9 @@ every task the guide lists, including tasks that this skill does not name.
 ## Rules
 
 - **Read-only until confirmed.** Phases 1–4 only read: `git fetch`/`log`/`show`/`ls-remote`, GET-only `gh` and
-  `gh api` calls, Jira searches, and CI, release controller, and TestGrid status. Do not create or edit Jira issues, comments, or
-  links. Do not push branches or open, update, merge, or close PRs. Do not post Prow commands, rerun workflows,
-  or trigger jobs. All of these wait until the user explicitly confirms the plan.
+  `gh api` calls, Jira searches, and CI, release controller, and TestGrid status. Do not create or edit Jira
+  issues, comments, or links. Do not push branches or open, update, merge, or close PRs. Do not post Prow commands,
+  rerun workflows, or trigger jobs. All of these wait until the user explicitly confirms the plan.
 - **Approval covers only the presented plan.** A new repository or branch, an added or dropped task, a different
   target version or branch, a new tracker, or any write that is not in the plan is a material change. Present the
   delta and get reapproval before acting on it.
@@ -47,7 +47,14 @@ every task the guide lists, including tasks that this skill does not name.
 
 Do not assume that the next OCP version and the branch being cut are the same. Releases can overlap. More than one
 minor or major version can be in flight, and one OCP release can carry more than one version name (see the comments
-in `support/supportedversion/version.go`). Before taking inventory, build an evidence-backed table:
+in `support/supportedversion/version.go`). Keep two items separate, each with its own evidence, owner, and status:
+
+- **Branch cut:** the release branch being created and the OCP version that branch will carry. This is a
+  coordination prerequisite (see Rules), not a task for this skill.
+- **Main bump:** the next version that `main` moves to (`LatestSupportedVersion` and the guide's related tasks).
+  It usually differs from the version on the branch being cut.
+
+Before taking inventory, build an evidence-backed table:
 
 | OCP version | HyperShift branch | Branch exists? | `LatestSupportedVersion` on `main` | CI release stream (openshift/release) | Evidence |
 |---|---|---|---|---|---|
@@ -118,11 +125,11 @@ The following checks add evidence and validation to the guide's tasks. They do n
    otherwise. Validate with image builds in PR CI.
 4. **Renovate and end of life.** Add the release branch to every branch list that the guide names, and to any other
    release branch list in the file. Use the keys that the current `renovate.json` actually uses. If the guide's
-   example uses an older schema, report the drift instead of reintroducing old keys. Remove a branch only when an authoritative public source shows it has reached
-   end of life (see [versioning-support.md](../../../docs/content/reference/versioning-support.md) and the Red Hat
-   lifecycle policy). Otherwise, mark the removal **deferred** and ask. Validate that the file is valid JSON (use
-   Renovate's config validator if it is available). After the merge, Renovate PRs or dashboard entries for the
-   branch appear.
+   example uses an older schema, report the drift instead of reintroducing old keys. Remove a branch only when an
+   authoritative public source shows it has reached end of life (see
+   [versioning-support.md](../../../docs/content/reference/versioning-support.md) and the Red Hat lifecycle policy).
+   Otherwise, mark the removal **deferred** and ask. Validate that the file is valid JSON (use Renovate's config
+   validator if it is available). After the merge, Renovate PRs or dashboard entries for the branch appear.
 5. **GitHub Actions on both branches.** Follow the guide's steps. Get an explicit decision on which workflows to
    enable for the branch, and do not enable all of them. Treat version-specific examples in the guide as
    examples, not as the decision for `X.Y`. Update the selected caller workflows and their reusable
