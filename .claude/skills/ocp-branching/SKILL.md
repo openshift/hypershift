@@ -32,10 +32,10 @@ every task the guide lists, including tasks that this skill does not name.
   after the user selects it (see Phase 4) and the tracker's key is verified (see Phase 5).
 - **Tracker before links.** No link of any kind is written until the release tracker exists and its issue key has
   been verified live (see the tracker gate in Phase 5).
-- **Public content only.** PR titles, PR descriptions, commit messages, and repository files must not contain
-  private information. This includes internal schedules, chat excerpts, non-public Jira content, credentials, and
-  internal hostnames. Reference Jira issues by key instead of copying their content. Link the canonical guide
-  instead of copying it.
+- **Public content only.** PR titles, PR descriptions, PR comments and review replies, commit messages, and
+  repository files must not contain private information. This includes internal schedules, chat excerpts,
+  non-public Jira content, credentials, and internal hostnames. Reference Jira issues by key instead of copying
+  their content. Link the canonical guide instead of copying it.
 - **Follow the target repository's conventions** for every change: [AGENTS.md](../../../AGENTS.md),
   [CONTRIBUTING.md](../../../CONTRIBUTING.md) (Jira-prefixed PR titles), the `git-commit-format` skill, and the
   contributing guidance and `make` targets of each other repository involved (for example, openshift/release).
@@ -195,7 +195,9 @@ Present the following:
 - the exact list of proposed writes: each Jira create, link, or comment; each branch and PR with its repository,
   base branch, and title; and each CI trigger. Include "link each new PR, run, and dashboard to the tracker" as one
   class of write, because those artifacts do not exist yet. That class covers only artifacts created under the
-  approved plan.
+  approved plan. For each PR, include its review follow-through on its own branch as one class of write: replies
+  to reviewers and validated in-scope fix pushes. Also include the monitoring approach, and list any monitoring
+  setup that needs an external write as a write.
 - the unlinked candidate PRs: each PR URL, its task and actual coverage, and the proposed tracker (an existing key,
   or "to be created"). Ask explicitly which of these PRs to link. PRs with unknown linkage go in a separate list,
   with the access needed to resolve them. Do not link those PRs until their linkage is known and the user selects
@@ -203,6 +205,9 @@ Present the following:
 - the order and dependencies of the writes. Discovery and proposing candidate links are read-only and come first.
   Every link write depends on the tracker gate in Phase 5. When the tracker is "to be created", show that each
   link waits for the tracker to be created and its key to be verified.
+- the PR plan: which proposed PRs are independent, which depend on others or overlap with them (for example, the
+  same files or branch), and the expected repository reviewers and approvers for each PR (from `OWNERS` files or
+  the user, otherwise unknown)
 - the blocked items with their unblockers, and the deferred items with their triggers
 - any open questions
 
@@ -251,6 +256,27 @@ other approved items, link no pre-existing PR, and report the candidates as not 
   `jira/valid-reference` label in CONTRIBUTING.md) and can associate the PR with that issue. Treat opening such a PR
   as a link write. If the tracker gate has not passed, do not open it. Report it as blocked, or ask. Push to your
   fork unless the repository's process says otherwise.
+- **Parallel PRs:** independent approved PRs may proceed in parallel once their prerequisites, including the
+  tracker gate, are met. Sequence PRs that depend on or overlap with each other. Recheck for an existing PR before
+  opening each one, so that no duplicate is opened. All tracker writes go through one writer, one at a time (see
+  Tracker reconciliation).
+- **Review follow-through:** the agent that opens a branching PR owns its follow-through through merge and until
+  the task is verified. This is separate from the repository's reviewers and approvers. Their decisions are not
+  replaced.
+  - Register or arrange ongoing monitoring with supported facilities, within the approved scope. Never claim
+    that monitoring is active when it is not.
+  - Triage actionable feedback and respond to reviewers. Validate in-scope fixes and push them in batches. Track
+    required checks and merge blockers. Escalate decisions, out-of-scope requests, and limitations to the user
+    instead of silently dropping ownership.
+  - If monitoring is unavailable or ownership must move, record an explicit handoff that gives the PR's state,
+    its blocker, the next action, and the new owner if known.
+  - Owning follow-through does not grant permission to approve, bypass required checks, reviews, or other merge controls
+    (including approval or merge commands and labels), trigger CI that is not in the plan, merge, or expand scope.
+  - A merged PR still needs any post-merge validation named for its task before the task is verified. Merge and
+    task verification do not replace the tracker, link, or closeout requirements in Phase 6.
+  - A PR closed without merge is a terminal outcome, not completion. Do not reopen or replace it automatically.
+    Report it, and classify the task as Phase 3 describes.
+  - Finding or linking an existing PR opened by someone else does not transfer its ownership.
 
 ## Phase 6 — Verify and report
 
@@ -259,7 +285,8 @@ and validation evidence, not on tracker link status. Tracker linkage is reported
 work as a whole is complete only when every task is verified, tracker linkage is complete, the tracker status is
 reconciled with no unresolved discrepancy, and the docs closeout in Phase 7 is complete. An opened PR is still in
 progress. Report every task, including tasks that were not approved or not executed, in exactly one of these status
-groups: Verified, In progress, Missing, Blocked, or Deferred. Then report Tracker and Guide drift:
+groups: Verified, In progress, Missing, Blocked, or Deferred. For each PR opened under the approved plan that is not
+verified, also give its review monitoring state or its handoff. Then report Tracker and Guide drift:
 
 - **Verified:** PR or commit links and validation links.
 - **In progress:** link, what remains, and owner.
@@ -310,7 +337,9 @@ This phase does not waive task verification, required tracker links, or scope ap
    duplicate rechecks and the PR rules. A docs PR opened under the approved plan is new work, so link it to the
    tracker once the tracker gate passes. A reused pre-existing docs PR is a candidate. Link it only if the user
    selected it. Track the docs PR to merge. Then read the canonical source on upstream `main` and confirm
-   that the approved update is there. An open, in-review, or blocked docs PR does not complete the closeout.
+   that the approved update is there. An open, in-review, or blocked docs PR does not complete the closeout. Review
+   follow-through in Phase 5 applies to a docs PR opened under the plan. A reused pre-existing docs PR stays with its
+   author.
 
 Report exactly one closeout outcome:
 
@@ -339,7 +368,8 @@ The status section is not the approved plan either. Never derive approval or tas
 - **Status section.** Once the tracker gate in Phase 5 passes, keep one clearly identified current status section
   on the tracker. It records the as-of time and the release and branch scope. For each task, it records the
   status (including in progress, missing, blocked, and deferred), the owner or unknown, the blocker or trigger,
-  the next action, the validation evidence, and the link state. It also records the Phase 7 closeout status.
+  the next action, the validation evidence, the link state, and, for PRs opened under the plan, the review
+  monitoring state or handoff. It also records the Phase 7 closeout status.
   Record a task whose evidence you could not check as blocked, with the access needed, not as its last known
   status. The as-of time is the time of the evidence actually checked. Never set it later than that.
 - **Checkpoints.** Reconcile at the start of approved execution, and after material changes made by people or by
@@ -348,12 +378,13 @@ The status section is not the approved plan either. Never derive approval or tas
   background. A checkpoint update that records live state stays within the approved class. It may not add new
   links or new scope. Write the closeout reconciliation only after the closeout outcome is known (after step 5, or
   on recording "Complete, no gaps"), so steps 1–4 of Phase 7 stay read-only.
-- **Writing.** Write only approved tracker updates. Re-read the tracker immediately before writing, update only
-  the agreed section, and preserve human edits and history. If the re-read shows edits that conflict with the
-  planned update, do not overwrite them. Report the conflict and ask. Skip the write when nothing changed, and do
-  not write only to change the as-of time. Read the tracker back afterward. If the read-back fails or differs from
-  what was written, treat the tracker status as not current and report the update as blocked. Do not retry beyond
-  the approved write.
+- **Writing.** Write only approved tracker updates. When PRs progress in parallel, route all tracker writes,
+  including links and status updates, through a single writer, one at a time, so that no update overwrites
+  another. Re-read the tracker immediately before writing, update only the agreed section, and preserve human
+  edits and history. If the re-read shows edits that conflict with the planned update, do not overwrite them.
+  Report the conflict and ask. Skip the write when nothing changed, and do not write only to change the as-of time.
+  Read the tracker back afterward. If the read-back fails or differs from what was written, treat the tracker
+  status as not current and report the update as blocked. Do not retry beyond the approved write.
   - If the section cannot be edited safely, use an approved, dated replacement snapshot that is clearly marked as
     superseding earlier status, if that fits the tracker's conventions.
   - Otherwise, report the update as blocked and ask the tracker owner for help.
@@ -373,7 +404,9 @@ On resume, or in a new session, do the following:
    for candidate PRs. Do not trust earlier reports. Present any newly found candidates for selection. PRs created
    under the last approved plan stay in the new-work class and are not candidates. Recheck the closeout state in
    Phase 7 from live state, including any docs PR and the canonical source on upstream `main`. Run the tracker
-   reconciliation comparison.
+   reconciliation comparison. Recheck the review state and any handoff of each PR opened under the approved plan.
+   Do not assume that monitoring from an earlier session is still active. Confirm it, re-arrange it within the
+   approved scope, or record a handoff.
 3. Compare the results with the last approved plan. That plan comes from this conversation or from the user. Do not
    store it with a write. If it is unavailable, treat the run as fresh and require full approval.
 4. If the scope changed materially, ask for reapproval.
