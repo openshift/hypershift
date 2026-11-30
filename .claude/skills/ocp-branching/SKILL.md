@@ -28,7 +28,9 @@ every task the guide lists, including tasks that this skill does not name.
   Even then, act only after confirmation.
 - **No duplicates.** Before you plan an issue or PR, search for an existing one, including closed issues and merged
   or closed PRs. Reuse existing items instead of creating new ones. Link a pre-existing PR to the tracker only
-  after the user selects it (see Phase 4).
+  after the user selects it (see Phase 4) and the tracker's key is verified (see Phase 5).
+- **Tracker before links.** No link of any kind is written until the release tracker exists and its issue key has
+  been verified live (see the tracker gate in Phase 5).
 - **Public content only.** PR titles, PR descriptions, commit messages, and repository files must not contain
   private information. This includes internal schedules, chat excerpts, non-public Jira content, credentials, and
   internal hostnames. Reference Jira issues by key instead of copying their content. Link the canonical guide
@@ -81,7 +83,8 @@ Search Jira for a branching tracker that is specific to `X.Y`. Include closed an
 wording: every version name from Phase 1, the branch name, "branching", and "branch cut". Also check the issues that
 prior branching PRs reference. A tracker filed under another name of the same release is for the same version.
 
-- **Exactly one match:** use it. If it is closed, ask whether to reopen it or to create a new linked tracker.
+- **Exactly one match:** use it. If it is closed, ask whether to reopen it or to create a new tracker. Any link
+  between the two follows the tracker gate in Phase 5.
 - **Several candidates:** list them with their status and ask which one to use. Do not write anything.
 - **No match:** plan to create one. Do not create it before confirmation.
 - Never reuse a tracker that belongs to a different version.
@@ -187,7 +190,9 @@ Present the following:
   or "to be created"). Ask explicitly which of these PRs to link. PRs with unknown linkage go in a separate list,
   with the access needed to resolve them. Do not link those PRs until their linkage is known and the user selects
   them.
-- the order and dependencies of the writes
+- the order and dependencies of the writes. Discovery and proposing candidate links are read-only and come first.
+  Every link write depends on the tracker gate in Phase 5. When the tracker is "to be created", show that each
+  link waits for the tracker to be created and its key to be verified.
 - the blocked items with their unblockers, and the deferred items with their triggers
 - any open questions
 
@@ -204,8 +209,18 @@ other approved items, link no pre-existing PR, and report the candidates as not 
 - Immediately before each write, recheck the live state. Someone else might have done the work, a PR might now
   exist, or the mapping might have changed. If the state differs materially from the approved plan, stop and ask
   for reapproval.
-- **Tracker:** if no tracker exists and creating one was approved, create exactly one.
-- **Tracker links:** link the tracker to the following, whether you created it or it already existed:
+- **Tracker:** reuse the tracker chosen in Phase 2 after re-reading it live and confirming its issue key and that it
+  belongs to this release. If reopening it was approved, also confirm that it is open. Create a new one only if
+  creating it was approved. In that case, repeat the duplicate search immediately before creating. If that search
+  finds a tracker, stop and ask. Otherwise, create exactly one, then read it back by its issue key and confirm that
+  it belongs to this release. Do not include any link in the create request.
+- **Tracker gate:** write no link (to pre-existing PRs, Jira issues, CI artifacts, or new artifacts), and no comment
+  that lists items to link, until the tracker exists and its issue key has been verified live. If the tracker is
+  missing, ambiguous, or inaccessible, or if its creation or verification fails, report linking as **blocked** and
+  write no links. Do not use a placeholder key. Passing the gate does not authorize any link by itself. Each link
+  still needs the approval or selection described below.
+- **Tracker links:** once the gate passes, link the tracker to the following, whether you created it or it already
+  existed:
   - the approved existing Jira issues and CI artifacts
   - every new PR, run, and dashboard created under the plan
   - only the pre-existing PRs that the user selected
@@ -214,9 +229,12 @@ other approved items, link no pre-existing PR, and report the candidates as not 
   tracker side instead. A newly found candidate PR is not linked until the user selects it. Use Jira issue links
   for Jira items and web links for the rest, as the project and your access allow. If you lack permission, list
   the missing links for a human to add. Do not work around access rules.
-- **PRs:** put one logical change in each PR for each repository and branch. Reference the tracker key in the title
-  as CONTRIBUTING.md requires, link the canonical guide, and include only public information. Push to your fork
-  unless the repository's process says otherwise.
+- **PRs:** put one logical change in each PR for each repository and branch. Reference only the verified tracker key
+  in the title, description, and commit messages, as CONTRIBUTING.md requires. Link the canonical guide, and
+  include only public information. OpenShift CI's Jira integration reads the key in a PR title (see the
+  `jira/valid-reference` label in CONTRIBUTING.md) and can associate the PR with that issue. Treat opening such a PR
+  as a link write. If the tracker gate has not passed, do not open it. Report it as blocked, or ask. Push to your
+  fork unless the repository's process says otherwise.
 
 ## Phase 6 — Verify and report
 
@@ -231,7 +249,7 @@ following groups separately:
   under the plan is linked to it, or is listed as missing for a human to add. List separately the candidate PRs
   that were not approved for linking and the ones whose linkage is unknown. Do not count them as linked. Do not
   report tracker linkage as complete while any of them remain. They do not lower the verification requirement for
-  any task.
+  any task. If the tracker gate did not pass, report linking as blocked, with the reason.
 - **Guide drift:** places where the guide no longer matches the repositories, proposed as a separate docs
   follow-up.
 
