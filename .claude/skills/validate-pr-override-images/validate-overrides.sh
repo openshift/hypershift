@@ -114,6 +114,15 @@ flush_override_entry() {
 }
 
 while IFS= read -r line; do
+  # Hunk and file boundaries mean the diff elided lines between entries, so a
+  # pending entry cannot continue across them. Flush it, otherwise a context
+  # cpoImage line at the top of the next hunk is attributed to the previous
+  # entry and its image gets validated against the wrong PRs.
+  if [[ "$line" == "@@"* || "$line" == "diff --git "* ]]; then
+    flush_override_entry
+    continue
+  fi
+
   diff_prefix="${line:0:1}"
   content="${line:1}"
 
