@@ -363,7 +363,6 @@ func dumpKMSProviderLogs(ctx context.Context, kubeClient kubernetes.Interface, c
 				}
 				if err != nil {
 					GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to read %s logs for %s/%s: %v\n", suffix, pod.Name, cs.Name, err)
-					continue
 				}
 				if len(logBytes) == 0 {
 					continue
