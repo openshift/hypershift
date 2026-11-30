@@ -24,8 +24,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // enqueueIgnitionPayloadsForConfigMap enqueues every IgnitionPayload in the ConfigMap's namespace
-// that references it by name (rolloutConfigMaps, mgmtConfigMaps, rolloutGlobalConfig, or
-// additionalTrustBundle).
+// that references it by name (rolloutConfigMaps, mgmtConfigMaps, or additionalTrustBundle).
 func (r *Reconciler) enqueueIgnitionPayloadsForConfigMap(ctx context.Context, obj client.Object) []reconcile.Request {
 	return r.enqueueMatching(ctx, obj.GetNamespace(), func(cr *hyperv1.IgnitionPayload) bool {
 		return crReferencesConfigMap(cr, obj.GetName())
@@ -56,7 +55,7 @@ func (r *Reconciler) enqueueMatching(ctx context.Context, namespace string, matc
 }
 
 func crReferencesConfigMap(cr *hyperv1.IgnitionPayload, name string) bool {
-	if cr.Spec.AdditionalTrustBundle.Name == name || cr.Spec.RolloutGlobalConfig.Name == name {
+	if cr.Spec.AdditionalTrustBundle.Name == name {
 		return true
 	}
 	for _, ref := range cr.Spec.RolloutConfigMaps {

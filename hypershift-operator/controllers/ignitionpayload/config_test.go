@@ -55,7 +55,7 @@ func TestResolveAndValidate(t *testing.T) {
 			},
 		}
 
-		got, err := resolveAndValidate(ctx, c, cr)
+		got, err := resolveAndValidate(ctx, c, c, cr)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(got.RolloutManifests).To(ContainSubstring("00-core-fips"))
 		g.Expect(got.RolloutManifests).To(ContainSubstring("00-user-a"))
@@ -67,7 +67,7 @@ func TestResolveAndValidate(t *testing.T) {
 		// Determinism: order of spec refs does not change the output.
 		cr2 := cr.DeepCopy()
 		cr2.Spec.RolloutConfigMaps = []hyperv1.ConfigMapReference{{Name: "core-fips"}, {Name: "user-a"}}
-		got2, err := resolveAndValidate(ctx, c, cr2)
+		got2, err := resolveAndValidate(ctx, c, c, cr2)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(got2.RolloutManifests).To(Equal(got.RolloutManifests))
 	})
@@ -86,7 +86,7 @@ func TestResolveAndValidate(t *testing.T) {
 			},
 		}
 
-		_, err := resolveAndValidate(ctx, c, cr)
+		_, err := resolveAndValidate(ctx, c, c, cr)
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(err.Error()).To(ContainSubstring("bad")) // names the source ConfigMap
 	})

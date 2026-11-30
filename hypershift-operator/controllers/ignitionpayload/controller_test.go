@@ -168,6 +168,8 @@ func TestReconciler_Reconcile(t *testing.T) {
 	t.Run("MissingConfigMapRequeues", scenarioMissingConfigMapRequeues)
 	t.Run("ReleaseVersionNotPullspec", scenarioReleaseVersionNotPullspec)
 	t.Run("FullConfigAndCloudConfigHashes", scenarioFullConfigAndCloudConfigHashes)
+	t.Run("PayloadGeneratedRecordsObservedGeneration", scenarioPayloadGeneratedRecordsObservedGeneration)
+	t.Run("RolloutInputsReadUncached", scenarioRolloutInputsReadUncached)
 }
 
 func scenarioRolloutThenRefresh(t *testing.T) {
@@ -282,6 +284,136 @@ func scenarioInvalidConfigNoRollout(t *testing.T) {
 	g.Expect(cr.Status.Current.UserDataSecret.Name).To(BeEmpty(), "no userData authored for invalid config")
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(0)), "no rollout for invalid config")
 	g.Expect(fp.calls).To(Equal(0), "no render for invalid config")
+}
+
+// scenarioPayloadGeneratedRecordsObservedGeneration: every PayloadGenerated write records the spec
+// generation it processed — on rollout, on refresh, and on a validation failure — so a consumer can
+// tell whether status.current reflects its latest spec.
+func scenarioPayloadGeneratedRecordsObservedGeneration(t *testing.T) {
+	g := NewWithT(t)
+	cr := testCR()
+	cr.Generation = 3
+	r, c, _ := newTestReconciler(t,
+		cr, pullSecret("ps"),
+		cfgMap(testNS, "user-a", mc("00-user-a")),
+		cfgMap(testNS, "core-fips", mc("00-core-fips")),
+		cfgMap(testNS, "haproxy", mc("00-haproxy")),
+		cfgMap(testNS, "haproxy-extra", mc("00-haproxy-extra")),
+		cfgMap(testNS, "user-bad", "apiVersion: v1\nkind: NotAThing\n"),
+	)
+	ctx := context.Background()
+	observedGeneration := func() int64 {
+		cond := apimeta.FindStatusCondition(getCR(t, c).Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+		g.Expect(cond).ToNot(BeNil())
+		return cond.ObservedGeneration
+	}
+	updateSpec := func(generation int64, mutate func(*hyperv1.IgnitionPayloadSpec)) {
+		cur := getCR(t, c)
+		mutate(&cur.Spec)
+		cur.Generation = generation
+		g.Expect(c.Update(ctx, cur)).To(Succeed())
+	}
+
+	// Rollout.
+	reconcileCR(t, r)
+	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(1)))
+	g.Expect(observedGeneration()).To(Equal(int64(3)))
+
+	// Refresh: a management-only spec change does not roll but is still observed.
+	updateSpec(4, func(s *hyperv1.IgnitionPayloadSpec) {
+		s.ManagementConfigMaps = append(s.ManagementConfigMaps, hyperv1.ConfigMapReference{Name: "haproxy-extra"})
+	})
+	reconcileCR(t, r)
+	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(1)))
+	g.Expect(observedGeneration()).To(Equal(int64(4)))
+
+	// Validation failure: PayloadGenerated=False for the new spec, status.current untouched.
+	updateSpec(5, func(s *hyperv1.IgnitionPayloadSpec) {
+		s.RolloutConfigMaps = append(s.RolloutConfigMaps, hyperv1.ConfigMapReference{Name: "user-bad"})
+	})
+	reconcileCR(t, r)
+	got := getCR(t, c)
+	g.Expect(apimeta.IsStatusConditionFalse(got.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)).To(BeTrue())
+	g.Expect(got.Status.Current.RolloutGeneration).To(Equal(int64(1)))
+	g.Expect(observedGeneration()).To(Equal(int64(5)))
+}
+
+// staleCacheClient simulates a lagging informer: Get on a ConfigMap named in staleConfigMaps returns
+// the recorded (old) contents, and listing HostedControlPlanes returns staleHCP when it is set.
+// Every other read and all writes pass through.
+type staleCacheClient struct {
+	client.Client
+	staleConfigMaps map[string]*corev1.ConfigMap
+	staleHCP        *hyperv1.HostedControlPlane
+}
+
+func (c *staleCacheClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if cm, ok := obj.(*corev1.ConfigMap); ok {
+		if old, ok := c.staleConfigMaps[key.Name]; ok {
+			old.DeepCopyInto(cm)
+			return nil
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *staleCacheClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if hcps, ok := list.(*hyperv1.HostedControlPlaneList); ok && c.staleHCP != nil {
+		hcps.Items = []hyperv1.HostedControlPlane{*c.staleHCP.DeepCopy()}
+		return nil
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// scenarioRolloutInputsReadUncached: the rollout ConfigMaps and the HostedControlPlane are read
+// through the uncached reader, so a lagging informer cache can neither hide a rollout-relevant change
+// nor gate the render on an older configuration than the consumer's rollout signal describes.
+func scenarioRolloutInputsReadUncached(t *testing.T) {
+	ctx := context.Background()
+	newReconciler := func(t *testing.T) (*Reconciler, client.Client, *fakeProvider) {
+		r, c, fp := newTestReconciler(t,
+			testCR(), pullSecret("ps"),
+			cfgMap(testNS, "user-a", mc("00-user-a")),
+			cfgMap(testNS, "core-fips", mc("00-core-fips")),
+			cfgMap(testNS, "haproxy", mc("00-haproxy")),
+		)
+		reconcileCR(t, r)
+		NewWithT(t).Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(1)))
+		return r, c, fp
+	}
+
+	t.Run("rollout ConfigMap", func(t *testing.T) {
+		g := NewWithT(t)
+		r, c, _ := newReconciler(t)
+
+		// The API has the new contents; the cache still returns the old ones.
+		old := &corev1.ConfigMap{}
+		g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "user-a"}, old)).To(Succeed())
+		r.Client = &staleCacheClient{Client: c, staleConfigMaps: map[string]*corev1.ConfigMap{"user-a": old.DeepCopy()}}
+		updateCM(t, c, "user-a", mc("00-user-a-v2"))
+
+		reconcileCR(t, r)
+		g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(2)),
+			"the rollout decision must see the API's contents, not the stale cache")
+	})
+
+	t.Run("HostedControlPlane configuration", func(t *testing.T) {
+		g := NewWithT(t)
+		r, c, fp := newReconciler(t)
+
+		// The API has a new HostedControlPlane configuration; the cache still lists the old one.
+		hcp := &hyperv1.HostedControlPlane{}
+		g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: testHCP().Name}, hcp)).To(Succeed())
+		r.Client = &staleCacheClient{Client: c, staleHCP: hcp.DeepCopy()}
+		hcp.Spec.Configuration.Proxy = &configv1.ProxySpec{HTTPProxy: "http://proxy.example.com"}
+		g.Expect(c.Update(ctx, hcp)).To(Succeed())
+
+		reconcileCR(t, r)
+		want, err := backwardcompat.GetBackwardCompatibleConfigHash(hcp.Spec.Configuration)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(fp.lastHCConfigHash).To(Equal(want),
+			"the render must be gated on the API's HostedControlPlane configuration, not the stale cache")
+	})
 }
 
 // scenarioReleaseVersionNotPullspec: the hashes key on the resolved release Version(), not the
