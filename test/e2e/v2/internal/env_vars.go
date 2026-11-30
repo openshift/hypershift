@@ -267,4 +267,10 @@ func init() {
 		"Management cluster public subnet ID used by the deterministic LoadBalancer IP lifecycle variant.",
 		false,
 	)
+	// Management cluster IDMS test environment variables
+	RegisterEnvVar(
+		"E2E_MGMT_IDMS_MIRRORS",
+		"The mirrors (source=mirror pairs, comma-separated, one pair per mirror) the job configured on the management cluster IDMS before installing the HyperShift operator and creating the hosted clusters. The management cluster IDMS tests skip when it is unset or empty.",
+		false,
+	)
 }
