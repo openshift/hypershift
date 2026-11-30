@@ -111,7 +111,9 @@ The following platforms are **not affected** by pinning on any branch: PowerVS, 
 In disconnected environments, pinned images are not part of the hosted cluster payload's `image-references`, so `oc-mirror` does not discover them automatically:
 
 - On **release-4.21/4.22**: users must manually mirror the 4.20.10 release. Tracked under OCPBUGS-74263 and OCPBUGS-86056.
-- On **main/5.0+**: users must manually mirror the OCP 4.22 `cluster-capi-controllers` image listed above. Tracked under OCPBUGS-123171 and OCPBUGS-140990.
+- On **main/5.0+**: users must manually mirror the OCP 4.22 `cluster-capi-controllers` image listed above; the HyperShift operator applies its registry overrides to it. Tracked under OCPBUGS-123171 and OCPBUGS-140990.
+
+Before upgrading the HyperShift operator on **main/5.0+**, operators with a matching `--registry-overrides` rule must verify that the configured mirror contains the pinned CAPI manager image at the required digest. Existing clusters can switch from Quay to that mirror on the next reconciliation. Mirroring the hosted cluster release alone does not copy this pinned image. This check also applies to connected installations: if management nodes cannot pull the pinned digest from the mirror, the CAPI manager rollout can stall even when Quay remains reachable.
 
 ## Core CAPI Manager Client Rate Limits
 
