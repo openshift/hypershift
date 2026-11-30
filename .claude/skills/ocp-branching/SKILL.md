@@ -189,6 +189,8 @@ The following checks add evidence and validation to the guide's tasks. They do n
 Present the following:
 
 - the mapping table and the tracker decision
+- the tracker reconciliation: the stale, missing, and conflicting tracker entries, and the proposed tracker updates
+  (see Tracker reconciliation)
 - the inventory table
 - the exact list of proposed writes: each Jira create, link, or comment; each branch and PR with its repository,
   base branch, and title; and each CI trigger. Include "link each new PR, run, and dashboard to the tracker" as one
@@ -217,6 +219,7 @@ other approved items, link no pre-existing PR, and report the candidates as not 
 - Immediately before each write, recheck the live state. Someone else might have done the work, a PR might now
   exist, or the mapping might have changed. If the state differs materially from the approved plan, stop and ask
   for reapproval.
+- At the start of execution, once the tracker gate passes, reconcile the tracker (see Tracker reconciliation).
 - **Tracker:** reuse the tracker chosen in Phase 2 after re-reading it live and confirming its issue key and that it
   belongs to this release. If reopening it was approved, also confirm that it is open. Create a new one only if
   creating it was approved. In that case, repeat the duplicate search immediately before creating:
@@ -253,10 +256,10 @@ other approved items, link no pre-existing PR, and report the candidates as not 
 
 A task is complete only when it is **verified** as defined in Phase 3. Task verification depends on implementation
 and validation evidence, not on tracker link status. Tracker linkage is reported separately below. The branching
-work as a whole is complete only when every task is verified, tracker linkage is complete, and the docs closeout in
-Phase 7 is complete. An opened PR is still in progress. Report every task, including tasks that were not approved
-or not executed, in exactly one of these status groups: Verified, In progress, Missing, Blocked, or Deferred. Then
-report Tracker and Guide drift:
+work as a whole is complete only when every task is verified, tracker linkage is complete, the tracker status is
+reconciled with no unresolved discrepancy, and the docs closeout in Phase 7 is complete. An opened PR is still in
+progress. Report every task, including tasks that were not approved or not executed, in exactly one of these status
+groups: Verified, In progress, Missing, Blocked, or Deferred. Then report Tracker and Guide drift:
 
 - **Verified:** PR or commit links and validation links.
 - **In progress:** link, what remains, and owner.
@@ -269,6 +272,8 @@ report Tracker and Guide drift:
   report tracker linkage as complete while any of them remain. They do not lower the verification requirement for
   any task. If the tracker gate did not pass, report linking as blocked, with the reason. Tracker linkage is
   complete only when every required link exists on the tracker. Links listed for a human to add do not count.
+  Also report the status section's state: its as-of time and any remaining discrepancies, or a blocked or
+  unapproved update with the reason (see Tracker reconciliation).
 - **Guide drift:** places where the guide no longer matches the repositories or the work. These are inputs to
   the closeout in Phase 7, together with the closeout's status. In the first report, that status is "Not complete
   (not started)". Reporting drift does not close it.
@@ -278,8 +283,8 @@ report Tracker and Guide drift:
 This phase is required before the branching work is declared complete. Start it once the Phase 6 report exists,
 even while tasks are still in progress, blocked, or deferred. It does not depend on the completion it gates. Before
 declaring completion, re-run the comparison if the inventory or evidence has changed since the last review. Also
-recheck tracker linkage, including any docs PR created in this phase. This phase does not waive task verification,
-required tracker links, or scope approval.
+recheck tracker linkage, including any docs PR created in this phase, and reconcile the tracker status section.
+This phase does not waive task verification, required tracker links, or scope approval.
 
 1. **Compare.** Re-read the current canonical guide from upstream `main`. Compare it with the complete inventory and
    evidence across all repositories and branches, including conditional and deferred tasks and the guide drift
@@ -319,6 +324,46 @@ Report exactly one closeout outcome:
   cannot be verified (for example, because evidence or access is missing), when a docs PR is open or blocked, or
   when the update for an acknowledged gap was not approved.
 
+## Tracker reconciliation
+
+The Jira tracker is the authoritative shared record of the branching work's status and decisions. It is not
+evidence. Task status still comes from live GitHub, branches, and CI, and the canonical guide keeps its authority.
+The status section is not the approved plan either. Never derive approval or task status from it.
+
+- **Compare (read-only).** During Phases 3–4 and on resume, compare the live tracker, its status section, and its
+  links with the full evidence inventory. Identify stale, missing, and conflicting entries. In the Phase 4 plan,
+  propose the tracker updates, including checkpoint updates to the agreed status section as one class of write.
+  Name where that section lives, and reuse an existing checklist on the tracker instead of adding a second one.
+  Any other tracker write needs its own approval. If the class is not approved, report reconciliation as not
+  approved. The branching work then cannot be declared complete.
+- **Status section.** Once the tracker gate in Phase 5 passes, keep one clearly identified current status section
+  on the tracker. It records the as-of time and the release and branch scope. For each task, it records the
+  status (including in progress, missing, blocked, and deferred), the owner or unknown, the blocker or trigger,
+  the next action, the validation evidence, and the link state. It also records the Phase 7 closeout status.
+  Record a task whose evidence you could not check as blocked, with the access needed, not as its last known
+  status. The as-of time is the time of the evidence actually checked. Never set it later than that.
+- **Checkpoints.** Reconcile at the start of approved execution, and after material changes made by people or by
+  this run, such as PR or CI changes, blockers, handoffs, and guide updates. Also reconcile before pausing or
+  handing off, and at the Phase 7 closeout. Reconciliation happens at these checkpoints, not continuously in the
+  background. A checkpoint update that records live state stays within the approved class. It may not add new
+  links or new scope. Write the closeout reconciliation only after the closeout outcome is known (after step 5, or
+  on recording "Complete, no gaps"), so steps 1–4 of Phase 7 stay read-only.
+- **Writing.** Write only approved tracker updates. Re-read the tracker immediately before writing, update only
+  the agreed section, and preserve human edits and history. If the re-read shows edits that conflict with the
+  planned update, do not overwrite them. Report the conflict and ask. Skip the write when nothing changed, and do
+  not write only to change the as-of time. Read the tracker back afterward. If the read-back fails or differs from
+  what was written, treat the tracker status as not current and report the update as blocked. Do not retry beyond
+  the approved write.
+  - If the section cannot be edited safely, use an approved, dated replacement snapshot that is clearly marked as
+    superseding earlier status, if that fits the tracker's conventions.
+  - Otherwise, report the update as blocked and ask the tracker owner for help.
+  - Never present stale or unverified status as current.
+- **Links in text.** Tracker text follows the selection rules and the tracker gate. Do not put the URL of any
+  artifact that was not approved for linking (a PR, commit, CI run, dashboard, or Jira issue) into tracker text.
+  Describe it without the URL, and report its selection as outstanding.
+- **Issue state.** Do not reopen, close, transition, or assign Jira issues automatically.
+- **Completion.** Do not declare the branching work complete while a tracker discrepancy remains unresolved.
+
 ## Resume
 
 On resume, or in a new session, do the following:
@@ -327,7 +372,8 @@ On resume, or in a new session, do the following:
 2. Redo Phases 1–3 from the live state, including the tracker search, the existing tracker links, and the search
    for candidate PRs. Do not trust earlier reports. Present any newly found candidates for selection. PRs created
    under the last approved plan stay in the new-work class and are not candidates. Recheck the closeout state in
-   Phase 7 from live state, including any docs PR and the canonical source on upstream `main`.
+   Phase 7 from live state, including any docs PR and the canonical source on upstream `main`. Run the tracker
+   reconciliation comparison.
 3. Compare the results with the last approved plan. That plan comes from this conversation or from the user. Do not
    store it with a write. If it is unavailable, treat the run as fresh and require full approval.
 4. If the scope changed materially, ask for reapproval.
