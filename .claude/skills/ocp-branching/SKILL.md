@@ -1,0 +1,202 @@
+---
+name: ocp-branching
+description: "Plan, track, and verify HyperShift OCP branching tasks for any OCP major.minor by following docs/content/contribute/branch-process.md. Use when asked to do, check, or resume OCP branching, release branch bring-up, or the branching checklist. Starts with a read-only inventory and stops for explicit confirmation before any change."
+argument-hint: "<major.minor> [--resume]"
+---
+
+# OCP Branching
+
+The canonical task list is [docs/content/contribute/branch-process.md](../../../docs/content/contribute/branch-process.md)
+(published at <https://hypershift.pages.dev/contribute/branch-process/>). This skill adds a safe way to run that guide:
+it establishes evidence, gates every write behind confirmation, and defines when a task counts as done. It does not
+restate the guide's file-level instructions. Read the guide from the latest upstream `main` at the start of every
+run and again on resume. When the guide adds, removes, or changes tasks, the guide wins. The inventory must include
+every task the guide lists, including tasks that this skill does not name.
+
+## Rules
+
+- **Read-only until confirmed.** Phases 1–4 only read: `git fetch`/`log`/`show`/`ls-remote`, GET-only `gh` and
+  `gh api` calls, Jira searches, and CI, release controller, and TestGrid status. Do not create or edit Jira issues, comments, or
+  links. Do not push branches or open, update, merge, or close PRs. Do not post Prow commands, rerun workflows,
+  or trigger jobs. All of these wait until the user explicitly confirms the plan.
+- **Approval covers only the presented plan.** A new repository or branch, an added or dropped task, a different
+  target version or branch, a new tracker, or any write that is not in the plan is a material change. Present the
+  delta and get reapproval before acting on it.
+- **Release branch cutting is a prerequisite, not a step.** Do not create, delete, or force-push an upstream release
+  branch by default. The release branching coordination process owns branch existence. Act on a branch ref only if
+  an authoritative process separately authorizes it and names the exact repository, branch, and source commit.
+  Even then, act only after confirmation.
+- **No duplicates.** Before you plan an issue or PR, search for an existing one, including closed issues and merged
+  or closed PRs. Reuse or link existing items.
+- **Public content only.** PR titles, PR descriptions, commit messages, and repository files must not contain
+  private information. This includes internal schedules, chat excerpts, non-public Jira content, credentials, and
+  internal hostnames. Reference Jira issues by key instead of copying their content. Link the canonical guide
+  instead of copying it.
+- **Follow the target repository's conventions** for every change: [AGENTS.md](../../../AGENTS.md),
+  [CONTRIBUTING.md](../../../CONTRIBUTING.md) (Jira-prefixed PR titles), the `git-commit-format` skill, and the
+  contributing guidance and `make` targets of each other repository involved (for example, openshift/release).
+- **Never guess people or versions.** An owner comes from the tracker assignee, the `OWNERS` files for the target
+  paths, or the user. Otherwise, record the owner as unknown and ask.
+
+## Inputs
+
+- Target OCP version `X.Y` (required). Ask for it if it is missing. Do not infer it from the newest branch name.
+- Optional: a known tracker issue, owners, scope limits, or `--resume`.
+
+## Phase 1 — Validate the release and branch mapping
+
+Do not assume that the next OCP version and the branch being cut are the same. Releases can overlap. More than one
+minor or major version can be in flight, and one OCP release can carry more than one version name (see the comments
+in `support/supportedversion/version.go`). Before taking inventory, build an evidence-backed table:
+
+| OCP version | HyperShift branch | Branch exists? | `LatestSupportedVersion` on `main` | CI release stream (openshift/release) | Evidence |
+|---|---|---|---|---|---|
+
+Sources include the following:
+
+- `git ls-remote --heads https://github.com/openshift/hypershift 'release-*'`
+- `support/supportedversion/version.go` on `main` and on the relevant release branches
+- base image tags in the repository's Dockerfiles (the `Containerfile.*` builds use their own base images and are
+  not version evidence)
+- the `openshift/hypershift` ci-operator configs in openshift/release (`ci-operator/config/openshift/hypershift/`)
+  and the release streams that each branch consumes and promotes to
+- release controller streams for `X.Y`
+
+A source that lags because a guide task is still pending (for example, a version or image bump that has not merged
+yet) is an inventory item, not ambiguity. Stop and ask the user only when the evidence conflicts on which branch or
+release stream corresponds to `X.Y`. Do not pick one yourself. Record every version name that maps to the same
+release, because later phases search with all of them.
+
+## Phase 2 — Find the release tracker
+
+Search Jira for a branching tracker that is specific to `X.Y`. Include closed and resolved issues, and use varied
+wording: every version name from Phase 1, the branch name, "branching", and "branch cut". Also check the issues that
+prior branching PRs reference. A tracker filed under another name of the same release is for the same version.
+
+- **Exactly one match:** use it. If it is closed, ask whether to reopen it or to create a new linked tracker.
+- **Several candidates:** list them with their status and ask which one to use. Do not write anything.
+- **No match:** plan to create one. Do not create it before confirmation.
+- Never reuse a tracker that belongs to a different version.
+
+## Phase 3 — Read-only inventory
+
+For every task in the canonical guide, record one row:
+
+| Task | Repository / branch(es) | Prerequisites | Evidence (links) | Status | Owner | Next action | Validation |
+|---|---|---|---|---|---|---|---|
+
+Assign each status from evidence only:
+
+- **verified**: merged in every target branch, and the named validation was observed passing. Link the PR or commit
+  and the check, run, or dashboard.
+- **in progress**: an open PR exists, or the change is merged but has no validation evidence yet.
+- **missing**: no change and no PR were found, and all prerequisites are met.
+- **blocked**: a prerequisite, an external dependency, or access is missing. Name the blocker and who can clear it.
+  If you could not check something, mark it blocked and say what access is needed. Do not report it as done.
+- **deferred**: intentionally postponed by a gate (for example, GA) or by a user decision. Record the trigger
+  condition.
+
+The following checks add evidence and validation to the guide's tasks. They do not replace the guide's instructions:
+
+1. **Accepted nightly readiness.** For `X.Y`, count the accepted nightly payloads on the release controller and
+   check whether the supported version change has merged. Compare both with the guide's payload-blocking warning.
+   Report whether HyperShift jobs currently fail or block payloads for `X.Y`.
+2. **Supported version and tests.** Compare `LatestSupportedVersion` and its test contract with the guide. Also
+   check the other per-version tables and constants in the same file. Then search the repository for code and tests
+   that depend on the previous latest version, such as e2e version constants and controller tests, and include the
+   dependents that must change with it. Report dependents that the guide does not list as guide drift. Validate with
+   the affected packages' tests (at least `go test ./support/supportedversion/...`), `make verify`, the PR's CI, and
+   the merge.
+3. **Image updates (conditional).** The guide updates base images only if they are available at branching. For each
+   Dockerfile that the guide's example PR covers, check each build stage (builder and runtime) separately. Before
+   you plan a bump, confirm that the target tag exists, for example with `skopeo inspect` or `skopeo list-tags`. If
+   the tag is not published yet, mark that stage **deferred** until it exists. If the registry cannot be queried,
+   mark the stage **blocked** and say what access is needed. Do not mark it deferred. The
+   `cpo-containerfiles-in-sync` hook ignores `FROM` lines, so a base image bump does not require matching
+   `Containerfile.*` changes. `Containerfile.*` files and separately built images, such as the GitHub Actions runner
+   image, `contrib/` images, and test-only Dockerfiles, are out of scope unless the guide or their owners say
+   otherwise. Validate with image builds in PR CI.
+4. **Renovate and end of life.** Add the release branch to every branch list that the guide names, and to any other
+   release branch list in the file. Use the keys that the current `renovate.json` actually uses. If the guide's
+   example uses an older schema, report the drift instead of reintroducing old keys. Remove a branch only when an authoritative public source shows it has reached
+   end of life (see [versioning-support.md](../../../docs/content/reference/versioning-support.md) and the Red Hat
+   lifecycle policy). Otherwise, mark the removal **deferred** and ask. Validate that the file is valid JSON (use
+   Renovate's config validator if it is available). After the merge, Renovate PRs or dashboard entries for the
+   branch appear.
+5. **GitHub Actions on both branches.** Follow the guide's steps. Get an explicit decision on which workflows to
+   enable for the branch, and do not enable all of them. Treat version-specific examples in the guide as
+   examples, not as the decision for `X.Y`. Update the selected caller workflows and their reusable
+   workflows on both `main` and the release branch, and keep the release branch's job configuration, such as
+   matrices, aligned as the guide requires. The bootstrap PR into the release branch does not report the new
+   checks. That is expected, and it does not count as verification. Verify afterward by following the guide:
+   check the expected PR checks on a synchronized or test PR against the release branch, and check post-merge
+   runs on the release branch. Opening a test PR and synchronizing an existing PR are both writes, so include
+   them in the plan. Never push to another author's branch without that author's consent. Watching a PR that its
+   author updates is read-only. Lint workflow changes with `actionlint` (configured in `.actionlint.yaml`).
+6. **Test Platform step registry and main image reuse (openshift/release).** Test Platform makes the bulk branching
+   changes. Verify the HyperShift-specific, version-dependent settings that its automation does not know about.
+   Compare them with the previous branch's configuration and the guide's example PRs. Confirm that the release
+   branch configuration reuses the operator and e2e test images from `main`, as the guide's listed changes
+   describe. Validate with openshift/release's own generation and check targets, and with rehearsals that follow
+   that repository's policy. Requesting a rehearsal is a CI trigger, so include it in the plan.
+7. **TestGrid.** Check that dashboards for the `X.Y` jobs exist in the files that the guide's example PR touches.
+   After the merge, verify that the dashboards show results for the new jobs.
+8. **Upgrade-from-.0 periodics for ROSA and ARO HCP (GA-gated).** The guide's `4.Y` placeholders stand for `X.Y`
+   for any major version. Until `X.Y.0` is GA, mark both jobs **deferred** with the trigger "`X.Y.0` GA". Use
+   public release channels or the release controller as evidence. Also check the most recent versions that are
+   already GA for missing periodics, because those gaps can be acted on now. For each GA version, plan both jobs as
+   the guide describes. Validate with a rehearsal, and link the first periodic results.
+
+## Phase 4 — Present the plan and stop
+
+Present the following:
+
+- the mapping table and the tracker decision
+- the inventory table
+- the exact list of proposed writes: each Jira create, link, or comment; each branch and PR with its repository,
+  base branch, and title; and each CI trigger. Include "link each new PR, run, and dashboard to the tracker" as one
+  class of write, because those artifacts do not exist yet.
+- the order and dependencies of the writes
+- the blocked items with their unblockers, and the deferred items with their triggers
+- any open questions
+
+Then **stop** and wait for explicit confirmation. Silence, a partial answer, or approval of a different plan is not
+confirmation. Approval can be partial. In that case, execute only the approved items.
+
+## Phase 5 — Execute the approved items
+
+- Immediately before each write, recheck the live state. Someone else might have done the work, a PR might now
+  exist, or the mapping might have changed. If the state differs materially from the approved plan, stop and ask
+  for reapproval.
+- **Tracker:** if no tracker exists and creating one was approved, create exactly one. Then link it to every
+  relevant existing and new Jira issue, PR, and CI artifact (jobs, runs, dashboards). Use Jira issue links for Jira
+  items and web links for the rest, as the project and your access allow. If you lack permission, list the missing
+  links for a human to add. Do not work around access rules.
+- **PRs:** put one logical change in each PR for each repository and branch. Reference the tracker key in the title
+  as CONTRIBUTING.md requires, link the canonical guide, and include only public information. Push to your fork
+  unless the repository's process says otherwise.
+
+## Phase 6 — Verify and report
+
+A task is complete only when it is **verified** as defined in Phase 3. An opened PR is still in progress. Report the
+following groups separately:
+
+- **Verified:** PR or commit links and validation links.
+- **In progress:** link, what remains, and owner.
+- **Blocked:** blocker and who can clear it.
+- **Deferred:** trigger condition and owner. Deferred items do not count as done.
+- **Tracker:** its link, and confirmation that all artifacts are linked to it.
+- **Guide drift:** places where the guide no longer matches the repositories, proposed as a separate docs
+  follow-up.
+
+## Resume
+
+On resume, or in a new session, do the following:
+
+1. Re-read the guide.
+2. Redo Phases 1–3 from the live state, including the tracker search. Do not trust earlier reports.
+3. Compare the results with the last approved plan. That plan comes from this conversation or from the user. Do not
+   store it with a write. If it is unavailable, treat the run as fresh and require full approval.
+4. If the scope changed materially, ask for reapproval.
+
+Writes that were approved but not yet executed stay approved only while the live state and the scope are unchanged.

@@ -228,6 +228,30 @@ This directory contains Claude Code skills that are automatically applied when w
 - Running e2e tests locally
 - Setting up git worktrees for development
 
+### OCP Branching
+
+**Location:** `.claude/skills/ocp-branching/`
+
+**Description:** Plans, tracks, and verifies the HyperShift [OCP branching tasks](../docs/content/contribute/branch-process.md) for any OCP `major.minor`. It wraps the canonical guide and does not duplicate it.
+
+**Usage:**
+
+```
+/ocp-branching <major.minor> [--resume]
+```
+
+**Use when:**
+
+- Doing, checking, or resuming the OCP branching tasks for a release
+- Bringing up a new HyperShift release branch
+
+**Covers:**
+
+- Validating the release and branch mapping, and a read-only inventory that classifies each task as verified, in progress, missing, blocked, or deferred
+- Finding or disambiguating a release tracker, and linking Jira, PR, and CI artifacts to it
+- Stopping for explicit confirmation before any Jira, PR, push, merge, or CI action, and rechecking live state on resume
+- Treating release branch cutting as a coordination prerequisite, and treating only verified, linked work as complete
+
 ## How Skills Work
 
 Skills are automatically invoked by Claude based on context. You don't need to do anything special - just ask Claude to:
