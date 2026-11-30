@@ -71,15 +71,16 @@ func TestAdaptDeployment(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name             string
-		imageOverride    string
-		version          string
-		hcpAnnotations   map[string]string
-		tlsProfile       *configv1.TLSSecurityProfile
-		expectedArgs     []string
-		unexpectedArgs   []string
-		expectedImage    string
-		expectedAnnotKey string
+		name                        string
+		imageOverride               string
+		usesBackwardCompatibleImage bool
+		version                     string
+		hcpAnnotations              map[string]string
+		tlsProfile                  *configv1.TLSSecurityProfile
+		expectedArgs                []string
+		unexpectedArgs              []string
+		expectedImage               string
+		expectedAnnotKey            string
 		// expectClientRateLimitArgs is whether the client rate limit flags must be set exactly once.
 		expectClientRateLimitArgs bool
 		// expectedFullArgs, when set, is the exact expected manager container args list.
@@ -172,17 +173,19 @@ func TestAdaptDeployment(t *testing.T) {
 			expectClientRateLimitArgs: true,
 		},
 		{
-			name:                      "When version is 4.14.0 and the backward-compatible CAPI image is used, it should add the client rate limit args",
-			version:                   "4.14.0",
-			imageOverride:             backwardCompatibleCAPIImage("4.14.0"),
-			expectedImage:             backwardCompatibleCAPIImage("4.14.0"),
-			expectClientRateLimitArgs: true,
-			expectedFullArgs:          slices.Concat(staticManagerArgs, expectedClientRateLimitArgs),
+			name:                        "When version is 4.14.0 and the backward-compatible CAPI image is used, it should add the client rate limit args",
+			version:                     "4.14.0",
+			imageOverride:               backwardCompatibleCAPIImage("4.14.0"),
+			usesBackwardCompatibleImage: true,
+			expectedImage:               backwardCompatibleCAPIImage("4.14.0"),
+			expectClientRateLimitArgs:   true,
+			expectedFullArgs:            slices.Concat(staticManagerArgs, expectedClientRateLimitArgs),
 		},
 		{
-			name:          "When version is 4.18.0 and the backward-compatible CAPI image is used, it should add the client rate limit args",
-			version:       "4.18.0",
-			imageOverride: backwardCompatibleCAPIImage("4.18.0"),
+			name:                        "When version is 4.18.0 and the backward-compatible CAPI image is used, it should add the client rate limit args",
+			version:                     "4.18.0",
+			imageOverride:               backwardCompatibleCAPIImage("4.18.0"),
+			usesBackwardCompatibleImage: true,
 			unexpectedArgs: []string{
 				"--feature-gates=MachineSetPreflightChecks=false",
 				"--skip-crd-migration-phases=StorageVersionMigration",
@@ -191,11 +194,12 @@ func TestAdaptDeployment(t *testing.T) {
 			expectClientRateLimitArgs: true,
 		},
 		{
-			name:                      "When version is 4.20.0 and the backward-compatible CAPI image is used, it should keep existing args and append the client rate limit args",
-			version:                   "4.20.0",
-			imageOverride:             backwardCompatibleCAPIImage("4.20.0"),
-			expectedImage:             backwardCompatibleCAPIImage("4.20.0"),
-			expectClientRateLimitArgs: true,
+			name:                        "When version is 4.20.0 and the backward-compatible CAPI image is used, it should keep existing args and append the client rate limit args",
+			version:                     "4.20.0",
+			imageOverride:               backwardCompatibleCAPIImage("4.20.0"),
+			usesBackwardCompatibleImage: true,
+			expectedImage:               backwardCompatibleCAPIImage("4.20.0"),
+			expectClientRateLimitArgs:   true,
 			expectedFullArgs: slices.Concat(staticManagerArgs, []string{
 				"--feature-gates=MachineSetPreflightChecks=false",
 				"--skip-crd-migration-phases=StorageVersionMigration",
@@ -203,11 +207,12 @@ func TestAdaptDeployment(t *testing.T) {
 			}, expectedClientRateLimitArgs),
 		},
 		{
-			name:                      "When version is 4.19.0-rc.2 and the backward-compatible CAPI image is used, it should add the client rate limit args",
-			version:                   "4.19.0-rc.2",
-			imageOverride:             backwardCompatibleCAPIImage("4.19.0-rc.2"),
-			expectedImage:             backwardCompatibleCAPIImage("4.19.0-rc.2"),
-			expectClientRateLimitArgs: true,
+			name:                        "When version is 4.19.0-rc.2 and the backward-compatible CAPI image is used, it should add the client rate limit args",
+			version:                     "4.19.0-rc.2",
+			imageOverride:               backwardCompatibleCAPIImage("4.19.0-rc.2"),
+			usesBackwardCompatibleImage: true,
+			expectedImage:               backwardCompatibleCAPIImage("4.19.0-rc.2"),
+			expectClientRateLimitArgs:   true,
 		},
 		{
 			name:                      "When version is 4.21.0 and the payload CAPI image is used, it should add the client rate limit args",
@@ -275,7 +280,8 @@ func TestAdaptDeployment(t *testing.T) {
 			releaseProvider := testutil.FakeImageProvider(testutil.WithVersion(tc.version))
 
 			capi := &CAPIManagerOptions{
-				imageOverride: tc.imageOverride,
+				imageOverride:               tc.imageOverride,
+				usesBackwardCompatibleImage: tc.usesBackwardCompatibleImage,
 			}
 
 			cpContext := component.WorkloadContext{

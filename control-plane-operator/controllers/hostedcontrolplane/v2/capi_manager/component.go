@@ -12,7 +12,8 @@ const (
 var _ component.ComponentOptions = &CAPIManagerOptions{}
 
 type CAPIManagerOptions struct {
-	imageOverride string
+	imageOverride               string
+	usesBackwardCompatibleImage bool
 }
 
 // IsRequestServing implements controlplanecomponent.ComponentOptions.
@@ -30,9 +31,10 @@ func (c *CAPIManagerOptions) NeedsManagementKASAccess() bool {
 	return true
 }
 
-func NewComponent(imageOverride string) component.ControlPlaneComponent {
+func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) component.ControlPlaneComponent {
 	capi := &CAPIManagerOptions{
-		imageOverride: imageOverride,
+		imageOverride:               imageOverride,
+		usesBackwardCompatibleImage: usesBackwardCompatibleImage,
 	}
 
 	return component.NewDeploymentComponent(ComponentName, capi).

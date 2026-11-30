@@ -27,18 +27,20 @@ func TestNewComponent(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name          string
-		version       string
-		imageOverride string
-		expectedImage string
-		expectedArgs  []string
+		name                        string
+		version                     string
+		imageOverride               string
+		usesBackwardCompatibleImage bool
+		expectedImage               string
+		expectedArgs                []string
 	}{
 		{
-			name:          "When version is 4.18.0 and the backward-compatible CAPI image is used, it should render the client rate limit args once",
-			version:       "4.18.0",
-			imageOverride: backwardCompatibleCAPIImage("4.18.0"),
-			expectedImage: backwardCompatibleCAPIImage("4.18.0"),
-			expectedArgs:  slices.Concat(staticManagerArgs, expectedClientRateLimitArgs),
+			name:                        "When version is 4.18.0 and the backward-compatible CAPI image is used, it should render the client rate limit args once",
+			version:                     "4.18.0",
+			imageOverride:               "mirror.example.com/capi@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			usesBackwardCompatibleImage: true,
+			expectedImage:               "mirror.example.com/capi@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac",
+			expectedArgs:                slices.Concat(staticManagerArgs, expectedClientRateLimitArgs),
 		},
 		{
 			name:          "When version is 4.22.0 and the payload CAPI image is used, it should render the client rate limit args once",
@@ -97,7 +99,7 @@ func TestNewComponent(t *testing.T) {
 				SkipCertificateSigning: true,
 			}
 
-			capi := NewComponent(tc.imageOverride)
+			capi := NewComponent(tc.imageOverride, tc.usesBackwardCompatibleImage)
 			// Reconcile twice: the second reconcile must neither duplicate args nor update any object.
 			for range 2 {
 				g.Expect(capi.Reconcile(cpContext)).To(Succeed())
