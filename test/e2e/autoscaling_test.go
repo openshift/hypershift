@@ -421,10 +421,6 @@ func waitForAutoscalerDeploymentReady(t *testing.T, ctx context.Context, mgtClie
 	)
 }
 
-// pollCASLogsForPausedNodeGroup polls the cluster-autoscaler pod logs for the
-// "discovered a paused node group" message, which the CAS fix emits at klog.V(4)
-// when it skips a paused MachineDeployment. Returns true if the message was found
-// before the timeout, false otherwise.
 // registerScaleDownDiagnostics dumps the cluster autoscaler state when the subtest
 // fails, so a scale-down stall leaves the autoscaler's own view of the cluster in the
 // artifacts instead of only the symptom (a node count that does not converge).
@@ -434,6 +430,12 @@ func registerScaleDownDiagnostics(t *testing.T, mgtClient crclient.Client, hoste
 
 	t.Cleanup(func() {
 		if !t.Failed() {
+			return
+		}
+		// An empty artifact directory means nothing is dumped (see -e2e.artifact-dir);
+		// without this guard the diagnostics would land in the source tree.
+		if globalOpts.ArtifactDir == "" {
+			t.Log("Skipping scale-down diagnostics because no artifact directory was provided")
 			return
 		}
 
@@ -461,6 +463,10 @@ func registerScaleDownDiagnostics(t *testing.T, mgtClient crclient.Client, hoste
 	})
 }
 
+// pollCASLogsForPausedNodeGroup polls the cluster-autoscaler pod logs for the
+// "discovered a paused node group" message, which the CAS fix emits at klog.V(4)
+// when it skips a paused MachineDeployment. Returns true if the message was found
+// before the timeout, false otherwise.
 func pollCASLogsForPausedNodeGroup(t *testing.T, ctx context.Context, controlPlaneNamespace string, timeout time.Duration) bool {
 	t.Helper()
 

@@ -86,7 +86,9 @@ func dumpClusterAutoscalerLogs(ctx context.Context, kubeClient kubeclient.Interf
 		return fmt.Errorf("failed to list cluster-autoscaler pods in %s: %w", hcpNamespace, err)
 	}
 	if len(pods.Items) == 0 {
-		return fmt.Errorf("no cluster-autoscaler pods found in %s", hcpNamespace)
+		// Keep going: the Deployment below still yields the replica count and the
+		// scale-down flags, which is what explains a missing scale-down.
+		errs = append(errs, fmt.Errorf("no cluster-autoscaler pods found in %s", hcpNamespace))
 	}
 
 	objects := make([]crclient.Object, 0, len(pods.Items))
@@ -209,7 +211,7 @@ func dumpGuestScaleDownInputs(ctx context.Context, guestClient crclient.Client, 
 		// Not an error: the ConfigMap is written by the autoscaler into the data
 		// plane and may be absent while the autoscaler is not leader.
 	default:
-		errs = append(errs, fmt.Errorf("failed to get %s/%s: %w", clusterAutoscalerStatusConfigMap, clusterAutoscalerStatusConfigMap, err))
+		errs = append(errs, fmt.Errorf("failed to get kube-system/%s: %w", clusterAutoscalerStatusConfigMap, err))
 	}
 
 	pdbs := &policyv1.PodDisruptionBudgetList{}
@@ -313,10 +315,13 @@ func renderPodPlacement(nodes []corev1.Node, pods []corev1.Pod) string {
 	podsByNode := map[string][]corev1.Pod{}
 	var pending []corev1.Pod
 	for _, pod := range pods {
+		// The autoscaler's scheduled-pod lister excludes terminated pods, so they must
+		// not count towards either the per-node totals or the pending list.
+		if isTerminatedPod(&pod) {
+			continue
+		}
 		if pod.Spec.NodeName == "" {
-			if pod.Status.Phase != corev1.PodSucceeded {
-				pending = append(pending, pod)
-			}
+			pending = append(pending, pod)
 			continue
 		}
 		podsByNode[pod.Spec.NodeName] = append(podsByNode[pod.Spec.NodeName], pod)
@@ -396,16 +401,46 @@ func renderPod(pod *corev1.Pod) string {
 		cpu.String(), memory.String())
 }
 
-// podRequests approximates the node resources reserved for a pod: the sum of the
-// application container requests.
+// podRequests returns the node resources reserved for a pod, using the same
+// arithmetic as the scheduler and the cluster autoscaler: the application containers
+// plus native sidecars (init containers with restartPolicy Always) are summed, and
+// that sum is floored by the largest regular init container request.
 func podRequests(pod *corev1.Pod) (resource.Quantity, resource.Quantity) {
-	cpu := resource.Quantity{}
-	memory := resource.Quantity{}
+	sumCPU := resource.Quantity{}
+	sumMemory := resource.Quantity{}
 	for _, container := range pod.Spec.Containers {
-		cpu.Add(*container.Resources.Requests.Cpu())
-		memory.Add(*container.Resources.Requests.Memory())
+		sumCPU.Add(*container.Resources.Requests.Cpu())
+		sumMemory.Add(*container.Resources.Requests.Memory())
 	}
-	return cpu, memory
+	maxInitCPU := resource.Quantity{}
+	maxInitMemory := resource.Quantity{}
+	for _, container := range pod.Spec.InitContainers {
+		cpu := *container.Resources.Requests.Cpu()
+		memory := *container.Resources.Requests.Memory()
+		if container.RestartPolicy != nil && *container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			sumCPU.Add(cpu)
+			sumMemory.Add(memory)
+			continue
+		}
+		if cpu.Cmp(maxInitCPU) > 0 {
+			maxInitCPU = cpu
+		}
+		if memory.Cmp(maxInitMemory) > 0 {
+			maxInitMemory = memory
+		}
+	}
+	if maxInitCPU.Cmp(sumCPU) > 0 {
+		sumCPU = maxInitCPU
+	}
+	if maxInitMemory.Cmp(sumMemory) > 0 {
+		sumMemory = maxInitMemory
+	}
+	return sumCPU, sumMemory
+}
+
+// isTerminatedPod reports whether a pod reached a terminal phase.
+func isTerminatedPod(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
 }
 
 func isDaemonSetPod(pod *corev1.Pod) bool {
