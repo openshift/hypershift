@@ -10,6 +10,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/test/e2e/v2/internal"
 
 	configv1 "github.com/openshift/api/config/v1"
 
@@ -41,8 +42,25 @@ func ExpectHostedClusterUpgradeToComplete(
 // reports the expected release image and completed update in both its control
 // plane and overall version status. The supplied Gomega instance must be used
 // for assertions so this function can be called from Eventually.
+//
+// When the job configured HyperShift operator registry overrides
+// (E2E_REGISTRY_OVERRIDES), the control plane operator resolves the release
+// through them and the status records the mirror reference, so the same digest
+// on a mirror repository of image is accepted too. A malformed value fails the
+// check. Without overrides the image must match exactly.
 func ExpectHostedClusterUpgradeComplete(ctx context.Context, g Gomega, mgmtClient crclient.Client, hc *hyperv1.HostedCluster, image string) {
 	GinkgoHelper()
+
+	overrides, configured, err := registryOverridesInput(internal.GetEnvVarValue(registryOverridesInputEnv))
+	if !g.Expect(err).NotTo(HaveOccurred(), "registry overrides input") {
+		return
+	}
+	if !configured {
+		overrides = nil
+	}
+	expectedImage := Satisfy(func(actual string) bool {
+		return registryOverridesReleaseImageMatches(actual, image, overrides)
+	})
 
 	if !g.Expect(hc).NotTo(BeNil(), "HostedCluster input cannot be nil") {
 		return
@@ -54,7 +72,7 @@ func ExpectHostedClusterUpgradeComplete(ctx context.Context, g Gomega, mgmtClien
 		return
 	}
 
-	g.Expect(currentHC.Status.ControlPlaneVersion.Desired.Image).To(Equal(image))
+	g.Expect(currentHC.Status.ControlPlaneVersion.Desired.Image).To(expectedImage, "control plane desired release, want %s or its mirror reference", image)
 	if len(currentHC.Status.ControlPlaneVersion.History) == 0 {
 		g.Expect(currentHC.Status.ControlPlaneVersion.History).NotTo(BeEmpty())
 		return
@@ -65,7 +83,7 @@ func ExpectHostedClusterUpgradeComplete(ctx context.Context, g Gomega, mgmtClien
 		g.Expect(currentHC.Status.Version).NotTo(BeNil())
 		return
 	}
-	g.Expect(currentHC.Status.Version.Desired.Image).To(Equal(image))
+	g.Expect(currentHC.Status.Version.Desired.Image).To(expectedImage, "cluster version desired release, want %s or its mirror reference", image)
 	if len(currentHC.Status.Version.History) == 0 {
 		g.Expect(currentHC.Status.Version.History).NotTo(BeEmpty())
 		return
