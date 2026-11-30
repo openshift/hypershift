@@ -250,7 +250,7 @@ This directory contains Claude Code skills that are automatically applied when w
 - Validating the release and branch mapping, and a read-only inventory that classifies each task as verified, in progress, missing, blocked, or deferred
 - Finding or disambiguating a release tracker, linking approved Jira and CI artifacts and new PRs to it, and linking only the pre-existing PRs that the user selects
 - Stopping for explicit confirmation before any Jira, PR, push, merge, or CI action, and rechecking live state on resume
-- Treating release branch cutting as a coordination prerequisite, verifying each task from implementation and validation evidence, and reporting tracker linkage separately; the branching work is complete only when every task is verified and tracker linkage is complete
+- Treating release branch cutting as a coordination prerequisite, verifying each task from implementation and validation evidence, and reporting tracker linkage separately; the branching work is complete only when every task is verified, tracker linkage is complete, and a final closeout has either verified an approved canonical guide update on upstream `main` or recorded that a full comparison found no gaps
 
 ## How Skills Work
 

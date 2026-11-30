@@ -18,7 +18,8 @@ every task the guide lists, including tasks that this skill does not name.
 - **Read-only until confirmed.** Phases 1–4 only read: `git fetch`/`log`/`show`/`ls-remote`, GET-only `gh` and
   `gh api` calls, Jira searches, and CI, release controller, and TestGrid status. Do not create or edit Jira
   issues, comments, or links. Do not push branches or open, update, merge, or close PRs. Do not post Prow commands,
-  rerun workflows, or trigger jobs. All of these wait until the user explicitly confirms the plan.
+  rerun workflows, or trigger jobs. All of these wait until the user explicitly confirms the plan. Steps 1–4 of
+  Phase 7 are read-only too.
 - **Approval covers only the presented plan.** A new repository or branch, an added or dropped task, a different
   target version or branch, a new tracker, or any write that is not in the plan is a material change. Present the
   delta and get reapproval before acting on it.
@@ -252,9 +253,10 @@ other approved items, link no pre-existing PR, and report the candidates as not 
 
 A task is complete only when it is **verified** as defined in Phase 3. Task verification depends on implementation
 and validation evidence, not on tracker link status. Tracker linkage is reported separately below. The branching
-work as a whole is complete only when every task is verified and tracker linkage is complete. An opened PR is still
-in progress. Report every task, including tasks that were not approved or not executed, in exactly one of these
-status groups: Verified, In progress, Missing, Blocked, or Deferred. Then report Tracker and Guide drift:
+work as a whole is complete only when every task is verified, tracker linkage is complete, and the docs closeout in
+Phase 7 is complete. An opened PR is still in progress. Report every task, including tasks that were not approved
+or not executed, in exactly one of these status groups: Verified, In progress, Missing, Blocked, or Deferred. Then
+report Tracker and Guide drift:
 
 - **Verified:** PR or commit links and validation links.
 - **In progress:** link, what remains, and owner.
@@ -267,8 +269,55 @@ status groups: Verified, In progress, Missing, Blocked, or Deferred. Then report
   report tracker linkage as complete while any of them remain. They do not lower the verification requirement for
   any task. If the tracker gate did not pass, report linking as blocked, with the reason. Tracker linkage is
   complete only when every required link exists on the tracker. Links listed for a human to add do not count.
-- **Guide drift:** places where the guide no longer matches the repositories, proposed as a separate docs
-  follow-up.
+- **Guide drift:** places where the guide no longer matches the repositories or the work. These are inputs to
+  the closeout in Phase 7, together with the closeout's status. In the first report, that status is "Not complete
+  (not started)". Reporting drift does not close it.
+
+## Phase 7 — Closeout: keep the canonical guide current
+
+This phase is required before the branching work is declared complete. Start it once the Phase 6 report exists,
+even while tasks are still in progress, blocked, or deferred. It does not depend on the completion it gates. Before
+declaring completion, re-run the comparison if the inventory or evidence has changed since the last review. Also
+recheck tracker linkage, including any docs PR created in this phase. This phase does not waive task verification,
+required tracker links, or scope approval.
+
+1. **Compare.** Re-read the current canonical guide from upstream `main`. Compare it with the complete inventory and
+   evidence across all repositories and branches, including conditional and deferred tasks and the guide drift
+   recorded earlier. Look for required tasks that the guide does not list, steps that are stale or incomplete, and
+   missing prerequisites. Also look for wrong sequencing and for conditional or deferred triggers (such as GA gates
+   or image availability) that the guide does not describe.
+2. **Classify.** A difference is a canonical gap when the guide should describe it. That is either a step that
+   applies to future branchings, or a release-specific or conditional step that the guide must state. Qualify the
+   second kind explicitly with its release or condition. Record other one-off work without changing the guide. Do
+   not turn an incidental workaround into a mandatory generic instruction.
+3. **Draft.** For each gap, draft the canonical update. State what to do, where (repository, file, and branch),
+   and when (sequence or trigger). Include the prerequisites, the validation, and public example PRs where they
+   help. Include only public information. Updating this skill or reporting drift does not replace updating the
+   canonical guide.
+4. **Propose.** Search for existing docs PRs that cover the gaps, including open, merged, and closed PRs. Prefer
+   reusing an existing PR. Reusing a PR means tracking it, or adding to it only with its author's consent.
+   Otherwise, propose a new PR that references it. Pre-existing PRs follow the selection rules in Phase 4, and
+   every link, including a tracker key in a PR title, follows the tracker gate in Phase 5. Present the discovered
+   docs scope: the repository, base branch, files, a summary, and the PR to reuse or open. Get explicit approval
+   that names this docs scope before any docs write, unless that exact docs PR was already in the approved plan. A
+   generic approval does not cover it.
+5. **Execute and verify.** Execute the approved docs writes under the Phase 5 rules, including the fresh-state and
+   duplicate rechecks and the PR rules. A docs PR opened under the approved plan is new work, so link it to the
+   tracker once the tracker gate passes. A reused pre-existing docs PR is a candidate. Link it only if the user
+   selected it. Track the docs PR to merge. Then read the canonical source on upstream `main` and confirm
+   that the approved update is there. An open, in-review, or blocked docs PR does not complete the closeout.
+
+Report exactly one closeout outcome:
+
+- **Complete, updated:** every approved update is verified in the canonical source on upstream `main`. Cite the
+  merged PR and the file.
+- **Complete, no gaps:** the full comparison found no canonical gaps. Record this explicitly with the evidence
+  compared and each difference judged not to be a gap, with its reason. Do not open a PR. If the user decides
+  that a difference is not a canonical gap, record that decision and its reason as a classification, not as an
+  unapproved update.
+- **Not complete:** list what is missing, its owner (or unknown), and the next action. This applies when coverage
+  cannot be verified (for example, because evidence or access is missing), when a docs PR is open or blocked, or
+  when the update for an acknowledged gap was not approved.
 
 ## Resume
 
@@ -277,7 +326,8 @@ On resume, or in a new session, do the following:
 1. Re-read the guide.
 2. Redo Phases 1–3 from the live state, including the tracker search, the existing tracker links, and the search
    for candidate PRs. Do not trust earlier reports. Present any newly found candidates for selection. PRs created
-   under the last approved plan stay in the new-work class and are not candidates.
+   under the last approved plan stay in the new-work class and are not candidates. Recheck the closeout state in
+   Phase 7 from live state, including any docs PR and the canonical source on upstream `main`.
 3. Compare the results with the last approved plan. That plan comes from this conversation or from the user. Do not
    store it with a write. If it is unavailable, treat the run as fresh and require full approval.
 4. If the scope changed materially, ask for reapproval.
