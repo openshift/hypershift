@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -44,6 +45,26 @@ type proxyCloseTrackingConn struct {
 type proxyDeadlineErrorConn struct {
 	net.Conn
 	calls, failOn int
+}
+
+type proxyIOErrorConn struct {
+	net.Conn
+	stage  string
+	cancel context.CancelFunc
+	err    error
+}
+
+func (conn *proxyIOErrorConn) Read(buffer []byte) (int, error) {
+	conn.cancel()
+	return 0, conn.err
+}
+
+func (conn *proxyIOErrorConn) Write(buffer []byte) (int, error) {
+	if conn.stage == "writing CONNECT request" {
+		conn.cancel()
+		return 0, conn.err
+	}
+	return len(buffer), nil
 }
 
 func (conn *proxyDeadlineErrorConn) SetDeadline(deadline time.Time) error {
@@ -138,6 +159,7 @@ func TestKonnectivityProxy_DialContext(t *testing.T) {
 		{name: "When the trusted proxy certificate has the wrong hostname, it should fail closed", scheme: "https", host: "localhost", user: "synthetic-user:synthetic-password", mode: "hostname", wrongHost: true},
 		{name: "When the proxy uses HTTP, it should preserve CONNECT authentication", scheme: "http", host: "127.0.0.1", user: "synthetic-user:synthetic-password", mode: "success"},
 		{name: "When the HTTP proxy has no userinfo, it should omit authentication", scheme: "http", host: "127.0.0.1", mode: "success"},
+		// Preserve the existing behavior: username-only userinfo does not send Proxy-Authorization.
 		{name: "When the HTTP proxy has no password, it should preserve omitted authentication", scheme: "http", host: "127.0.0.1", user: "synthetic-user", mode: "success"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -200,16 +222,16 @@ func TestKonnectivityProxy_DialContext(t *testing.T) {
 			listener.Close()
 			<-done
 			if accepted != 1 || len(captures) != 1 {
-				t.Fatal("expected exactly one proxy connection with no retries")
+				t.Fatalf("expected exactly one proxy connection with no retries, got accepted=%d captures=%d", accepted, len(captures))
 			}
 			if testCase.scheme == "https" {
 				wire := captures[0]
 				if len(wire) < 5 || wire[0] != 0x16 {
-					t.Fatal("proxy connection did not begin with a TLS handshake record")
+					t.Fatalf("expected a TLS handshake record, got length=%d prefix=%x", len(wire), wire[:min(5, len(wire))])
 				}
 				for _, forbidden := range []string{"CONNECT ", "Proxy-Authorization", "synthetic-user", "synthetic-password", strings.TrimPrefix(expectedAuth, "Basic ")} {
 					if forbidden != "" && bytes.Contains(wire, []byte(forbidden)) {
-						t.Fatal("plaintext request or authentication appeared on the proxy connection")
+						t.Fatalf("plaintext marker %q appeared on the proxy connection", forbidden)
 					}
 				}
 			}
@@ -226,18 +248,23 @@ func TestKonnectivityProxy_DialContext(t *testing.T) {
 
 func runProxyDialContext(t *testing.T, mode string, dialer *konnectivityProxy) {
 	t.Helper()
+	switch mode {
+	case "success", "untrusted", "hostname":
+	default:
+		t.Fatalf("unknown mode %q", mode)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	conn, err := dialer.DialContext(ctx, "tcp", proxyTestAuthority)
 	if mode != "success" {
 		if conn != nil {
 			conn.Close()
-			t.Fatal("verification failure returned a connection")
+			t.Fatalf("verification mode %q returned conn=%v err=%v", mode, conn, err)
 		}
 		var unknownCA x509.UnknownAuthorityError
 		var wrongHost x509.HostnameError
 		if (mode == "untrusted" && !errors.As(err, &unknownCA)) || (mode == "hostname" && !errors.As(err, &wrongHost)) {
-			t.Fatalf("expected %s certificate verification error, got %T", mode, err)
+			t.Fatalf("expected %s certificate verification error, got %T: %v", mode, err, err)
 		}
 		return
 	}
@@ -257,12 +284,13 @@ func runProxyDialContext(t *testing.T, mode string, dialer *konnectivityProxy) {
 	}
 	echo := make([]byte, len(payload))
 	if _, err := io.ReadFull(conn, echo); err != nil || !bytes.Equal(echo, payload) {
-		t.Fatalf("tunnel did not echo the synthetic payload (read error: %v)", err)
+		t.Fatalf("tunnel echo mismatch: got=%q want=%q err=%v", echo, payload, err)
 	}
 }
 
-func TestHttpProxyDialer_Dial(t *testing.T) {
-	t.Run("When Dial has no caller context, it should apply the finite production setup bound", func(t *testing.T) {
+func runProxyDialFailureTests(t *testing.T) {
+	t.Helper()
+	t.Run("When DialContext has no earlier caller deadline, it should apply the finite production setup bound", func(t *testing.T) {
 		proxyURL := &url.URL{Scheme: "https", Host: "localhost"}
 		dialer := newHTTPDialer(proxyURL)
 		if dialer.rootCAs != nil {
@@ -273,12 +301,12 @@ func TestHttpProxyDialer_Dial(t *testing.T) {
 			deadline, ok := ctx.Deadline()
 			remaining := time.Until(deadline)
 			if !ok || remaining <= 59*time.Second || remaining > 60*time.Second {
-				t.Error("default setup context must have a sixty-second bound")
+				t.Errorf("default setup context must have a sixty-second bound, got deadline=%v present=%t remaining=%v", deadline, ok, remaining)
 			}
 			return nil, failure
 		}
-		if conn, err := dialer.Dial("tcp", proxyTestAuthority); conn != nil || !errors.Is(err, failure) {
-			t.Fatal("Dial did not preserve forward error")
+		if conn, err := dialer.DialContext(t.Context(), "tcp", proxyTestAuthority); conn != nil || !errors.Is(err, failure) {
+			t.Fatalf("DialContext did not preserve forward error: conn=%v err=%v", conn, err)
 		}
 	})
 	t.Run("When the TLS handshake fails, it should close the TCP connection before returning", func(t *testing.T) {
@@ -304,10 +332,10 @@ func TestHttpProxyDialer_Dial(t *testing.T) {
 			}
 			return tracked, nil
 		}}
-		conn, err := dialer.Dial("tcp", proxyTestAuthority)
+		conn, err := dialer.DialContext(t.Context(), "tcp", proxyTestAuthority)
 		var unknownCA x509.UnknownAuthorityError
 		if conn != nil || !errors.As(err, &unknownCA) || tracked == nil || !tracked.closed.Load() {
-			t.Fatal("TLS verification failure did not close the underlying connection before returning")
+			t.Fatalf("TLS verification failure did not close the underlying connection: conn=%v tracked=%v err=%v", conn, tracked, err)
 		}
 	})
 	t.Run("When TCP dialing fails, it should return the error without retrying", func(t *testing.T) {
@@ -316,13 +344,13 @@ func TestHttpProxyDialer_Dial(t *testing.T) {
 		dialer := &httpProxyDialer{proxyURL: &url.URL{Scheme: "https", Host: "localhost"}, forwardDial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			calls++
 			if network != "tcp" || address != "localhost:443" {
-				t.Error("unexpected forward dial address")
+				t.Errorf("unexpected forward dial: network=%q address=%q", network, address)
 			}
 			return nil, failure
 		}}
-		conn, err := dialer.Dial("tcp", proxyTestAuthority)
+		conn, err := dialer.DialContext(t.Context(), "tcp", proxyTestAuthority)
 		if conn != nil || !errors.Is(err, failure) || calls != 1 {
-			t.Fatal("TCP failure was not preserved")
+			t.Fatalf("TCP failure was not preserved: conn=%v err=%v calls=%d", conn, err, calls)
 		}
 	})
 }
@@ -357,31 +385,78 @@ func serveStalledProxy(ctx context.Context, server net.Conn, certificate tls.Cer
 	return err
 }
 
+func validateProxySetupStage(t *testing.T, scheme, stage string) {
+	t.Helper()
+	switch scheme {
+	case "http", "https":
+	default:
+		t.Fatalf("unknown scheme %q", scheme)
+	}
+	switch stage {
+	case "TCP", "CONNECT write", "CONNECT response":
+	case "TLS":
+		if scheme != "https" {
+			t.Fatalf("TLS stage is not valid for scheme %q", scheme)
+		}
+	default:
+		t.Fatalf("unknown stage %q", stage)
+	}
+}
+
 func runProxySetupStall(t *testing.T, scheme, stage, trigger string) {
 	t.Helper()
-	client, server := net.Pipe()
-	tracked := &proxyCloseTrackingConn{Conn: client}
-	t.Cleanup(func() { client.Close(); server.Close() })
+	validateProxySetupStage(t, scheme, stage)
 	certificate, caPEM := proxyTestCertificate(t, false)
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(caPEM) {
 		t.Fatal("cannot load proxy root")
 	}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	var setupTimeout time.Duration
+	switch trigger {
+	case "caller deadline":
+		ctx, cancel = context.WithTimeout(t.Context(), 200*time.Millisecond)
+	case "caller cancellation":
+		ctx, cancel = context.WithCancel(t.Context())
+	case "setup timeout":
+		ctx, cancel = context.WithCancel(t.Context())
+		setupTimeout = 200 * time.Millisecond
+	default:
+		t.Fatalf("unknown trigger %q", trigger)
+	}
+	client, server := net.Pipe()
+	tracked := &proxyCloseTrackingConn{Conn: client}
 	reached := make(chan struct{})
 	release := make(chan struct{})
-	defer close(release)
 	serverDone := make(chan error, 1)
 	serverExited := make(chan struct{})
-	if stage != "TCP" {
-		t.Cleanup(func() {
-			client.Close()
-			server.Close()
-			select {
-			case <-serverExited:
-			case <-time.After(5 * time.Second):
-				t.Error("server goroutine did not finish")
+	dialDone := make(chan struct{})
+	dialStarted := false
+	t.Cleanup(func() {
+		cancel()
+		client.Close()
+		server.Close()
+		close(release)
+		for _, worker := range []struct {
+			name    string
+			done    <-chan struct{}
+			started bool
+		}{
+			{name: "server", done: serverExited, started: stage != "TCP"},
+			{name: "dial", done: dialDone, started: dialStarted},
+		} {
+			if !worker.started {
+				continue
 			}
-		})
+			select {
+			case <-worker.done:
+			case <-time.After(5 * time.Second):
+				t.Errorf("%s goroutine did not finish: scheme=%s stage=%s trigger=%s", worker.name, scheme, stage, trigger)
+			}
+		}
+	})
+	if stage != "TCP" {
 		go func() {
 			defer close(serverExited)
 			serverDone <- serveStalledProxy(t.Context(), server, certificate, scheme, stage, reached, release)
@@ -389,6 +464,7 @@ func runProxySetupStall(t *testing.T, scheme, stage, trigger string) {
 	}
 	dialer := &httpProxyDialer{
 		proxyURL: &url.URL{Scheme: scheme, Host: "localhost"}, rootCAs: roots,
+		setupTimeout: setupTimeout,
 		forwardDial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			if stage == "TCP" {
 				close(reached)
@@ -398,36 +474,17 @@ func runProxySetupStall(t *testing.T, scheme, stage, trigger string) {
 			return tracked, nil
 		},
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	switch trigger {
-	case "caller deadline":
-		cancel()
-		ctx, cancel = context.WithTimeout(t.Context(), 200*time.Millisecond)
-	case "setup timeout":
-		dialer.setupTimeout = 200 * time.Millisecond
-	}
-	defer cancel()
 	consumer := &konnectivityProxy{connectDirectlyToCloudAPIs: true}
 	consumer.log = logr.Discard()
 	consumer.httpDialerOnce.Do(func() { consumer.httpDialer = dialer })
 	finished := make(chan error, 1)
-	dialDone := make(chan struct{})
-	t.Cleanup(func() {
-		cancel()
-		client.Close()
-		server.Close()
-		select {
-		case <-dialDone:
-		case <-time.After(5 * time.Second):
-			t.Error("dial goroutine did not finish")
-		}
-	})
+	dialStarted = true
 	go func() {
 		defer close(dialDone)
 		conn, err := consumer.DialContext(ctx, "tcp", proxyTestAuthority)
 		if conn != nil {
 			conn.Close()
-			finished <- errors.New("stalled setup returned a connection")
+			finished <- errors.Join(fmt.Errorf("stalled setup returned conn=%v", conn), err)
 			return
 		}
 		finished <- err
@@ -435,7 +492,7 @@ func runProxySetupStall(t *testing.T, scheme, stage, trigger string) {
 	select {
 	case <-reached:
 	case <-time.After(5 * time.Second):
-		t.Fatal("setup did not reach stall")
+		t.Fatalf("setup did not reach stall: scheme=%s stage=%s trigger=%s", scheme, stage, trigger)
 	}
 	if trigger == "caller cancellation" {
 		cancel()
@@ -451,10 +508,10 @@ func runProxySetupStall(t *testing.T, scheme, stage, trigger string) {
 			t.Fatalf("expected timeout, got %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("setup ignored cancellation or timeout")
+		t.Fatalf("setup ignored cancellation or timeout: scheme=%s stage=%s trigger=%s", scheme, stage, trigger)
 	}
 	if stage != "TCP" && !tracked.closed.Load() {
-		t.Fatal("failed setup did not close raw connection")
+		t.Fatalf("failed setup did not close raw connection: scheme=%s stage=%s trigger=%s closed=%t", scheme, stage, trigger, tracked.closed.Load())
 	}
 	if stage == "CONNECT response" {
 		select {
@@ -463,7 +520,7 @@ func runProxySetupStall(t *testing.T, scheme, stage, trigger string) {
 				t.Fatalf("failed setup did not close connection: %v", err)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("server remained connected after setup failure")
+			t.Fatalf("server remained connected after setup failure: scheme=%s stage=%s trigger=%s", scheme, stage, trigger)
 		}
 	}
 }
@@ -479,16 +536,31 @@ func runProxySetupSuccess(t *testing.T, scheme string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
 	proxyURL := &url.URL{Scheme: scheme, Host: listener.Addr().String()}
 	serverDone := make(chan error, 1)
 	serverExited := make(chan struct{})
+	ioDone := make(chan struct{})
+	ioStarted := false
+	var conn net.Conn
 	t.Cleanup(func() {
+		if conn != nil {
+			conn.Close()
+		}
 		listener.Close()
+		if ioStarted {
+			select {
+			case <-ioDone:
+			case <-time.After(5 * time.Second):
+				t.Errorf("tunnel I/O goroutine did not finish: scheme=%s", scheme)
+			}
+		}
 		select {
 		case <-serverExited:
+			if err := <-serverDone; err != nil {
+				t.Errorf("proxy server failed: scheme=%s err=%v", scheme, err)
+			}
 		case <-time.After(6 * time.Second):
-			t.Error("server goroutine did not finish")
+			t.Errorf("server goroutine did not finish: scheme=%s", scheme)
 		}
 	})
 	go func() {
@@ -505,17 +577,18 @@ func runProxySetupSuccess(t *testing.T, scheme string) {
 	defer cancel()
 	dialer := newHTTPDialer(proxyURL)
 	dialer.rootCAs = roots
-	dialer.setupTimeout = 100 * time.Millisecond
-	conn, err := dialer.DialContext(ctx, "tcp", proxyTestAuthority)
+	dialer.setupTimeout = time.Second
+	conn, err = dialer.DialContext(ctx, "tcp", proxyTestAuthority)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
 	cancel()
-	<-time.After(150 * time.Millisecond)
+	<-time.After(dialer.setupTimeout + 100*time.Millisecond)
 	payload := []byte("tunnel remains usable after setup cancellation")
 	finished := make(chan error, 1)
+	ioStarted = true
 	go func() {
+		defer close(ioDone)
 		if _, err := conn.Write(payload); err != nil {
 			finished <- err
 			return
@@ -523,7 +596,7 @@ func runProxySetupSuccess(t *testing.T, scheme string) {
 		echo := make([]byte, len(payload))
 		_, err := io.ReadFull(conn, echo)
 		if err == nil && !bytes.Equal(echo, payload) {
-			err = errors.New("tunnel payload mismatch")
+			err = fmt.Errorf("tunnel payload mismatch: got=%q want=%q", echo, payload)
 		}
 		finished <- err
 	}()
@@ -533,20 +606,54 @@ func runProxySetupSuccess(t *testing.T, scheme string) {
 			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("established tunnel stalled")
+		t.Fatalf("established tunnel stalled: scheme=%s setupTimeout=%v", scheme, dialer.setupTimeout)
 	}
-	conn.Close()
-	select {
-	case err := <-serverDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("server did not finish")
+}
+
+func runProxySetupErrorTests(t *testing.T) {
+	t.Helper()
+	for _, stage := range []string{"dialing TCP", "writing CONNECT request", "reading CONNECT response"} {
+		t.Run("When "+stage+" fails during cancellation, it should preserve both causes and proxy context", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			client, server := net.Pipe()
+			t.Cleanup(func() { client.Close(); server.Close() })
+			failure := errors.New("synthetic setup failure")
+			tracked := &proxyCloseTrackingConn{Conn: &proxyIOErrorConn{Conn: client, stage: stage, cancel: cancel, err: failure}}
+			dialer := &httpProxyDialer{
+				proxyURL: &url.URL{Scheme: "http", Host: "localhost:8443", User: url.UserPassword("synthetic-user", "synthetic-password")},
+				forwardDial: func(ctx context.Context, network, address string) (net.Conn, error) {
+					if stage == "dialing TCP" {
+						cancel()
+						return nil, failure
+					}
+					return tracked, nil
+				},
+			}
+			conn, err := dialer.DialContext(ctx, "tcp", proxyTestAuthority)
+			if conn != nil || !errors.Is(err, failure) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected no connection and joined setup/cancellation errors, got conn=%v err=%v", conn, err)
+			}
+			for _, expected := range []string{stage, "localhost:8443"} {
+				if !strings.Contains(err.Error(), expected) {
+					t.Errorf("error %q does not contain %q", err, expected)
+				}
+			}
+			for _, credential := range []string{"synthetic-user", "synthetic-password"} {
+				if strings.Contains(err.Error(), credential) {
+					t.Error("setup error exposes proxy credentials")
+				}
+			}
+			if stage != "dialing TCP" && !tracked.closed.Load() {
+				t.Errorf("failed %s left the connection open: err=%v", stage, err)
+			}
+		})
 	}
 }
 
 func TestHttpProxyDialer_DialContext(t *testing.T) {
+	runProxyDialFailureTests(t)
+	runProxySetupErrorTests(t)
 	for _, scheme := range []string{"http", "https"} {
 		for _, stage := range []string{"TCP", "TLS", "CONNECT write", "CONNECT response"} {
 			if scheme == "http" && stage == "TLS" {
@@ -564,12 +671,15 @@ func TestHttpProxyDialer_DialContext(t *testing.T) {
 	}
 	for _, testCase := range []struct {
 		name, response string
+		stage          string
 		failDeadlineOn int
 	}{
-		{name: "When setting the setup deadline fails, it should close the connection", failDeadlineOn: 1},
-		{name: "When clearing the setup deadline fails, it should close instead of returning a tunnel", response: "HTTP/1.1 200 Connection Established\r\n\r\n", failDeadlineOn: 2},
-		{name: "When CONNECT returns a rejection without a reason phrase, it should close without panicking", response: "HTTP/1.1 407\r\nContent-Length: 0\r\n\r\n"},
-		{name: "When CONNECT returns a malformed response, it should close the connection", response: "malformed\r\n\r\n"},
+		{name: "When setting the setup deadline fails, it should close the connection", failDeadlineOn: 1, stage: "setting setup deadline"},
+		{name: "When clearing the setup deadline fails, it should close instead of returning a tunnel", response: "HTTP/1.1 200 Connection Established\r\n\r\n", failDeadlineOn: 2, stage: "clearing setup deadline"},
+		{name: "When CONNECT returns a rejection without a reason phrase, it should close without panicking", response: "HTTP/1.1 407\r\nContent-Length: 0\r\n\r\n", stage: "checking CONNECT response"},
+		{name: "When a rejected CONNECT body stalls, it should close without waiting for its contents", response: "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 100\r\n\r\n", stage: "checking CONNECT response"},
+		{name: "When CONNECT returns a malformed response, it should close the connection", response: "malformed\r\n\r\n", stage: "reading CONNECT response"},
+		{name: "When CONNECT buffers unexpected tunnel data, it should close instead of discarding it", response: "HTTP/1.1 200 Connection Established\r\n\r\nunexpected", stage: "checking CONNECT response"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			client, server := net.Pipe()
@@ -608,7 +718,13 @@ func TestHttpProxyDialer_DialContext(t *testing.T) {
 			defer cancel()
 			conn, err := dialer.DialContext(ctx, "tcp", proxyTestAuthority)
 			if conn != nil || err == nil || !tracked.closed.Load() {
-				t.Fatalf("setup failure must close and return no connection: %v", err)
+				t.Fatalf("setup failure must close and return no connection: conn=%v closed=%t err=%v", conn, tracked.closed.Load(), err)
+			}
+			if !strings.Contains(err.Error(), testCase.stage) || !strings.Contains(err.Error(), "localhost:80") {
+				t.Errorf("expected stage %q and proxy localhost:80, got %q", testCase.stage, err)
+			}
+			if testCase.stage == "checking CONNECT response" && errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("response handling waited for the caller deadline: %v", err)
 			}
 		})
 	}
@@ -631,7 +747,7 @@ func TestHostPortNoPort(t *testing.T) {
 			}
 			address, host := hostPortNoPort(proxyURL)
 			if address != testCase.address || host != testCase.host {
-				t.Fatal("proxy host or port changed")
+				t.Fatalf("proxy host or port changed: address=%q want=%q host=%q want=%q", address, testCase.address, host, testCase.host)
 			}
 		})
 	}
