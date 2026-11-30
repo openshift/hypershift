@@ -108,24 +108,16 @@ type IgnitionPayloadSpec struct {
 	// +optional
 	OSImageStream OSImageStreamReference `json:"osImageStream,omitzero"`
 
-	// rolloutGlobalConfig references an IgnitionPayload-owned ConfigMap in the
-	// IgnitionPayload's namespace holding the rollout-relevant subset of the hosted
-	// cluster's global configuration, canonicalized and authored by the consumer. The
-	// content is read from the "config" key and feeds the rollout hash; a ConfigMap
-	// missing that key contributes nothing. When omitted, no global configuration
-	// contributes to the payload.
-	// +optional
-	RolloutGlobalConfig ConfigMapReference `json:"rolloutGlobalConfig,omitzero"`
-
 	// additionalRolloutInputs is an opaque, consumer-authored summary of rollout-relevant inputs
 	// that are not otherwise captured by the referenced ConfigMaps. It is folded into the rollout
 	// hash only (never into configHash), so setting or changing it advances rolloutGeneration and
 	// rolls running nodes, while the payload bytes (and configHash) are unaffected. Use it to roll
-	// running nodes for a change the rollout hash would otherwise miss — typically an input that
-	// lives in a managementConfigMaps ConfigMap (which on its own only refreshes the payload for new
-	// nodes) but must also roll existing nodes, e.g. the API server endpoint identity (access mode,
-	// advertise address, port) carried in the apiserver-HAProxy config. It stays out of configHash
-	// so configHash remains the payload's byte identity. Must be printable ASCII with no whitespace
+	// running nodes for a change the rollout hash would otherwise miss: an input that lives in a
+	// managementConfigMaps ConfigMap (which on its own only refreshes the payload for new nodes),
+	// such as the API server endpoint identity carried in the apiserver-HAProxy config, or a change
+	// to the hosted cluster's global configuration, which reaches the payload through the control
+	// plane rather than through any referenced ConfigMap. It stays out of configHash so configHash
+	// remains the payload's byte identity. Must be printable ASCII with no whitespace
 	// so the rollout hash stays deterministic. When omitted, no out-of-band input contributes to the
 	// rollout hash.
 	// +optional
