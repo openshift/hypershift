@@ -422,18 +422,17 @@ func (p *konnectivityProxy) dialDirectWithoutProxy(ctx context.Context, network,
 func (p *konnectivityProxy) dialDirectWithProxy(network, addr string) (net.Conn, error) {
 	p.httpDialerOnce.Do(func() {
 		proxyURLStr := os.Getenv("HTTPS_PROXY")
-		p.httpProxyFunc = (&httpproxy.Config{
-			HTTPSProxy: proxyURLStr,
-			NoProxy:    os.Getenv("NO_PROXY"),
-		}).ProxyFunc()
+		proxyConfig := &httpproxy.Config{NoProxy: os.Getenv("NO_PROXY")}
 		if proxyURLStr != "" {
 			proxyURL, err := url.Parse(proxyURLStr)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "Failed to parse HTTPS_PROXY")
 			} else {
 				p.httpDialer = newHTTPDialer(proxyURL)
+				proxyConfig.HTTPSProxy = proxyURL.String()
 			}
 		}
+		p.httpProxyFunc = proxyConfig.ProxyFunc()
 		if p.httpDialer == nil {
 			p.httpDialer = proxy.Direct
 		}

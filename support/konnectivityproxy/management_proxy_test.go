@@ -1,12 +1,15 @@
 package konnectivityproxy
 
 import (
+	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
-	"strings"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,7 +26,7 @@ func managementTestIP(t *testing.T) string {
 			return network.IP.String()
 		}
 	}
-	t.Fatal("management socket tests require a local nonloopback IPv4 address")
+	t.Skip("management socket tests require a local nonloopback IPv4 address")
 	return ""
 }
 
@@ -87,7 +90,7 @@ func testManagementProxyRoutes(t *testing.T) {
 				t.Setenv("HTTPS_PROXY", "")
 			}
 			bypass := bypassTarget.Addr().String()
-			if test.emptyBypass {
+			if test.emptyBypass || test.unsetProxy {
 				bypass = ""
 			}
 			if test.wildcard {
@@ -100,6 +103,7 @@ func testManagementProxyRoutes(t *testing.T) {
 			t.Setenv("no_proxy", "*")
 			dialer := &konnectivityProxy{}
 			var wantProxied, wantDirect int32
+			var wantDestinations []string
 			rounds := 1
 			if test.concurrent {
 				rounds = 2
@@ -114,6 +118,7 @@ func testManagementProxyRoutes(t *testing.T) {
 					}
 					if !test.unsetProxy && !test.wildcard && (useProxy || test.emptyBypass) {
 						wantProxied++
+						wantDestinations = append(wantDestinations, address)
 					} else {
 						wantDirect++
 					}
@@ -128,10 +133,12 @@ func testManagementProxyRoutes(t *testing.T) {
 						t.Setenv("NO_PROXY", "*")
 						t.Setenv("HTTPS_PROXY", "")
 						if test.unsetProxy {
+							t.Setenv("NO_PROXY", "")
 							t.Setenv("HTTPS_PROXY", proxyURL)
 						}
 					}
 					assertManagementRoutes(t, &directCount, &proxiedCount, &connectCount, wantDirect, wantProxied)
+					assertManagementConnects(t, proxyListener, wantDestinations)
 				}
 				close(start)
 				if test.concurrent {
@@ -142,14 +149,107 @@ func testManagementProxyRoutes(t *testing.T) {
 					}
 				}
 				assertManagementRoutes(t, &directCount, &proxiedCount, &connectCount, wantDirect, wantProxied)
+				assertManagementConnects(t, proxyListener, wantDestinations)
 			}
 			if test.changeEnv {
 				if err := exchangeManagementEcho(&konnectivityProxy{}, proxyTarget.Addr().String()); err != nil {
 					t.Fatal(err)
 				}
-				assertManagementRoutes(t, &directCount, &proxiedCount, &connectCount, wantDirect+1, wantProxied)
+				if test.unsetProxy {
+					wantProxied++
+					wantDestinations = append(wantDestinations, proxyTarget.Addr().String())
+				} else {
+					wantDirect++
+				}
+				assertManagementRoutes(t, &directCount, &proxiedCount, &connectCount, wantDirect, wantProxied)
+				assertManagementConnects(t, proxyListener, wantDestinations)
 			}
 		})
+	}
+}
+
+func useManagementTestDNS(t *testing.T, address net.IP) {
+	t.Helper()
+	originalResolver := net.DefaultResolver
+	var requests sync.WaitGroup
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(_ context.Context, _, _ string) (net.Conn, error) {
+			client, server := net.Pipe()
+			requests.Go(func() {
+				defer server.Close()
+				if err := server.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					return
+				}
+				var length [2]byte
+				if _, err := io.ReadFull(server, length[:]); err != nil {
+					return
+				}
+				query := make([]byte, binary.BigEndian.Uint16(length[:]))
+				if _, err := io.ReadFull(server, query); err != nil || len(query) < 12 {
+					return
+				}
+				questionEnd := 12
+				for questionEnd < len(query) && query[questionEnd] != 0 {
+					questionEnd += int(query[questionEnd]) + 1
+				}
+				questionEnd += 5
+				if questionEnd > len(query) {
+					return
+				}
+				response := append([]byte(nil), query[:questionEnd]...)
+				response[2], response[3] = 0x81, 0x80
+				clear(response[6:12])
+				if binary.BigEndian.Uint16(query[questionEnd-4:questionEnd-2]) == 1 {
+					response[7] = 1
+					response = append(response, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
+					response = append(response, address.To4()...)
+				}
+				binary.BigEndian.PutUint16(length[:], uint16(len(response)))
+				if _, err := server.Write(append(length[:], response...)); err != nil {
+					return
+				}
+			})
+			return client, nil
+		},
+	}
+	t.Cleanup(func() {
+		requests.Wait()
+		net.DefaultResolver = originalResolver
+	})
+}
+
+func testManagementProxyHostnames(t *testing.T) {
+	t.Helper()
+	address := managementTestIP(t)
+	useManagementTestDNS(t, net.ParseIP(address))
+	var directCount, proxiedCount, connectCount atomic.Int32
+	directTarget := startCountedTCPEchoServer(t, net.JoinHostPort(address, "0"), &directCount)
+	proxyBackend := startCountedTCPEchoServer(t, "127.0.0.1:0", &proxiedCount)
+	proxyListener := startConnectProxy(t, &connectCount, proxyBackend.Addr().String())
+	t.Setenv("HTTPS_PROXY", "http://"+proxyListener.Addr().String())
+	t.Setenv("NO_PROXY", "login.microsoftonline.com")
+	_, port, err := net.SplitHostPort(directTarget.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer := &konnectivityProxy{connectDirectlyToCloudAPIs: true}
+	matching := net.JoinHostPort("login.microsoftonline.com", port)
+	nonmatching := net.JoinHostPort("management.azure.com", port)
+	if !dialer.IsCloudAPI("login.microsoftonline.com") || !dialer.IsCloudAPI("management.azure.com") {
+		t.Fatal("socket fixtures must use cloud hostnames")
+	}
+	for index, destination := range []string{matching, nonmatching, matching} {
+		if err := exchangeManagementEcho(dialer, destination); err != nil {
+			t.Fatal(err)
+		}
+		if index == 0 {
+			assertManagementRoutes(t, &directCount, &proxiedCount, &connectCount, 1, 0)
+			assertManagementConnects(t, proxyListener, nil)
+		} else {
+			assertManagementRoutes(t, &directCount, &proxiedCount, &connectCount, int32(index), 1)
+			assertManagementConnects(t, proxyListener, []string{nonmatching})
+		}
 	}
 }
 
@@ -222,31 +322,61 @@ func testManagementProxySelector(t *testing.T) {
 
 func testManagementProxyInvalidConfig(t *testing.T) {
 	t.Helper()
-	echo := startTCPEchoServer(t)
-	t.Setenv("HTTPS_PROXY", "http://test-user:test-password@proxy.invalid:%zz")
-	t.Setenv("NO_PROXY", "")
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
+	for _, test := range []struct {
+		name  string
+		proxy string
+	}{
+		{name: "When proxy userinfo is malformed, it should report only a sanitized diagnostic", proxy: "http://test-user:test-password@proxy.invalid:%zz"},
+		{name: "When a bare IP proxy address is configured, it should preserve direct fallback", proxy: "127.0.0.1:3128"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var directCount atomic.Int32
+			echo := startCountedTCPEchoServer(t, net.JoinHostPort(managementTestIP(t), "0"), &directCount)
+			t.Setenv("HTTPS_PROXY", test.proxy)
+			t.Setenv("NO_PROXY", "")
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { reader.Close(); writer.Close() })
+			originalStderr := os.Stderr
+			os.Stderr = writer
+			t.Cleanup(func() { os.Stderr = originalStderr })
+			dialer := &konnectivityProxy{}
+			dialErr := exchangeManagementEcho(dialer, echo.Addr().String())
+			os.Stderr = originalStderr
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			output, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dialErr != nil {
+				t.Fatal("invalid proxy configuration should fall back to direct dialing")
+			}
+			if string(output) != "Failed to parse HTTPS_PROXY\n" {
+				t.Error("expected only the sanitized proxy parse diagnostic")
+			}
+			if directCount.Load() != 1 {
+				t.Error("invalid proxy configuration did not use the direct target")
+			}
+			selected, err := dialer.httpProxyFunc(&url.URL{Scheme: "https", Host: echo.Addr().String()})
+			if err != nil || selected != nil {
+				t.Error("selector must retain the transport's direct fallback after proxy parsing fails")
+			}
+		})
 	}
-	t.Cleanup(func() { reader.Close(); writer.Close() })
-	originalStderr := os.Stderr
-	os.Stderr = writer
-	t.Cleanup(func() { os.Stderr = originalStderr })
-	dialErr := exchangeManagementEcho(&konnectivityProxy{}, echo.Addr().String())
-	os.Stderr = originalStderr
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	output, err := io.ReadAll(reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dialErr != nil {
-		t.Fatal("invalid proxy configuration should fall back to direct dialing")
-	}
-	if strings.Contains(string(output), "test-user") || strings.Contains(string(output), "test-password") {
-		t.Error("proxy diagnostic exposed userinfo")
+}
+
+func assertManagementConnects(t *testing.T, proxy *recordingConnectProxy, want []string) {
+	t.Helper()
+	actual := proxy.destinations()
+	want = slices.Clone(want)
+	slices.Sort(actual)
+	slices.Sort(want)
+	if !slices.Equal(actual, want) {
+		t.Errorf("CONNECT destinations = %v, want %v", actual, want)
 	}
 }
 
