@@ -27,7 +27,8 @@ every task the guide lists, including tasks that this skill does not name.
   an authoritative process separately authorizes it and names the exact repository, branch, and source commit.
   Even then, act only after confirmation.
 - **No duplicates.** Before you plan an issue or PR, search for an existing one, including closed issues and merged
-  or closed PRs. Reuse or link existing items.
+  or closed PRs. Reuse existing items instead of creating new ones. Link a pre-existing PR to the tracker only
+  after the user selects it (see Phase 4).
 - **Public content only.** PR titles, PR descriptions, commit messages, and repository files must not contain
   private information. This includes internal schedules, chat excerpts, non-public Jira content, credentials, and
   internal hostnames. Reference Jira issues by key instead of copying their content. Link the canonical guide
@@ -94,14 +95,32 @@ For every task in the canonical guide, record one row:
 
 Assign each status from evidence only:
 
-- **verified**: merged in every target branch, and the named validation was observed passing. Link the PR or commit
-  and the check, run, or dashboard.
+- **verified**: merged in every target branch, and the named validation was observed passing. Cite the PR or commit
+  and the check, run, or dashboard as evidence. Citing evidence does not link it to the tracker.
 - **in progress**: an open PR exists, or the change is merged but has no validation evidence yet.
 - **missing**: no change and no PR were found, and all prerequisites are met.
 - **blocked**: a prerequisite, an external dependency, or access is missing. Name the blocker and who can clear it.
   If you could not check something, mark it blocked and say what access is needed. Do not report it as done.
 - **deferred**: intentionally postponed by a gate (for example, GA) or by a user decision. Record the trigger
   condition.
+
+Search each target repository for pre-existing PRs that are relevant to a task, whether or not a Jira issue or
+the tracker references them. Search open, merged, and closed PRs by target branch, version names, changed paths,
+and task keywords. For each candidate, record the following:
+
+| PR URL | Task(s) | Actual coverage | Target branch | State | Validation evidence | Tracker linkage |
+|---|---|---|---|---|---|---|
+
+- **Actual coverage:** what the diff changes, compared with what the task requires. A title or label alone is not
+  coverage.
+- **Tracker linkage:** **linked**, **not linked**, or **unknown**. A PR is linked only when the tracker has an
+  issue, web, or remote link to it. A mention of the tracker in the PR alone does not count. When no tracker
+  exists yet, the PR is not linked. When you cannot read the PR or the tracker, the linkage is unknown.
+
+Use candidate PRs as evidence regardless of their linkage. Do not plan new work that duplicates what an open or
+merged candidate already covers on the same target branch. A closed, unmerged PR is evidence only. Propose reusing
+or reopening it instead of skipping the task. An open or merged PR without the named validation is still
+**in progress**, not verified.
 
 The following checks add evidence and validation to the guide's tasks. They do not replace the guide's instructions:
 
@@ -162,23 +181,39 @@ Present the following:
 - the inventory table
 - the exact list of proposed writes: each Jira create, link, or comment; each branch and PR with its repository,
   base branch, and title; and each CI trigger. Include "link each new PR, run, and dashboard to the tracker" as one
-  class of write, because those artifacts do not exist yet.
+  class of write, because those artifacts do not exist yet. That class covers only artifacts created under the
+  approved plan.
+- the unlinked candidate PRs: each PR URL, its task and actual coverage, and the proposed tracker (an existing key,
+  or "to be created"). Ask explicitly which of these PRs to link. PRs with unknown linkage go in a separate list,
+  with the access needed to resolve them. Do not link those PRs until their linkage is known and the user selects
+  them.
 - the order and dependencies of the writes
 - the blocked items with their unblockers, and the deferred items with their triggers
 - any open questions
 
 Then **stop** and wait for explicit confirmation. Silence, a partial answer, or approval of a different plan is not
-confirmation. Approval can be partial. In that case, execute only the approved items.
+confirmation. Approval can be partial. In that case, execute only the approved items. Linking a pre-existing PR
+requires approval that names it. That means its URL or number, or an explicit reference to the presented list of
+unlinked candidate PRs (for example, "link all PRs in the unlinked candidate list"). Such a reference covers only
+the PRs in that list as presented. It does not cover PRs with unknown linkage or candidates found later. A generic
+approval such as "approve all" or "go ahead" does not authorize any pre-existing PR link. In that case, execute the
+other approved items, link no pre-existing PR, and report the candidates as not approved.
 
 ## Phase 5 — Execute the approved items
 
 - Immediately before each write, recheck the live state. Someone else might have done the work, a PR might now
   exist, or the mapping might have changed. If the state differs materially from the approved plan, stop and ask
   for reapproval.
-- **Tracker:** if no tracker exists and creating one was approved, create exactly one. Then link it to every
-  relevant existing and new Jira issue, PR, and CI artifact (jobs, runs, dashboards). Use Jira issue links for Jira
-  items and web links for the rest, as the project and your access allow. If you lack permission, list the missing
-  links for a human to add. Do not work around access rules.
+- **Tracker:** if no tracker exists and creating one was approved, create exactly one.
+- **Tracker links:** link the tracker to the following, whether you created it or it already existed:
+  - the approved existing Jira issues and CI artifacts
+  - every new PR, run, and dashboard created under the plan
+  - only the pre-existing PRs that the user selected
+
+  Before each link, check whether it already exists. Do not edit an existing PR to link it. Add the link from the
+  tracker side instead. A newly found candidate PR is not linked until the user selects it. Use Jira issue links
+  for Jira items and web links for the rest, as the project and your access allow. If you lack permission, list
+  the missing links for a human to add. Do not work around access rules.
 - **PRs:** put one logical change in each PR for each repository and branch. Reference the tracker key in the title
   as CONTRIBUTING.md requires, link the canonical guide, and include only public information. Push to your fork
   unless the repository's process says otherwise.
@@ -192,7 +227,11 @@ following groups separately:
 - **In progress:** link, what remains, and owner.
 - **Blocked:** blocker and who can clear it.
 - **Deferred:** trigger condition and owner. Deferred items do not count as done.
-- **Tracker:** its link, and confirmation that all artifacts are linked to it.
+- **Tracker:** its link, and confirmation that every approved link and every new PR, run, and dashboard created
+  under the plan is linked to it, or is listed as missing for a human to add. List separately the candidate PRs
+  that were not approved for linking and the ones whose linkage is unknown. Do not count them as linked. Do not
+  report tracker linkage as complete while any of them remain. They do not lower the verification requirement for
+  any task.
 - **Guide drift:** places where the guide no longer matches the repositories, proposed as a separate docs
   follow-up.
 
@@ -201,7 +240,9 @@ following groups separately:
 On resume, or in a new session, do the following:
 
 1. Re-read the guide.
-2. Redo Phases 1–3 from the live state, including the tracker search. Do not trust earlier reports.
+2. Redo Phases 1–3 from the live state, including the tracker search, the existing tracker links, and the search
+   for candidate PRs. Do not trust earlier reports. Present any newly found candidates for selection. PRs created
+   under the last approved plan stay in the new-work class and are not candidates.
 3. Compare the results with the last approved plan. That plan comes from this conversation or from the user. Do not
    store it with a write. If it is unavailable, treat the run as fresh and require full approval.
 4. If the scope changed materially, ask for reapproval.
