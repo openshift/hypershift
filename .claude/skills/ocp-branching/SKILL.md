@@ -101,7 +101,8 @@ Assign each status from evidence only:
 - **verified**: merged in every target branch, and the named validation was observed passing. Cite the PR or commit
   and the check, run, or dashboard as evidence. Citing evidence does not link it to the tracker.
 - **in progress**: an open PR exists, or the change is merged but has no validation evidence yet.
-- **missing**: no change and no PR were found, and all prerequisites are met.
+- **missing**: all prerequisites are met, and no implemented change and no open or merged PR covers the task. A
+  closed, unmerged PR does not change this status.
 - **blocked**: a prerequisite, an external dependency, or access is missing. Name the blocker and who can clear it.
   If you could not check something, mark it blocked and say what access is needed. Do not report it as done.
 - **deferred**: intentionally postponed by a gate (for example, GA) or by a user decision. Record the trigger
@@ -121,9 +122,11 @@ and task keywords. For each candidate, record the following:
   exists yet, the PR is not linked. When you cannot read the PR or the tracker, the linkage is unknown.
 
 Use candidate PRs as evidence regardless of their linkage. Do not plan new work that duplicates what an open or
-merged candidate already covers on the same target branch. A closed, unmerged PR is evidence only. Propose reusing
-or reopening it instead of skipping the task. An open or merged PR without the named validation is still
-**in progress**, not verified.
+merged candidate already covers on the same target branch. A closed, unmerged PR is context only. If closed,
+unmerged PRs are the only PRs for unfinished work, classify the task as **missing** when the prerequisites are met
+and nothing else covers it, and cite the closed PR. Do not reopen or replace it automatically. Reopening it or
+opening a new PR is a planned write that needs approval. An open or merged PR without the named validation is
+still **in progress**, not verified.
 
 The following checks add evidence and validation to the guide's tasks. They do not replace the guide's instructions:
 
@@ -152,11 +155,15 @@ The following checks add evidence and validation to the guide's tasks. They do n
    [versioning-support.md](../../../docs/content/reference/versioning-support.md) and the Red Hat lifecycle policy).
    Otherwise, mark the removal **deferred** and ask. Validate that the file is valid JSON (use Renovate's config
    validator if it is available). After the merge, Renovate PRs or dashboard entries for the branch appear.
-5. **GitHub Actions on both branches.** Follow the guide's steps. Get an explicit decision on which workflows to
-   enable for the branch, and do not enable all of them. Treat version-specific examples in the guide as
-   examples, not as the decision for `X.Y`. Update the selected caller workflows and their reusable
-   workflows on both `main` and the release branch, and keep the release branch's job configuration, such as
-   matrices, aligned as the guide requires. The bootstrap PR into the release branch does not report the new
+5. **GitHub Actions on both branches.** Follow the guide's steps, and do not enable every workflow. If the guide
+   states an explicit decision for this release branch, that decision selects the workflows for that release.
+   Include every workflow it names and its matrix requirements. For example, for `release-5.0` the guide selects
+   both the OCP and the vanilla Kubernetes envtests and requires the matching matrix entries. Do not apply one
+   release's decision to another release. Where the guide does not decide, get an explicit decision on which
+   workflows to enable. Do not enable workflows outside the selection. A decision in the guide selects workflows
+   but does not approve the writes. Include them in the plan. Update the selected caller workflows and
+   their reusable workflows on both `main` and the release branch, and keep the release branch's job configuration,
+   such as matrices, aligned as the guide requires. The bootstrap PR into the release branch does not report the new
    checks. That is expected, and it does not count as verification. Verify afterward by following the guide:
    check the expected PR checks on a synchronized or test PR against the release branch, and check post-merge
    runs on the release branch. Opening a test PR and synchronizing an existing PR are both writes, so include
@@ -211,9 +218,14 @@ other approved items, link no pre-existing PR, and report the candidates as not 
   for reapproval.
 - **Tracker:** reuse the tracker chosen in Phase 2 after re-reading it live and confirming its issue key and that it
   belongs to this release. If reopening it was approved, also confirm that it is open. Create a new one only if
-  creating it was approved. In that case, repeat the duplicate search immediately before creating. If that search
-  finds a tracker, stop and ask. Otherwise, create exactly one, then read it back by its issue key and confirm that
-  it belongs to this release. Do not include any link in the create request.
+  creating it was approved. In that case, repeat the duplicate search immediately before creating:
+  - **Approved replacement of a closed tracker:** proceed only if the closed tracker with the issue key that the
+    user approved replacing is still closed and is the only candidate. If it is missing, its state changed or
+    cannot be read, or another candidate appears, stop and ask.
+  - **Any other approved creation:** proceed only if the search finds no candidate. Otherwise, stop and ask.
+
+  If the search allows you to proceed, create exactly one, read it back by its issue key, and confirm that it
+  belongs to this release. Do not include any link in the create request.
 - **Tracker gate:** write no link (to pre-existing PRs, Jira issues, CI artifacts, or new artifacts), and no comment
   that lists items to link, until the tracker exists and its issue key has been verified live. If the tracker is
   missing, ambiguous, or inaccessible, or if its creation or verification fails, report linking as **blocked** and
@@ -238,18 +250,23 @@ other approved items, link no pre-existing PR, and report the candidates as not 
 
 ## Phase 6 — Verify and report
 
-A task is complete only when it is **verified** as defined in Phase 3. An opened PR is still in progress. Report the
-following groups separately:
+A task is complete only when it is **verified** as defined in Phase 3. Task verification depends on implementation
+and validation evidence, not on tracker link status. Tracker linkage is reported separately below. The branching
+work as a whole is complete only when every task is verified and tracker linkage is complete. An opened PR is still
+in progress. Report every task, including tasks that were not approved or not executed, in exactly one of these
+status groups: Verified, In progress, Missing, Blocked, or Deferred. Then report Tracker and Guide drift:
 
 - **Verified:** PR or commit links and validation links.
 - **In progress:** link, what remains, and owner.
+- **Missing:** the task, its owner (or unknown), and the next action. Cite any closed, unmerged PR as context.
 - **Blocked:** blocker and who can clear it.
 - **Deferred:** trigger condition and owner. Deferred items do not count as done.
 - **Tracker:** its link, and confirmation that every approved link and every new PR, run, and dashboard created
   under the plan is linked to it, or is listed as missing for a human to add. List separately the candidate PRs
   that were not approved for linking and the ones whose linkage is unknown. Do not count them as linked. Do not
   report tracker linkage as complete while any of them remain. They do not lower the verification requirement for
-  any task. If the tracker gate did not pass, report linking as blocked, with the reason.
+  any task. If the tracker gate did not pass, report linking as blocked, with the reason. Tracker linkage is
+  complete only when every required link exists on the tracker. Links listed for a human to add do not count.
 - **Guide drift:** places where the guide no longer matches the repositories, proposed as a separate docs
   follow-up.
 
