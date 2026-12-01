@@ -13,6 +13,11 @@ var _ component.ComponentOptions = &CAPIManagerOptions{}
 
 type CAPIManagerOptions struct {
 	imageOverride string
+	// usesBackwardCompatibleImage is set when imageOverride is the
+	// backward-compatible image pinned by the HyperShift Operator (as opposed
+	// to a user-provided override), so the deployment args can be adapted to
+	// the pinned image's capabilities.
+	usesBackwardCompatibleImage bool
 }
 
 // IsRequestServing implements controlplanecomponent.ComponentOptions.
@@ -30,9 +35,10 @@ func (c *CAPIManagerOptions) NeedsManagementKASAccess() bool {
 	return true
 }
 
-func NewComponent(imageOverride string) component.ControlPlaneComponent {
+func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) component.ControlPlaneComponent {
 	capi := &CAPIManagerOptions{
-		imageOverride: imageOverride,
+		imageOverride:               imageOverride,
+		usesBackwardCompatibleImage: usesBackwardCompatibleImage,
 	}
 
 	return component.NewDeploymentComponent(ComponentName, capi).

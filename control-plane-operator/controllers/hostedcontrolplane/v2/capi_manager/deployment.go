@@ -3,7 +3,6 @@ package capimanager
 import (
 	"fmt"
 
-	"github.com/openshift/hypershift/support/backwardcompat"
 	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/k8sutil"
@@ -50,10 +49,12 @@ func (capi *CAPIManagerOptions) adaptDeployment(cpContext component.WorkloadCont
 	// backward-compatible image pinned for older payloads. A user-provided image
 	// override is assumed to match the payload version, as for the
 	// version-gated flags below. An image that does not register these flags
-	// fails to start with them, so if the override is not exactly the pinned
-	// image, payloads below 4.19 keep their previous args.
-	usesBackwardCompatibleImage := capi.imageOverride != "" &&
-		capi.imageOverride == backwardcompat.GetBackwardCompatibleCAPIImage(version)
+	// fails to start with them, so unless the override is the pinned image,
+	// payloads below 4.19 keep their previous args. The HyperShift Operator
+	// resolves the pinned image through the release provider (respecting
+	// registry overrides), so whether the pinned image is in use is passed
+	// along explicitly instead of comparing image strings.
+	usesBackwardCompatibleImage := capi.imageOverride != "" && capi.usesBackwardCompatibleImage
 	supportsClientRateLimitArgs := version.GE(config.Version419) || usesBackwardCompatibleImage
 
 	podspec.UpdateContainer("manager", deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
