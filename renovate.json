@@ -13,7 +13,8 @@
         "release-4.22",
         "release-4.23",
         "release-5.0",
-        "release-5.1"
+        "release-5.1",
+        "release-5.2"
     ],
     "tekton": {
         "branchConcurrentLimit": 10,
@@ -108,7 +109,8 @@
                 "release-4.22",
                 "release-4.23",
                 "release-5.0",
-                "release-5.1"
+                "release-5.1",
+                "release-5.2"
             ],
             "matchUpdateTypes": [
                 "patch"
