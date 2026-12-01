@@ -14,11 +14,18 @@ import (
 
 	awsutil "github.com/openshift/hypershift/cmd/infra/aws/util"
 	supportawsutil "github.com/openshift/hypershift/support/awsutil"
+	"github.com/openshift/hypershift/test/e2e/v2/internal"
 	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
 	"github.com/openshift/hypershift/test/e2e/v2/util/mirrorregistry"
 
+	operatorv1 "github.com/openshift/api/operator/v1"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -191,6 +198,12 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 			CreateArgs:  clusterArgs(publicArgs...),
 		},
 		{
+			Variant:                 "ingress-disabled",
+			DestroyArgs:             destroyArgs,
+			InitialNodePoolReplicas: &oneInitialReplica,
+			CreateArgs:              clusterArgs("--public-only", "--disable-cluster-capabilities=Ingress"),
+		},
+		{
 			Variant:      "upgrade",
 			DestroyArgs:  destroyArgs,
 			ReleaseImage: n1Image,
@@ -351,6 +364,43 @@ func (a *AWSPlatformConfig) PostCreate(ctx context.Context, cl crclient.WithWatc
 }
 
 func (a *AWSPlatformConfig) PostAvailable(ctx context.Context, cl crclient.WithWatch, namespace string, clusterNames map[string]string) error {
+	name, ok := clusterNames["ingress-disabled"]
+	if !ok {
+		return nil
+	}
+	guest := &internal.TestContext{Context: ctx, MgmtClient: cl, ClusterNamespace: namespace, ClusterName: name}
+	hc, err := guest.GetHostedCluster()
+	if err != nil {
+		return err
+	}
+	client, err := guest.GetHostedClusterClientWithContext(ctx, hc)
+	if err != nil {
+		return fmt.Errorf("getting guest client for %s/%s: %w", namespace, name, err)
+	}
+	if err := configureIngressDisabledConsole(ctx, client); err != nil {
+		return fmt.Errorf("configuring Console URL on guest %s/%s: %w", namespace, name, err)
+	}
+	return nil
+}
+
+func configureIngressDisabledConsole(ctx context.Context, client crclient.Client) error {
+	console := &operatorv1.Console{}
+	if err := wait.PollUntilContextTimeout(ctx, 5*time.Second, 5*time.Minute, true, func(ctx context.Context) (bool, error) {
+		err := client.Get(ctx, crclient.ObjectKey{Name: "cluster"}, console)
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}); err != nil {
+		return fmt.Errorf("waiting for Console operator configuration: %w", err)
+	}
+
+	patch := crclient.MergeFrom(console.DeepCopy())
+	console.Spec.Ingress.ConsoleURL = "https://console.openshift-console.svc"
+	if err := client.Patch(ctx, console, patch); err != nil {
+		return fmt.Errorf("patching Console operator configuration: %w", err)
+	}
+	log.Printf("Configured guest Console URL: %s", console.Spec.Ingress.ConsoleURL)
 	return nil
 }
 
@@ -369,6 +419,11 @@ func (a *AWSPlatformConfig) DefaultTestPlan() TestPlan {
 func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 	return TestMatrix{
 		Parallel: []TestGroup{
+			{
+				Name:        "ingress-disabled",
+				Variant:     "ingress-disabled",
+				LabelFilter: "hosted-cluster-ingress-disabled",
+			},
 			{
 				Name:        "managed-dns",
 				Variant:     "managed-dns",
