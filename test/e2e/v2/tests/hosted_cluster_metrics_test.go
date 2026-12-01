@@ -142,7 +142,7 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 					expectMetricHasLabel(g, metrics, hcmetrics.InvalidAwsCredsMetricName, "name", hcName)
 				}
 
-				if hostedCluster.Spec.Platform.Type == hyperv1.AzurePlatform && azureutil.IsAroHCP() {
+				if azureutil.IsAroHCPByHC(hostedCluster) {
 					family, ok := metrics[hcmetrics.HostedClusterManagedAzureInfoMetricName]
 					g.Expect(ok).To(BeTrue(), "metric %s should exist on managed Azure",
 						hcmetrics.HostedClusterManagedAzureInfoMetricName)

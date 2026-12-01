@@ -31,6 +31,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/azureutil"
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/upsert"
 	e2eutil "github.com/openshift/hypershift/test/e2e/util"
@@ -899,8 +900,13 @@ func WorkloadRegistryValidationTest(getTestCtx internal.TestContextGetter) {
 				workloadSelectors[workload.Name] = selector
 			}
 
+			isAroHCP := azureutil.IsAroHCPByHC(hostedCluster)
+
 			var podsNotBelongingToWorkloads []string
 			for _, pod := range podList.Items {
+				if isAroHCP && pod.Labels["app.kubernetes.io/name"] == "kube-state-metrics-hcp" {
+					continue
+				}
 				belongsToWorkload := false
 				for _, selector := range workloadSelectors {
 					if selector.Matches(labels.Set(pod.Labels)) {
@@ -1175,6 +1181,47 @@ func DesiredStateHashAnnotationTest(getTestCtx internal.TestContextGetter) {
 	})
 }
 
+// PodAppLabelTest registers per-workload tests verifying that control-plane pods have a non-empty app label.
+func PodAppLabelTest(getTestCtx internal.TestContextGetter) {
+	Context("Pod app label", func() {
+		BeforeEach(func() {
+			getTestCtx().SkipIfVersionBelow(e2eutil.Version419)
+		})
+
+		exemptions := []string{
+			"virt-launcher",
+			"vmi-console-debug",
+		}
+
+		for _, workload := range workloads {
+			Context(workload.Name, func() {
+				It("should have a non-empty app label on pods", func() {
+					testCtx := getTestCtx()
+					hostedCluster, err := testCtx.GetHostedCluster()
+					Expect(err).NotTo(HaveOccurred())
+					if internal.ShouldSkipWorkloadForPlatform(workload, hostedCluster) {
+						Skip(fmt.Sprintf("workload %s is platform-specific and doesn't match cluster platform", workload.Name))
+					}
+					testCtx.SkipIfWorkloadUnsupportedForVersion(workload)
+					if slices.Contains(exemptions, workload.Name) {
+						Skip(fmt.Sprintf("workload %s is exempt from app label check", workload.Name))
+					}
+
+					pods := getWorkloadPods(testCtx, workload)
+					if len(pods) == 0 {
+						Skip(fmt.Sprintf("no pods found for workload %s", workload.Name))
+					}
+
+					for _, pod := range pods {
+						Expect(pod.Labels["app"]).NotTo(BeEmpty(),
+							"pod %s/%s should have a non-empty app label", pod.Namespace, pod.Name)
+					}
+				})
+			})
+		}
+	})
+}
+
 func RegisterControlPlaneWorkloadsTests(getTestCtx internal.TestContextGetter) {
 	WorkloadRegistryValidationTest(getTestCtx)
 	DeploymentGenerationTest(getTestCtx)
@@ -1190,6 +1237,7 @@ func RegisterControlPlaneWorkloadsTests(getTestCtx internal.TestContextGetter) {
 	PodAffinitiesAndTolerationsTest(getTestCtx)
 	CustomLabelsTest(getTestCtx)
 	CustomTolerationsTest(getTestCtx)
+	PodAppLabelTest(getTestCtx)
 	SecurityContextUIDTest(getTestCtx)
 	DesiredStateHashAnnotationTest(getTestCtx)
 }
