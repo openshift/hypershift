@@ -21,17 +21,22 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	configv1 "github.com/openshift/api/config/v1"
 	operatorv1 "github.com/openshift/api/operator/v1"
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	cpomanifests "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/controllers/resources/manifests"
 	"github.com/openshift/hypershift/support/capabilities"
+	"github.com/openshift/hypershift/support/forwarder"
+	"github.com/openshift/hypershift/support/podspec"
 	e2eutil "github.com/openshift/hypershift/test/e2e/util"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
 	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
@@ -41,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -622,3 +628,92 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:Ingress] Hosted Clus
 
 	RegisterHostedClusterIngressTests(func() *internal.TestContext { return testCtx })
 })
+
+var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:Ingress] Hosted Cluster with Ingress disabled", Label("hosted-cluster-ingress-disabled"), func() {
+	It("should keep Console enabled without deploying the default router", Label(internal.InformingLabel), func() {
+		tc := internal.GetTestContext()
+		Expect(tc).NotTo(BeNil(), "test context should be set up in BeforeSuite")
+		hc, err := tc.GetHostedCluster()
+		Expect(err).NotTo(HaveOccurred())
+		if capabilities.IsIngressCapabilityEnabled(hc.Spec.Capabilities) || slices.Contains(hc.Spec.Capabilities.Disabled, hyperv1.ConsoleCapability) {
+			Skip("test requires Ingress disabled and Console enabled on the HostedCluster")
+		}
+		guestClient, err := tc.GetHostedClusterClient(hc)
+		Expect(err).NotTo(HaveOccurred())
+
+		version := &configv1.ClusterVersion{}
+		Expect(guestClient.Get(tc.Context, crclient.ObjectKey{Name: "version"}, version)).To(Succeed())
+		Expect(version.Status.Capabilities.EnabledCapabilities).To(ContainElement(configv1.ClusterVersionCapabilityConsole))
+		Expect(version.Status.Capabilities.EnabledCapabilities).NotTo(ContainElement(configv1.ClusterVersionCapabilityIngress))
+		Expect(version.Status.History).NotTo(BeEmpty())
+		Expect(version.Status.History[0].State).To(Equal(configv1.CompletedUpdate))
+
+		router := &corev1.Service{}
+		err = guestClient.Get(tc.Context, crclient.ObjectKey{Namespace: "openshift-ingress", Name: "router-default"}, router)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected the default ingress router Service to be absent, got: %v", err)
+
+		console := &configv1.ClusterOperator{}
+		Expect(guestClient.Get(tc.Context, crclient.ObjectKey{Name: "console"}, console)).To(Succeed())
+		Expect(console.Status.Conditions).To(ContainElement(And(
+			HaveField("Type", configv1.OperatorAvailable),
+			HaveField("Status", configv1.ConditionTrue),
+		)), "expected the console ClusterOperator to report Available=True")
+		Expect(console.Status.Conditions).To(ContainElement(And(
+			HaveField("Type", configv1.OperatorDegraded),
+			HaveField("Status", configv1.ConditionFalse),
+		)), "expected the console ClusterOperator to report Degraded=False")
+
+		verifyConsoleBackendTLS(tc, hc, guestClient)
+	})
+})
+
+func verifyConsoleBackendTLS(tc *internal.TestContext, hc *hyperv1.HostedCluster, guestClient crclient.Client) {
+	GinkgoHelper()
+	const namespace = "openshift-console"
+	const hostname = "console.openshift-console.svc"
+
+	serviceCA := &corev1.ConfigMap{}
+	Expect(guestClient.Get(tc.Context, crclient.ObjectKey{Namespace: namespace, Name: "service-ca"}, serviceCA)).To(Succeed())
+	rootCAs := x509.NewCertPool()
+	Expect(rootCAs.AppendCertsFromPEM([]byte(serviceCA.Data["service-ca.crt"]))).To(BeTrue(), "expected a valid Console service CA bundle")
+
+	pods := &corev1.PodList{}
+	Expect(guestClient.List(tc.Context, pods, crclient.InNamespace(namespace), crclient.MatchingLabels{"app": "console", "component": "ui"})).To(Succeed())
+	readyPod := slices.IndexFunc(pods.Items, func(pod corev1.Pod) bool { return podspec.IsPodReady(&pod) })
+	Expect(readyPod).To(BeNumerically(">=", 0), "expected a ready Console pod")
+
+	config, err := tc.GetHostedClusterRESTConfig(hc)
+	Expect(err).NotTo(HaveOccurred())
+	kubeClient, err := kubernetes.NewForConfig(config)
+	Expect(err).NotTo(HaveOccurred())
+	fwd := &forwarder.PortForwarder{
+		Namespace: namespace,
+		PodName:   pods.Items[readyPod].Name,
+		Client:    kubeClient,
+		Config:    config,
+		Out:       io.Discard,
+		ErrOut:    io.Discard,
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	Expect(fwd.ForwardPorts([]string{"0:8443"}, stop)).To(Succeed())
+	ports, err := fwd.GetPorts()
+	Expect(err).NotTo(HaveOccurred())
+	Expect(ports).To(HaveLen(1))
+
+	client := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			RootCAs: rootCAs, ServerName: hostname, MinVersion: tls.VersionTLS12,
+		}},
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(tc.Context, http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/health", ports[0].Local), nil)
+	Expect(err).NotTo(HaveOccurred())
+	req.Host = hostname
+	resp, err := client.Do(req)
+	Expect(err).NotTo(HaveOccurred(), "Console HTTPS health check failed")
+	defer resp.Body.Close()
+	Expect(resp.StatusCode).To(Equal(http.StatusOK), "Console HTTPS health check failed")
+}
