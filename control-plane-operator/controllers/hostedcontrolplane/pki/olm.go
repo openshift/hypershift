@@ -36,3 +36,12 @@ func ReconcileOLMOperatorServingCertSecret(secret, ca *corev1.Secret, ownerRef c
 	}
 	return reconcileSignedCertWithAddresses(secret, ca, ownerRef, "olm-operator-metrics", []string{"openshift"}, X509UsageClientServerAuth, dnsNames, nil)
 }
+
+func ReconcileMachineApproverMetricsServingCertSecret(secret, ca *corev1.Secret, ownerRef config.OwnerRef) error {
+	dnsNames := []string{
+		"machine-approver-metrics",
+		fmt.Sprintf("machine-approver-metrics.%s.svc", secret.Namespace),
+		fmt.Sprintf("machine-approver-metrics.%s.svc.cluster.local", secret.Namespace),
+	}
+	return reconcileSignedCertWithAddresses(secret, ca, ownerRef, "machine-approver-metrics", []string{"openshift"}, X509UsageServerAuth, dnsNames, nil)
+}

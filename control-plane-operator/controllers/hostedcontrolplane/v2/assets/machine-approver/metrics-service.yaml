@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: machine-approver-metrics
+  labels:
+    app: machine-approver
+spec:
+  type: ClusterIP
+  ports:
+  - name: https-metrics
+    port: 9192
+    protocol: TCP
+    targetPort: https-metrics
+  selector:
+    app: machine-approver

@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/blang/semver"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -42,6 +43,7 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	dto "github.com/prometheus/client_model/go"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes"
@@ -79,6 +81,7 @@ func RegisterHostedClusterMetricsTests(getTestCtx internal.TestContextGetter) {
 	ValidateInstallationMetricsTest(getTestCtx)
 	EnsureMetricsForwarderWorkingTest(getTestCtx)
 	EnsureNodeTuningOperatorMetricsEndpointTest(getTestCtx)
+	EnsureMachineApproverMetricsEndpointTest(getTestCtx)
 	EnsureKubeSchedulerMetricsEndpointTest(getTestCtx)
 	ValidateCPOMetricsTest(getTestCtx)
 }
@@ -337,6 +340,91 @@ func EnsureMetricsForwarderWorkingTest(getTestCtx internal.TestContextGetter) {
 					"should have apiserver_request_total metrics from kube-apiserver")
 			}, 5*time.Minute, 15*time.Second).Should(Succeed())
 		})
+	})
+}
+
+func EnsureMachineApproverMetricsEndpointTest(getTestCtx internal.TestContextGetter) {
+	It("should gate and scrape machine-approver CSR metrics over authenticated HTTPS", Label(internal.InformingLabel), func() {
+		tc := getTestCtx()
+		hostedCluster, err := tc.GetHostedCluster()
+		Expect(err).NotTo(HaveOccurred())
+		hcp := &hyperv1.HostedControlPlane{}
+		Expect(tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{
+			Namespace: tc.ControlPlaneNamespace,
+			Name:      hostedCluster.Name,
+		}, hcp)).To(Succeed())
+		if _, disabled := hcp.Annotations[hyperv1.DisableMachineManagement]; disabled {
+			Skip("machine management is disabled on this control plane")
+		}
+		if _, disabled := hcp.Annotations[hyperv1.DisableMonitoringServices]; disabled {
+			Skip("monitoring services are disabled on this control plane")
+		}
+		Expect(hostedCluster.Status.Version).NotTo(BeNil(), "control-plane payload version is required")
+		version, err := semver.Parse(hostedCluster.Status.Version.Desired.Version)
+		Expect(err).NotTo(HaveOccurred(), "control-plane payload version must be parseable")
+
+		serviceKey := crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: "machine-approver-metrics"}
+		monitorKey := crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: "machine-approver"}
+		if version.LT(semver.MustParse("5.2.0")) {
+			By("Verifying older control-plane payloads do not publish a machine-approver metrics endpoint")
+			err = tc.MgmtClient.Get(tc.Context, serviceKey, &corev1.Service{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "machine-approver metrics Service should be absent before 5.2: %v", err)
+			err = tc.MgmtClient.Get(tc.Context, monitorKey, &monitoringv1.ServiceMonitor{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "machine-approver ServiceMonitor should be absent before 5.2: %v", err)
+			return
+		}
+
+		By("Verifying the Service and ServiceMonitor select the machine-approver HTTPS port")
+		service := &corev1.Service{}
+		Expect(tc.MgmtClient.Get(tc.Context, serviceKey, service)).To(Succeed())
+		Expect(service.Spec.Selector).To(HaveKeyWithValue("app", "machine-approver"))
+		Expect(service.Labels).To(HaveKeyWithValue("app", "machine-approver"))
+		Expect(service.Spec.Ports).To(HaveLen(1))
+		Expect(service.Spec.Ports[0].Name).To(Equal("https-metrics"))
+		Expect(service.Spec.Ports[0].TargetPort.StrVal).To(Equal("https-metrics"))
+
+		monitor := &monitoringv1.ServiceMonitor{}
+		Expect(tc.MgmtClient.Get(tc.Context, monitorKey, monitor)).To(Succeed())
+		Expect(monitor.Spec.Selector.MatchLabels).To(HaveKeyWithValue("app", service.Labels["app"]))
+		Expect(monitor.Spec.NamespaceSelector.MatchNames).To(ContainElement(tc.ControlPlaneNamespace))
+		Expect(monitor.Spec.Endpoints).To(HaveLen(1))
+		endpoint := monitor.Spec.Endpoints[0]
+		Expect(endpoint.Port).To(Equal(service.Spec.Ports[0].Name))
+		Expect(endpoint.Scheme).NotTo(BeNil())
+		Expect(string(*endpoint.Scheme)).To(Equal("https"))
+		Expect(endpoint.TLSConfig).NotTo(BeNil())
+		Expect(endpoint.TLSConfig.ServerName).NotTo(BeNil())
+		Expect(*endpoint.TLSConfig.ServerName).To(Equal(service.Name))
+		Expect(endpoint.TLSConfig.CA.ConfigMap).NotTo(BeNil())
+		Expect(endpoint.TLSConfig.CA.ConfigMap.Name).To(Equal("root-ca"))
+		Expect(endpoint.TLSConfig.CA.ConfigMap.Key).To(Equal("ca.crt"))
+		Expect(endpoint.TLSConfig.Cert.Secret).NotTo(BeNil())
+		Expect(endpoint.TLSConfig.Cert.Secret.Name).To(Equal("metrics-client"))
+		Expect(endpoint.TLSConfig.Cert.Secret.Key).To(Equal("tls.crt"))
+		Expect(endpoint.TLSConfig.KeySecret).NotTo(BeNil())
+		Expect(endpoint.TLSConfig.KeySecret.Name).To(Equal("metrics-client"))
+		Expect(endpoint.TLSConfig.KeySecret.Key).To(Equal("tls.key"))
+
+		deployment := &appsv1.Deployment{}
+		Expect(tc.MgmtClient.Get(tc.Context, monitorKey, deployment)).To(Succeed())
+		var podPort int32
+		for _, container := range deployment.Spec.Template.Spec.Containers {
+			if container.Name == "machine-approver" {
+				for _, port := range container.Ports {
+					if port.Name == service.Spec.Ports[0].TargetPort.StrVal {
+						podPort = port.ContainerPort
+					}
+				}
+			}
+		}
+		Expect(podPort).To(Equal(int32(9192)), "machine-approver should serve the Service's named HTTPS metrics port")
+
+		By("Scraping the running pod with the ServiceMonitor's root CA and metrics-client certificate")
+		output, err := fetchMetricsViaPortForward(tc.Context, tc.MgmtClient, tc.ControlPlaneNamespace,
+			"machine-approver", podPort, "/metrics", *endpoint.TLSConfig.ServerName)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(output).To(ContainSubstring("mapi_current_pending_csr"))
+		Expect(output).To(ContainSubstring("mapi_max_pending_csr"))
 	})
 }
 
