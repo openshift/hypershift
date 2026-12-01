@@ -71,6 +71,7 @@ import (
 	"github.com/spf13/cobra"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	cdiv1beta1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
+	sigsyaml "sigs.k8s.io/yaml"
 )
 
 // DumpGuestClusterPolicy controls guest-cluster dump behavior.
@@ -546,6 +547,12 @@ func DumpCluster(ctx context.Context, opts *DumpOptions) error {
 		outputLogs(ctx, opts.Log, kubeClient, opts.ArtifactDir, sharedingress.RouterNamespace, opts)
 	}
 
+	// Capture focused restart diagnostics (pod YAML, previous-container logs,
+	// and a summary) for any container that has restarted in the control plane
+	// namespace. This supplements the full dump with easy-to-find artifacts for
+	// investigating restart-related test failures. See OCPBUGS-149384.
+	dumpRestartDiagnostics(ctx, opts.Log, kubeClient, opts.ArtifactDir, controlPlaneNamespace)
+
 	if opts.AgentNamespace != "" {
 		cmd.WithNamespace(opts.AgentNamespace).Run(ctx, "agent.agent-install.openshift.io,infraenv.agent-install.openshift.io")
 	}
@@ -809,6 +816,134 @@ func outputLog(ctx context.Context, l logr.Logger, fileName string, req *restcli
 	if err := os.WriteFile(fileName, b, 0644); err != nil {
 		l.Error(err, "Failed to write file", "file", fileName)
 	}
+}
+
+// restartedContainerSummary holds diagnostic data for a single container that
+// restarted. It is serialized into the restart-summary.yaml artifact so
+// investigators can quickly identify which containers restarted and why,
+// without searching through individual pod YAML files.
+type restartedContainerSummary struct {
+	PodName       string `json:"podName"`
+	ContainerName string `json:"containerName"`
+	RestartCount  int32  `json:"restartCount"`
+	// LastTerminationExitCode is the exit code from the most recent
+	// terminated container instance, or nil if no termination state exists.
+	LastTerminationExitCode *int32  `json:"lastTerminationExitCode,omitempty"`
+	LastTerminationReason   string  `json:"lastTerminationReason,omitempty"`
+	LastTerminationSignal   *int32  `json:"lastTerminationSignal,omitempty"`
+	LastTerminationStarted  string  `json:"lastTerminationStartedAt,omitempty"`
+	LastTerminationFinished string  `json:"lastTerminationFinishedAt,omitempty"`
+}
+
+// dumpRestartDiagnostics captures focused diagnostic artifacts for containers
+// that have restarted (restartCount > 0) in the given namespace. For each such
+// pod it writes the full pod YAML and the previous-container logs into a
+// dedicated restart-diagnostics directory, plus a summary file listing every
+// restarted container with its lastState.terminated details.
+//
+// This is called in addition to the existing outputLogs (which captures current
+// and previous logs for ALL containers) to provide a focused, easy-to-find
+// artifact for CI failure investigation. See OCPBUGS-149384.
+func dumpRestartDiagnostics(ctx context.Context, l logr.Logger, c kubeclient.Interface, artifactDir, namespace string) {
+	podList, err := c.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		l.Info("WARNING: cannot list pods for restart diagnostics", "namespace", namespace, "error", err.Error())
+		return
+	}
+
+	var summaries []restartedContainerSummary
+	var restartedPods []corev1.Pod
+
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		hasRestart := false
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.RestartCount > 0 {
+				hasRestart = true
+				summary := restartedContainerSummary{
+					PodName:       pod.Name,
+					ContainerName: cs.Name,
+					RestartCount:  cs.RestartCount,
+				}
+				if cs.LastTerminationState.Terminated != nil {
+					t := cs.LastTerminationState.Terminated
+					summary.LastTerminationExitCode = &t.ExitCode
+					summary.LastTerminationReason = t.Reason
+					summary.LastTerminationSignal = &t.Signal
+					if !t.StartedAt.IsZero() {
+						summary.LastTerminationStarted = t.StartedAt.UTC().Format(time.RFC3339)
+					}
+					if !t.FinishedAt.IsZero() {
+						summary.LastTerminationFinished = t.FinishedAt.UTC().Format(time.RFC3339)
+					}
+				}
+				summaries = append(summaries, summary)
+			}
+		}
+		if hasRestart {
+			restartedPods = append(restartedPods, *pod)
+		}
+	}
+
+	if len(summaries) == 0 {
+		l.Info("No containers with restarts found", "namespace", namespace)
+		return
+	}
+
+	dir := filepath.Join(artifactDir, "restart-diagnostics")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		l.Info("WARNING: cannot create restart-diagnostics directory", "directory", dir, "error", err.Error())
+		return
+	}
+
+	l.Info("Capturing restart diagnostics", "namespace", namespace, "restartedContainers", len(summaries), "restartedPods", len(restartedPods))
+
+	// Write full pod YAML for each restarted pod.
+	for i := range restartedPods {
+		pod := &restartedPods[i]
+		podYAML, err := sigsyaml.Marshal(pod)
+		if err != nil {
+			l.Info("WARNING: failed to marshal restarted pod to YAML", "pod", pod.Name, "error", err.Error())
+			continue
+		}
+		podFile := filepath.Join(dir, fmt.Sprintf("%s.yaml", pod.Name))
+		if err := os.WriteFile(podFile, podYAML, 0644); err != nil {
+			l.Info("WARNING: failed to write restarted pod YAML", "file", podFile, "error", err.Error())
+		}
+
+		// Capture previous-container logs for each restarted container.
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.RestartCount <= 0 {
+				continue
+			}
+			logReq := c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
+				Container: cs.Name,
+				Previous:  true,
+			})
+			logBytes, err := logReq.DoRaw(ctx)
+			if err != nil {
+				l.Info("WARNING: failed to retrieve previous-container log for restarted container",
+					"pod", pod.Name, "container", cs.Name, "error", err.Error())
+				continue
+			}
+			logFile := filepath.Join(dir, fmt.Sprintf("%s-%s-previous.log", pod.Name, cs.Name))
+			if err := os.WriteFile(logFile, logBytes, 0644); err != nil {
+				l.Info("WARNING: failed to write previous-container log", "file", logFile, "error", err.Error())
+			}
+		}
+	}
+
+	// Write the summary file.
+	summaryYAML, err := sigsyaml.Marshal(summaries)
+	if err != nil {
+		l.Info("WARNING: failed to marshal restart summary", "error", err.Error())
+		return
+	}
+	summaryFile := filepath.Join(dir, "restart-summary.yaml")
+	if err := os.WriteFile(summaryFile, summaryYAML, 0644); err != nil {
+		l.Info("WARNING: failed to write restart summary", "file", summaryFile, "error", err.Error())
+	}
+	l.Info("Restart diagnostics captured", "summaryFile", summaryFile)
 }
 
 func gatherNetworkLogs(ocCommand, controlPlaneNamespace, artifactDir string, ctx context.Context, c client.Client, l logr.Logger) {
