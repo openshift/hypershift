@@ -13,7 +13,10 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	prometheusoperatorv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 )
@@ -256,13 +259,44 @@ fi
 		sts.Spec.Template.Spec.ServiceAccountName = manifests.EtcdDefragControllerServiceAccount("").Name
 	}
 
-	adaptShardStorage(sts, shard, hcp)
+	var existingSizeLimit *resource.Quantity
+	if shard.Storage.Type == hyperv1.EmptyDirEtcdShardStorage {
+		if existingSizeLimit, err = existingDataSizeLimit(cpContext, shardName); err != nil {
+			return err
+		}
+	}
+	adaptShardStorage(sts, shard, hcp, existingSizeLimit)
 	adaptShardScheduling(sts, shard)
 
 	return nil
 }
 
-func adaptShardStorage(sts *appsv1.StatefulSet, shard hyperv1.ManagedEtcdShardSpec, hcp *hyperv1.HostedControlPlane) {
+// existingDataSizeLimit returns the size of the data emptyDir of the live StatefulSet, or nil
+// if there is none.
+func existingDataSizeLimit(cpContext component.WorkloadContext, name string) (*resource.Quantity, error) {
+	sts := &appsv1.StatefulSet{}
+	if err := cpContext.Client.Get(cpContext, client.ObjectKey{Namespace: cpContext.HCP.Namespace, Name: name}, sts); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get statefulset %s: %w", name, err)
+	}
+	return DataSizeLimit(sts), nil
+}
+
+// DataSizeLimit returns the size limit of the data emptyDir of an etcd StatefulSet, or nil.
+func DataSizeLimit(sts *appsv1.StatefulSet) *resource.Quantity {
+	for _, v := range sts.Spec.Template.Spec.Volumes {
+		if v.Name == "data" && v.EmptyDir != nil {
+			return v.EmptyDir.SizeLimit
+		}
+	}
+	return nil
+}
+
+// adaptShardStorage configures the data volume of a shard. existingSizeLimit, when set, wins
+// over the spec size for emptyDir shards: resizing a tmpfs restarts the pods and loses data.
+func adaptShardStorage(sts *appsv1.StatefulSet, shard hyperv1.ManagedEtcdShardSpec, hcp *hyperv1.HostedControlPlane, existingSizeLimit *resource.Quantity) {
 	managedEtcdSpec := hcp.Spec.Etcd.Managed
 
 	switch shard.Storage.Type {
@@ -295,6 +329,9 @@ func adaptShardStorage(sts *appsv1.StatefulSet, shard hyperv1.ManagedEtcdShardSp
 			sizeLimit = *managedEtcdSpec.Storage.PersistentVolume.Size
 		} else {
 			sizeLimit = hyperv1.DefaultPersistentVolumeEtcdStorageSize
+		}
+		if existingSizeLimit != nil {
+			sizeLimit = *existingSizeLimit
 		}
 		sts.Spec.VolumeClaimTemplates = nil
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
