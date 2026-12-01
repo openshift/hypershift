@@ -159,6 +159,15 @@ title: OCP Branching Tasks
 ---
 
 ## OCP Branching Tasks for the HyperShift Team
+
+!!! note "Agent skill"
+    AI coding agents can use the repository's
+    `ocp-branching` skill
+    to plan, track, and verify these tasks. This page remains the source of truth for the tasks. An agent that
+    already has the skill active reads or rereads this page for its tasks and treats the skill link as reference
+    only. It must not follow the link to reload or re-invoke the skill, or paste another copy of it into its
+    context. An agent without the skill loads it once through its normal skill mechanism.
+
 These are a set of tasks we need to perform on every OCP branching. We need to:
 
 1. Update the HyperShift Repository to add the latest supported OCP version - Update Supported Version
