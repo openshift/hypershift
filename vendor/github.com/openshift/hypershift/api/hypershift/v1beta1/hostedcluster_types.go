@@ -1505,6 +1505,8 @@ func PlatformTypes() []PlatformType {
 // PlatformSpec specifies the underlying infrastructure provider for the cluster
 // and is used to configure platform specific behavior.
 //
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=AzureGuestPrivateEndpointSubnets,rule=`!self.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.hasValue() || (self.type == "Azure" && self.azure.azureAuthenticationConfig.azureAuthenticationConfigType == "WorkloadIdentities")`,message="guestPrivateEndpointSubnets is only supported on self-managed Azure"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=AzureGuestPrivateEndpointSubnets,rule="self.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.hasValue() == oldSelf.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.hasValue()",message="guestPrivateEndpointSubnets can only be set when the cluster is created"
 // +openshift:validation:FeatureGateAwareXValidation:featureGate=GCPPlatform,rule="(has(self.gcp) && has(self.gcp.resourceTags)) == (has(oldSelf.gcp) && has(oldSelf.gcp.resourceTags))",message="resourceTags may only be configured during installation"
 // +openshift:validation:FeatureGateAwareXValidation:featureGate=GCPPlatform,rule="!has(oldSelf.gcp) || !has(oldSelf.gcp.delegation) || (has(self.gcp) && has(self.gcp.delegation))",message="delegation cannot be removed once set"
 type PlatformSpec struct {
@@ -3157,6 +3159,8 @@ type OperatorConfiguration struct {
 // +kubebuilder:printcolumn:name="DP Progress",type="string",JSONPath=".status.version.history[0].state",description="Data Plane Progress",priority=1
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.spec) || !has(oldSelf.spec.infraID) || (has(self.spec) && has(self.spec.infraID))",message="infraID cannot be removed once set"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.spec) || !has(oldSelf.spec.clusterID) || (has(self.spec) && has(self.spec.clusterID))",message="clusterID cannot be removed once set"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=AzureGuestPrivateEndpointSubnets,rule=`!self.?spec.platform.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.?apiServerSubnetID.hasValue() || self.spec.services.filter(s, s.service == "APIServer")[?0].servicePublishingStrategy.type.orValue("") == "Route"`,message="apiServerSubnetID requires APIServer to use Route"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=AzureGuestPrivateEndpointSubnets,rule=`!self.?spec.platform.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.?oauthServerSubnetID.hasValue() || self.spec.services.filter(s, s.service == "OAuthServer")[?0].servicePublishingStrategy.type.orValue("") == "LoadBalancer"`,message="oauthServerSubnetID requires OAuthServer to use LoadBalancer"
 type HostedCluster struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the metadata for the HostedCluster.

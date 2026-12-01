@@ -7404,6 +7404,50 @@ spec:
                                 minItems: 1
                                 type: array
                                 x-kubernetes-list-type: set
+                              guestPrivateEndpointSubnets:
+                                description: |-
+                                  guestPrivateEndpointSubnets selects subnets for Private Endpoints in the guest VNet on self-managed Azure.
+                                  When omitted, both endpoints use the subnet specified by spec.platform.azure.subnetID.
+                                  This configuration requires Private Endpoint subnet placement support from the control plane operator.
+                                  It can only be set when the cluster is created.
+                                minProperties: 1
+                                properties:
+                                  apiServerSubnetID:
+                                    description: |-
+                                      apiServerSubnetID is the Azure resource ID of an existing subnet in the guest VNet for the API server Private Endpoint.
+                                      This field applies to API server Route publishing and selects the subnet for the private router's Private Endpoint.
+                                      When omitted, this endpoint uses the subnet specified by spec.platform.azure.subnetID.
+                                      This field is immutable.
+                                    maxLength: 357
+                                    minLength: 1
+                                    type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid Azure subnet resource
+                                        ID with a subscription UUID
+                                      rule: self.matches("^/subscriptions/([0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}|[{][0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}[}])/resourceGroups/[^/]+/providers/Microsoft\\.Network/virtualNetworks/[^/]+/subnets/[^/]+$")
+                                    - message: must end with a valid Azure subnet
+                                        name
+                                      rule: self.matches("/subnets/[a-zA-Z0-9]([a-zA-Z0-9_.-]{0,78}[a-zA-Z0-9_])?$")
+                                  oauthServerSubnetID:
+                                    description: |-
+                                      oauthServerSubnetID is the Azure resource ID of an existing subnet in the guest VNet for the OAuth server Private Endpoint.
+                                      This field requires OAuth server LoadBalancer publishing, which creates a dedicated Private Endpoint for OAuth.
+                                      When omitted, the dedicated endpoint uses the subnet specified by spec.platform.azure.subnetID.
+                                      This field is immutable.
+                                    maxLength: 357
+                                    minLength: 1
+                                    type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid Azure subnet resource
+                                        ID with a subscription UUID
+                                      rule: self.matches("^/subscriptions/([0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}|[{][0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}[}])/resourceGroups/[^/]+/providers/Microsoft\\.Network/virtualNetworks/[^/]+/subnets/[^/]+$")
+                                    - message: must end with a valid Azure subnet
+                                        name
+                                      rule: self.matches("/subnets/[a-zA-Z0-9]([a-zA-Z0-9_.-]{0,78}[a-zA-Z0-9_])?$")
+                                type: object
+                                x-kubernetes-validations:
+                                - message: guestPrivateEndpointSubnets is immutable
+                                  rule: self == oldSelf
                               natSubnetID:
                                 description: |-
                                   natSubnetID is the Azure resource ID of the subnet used for Private Link Service NAT IP allocation.
@@ -7422,6 +7466,10 @@ spec:
                                     (e.g., /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.Network/virtualNetworks/{vnet}/subnets/{subnet})
                                   rule: self.matches('^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\\.Network/virtualNetworks/[^/]+/subnets/[^/]+$')
                             type: object
+                            x-kubernetes-validations:
+                            - message: guestPrivateEndpointSubnets requires control
+                                plane operator support
+                              rule: '!has(self.guestPrivateEndpointSubnets)'
                           swift:
                             description: |-
                               swift configures Azure Swift pod networking for private API server access.
@@ -7602,6 +7650,14 @@ spec:
                     - vnetID
                     type: object
                     x-kubernetes-validations:
+                    - message: apiServerSubnetID must belong to the guest VNet (vnetID)
+                      rule: '!self.?private.?privateLink.?guestPrivateEndpointSubnets.?apiServerSubnetID.hasValue()
+                        || self.private.privateLink.guestPrivateEndpointSubnets.apiServerSubnetID.lowerAscii().startsWith(self.vnetID.lowerAscii()
+                        + "/subnets/")'
+                    - message: oauthServerSubnetID must belong to the guest VNet (vnetID)
+                      rule: '!self.?private.?privateLink.?guestPrivateEndpointSubnets.?oauthServerSubnetID.hasValue()
+                        || self.private.privateLink.guestPrivateEndpointSubnets.oauthServerSubnetID.lowerAscii().startsWith(self.vnetID.lowerAscii()
+                        + "/subnets/")'
                     - message: private cannot be added or removed after cluster creation
                       rule: has(self.private) == has(oldSelf.private)
                     - message: topology cannot be removed once set
@@ -9279,6 +9335,15 @@ spec:
                 - type
                 type: object
                 x-kubernetes-validations:
+                - message: guestPrivateEndpointSubnets is only supported on self-managed
+                    Azure
+                  rule: '!self.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.hasValue()
+                    || (self.type == "Azure" && self.azure.azureAuthenticationConfig.azureAuthenticationConfigType
+                    == "WorkloadIdentities")'
+                - message: guestPrivateEndpointSubnets can only be set when the cluster
+                    is created
+                  rule: self.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.hasValue()
+                    == oldSelf.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.hasValue()
                 - message: resourceTags may only be configured during installation
                   rule: (has(self.gcp) && has(self.gcp.resourceTags)) == (has(oldSelf.gcp)
                     && has(oldSelf.gcp.resourceTags))
@@ -11609,6 +11674,14 @@ spec:
             type: object
         type: object
         x-kubernetes-validations:
+        - message: apiServerSubnetID requires APIServer to use Route
+          rule: '!self.?spec.platform.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.?apiServerSubnetID.hasValue()
+            || self.spec.services.filter(s, s.service == "APIServer")[?0].servicePublishingStrategy.type.orValue("")
+            == "Route"'
+        - message: oauthServerSubnetID requires OAuthServer to use LoadBalancer
+          rule: '!self.?spec.platform.?azure.?private.?privateLink.?guestPrivateEndpointSubnets.?oauthServerSubnetID.hasValue()
+            || self.spec.services.filter(s, s.service == "OAuthServer")[?0].servicePublishingStrategy.type.orValue("")
+            == "LoadBalancer"'
         - message: infraID cannot be removed once set
           rule: '!has(oldSelf.spec) || !has(oldSelf.spec.infraID) || (has(self.spec)
             && has(self.spec.infraID))'

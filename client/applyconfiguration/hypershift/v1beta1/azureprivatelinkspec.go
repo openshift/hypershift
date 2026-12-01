@@ -24,8 +24,9 @@ import (
 // AzurePrivateLinkSpecApplyConfiguration represents a declarative configuration of the AzurePrivateLinkSpec type for use
 // with apply.
 type AzurePrivateLinkSpecApplyConfiguration struct {
-	NATSubnetID                    *hypershiftv1beta1.AzureSubnetResourceID `json:"natSubnetID,omitempty"`
-	AdditionalAllowedSubscriptions []hypershiftv1beta1.AzureSubscriptionID  `json:"additionalAllowedSubscriptions,omitempty"`
+	NATSubnetID                    *hypershiftv1beta1.AzureSubnetResourceID            `json:"natSubnetID,omitempty"`
+	AdditionalAllowedSubscriptions []hypershiftv1beta1.AzureSubscriptionID             `json:"additionalAllowedSubscriptions,omitempty"`
+	GuestPrivateEndpointSubnets    *AzureGuestPrivateEndpointSubnetsApplyConfiguration `json:"guestPrivateEndpointSubnets,omitempty"`
 }
 
 // AzurePrivateLinkSpecApplyConfiguration constructs a declarative configuration of the AzurePrivateLinkSpec type for use with
@@ -49,5 +50,13 @@ func (b *AzurePrivateLinkSpecApplyConfiguration) WithAdditionalAllowedSubscripti
 	for i := range values {
 		b.AdditionalAllowedSubscriptions = append(b.AdditionalAllowedSubscriptions, values[i])
 	}
+	return b
+}
+
+// WithGuestPrivateEndpointSubnets sets the GuestPrivateEndpointSubnets field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the GuestPrivateEndpointSubnets field is set to the value of the last call.
+func (b *AzurePrivateLinkSpecApplyConfiguration) WithGuestPrivateEndpointSubnets(value *AzureGuestPrivateEndpointSubnetsApplyConfiguration) *AzurePrivateLinkSpecApplyConfiguration {
+	b.GuestPrivateEndpointSubnets = value
 	return b
 }

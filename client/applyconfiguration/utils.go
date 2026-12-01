@@ -125,6 +125,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &hypershiftv1beta1.AzureContainerRegistryConfigApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("AzureContainerRegistryCredentialConfig"):
 		return &hypershiftv1beta1.AzureContainerRegistryCredentialConfigApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("AzureGuestPrivateEndpointSubnets"):
+		return &hypershiftv1beta1.AzureGuestPrivateEndpointSubnetsApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("AzureKMSKey"):
 		return &hypershiftv1beta1.AzureKMSKeyApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("AzureKMSSpec"):
