@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -217,7 +218,7 @@ func GenerateTestSuite(suiteSpec SuiteSpec) {
 			})
 
 			generateOnCreateTable(suiteSpec.Tests.OnCreate)
-			generateOnUpdateTable(suiteSpec.Tests.OnUpdate, crdFilename)
+			generateOnUpdateTable(suiteSpec.Tests.OnUpdate, crdFilename, suiteSpec.CRDPatches)
 		})
 	}
 }
@@ -280,7 +281,13 @@ func GenerateCRDInstallTest(featureSet string) {
 
 // loadVersionedCRD loads the CRD and keeps only the version matching the suite spec.
 func loadVersionedCRD(suiteSpec SuiteSpec, crdFilename string) (*apiextensionsv1.CustomResourceDefinition, error) {
-	crd, err := loadCRDFromFile(crdFilename)
+	var crd *apiextensionsv1.CustomResourceDefinition
+	var err error
+	if len(suiteSpec.CRDPatches) > 0 {
+		crd, err = getPatchedCRD(crdFilename, suiteSpec.CRDPatches)
+	} else {
+		crd, err = loadCRDFromFile(crdFilename)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("could not load CRD: %w", err)
 	}
@@ -389,7 +396,7 @@ func generateOnCreateTable(onCreateTests []OnCreateTestSpec) {
 }
 
 // generateOnUpdateTable generates a table of tests from the defined OnUpdate tests.
-func generateOnUpdateTable(onUpdateTests []OnUpdateTestSpec, crdFileName string) {
+func generateOnUpdateTable(onUpdateTests []OnUpdateTestSpec, crdFileName string, suitePatches []Patch) {
 	type onUpdateTableInput struct {
 		crdPatches          []Patch
 		initial             []byte
@@ -420,7 +427,7 @@ func generateOnUpdateTable(onUpdateTests []OnUpdateTestSpec, crdFileName string)
 		Expect(err).ToNot(HaveOccurred(), "initial data should be a valid Kubernetes YAML resource")
 
 		if len(in.crdPatches) > 0 {
-			patchedCRD, err := getPatchedCRD(crdFileName, in.crdPatches)
+			patchedCRD, err := getPatchedCRD(crdFileName, slices.Concat(suitePatches, in.crdPatches))
 			Expect(err).ToNot(HaveOccurred(), "could not load patched crd")
 
 			originalCRDObjectKey = objectKey(patchedCRD)

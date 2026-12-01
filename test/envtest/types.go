@@ -23,6 +23,10 @@ type SuiteSpec struct {
 	// When omitted, if there is a single version in the CRD, this is assumed to be the correct version.
 	Version string `json:"version,omitempty"`
 
+	// CRDPatches are applied to the test CRD for the entire suite.
+	// Individual update tests can apply additional initialCRDPatches.
+	CRDPatches []Patch `json:"crdPatches,omitempty"`
+
 	// Tests defines the test cases to run for this test suite.
 	Tests TestSpec `json:"tests"`
 
