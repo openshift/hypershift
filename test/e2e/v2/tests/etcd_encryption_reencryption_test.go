@@ -314,13 +314,16 @@ type rotationCase struct {
 }
 
 // dumpKMSProviderLogs captures current and previous logs from all KMS provider sidecar
-// containers in the control plane namespace and writes them to ${ARTIFACT_DIR}. It is
-// called from a DeferCleanup registered after the rotation-revert cleanup so that it
-// fires first (LIFO order) while the crashing container still exists. If ARTIFACT_DIR
-// is unset (local runs) the function is a no-op.
-func dumpKMSProviderLogs(ctx context.Context, kubeClient kubernetes.Interface, controlPlaneNamespace string) {
-	artifactDir := os.Getenv("ARTIFACT_DIR")
+// containers in the control plane namespace and writes them to artifactDir. It is called
+// from a DeferCleanup registered after the rotation-revert cleanup so that it fires first
+// (LIFO order). It covers the stall/timeout failure path; stage-2 rollout replaces the
+// stage-1 pods before rotation completes, so logs on the success path are not guaranteed.
+func dumpKMSProviderLogs(ctx context.Context, kubeClient kubernetes.Interface, controlPlaneNamespace, artifactDir string) {
 	if artifactDir == "" {
+		return
+	}
+	if err := os.MkdirAll(artifactDir, 0755); err != nil {
+		GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to create artifact dir %s: %v\n", artifactDir, err)
 		return
 	}
 
@@ -335,10 +338,17 @@ func dumpKMSProviderLogs(ctx context.Context, kubeClient kubernetes.Interface, c
 		return
 	}
 
+	kmsContainers := map[string]bool{
+		"azure-kms-provider-active": true,
+		"azure-kms-provider-backup": true,
+		"aws-kms-active":            true,
+		"aws-kms-backup":            true,
+	}
+
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		for _, cs := range pod.Status.ContainerStatuses {
-			if !strings.HasPrefix(cs.Name, "azure-kms-provider") && cs.Name != "aws-kms-active" && cs.Name != "aws-kms-backup" {
+			if !kmsContainers[cs.Name] {
 				continue
 			}
 			for _, previous := range []bool{false, true} {
@@ -349,12 +359,15 @@ func dumpKMSProviderLogs(ctx context.Context, kubeClient kubernetes.Interface, c
 				req := kubeClient.CoreV1().Pods(controlPlaneNamespace).GetLogs(pod.Name, &corev1.PodLogOptions{
 					Container: cs.Name,
 					Previous:  previous,
+					TailLines: ptr.To(int64(5000)),
 				})
 				logStream, err := req.Stream(ctx)
 				if err != nil {
-					if !previous {
-						GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to stream %s/%s logs: %v\n", pod.Name, cs.Name, err)
+					// "not found" is expected for previous logs when the container has never restarted.
+					if previous && strings.Contains(err.Error(), "not found") {
+						continue
 					}
+					GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to stream %s logs for %s/%s: %v\n", suffix, pod.Name, cs.Name, err)
 					continue
 				}
 				logBytes, err := io.ReadAll(logStream)
@@ -412,7 +425,7 @@ func runRotationTest(g Gomega, tc *internal.TestContext, rc rotationCase) {
 	// Registered after the revert DeferCleanup so it fires first (LIFO order), while
 	// any crash-looping container still exists and its logs are still retrievable.
 	DeferCleanup(func() {
-		dumpKMSProviderLogs(tc.Context, mgmtKubeClient, tc.ControlPlaneNamespace)
+		dumpKMSProviderLogs(tc.Context, mgmtKubeClient, tc.ControlPlaneNamespace, tc.ArtifactDir)
 	})
 
 	kasBaseline := captureKASRestartCounts(g, ctx, tc.MgmtClient, tc.ControlPlaneNamespace)
@@ -641,7 +654,7 @@ func AzureKMSConsecutiveKeyRotationTest(getTestCtx internal.TestContextGetter) {
 			// Log capture fires before the revert cleanup (LIFO) so KMS provider
 			// sidecar containers still exist when logs are retrieved.
 			DeferCleanup(func() {
-				dumpKMSProviderLogs(tc.Context, mgmtKubeClient, tc.ControlPlaneNamespace)
+				dumpKMSProviderLogs(tc.Context, mgmtKubeClient, tc.ControlPlaneNamespace, tc.ArtifactDir)
 			})
 
 			By("Performing first key rotation: original -> alternate")
