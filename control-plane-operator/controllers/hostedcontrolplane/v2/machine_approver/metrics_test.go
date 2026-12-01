@@ -37,7 +37,7 @@ func TestMetricsSupported(t *testing.T) {
 	}
 }
 
-func TestMetricsServingResources(t *testing.T) {
+func checkMetricsServingResources(t *testing.T) {
 	for _, tc := range []struct {
 		name, release  string
 		annotations    map[string]string
@@ -102,7 +102,7 @@ func TestMetricsServingResources(t *testing.T) {
 	}
 }
 
-func TestMetricsServiceMonitor(t *testing.T) {
+func TestAdaptServiceMonitor(t *testing.T) {
 	obj, _, err := assets.LoadManifestTemplated(ComponentName, "metrics-service.yaml", nil)
 	if err != nil {
 		t.Fatal(err)

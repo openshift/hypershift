@@ -182,4 +182,5 @@ func TestAdaptDeployment(t *testing.T) {
 			tc.validate(t, deployment)
 		})
 	}
+	t.Run("When serving metrics is supported, it configures TLS and monitoring independently", checkMetricsServingResources)
 }
