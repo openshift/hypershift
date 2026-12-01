@@ -10,7 +10,11 @@ The canonical task list is [docs/content/contribute/branch-process.md](../../../
 (published at <https://hypershift.pages.dev/contribute/branch-process/>). This skill adds a safe way to run that guide:
 it establishes evidence, gates every write behind confirmation, and defines when a task counts as done. It does not
 restate the guide's file-level instructions. Read the guide from the latest upstream `main` at the start of every
-run and again on resume. When the guide adds, removes, or changes tasks, the guide wins. The inventory must include
+run and again on resume. The guide links back to this skill for discovery. With this skill already active, read or
+reread the guide for its tasks and treat its link to this skill as reference only. Do not follow that link to
+reload or re-invoke this skill, or paste another copy of it into context. On resume with this skill still in
+context, reuse it. A genuinely fresh context, without this skill, may load it once through the normal skill
+mechanism. When the guide adds, removes, or changes tasks, the guide wins. The inventory must include
 every task the guide lists, including tasks that this skill does not name.
 
 ## Rules
