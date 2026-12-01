@@ -679,6 +679,7 @@ func setupHostedClusterController(ctx context.Context, mgr ctrl.Manager, opts *S
 
 	hostedClusterReconciler := &hostedcluster.HostedClusterReconciler{
 		Client:                                  mgr.GetClient(),
+		APIReader:                               mgr.GetAPIReader(),
 		ManagementClusterCapabilities:           mgmtClusterCaps,
 		HypershiftOperatorImage:                 operatorImage,
 		RegistryOverrides:                       opts.RegistryOverrides,
