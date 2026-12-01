@@ -18,6 +18,7 @@ import (
 	"github.com/openshift/hypershift/test/e2e/v2/util/mirrorregistry"
 
 	imagev1 "github.com/openshift/api/image/v1"
+	operatorv1 "github.com/openshift/api/operator/v1"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -25,6 +26,24 @@ import (
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestConfigureIngressDisabledConsole(t *testing.T) {
+	g := NewWithT(t)
+	scheme := runtime.NewScheme()
+	g.Expect(operatorv1.AddToScheme(scheme)).To(Succeed())
+	console := &operatorv1.Console{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+		Spec: operatorv1.ConsoleSpec{
+			Ingress: operatorv1.ConsoleIngress{ClientDownloadsURL: "https://downloads.example.com"},
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(console).Build()
+
+	g.Expect(configureIngressDisabledConsole(t.Context(), client)).To(Succeed())
+	g.Expect(client.Get(t.Context(), crclient.ObjectKey{Name: "cluster"}, console)).To(Succeed())
+	g.Expect(console.Spec.Ingress.ConsoleURL).To(Equal("https://console.openshift-console.svc"))
+	g.Expect(console.Spec.Ingress.ClientDownloadsURL).To(Equal("https://downloads.example.com"))
+}
 
 func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 	t.Setenv("HYPERSHIFT_ETCD_KMS_KEY_ARN", "")
@@ -35,11 +54,13 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 		t.Setenv("HYPERSHIFT_DETERMINISTIC_LB_SUBNET", "subnet-test")
 		g := NewWithT(t)
 		specs := (&AWSPlatformConfig{}).ClusterSpecs(t.Context(), "release-image", "n1-image")
-		g.Expect(specs).To(HaveLen(12))
+		g.Expect(specs).To(HaveLen(13))
 		for _, spec := range specs {
 			switch spec.Variant {
 			case "public", "public-rollouts", "managed-dns", "upgrade", "autoscaling", "external-oidc", "image-mirroring", "etcd-sharded", "kms-reencryption":
 				g.Expect(spec.CreateArgs).To(ContainElement("--public-only"), "variant %s", spec.Variant)
+			case "ingress-disabled":
+				g.Expect(spec.CreateArgs).To(ContainElements("--public-only", "--disable-cluster-capabilities=Ingress"))
 			case "karpenter", "karpenter-upgrade":
 				g.Expect(spec.CreateArgs).NotTo(ContainElement("--public-only"), "variant %s", spec.Variant)
 				g.Expect(spec.CreateArgs).To(ContainElement("--endpoint-access=PublicAndPrivate"), "variant %s", spec.Variant)
@@ -152,7 +173,7 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 		// separate shells, so any env-var-conditional variant would produce different
 		// plans in the two steps and cause a mismatch.
 		wantVariants := []string{
-			"autoscaling", "deterministic-lb", "etcd-sharded", "external-oidc", "image-mirroring", "karpenter",
+			"autoscaling", "deterministic-lb", "etcd-sharded", "external-oidc", "image-mirroring", "ingress-disabled", "karpenter",
 			"karpenter-upgrade", "kms-reencryption", "managed-dns", "public", "public-rollouts", "upgrade",
 		}
 		for _, arn := range []string{"", "arn:aws:kms:us-east-1:123456789012:key/test-key"} {
@@ -171,6 +192,14 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 }
 
 func TestAWSPlatformConfigTestMatrix(t *testing.T) {
+	t.Run("When the default AWS plan is built, it should select the Ingress-disabled test on its own guest", func(t *testing.T) {
+		matrix := (&AWSPlatformConfig{}).TestMatrix()
+		want := TestGroup{Name: "ingress-disabled", Variant: "ingress-disabled", LabelFilter: "hosted-cluster-ingress-disabled"}
+		if !slices.Contains(matrix.Parallel, want) {
+			t.Fatalf("TestMatrix parallel group missing %+v", want)
+		}
+	})
+
 	t.Run("When the default AWS plan is built, kms-reencryption is always in the parallel group", func(t *testing.T) {
 		cfg := NewAWSPlatformConfig(AWSPlatformOptions{}, t.TempDir())
 		matrix := cfg.TestMatrix()
