@@ -9,7 +9,6 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	assets "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
-	"github.com/openshift/hypershift/support/backwardcompat"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/podspec"
@@ -18,8 +17,6 @@ import (
 	configv1 "github.com/openshift/api/config/v1"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	"github.com/blang/semver"
 )
 
 // staticManagerArgs are the manager container args defined in the cluster-api deployment asset.
@@ -62,10 +59,11 @@ func wantRateLimitArgs(expected bool) []string {
 	return nil
 }
 
-// backwardCompatibleCAPIImage returns the image the HyperShift Operator pins the CAPI manager to for a payload version.
-func backwardCompatibleCAPIImage(version string) string {
-	return backwardcompat.GetBackwardCompatibleCAPIImage(semver.MustParse(version))
-}
+// pinnedCAPIImage stands in for the backward-compatible image the HyperShift
+// Operator pins the CAPI manager to. The real image is resolved from the
+// pinned release payload at reconciliation time (respecting registry
+// overrides), so its exact pullspec is irrelevant here.
+const pinnedCAPIImage = "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:pinned"
 
 func TestAdaptDeployment(t *testing.T) {
 	t.Parallel()
@@ -82,6 +80,9 @@ func TestAdaptDeployment(t *testing.T) {
 		expectedAnnotKey string
 		// expectClientRateLimitArgs is whether the client rate limit flags must be set exactly once.
 		expectClientRateLimitArgs bool
+		// usesBackwardCompatibleImage is set when imageOverride is the image the
+		// HyperShift Operator pins for old payloads, as opposed to a user override.
+		usesBackwardCompatibleImage bool
 		// expectedFullArgs, when set, is the exact expected manager container args list.
 		expectedFullArgs []string
 	}{
@@ -172,30 +173,33 @@ func TestAdaptDeployment(t *testing.T) {
 			expectClientRateLimitArgs: true,
 		},
 		{
-			name:                      "When version is 4.14.0 and the backward-compatible CAPI image is used, it should add the client rate limit args",
-			version:                   "4.14.0",
-			imageOverride:             backwardCompatibleCAPIImage("4.14.0"),
-			expectedImage:             backwardCompatibleCAPIImage("4.14.0"),
-			expectClientRateLimitArgs: true,
-			expectedFullArgs:          slices.Concat(staticManagerArgs, expectedClientRateLimitArgs),
+			name:                        "When version is 4.14.0 and the backward-compatible CAPI image is used, it should add the client rate limit args",
+			version:                     "4.14.0",
+			imageOverride:               pinnedCAPIImage,
+			usesBackwardCompatibleImage: true,
+			expectedImage:               pinnedCAPIImage,
+			expectClientRateLimitArgs:   true,
+			expectedFullArgs:            slices.Concat(staticManagerArgs, expectedClientRateLimitArgs),
 		},
 		{
-			name:          "When version is 4.18.0 and the backward-compatible CAPI image is used, it should add the client rate limit args",
-			version:       "4.18.0",
-			imageOverride: backwardCompatibleCAPIImage("4.18.0"),
+			name:                        "When version is 4.18.0 and the backward-compatible CAPI image is used, it should add the client rate limit args",
+			version:                     "4.18.0",
+			imageOverride:               pinnedCAPIImage,
+			usesBackwardCompatibleImage: true,
 			unexpectedArgs: []string{
 				"--feature-gates=MachineSetPreflightChecks=false",
 				"--skip-crd-migration-phases=StorageVersionMigration",
 			},
-			expectedImage:             backwardCompatibleCAPIImage("4.18.0"),
+			expectedImage:             pinnedCAPIImage,
 			expectClientRateLimitArgs: true,
 		},
 		{
-			name:                      "When version is 4.20.0 and the backward-compatible CAPI image is used, it should keep existing args and append the client rate limit args",
-			version:                   "4.20.0",
-			imageOverride:             backwardCompatibleCAPIImage("4.20.0"),
-			expectedImage:             backwardCompatibleCAPIImage("4.20.0"),
-			expectClientRateLimitArgs: true,
+			name:                        "When version is 4.20.0 and the backward-compatible CAPI image is used, it should keep existing args and append the client rate limit args",
+			version:                     "4.20.0",
+			imageOverride:               pinnedCAPIImage,
+			usesBackwardCompatibleImage: true,
+			expectedImage:               pinnedCAPIImage,
+			expectClientRateLimitArgs:   true,
 			expectedFullArgs: slices.Concat(staticManagerArgs, []string{
 				"--feature-gates=MachineSetPreflightChecks=false",
 				"--skip-crd-migration-phases=StorageVersionMigration",
@@ -203,11 +207,12 @@ func TestAdaptDeployment(t *testing.T) {
 			}, expectedClientRateLimitArgs),
 		},
 		{
-			name:                      "When version is 4.19.0-rc.2 and the backward-compatible CAPI image is used, it should add the client rate limit args",
-			version:                   "4.19.0-rc.2",
-			imageOverride:             backwardCompatibleCAPIImage("4.19.0-rc.2"),
-			expectedImage:             backwardCompatibleCAPIImage("4.19.0-rc.2"),
-			expectClientRateLimitArgs: true,
+			name:                        "When version is 4.19.0-rc.2 and the backward-compatible CAPI image is used, it should add the client rate limit args",
+			version:                     "4.19.0-rc.2",
+			imageOverride:               pinnedCAPIImage,
+			usesBackwardCompatibleImage: true,
+			expectedImage:               pinnedCAPIImage,
+			expectClientRateLimitArgs:   true,
 		},
 		{
 			name:                      "When version is 4.21.0 and the payload CAPI image is used, it should add the client rate limit args",
@@ -275,7 +280,8 @@ func TestAdaptDeployment(t *testing.T) {
 			releaseProvider := testutil.FakeImageProvider(testutil.WithVersion(tc.version))
 
 			capi := &CAPIManagerOptions{
-				imageOverride: tc.imageOverride,
+				imageOverride:               tc.imageOverride,
+				usesBackwardCompatibleImage: tc.usesBackwardCompatibleImage,
 			}
 
 			cpContext := component.WorkloadContext{

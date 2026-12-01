@@ -1686,6 +1686,143 @@ func TestReconcileCAPICluster(t *testing.T) {
 	}
 }
 
+func TestReconcileCAPIManager(t *testing.T) {
+	t.Parallel()
+
+	// mirroredPin differs from any hardcoded quay.io pullspec so the test
+	// fails if the compatibility pin is not resolved through the release
+	// provider.
+	const mirroredPin = "mirror.example.com/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac"
+	clientRateLimitArgs := []string{
+		"--kube-api-qps=100",
+		"--kube-api-burst=200",
+		"--clustercache-client-qps=100",
+		"--clustercache-client-burst=200",
+	}
+
+	testCases := []struct {
+		name                string
+		hcAnnotations       map[string]string
+		expectedImage       string
+		expectRateLimitArgs bool
+	}{
+		{
+			name:                "When the compatibility pin resolves through the release provider, it should render the mirrored image and the client rate limit args",
+			expectedImage:       mirroredPin,
+			expectRateLimitArgs: true,
+		},
+		{
+			name: "When a user-provided override is set, it should render it without the client rate limit args",
+			hcAnnotations: map[string]string{
+				hyperv1.ClusterAPIManagerImage: "quay.io/custom/capi:v1.0.0",
+			},
+			expectedImage:       "quay.io/custom/capi:v1.0.0",
+			expectRateLimitArgs: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hcluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "hcluster",
+					Namespace:   "clusters",
+					Annotations: tc.hcAnnotations,
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					PullSecret: corev1.LocalObjectReference{Name: "pull-secret"},
+					Release:    hyperv1.Release{Image: "quay.io/openshift-release-dev/ocp-release:4.18.0-x86_64"},
+					Etcd:       hyperv1.EtcdSpec{ManagementType: hyperv1.Managed},
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{},
+					},
+				},
+			}
+			pullSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pull-secret",
+					Namespace: hcluster.Namespace,
+				},
+				Data: map[string][]byte{
+					corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`),
+				},
+			}
+			hcpNs := hcpmanifests.HostedControlPlaneNamespace(hcluster.Namespace, hcluster.Name)
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: hcpNs}}
+			hcp := controlplaneoperator.HostedControlPlane(hcpNs, hcluster.Name)
+
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).
+				WithObjects(hcluster, ns, pullSecret, hcp).Build()
+
+			// The release image carries only the pinned component, remapped to a
+			// mirror, as a release provider with registry overrides would return
+			// it for the pinned release payload.
+			releaseImage := testutils.InitReleaseImageOrDie("4.22.15")
+			for i, tag := range releaseImage.ImageStream.Spec.Tags {
+				if tag.Name == ImageStreamCAPI {
+					releaseImage.ImageStream.Spec.Tags[i].From.Name = mirroredPin
+				}
+			}
+
+			mockCtrl := gomock.NewController(t)
+			mockedProvider := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(mockCtrl)
+			mockedProvider.EXPECT().
+				Lookup(gomock.Any(), gomock.Any(), gomock.Any()).Return(releaseImage, nil).AnyTimes()
+
+			r := &HostedClusterReconciler{
+				Client:                        fakeClient,
+				Clock:                         clocktesting.NewFakeClock(time.Now()),
+				CertRotationScale:             24 * time.Hour,
+				createOrUpdate:                func(reconcile.Request) upsert.CreateOrUpdateFN { return ctrl.CreateOrUpdate },
+				ManagementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+				RegistryProvider: fakeReleaseProvider{
+					releaseProvider: mockedProvider,
+					metadataProvider: fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{
+						Result: &dockerv1client.DockerImageConfig{},
+					},
+				},
+				now: func() metav1.Time { return metav1.NewTime(time.Now()) },
+			}
+
+			cpContext := controlplanecomponent.ControlPlaneContext{
+				Context:                t.Context(),
+				Client:                 fakeClient,
+				HCP:                    hcp,
+				ReleaseImageProvider:   testutil.FakeImageProvider(testutil.WithVersion("4.18.0")),
+				ApplyProvider:          upsert.NewApplyProvider(true),
+				OmitOwnerReference:     true,
+				SkipCertificateSigning: true,
+			}
+
+			err := r.reconcileCAPIManager(cpContext, ctrl.CreateOrUpdate, hcluster, semver.MustParse("4.18.0"))
+			g.Expect(err).NotTo(HaveOccurred())
+
+			deployment := &appsv1.Deployment{}
+			g.Expect(fakeClient.Get(t.Context(), crclient.ObjectKey{Namespace: hcpNs, Name: capimanagerv2.ComponentName}, deployment)).To(Succeed())
+
+			var manager *corev1.Container
+			for i := range deployment.Spec.Template.Spec.Containers {
+				if deployment.Spec.Template.Spec.Containers[i].Name == "manager" {
+					manager = &deployment.Spec.Template.Spec.Containers[i]
+				}
+			}
+			g.Expect(manager).NotTo(BeNil())
+			g.Expect(manager.Image).To(Equal(tc.expectedImage))
+			for _, arg := range clientRateLimitArgs {
+				if tc.expectRateLimitArgs {
+					g.Expect(manager.Args).To(ContainElement(arg))
+				} else {
+					g.Expect(manager.Args).NotTo(ContainElement(arg))
+				}
+			}
+		})
+	}
+}
+
 func TestReconcileAWSResourceTags(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {
@@ -6290,7 +6427,7 @@ func TestReconcileComponents(t *testing.T) {
 			FeatureSet:        configv1.CustomNoUpgrade,
 		}),
 		capiproviderv2.NewComponent(capiDeploymentSpec, nil, hyperv1.AWSPlatform),
-		capimanagerv2.NewComponent(""),
+		capimanagerv2.NewComponent("", false),
 		karpenteroperatorv2.NewComponent(&karpenteroperatorv2.KarpenterOperatorOptions{
 			HyperShiftOperatorImage:   "test-image",
 			ControlPlaneOperatorImage: "cpo-image",
