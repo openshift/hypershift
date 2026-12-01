@@ -33,9 +33,18 @@ every task the guide lists, including tasks that this skill does not name.
   Even then, act only after confirmation.
 - **No duplicates.** Before you plan an issue or PR, search for an existing one, including closed issues and merged
   or closed PRs. Reuse existing items instead of creating new ones. Link a pre-existing PR to the tracker only
-  after the user selects it (see Phase 4) and the tracker's key is verified (see Phase 5).
-- **Tracker before links.** No link of any kind is written until the release tracker exists and its issue key has
-  been verified live (see the tracker gate in Phase 5).
+  after the user selects it and approves its exact title edit (see Phase 4), and the tracker's key is verified (see
+  Phase 5).
+- **The title key is the PR linking step.** Link a PR to the tracker by putting the verified tracker key in its title
+  in the repository's title format. Where it is configured to, OpenShift CI's Jira integration then associates the PR
+  with the tracker automatically. Do not add a separate manual tracker link for a PR, and do not remove existing
+  tracker links. Report the title and the observed association separately (see Phase 3).
+- **Tracker before writes.** Apart from the approved creation or reopening of the tracker itself, no write of any
+  kind happens until the release tracker exists and its issue key has been verified live (see the tracker gate in
+  Phase 5).
+- **Candidates resolved before execution.** Apart from the writes that the candidate gate allows, branching
+  execution does not start or resume until every existing candidate PR is either linked, as verified live, or
+  explicitly discarded as invalid by the requester (see Candidate gate).
 - **Public content only.** PR titles, PR descriptions, PR comments and review replies, commit messages, and
   repository files must not contain private information. This includes internal schedules, chat excerpts,
   non-public Jira content, credentials, and internal hostnames. Reference Jira issues by key instead of copying
@@ -113,18 +122,42 @@ Assign each status from evidence only:
 - **deferred**: intentionally postponed by a gate (for example, GA) or by a user decision. Record the trigger
   condition.
 
-Search each target repository for pre-existing PRs that are relevant to a task, whether or not a Jira issue or
-the tracker references them. Search open, merged, and closed PRs by target branch, version names, changed paths,
-and task keywords. For each candidate, record the following:
+Search each target repository for pre-existing PRs that are relevant to a task, whether or not a Jira issue or the
+tracker references them. Search open, merged, and closed PRs by target branch, version names, changed paths, and task
+keywords. Every candidate found here, or later, enters the candidate gate (see Candidate gate). For each candidate,
+record the following:
 
-| PR URL | Task(s) | Actual coverage | Target branch | State | Validation evidence | Tracker linkage |
-|---|---|---|---|---|---|---|
+| PR URL | Current title | Task(s) | Actual coverage | Target branch | State | Validation evidence | Tracker linkage |
+|---|---|---|---|---|---|---|---|
 
 - **Actual coverage:** what the diff changes, compared with what the task requires. A title or label alone is not
   coverage.
-- **Tracker linkage:** **linked**, **not linked**, or **unknown**. A PR is linked only when the tracker has an
-  issue, web, or remote link to it. A mention of the tracker in the PR alone does not count. When no tracker
-  exists yet, the PR is not linked. When you cannot read the PR or the tracker, the linkage is unknown.
+- **Tracker linkage:** check two things live and keep them apart. The **title** is linked when the live PR title
+  carries the verified tracker key in the repository's title format (for example, `<TRACKER-KEY>: <subject>`, as
+  CONTRIBUTING.md describes, or a comma-separated list such as `<OTHER-KEY>,<TRACKER-KEY>: <subject>`, as the
+  [OpenShift CI Jira integration](https://github.com/openshift/ci-docs/blob/main/content/en/architecture/jira.md)
+  describes). The **association** is an entry in the live tracker's links (a remote, web, or issue link) whose URL
+  matches the PR's URL: present, absent, or not observable (you cannot read the tracker's links). Its source does not
+  matter, and you need not determine it. A URL in the tracker's description, comments, or status section is not an
+  entry. Then record one state:
+  - **linked:** the title is linked and the association is present.
+  - **title linked, association not verified:** the title is linked, and the association is absent or not
+    observable. Record which. This is not a title failure. Do not add a manual link to fill the gap.
+  - **incomplete:** the tracker already has an entry for the PR's URL (an explicit link or an earlier association),
+    but the title lacks the verified key, for example because it has `NO-JIRA` or no key. An incomplete PR is a
+    candidate for an approved title repair (see Phase 4). It is not unknown. The existing entry does not prove that
+    the title changed or that the integration ran. Once the live title carries the verified key, that entry satisfies
+    the association check. If you cannot tell whether the integration created or updated it, do not claim that it did,
+    and do not require evidence that it changed after the title change.
+  - **not linked:** the title lacks the verified key and the tracker has no entry for the PR's URL. When no tracker
+    exists yet, every PR is not linked. When the title lacks the key but you cannot read the tracker's links, record
+    "not linked or incomplete (tracker entry not observable)". The PR is still a candidate for an approved title
+    repair, because the repair does not depend on the tracker entry.
+  - **unknown:** you cannot read the PR title.
+
+  A mention of the tracker in the PR description or comments does not link the title. Labels such as
+  `jira/valid-reference`, bot comments, posted commands, and CI history are not evidence of either the title or the
+  association. Record any other Jira key in the title, because Phase 4 must preserve it or surface it.
 
 Use candidate PRs as evidence regardless of their linkage. Do not plan new work that duplicates what an open or
 merged candidate already covers on the same target branch. A closed, unmerged PR is context only. If closed,
@@ -198,17 +231,50 @@ Present the following:
 - the inventory table
 - the exact list of proposed writes: each Jira create, link, or comment; each branch and PR with its repository,
   base branch, and title; and each CI trigger. Include "link each new PR, run, and dashboard to the tracker" as one
-  class of write, because those artifacts do not exist yet. That class covers only artifacts created under the
-  approved plan. For each PR, include its review follow-through on its own branch as one class of write: replies
-  to reviewers and validated in-scope fix pushes. Also include the monitoring approach, and list any monitoring
-  setup that needs an external write as a write.
-- the unlinked candidate PRs: each PR URL, its task and actual coverage, and the proposed tracker (an existing key,
-  or "to be created"). Ask explicitly which of these PRs to link. PRs with unknown linkage go in a separate list,
-  with the access needed to resolve them. Do not link those PRs until their linkage is known and the user selects
-  them.
+  class of write (for a PR, through the tracker key in its title), because those artifacts do not exist yet. That
+  class covers only artifacts created under the approved plan. For each PR, include its review follow-through on its
+  own branch as one class of write: replies to reviewers and validated in-scope fix pushes. Also include the
+  monitoring approach, and list any monitoring setup that needs an external write as a write.
+- the unlinked candidate PRs, whose linkage is not linked or incomplete: each PR URL, its task and actual coverage,
+  its linkage state and PR state (open, merged, or closed), any existing tracker entry for its URL, and the proposed
+  tracker (an existing key, or "to be created"). For each PR, list the exact title-only repair:
+  - **Title edit:** the current title and the exact proposed title. Replace the `NO-JIRA:` prefix, including its
+    colon, with `<TRACKER-KEY>:` and keep the rest of the title, including the technical subject, unchanged. When
+    the title has no prefix, prepend `<TRACKER-KEY>:` and a space. When the tracker is "to be created",
+    `<TRACKER-KEY>` stays a placeholder that is filled only with the verified key.
+  - **Mechanism:** one of the following, and only where it is available for this PR:
+    - an authorized title edit by an identity that the repository's permissions and policy allow to edit the title
+    - a standalone `/retitle <new-title>` comment, which contains only that command, where the repository's Prow
+      plugin configuration enables the
+      [retitle plugin](https://github.com/kubernetes-sigs/prow/tree/main/pkg/plugins/retitle), the PR's state is
+      supported (the plugin acts on a closed or merged PR only when `allow_closed_issues` is configured), and the
+      acting identity is trusted by the plugin (for example, a repository collaborator) and allowed by policy to
+      post it. The new title must not contain GitHub's issue-closing keywords, which the plugin rejects.
+
+    If no mechanism is available, plan a handoff of the exact title to the PR's author or a repository maintainer.
+  - **Expected association:** whether the integration is expected to associate the PR after the title change. For
+    a PR that is already merged or closed, the integration might not act on a title change, so mark the
+    association as "to be checked", not expected. No manual tracker link is planned. An existing tracker entry for
+    the URL stays as it is.
+
+  Never strip another Jira key from a title. If a title carries another legitimate key, propose adding the tracker
+  key after the existing keys only where the repository's title format accepts more than one key. Do not propose a
+  repair for a PR when the title already has another legitimate key and the format accepts only one, when the
+  repository's title policy does not allow the edit (for example, the branch requires a different kind of key), or
+  when an existing key in the title is ambiguous (for example, it cannot be verified or might belong to another
+  release). Put that PR in the **title conflict list** instead, with what is needed to resolve the conflict, and
+  keep presenting the rest of the plan. Do not edit or link a PR in that list, even if the user names it, until the
+  conflict is resolved and a repair is presented and approved. Ask explicitly which of the unlinked candidate PRs to
+  link with their listed repairs. List PRs whose title is linked but whose association is not verified separately,
+  with the association state. They need no title edit and no manual link. Any further trigger for them, such as a
+  `/jira refresh` comment, is a separate write that needs its own approval. PRs with unknown linkage go in another
+  separate list, with the access needed to resolve them. Do not link or edit those PRs until their linkage is known
+  and the user selects them.
 - the order and dependencies of the writes. Discovery and proposing candidate links are read-only and come first.
-  Every link write depends on the tracker gate in Phase 5. When the tracker is "to be created", show that each
-  link waits for the tracker to be created and its key to be verified.
+  Every write, including each title edit, depends on the tracker gate in Phase 5. When the tracker is "to be
+  created", show that every other write waits for the tracker to be created and its key to be verified.
+- the candidate gate: its state and every unresolved candidate, presented as Candidate gate describes, and the
+  candidates already discarded as invalid, with any reasons given
 - the PR plan: which proposed PRs are independent, which depend on others or overlap with them (for example, the
   same files or branch), and the expected repository reviewers and approvers for each PR (from `OWNERS` files or
   the user, otherwise unknown)
@@ -216,19 +282,100 @@ Present the following:
 - any open questions
 
 Then **stop** and wait for explicit confirmation. Silence, a partial answer, or approval of a different plan is not
-confirmation. Approval can be partial. In that case, execute only the approved items. Linking a pre-existing PR
-requires approval that names it. That means its URL or number, or an explicit reference to the presented list of
-unlinked candidate PRs (for example, "link all PRs in the unlinked candidate list"). Such a reference covers only
-the PRs in that list as presented. It does not cover PRs with unknown linkage or candidates found later. A generic
-approval such as "approve all" or "go ahead" does not authorize any pre-existing PR link. In that case, execute the
-other approved items, link no pre-existing PR, and report the candidates as not approved.
+confirmation. Approval can be partial. In that case, execute only the approved items, and only those that the
+candidate gate allows. Linking a pre-existing PR requires approval that names it. That means its URL or number, or an
+explicit reference to the presented list of unlinked candidate PRs (for example, "link all PRs in the unlinked
+candidate list with their listed repairs"). Such a reference covers only the PRs in that list as presented. It does
+not cover PRs with unknown linkage, PRs in the title conflict list, or candidates found later. Naming a PR from the
+presented list approves its presented repair and nothing else: the exact title edit by the presented mechanism. A
+different title or mechanism needs new approval. A generic approval such as "approve all" or "go ahead" does not
+authorize any pre-existing PR link or title edit. In that case, execute the other approved items that the candidate
+gate allows, link or edit no pre-existing PR, and report the candidates as not approved. A PR that the user excludes
+stays as it is: do not edit its title or link it, and report it as not approved. It stays unresolved for the candidate
+gate unless the requester discards it as invalid (see Candidate gate).
+
+## Candidate gate
+
+Before starting branching execution, and again before resuming it, resolve every existing candidate PR from Phase 3
+in one of two ways. Until then, only the writes listed below that the gate allows may proceed.
+
+- **Linked:** its tracker linkage is **linked** as Phase 3 defines, checked live. The live title carries the verified
+  tracker key, and the live tracker's links include an entry whose URL matches the PR. A readback by an identified
+  person with tracker access counts. Record who checked, when, and what they saw. An unsupported claim does not count.
+- **Discarded as invalid:** the requester explicitly discarded that PR as an invalid candidate and named it by URL, or
+  by repository and number. That explicit discard is enough. Record the PR and when the decision was given, and record
+  the reason if the requester gives one. Do not require a reason, and do not ask a follow-up question only to get one.
+  A discarded PR is not edited or linked, is not presented for repair again, and is reported with its reason, if any.
+  A discard carries over to a resumed or new session only from this conversation or from the user, like the approved
+  plan, never from the tracker's status section. If the PR's live state changes materially (for example, it is
+  reopened, gets new commits, or its title changes), present it again.
+
+Nothing else resolves a candidate. Silence, approval of the plan or scope alone, a disposition that covers only some
+candidates, an exclusion without the invalid disposition, a posted `/retitle` or other comment, an existing manual
+tracker link alone, and an association that is absent, inaccessible, or cannot be verified all leave it unresolved.
+Task verification does not resolve a candidate, and a resolved candidate does not verify a task.
+
+The gate covers only pre-existing candidate PRs. PRs that the approved plan would open do not exist yet. They are new
+work, not candidates, and never prerequisites of the gate. The gate does not wait on task verification, on Phase 6 or
+Phase 7, or on any write other than the ones it allows, so it cannot depend on itself. When every required search ran
+successfully and found no candidates, the gate passes. Record that no candidates were found and which searches were
+run. If any search could not run, the gate is blocked. Name the access needed.
+
+While any candidate is unresolved, only the following may proceed. Each write among them needs its own approval and
+follows the tracker gate in Phase 5:
+
+- read-only planning and verification, including live rechecks and association readback
+- the approved creation or reopening of the tracker
+- the approved title repairs (see Phase 5) that are needed to clear the gate
+- for unresolved candidates only, approved association triggers (for example, a `/jira refresh` comment) and approved
+  handoff requests to a PR's author or a repository maintainer, each a separate write
+
+Every other write waits, including new PRs, links to other artifacts, tracker status updates, comments, CI
+triggers, review follow-through writes, and docs closeout writes. Report reconciliation as pending until the gate
+passes.
+
+Recheck the gate live at the start of execution, on resume, before each further write outside the allowed set,
+before reporting completion in Phase 6 or Phase 7, and whenever a new candidate is found. A new candidate is
+unresolved until it is resolved as above. If the gate no longer holds, stop the other writes and present the
+unresolved candidates.
+
+Present every unresolved candidate, including those whose title is linked but whose association is not verified:
+
+| PR URL | Current title | Linkage state | Resolution path |
+|---|---|---|---|
+
+For each candidate, give exactly one resolution path, and offer the requester the option to discard it as invalid
+by its URL, or by repository and number:
+
+- **Executor repair:** the exact title repair and mechanism from Phase 4, when you can apply it yourself once the
+  requester approves it.
+- **Copy-ready command:** when you cannot post or edit but an authorized human, such as a trusted repository
+  collaborator, can, give one standalone line, `/retitle <new-title>`, with the verified key already filled in. Give
+  it only where it is safe and applicable: the tracker key has been verified live, the repository's Prow plugin
+  configuration enables the retitle plugin and supports the PR's current state, the new title keeps the technical
+  subject and every legitimate other key, fits on one line, and contains no issue-closing keyword, and the PR is not
+  in the title conflict list. The repair still needs the requester's explicit approval, as in Phase 4. Giving the
+  line does not approve posting it. After someone posts it, recheck the live title and the association. The posted
+  comment does not resolve the candidate.
+- **Blocker:** otherwise, name the specific blocker, its owner (or unknown), and the next action. Examples:
+  - The tracker key is not verified yet. Next, approve and establish the tracker. Never give a command with a
+    placeholder key.
+  - The retitle plugin is not available for the PR's state. Next, an authorized title edit by the PR's author or a
+    repository maintainer, or a discard.
+  - The PR is in the title conflict list. Next, the requester resolves the conflict or discards the PR.
+  - The title is already linked, but the association is absent or cannot be observed. Next, someone who can read
+    the tracker verifies the association, an approved trigger such as `/jira refresh` is posted (allowed while the
+    gate is open), or the requester discards the PR.
+  - The linkage is unknown. Next, provide access to read the PR.
 
 ## Phase 5 — Execute the approved items
 
+- Execute only after the candidate gate passes, apart from the writes that the gate allows (see Candidate gate).
 - Immediately before each write, recheck the live state. Someone else might have done the work, a PR might now
   exist, or the mapping might have changed. If the state differs materially from the approved plan, stop and ask
   for reapproval.
-- At the start of execution, once the tracker gate passes, reconcile the tracker (see Tracker reconciliation).
+- At the start of execution, once the tracker gate and the candidate gate pass, reconcile the tracker (see Tracker
+  reconciliation).
 - **Tracker:** reuse the tracker chosen in Phase 2 after re-reading it live and confirming its issue key and that it
   belongs to this release. If reopening it was approved, also confirm that it is open. Create a new one only if
   creating it was approved. In that case, repeat the duplicate search immediately before creating:
@@ -239,31 +386,64 @@ other approved items, link no pre-existing PR, and report the candidates as not 
 
   If the search allows you to proceed, create exactly one, read it back by its issue key, and confirm that it
   belongs to this release. Do not include any link in the create request.
-- **Tracker gate:** write no link (to pre-existing PRs, Jira issues, CI artifacts, or new artifacts), and no comment
-  that lists items to link, until the tracker exists and its issue key has been verified live. If the tracker is
-  missing, ambiguous, or inaccessible, or if its creation or verification fails, report linking as **blocked** and
-  write no links. Do not use a placeholder key. Passing the gate does not authorize any link by itself. Each link
-  still needs the approval or selection described below.
+- **Tracker gate:** apart from the approved creation or reopening of the tracker itself, make no write until the
+  tracker exists and its issue key has been verified live. This covers every link (to pre-existing PRs, Jira issues,
+  CI artifacts, or new artifacts), every PR title edit, every comment that lists items to link, and every other
+  planned write. If the tracker is missing, ambiguous, or inaccessible, or if its creation or verification fails,
+  report linking and the writes that wait on the gate as **blocked**, and make none of them. Do not use a
+  placeholder key. Passing the gate does not authorize any write by itself. Each write still needs the approval or
+  selection described in Phase 4 and below.
 - **Tracker links:** once the gate passes, link the tracker to the following, whether you created it or it already
   existed:
   - the approved existing Jira issues and CI artifacts
   - every new PR, run, and dashboard created under the plan
   - only the pre-existing PRs that the user selected
 
-  Before each link, check whether it already exists. Do not edit an existing PR to link it. Add the link from the
-  tracker side instead. A newly found candidate PR is not linked until the user selects it. Use Jira issue links
-  for Jira items and web links for the rest, as the project and your access allow. If you lack permission, list
-  the missing links for a human to add. Do not work around access rules.
-- **PRs:** put one logical change in each PR for each repository and branch. Reference only the verified tracker key
-  in the title, description, and commit messages, as CONTRIBUTING.md requires. Link the canonical guide, and
-  include only public information. OpenShift CI's Jira integration reads the key in a PR title (see the
-  `jira/valid-reference` label in CONTRIBUTING.md) and can associate the PR with that issue. Treat opening such a PR
-  as a link write. If the tracker gate has not passed, do not open it. Report it as blocked, or ask. Push to your
-  fork unless the repository's process says otherwise.
-- **Parallel PRs:** independent approved PRs may proceed in parallel once their prerequisites, including the
-  tracker gate, are met. Sequence PRs that depend on or overlap with each other. Recheck for an existing PR before
-  opening each one, so that no duplicate is opened. All tracker writes go through one writer, one at a time (see
-  Tracker reconciliation).
+  Link a PR only through the verified tracker key in its title (see Rules). Do not add a manual tracker link for a PR.
+  For the other items, re-read the tracker's links before each link and check whether the link already exists. A
+  newly found candidate PR is not linked until the user selects it. Use Jira issue links for Jira items and web links
+  for CI artifacts and dashboards, as the project and your access allow. If you lack permission, list the missing
+  links for a human to add. Do not work around access rules, and do not remove existing tracker links.
+- **Repairing a selected pre-existing PR's title:** apply only the approved title-only repair:
+  1. Re-read the PR title, its state (open, merged, or closed), and the tracker's links live. If the title differs
+     from the current title presented in Phase 4, stop and ask.
+  2. Confirm that the approved mechanism is still available: the acting identity may edit the title, or the retitle
+     plugin is enabled for the repository, supports the PR's current state, and trusts the acting identity, and
+     policy allows the comment. If it is not available, do not switch to another mechanism without approval. Hand off
+     instead (see below).
+  3. Apply exactly the approved title, with `<TRACKER-KEY>` replaced by the verified key. Never strip or change
+     another key, and never change the technical subject. A `/retitle` comment contains only the command line. A
+     title change is a link write, because CI's Jira integration can write to the tracker in response. Route it
+     through the single tracker writer, one at a time (see Tracker reconciliation).
+  4. Re-read the live PR title. The title repair succeeded only when the live title equals the approved title. A
+     posted `/retitle` comment, a bot reply, or an existing tracker link does not prove that the title changed. If
+     the title did not change, for example because the plugin refused the request, report the repair as failed and
+     hand off.
+  5. After a successful title change, wait a short, bounded time and, where you can read the tracker, recheck the
+     association: present, absent, or not observable. Do not add a manual link when the association is absent. Report
+     an absent association as a tracker discrepancy (see Tracker reconciliation), and report a not observable one as
+     not verified, with the access needed. Neither undoes the title success. Any further trigger, such as a
+     `/jira refresh` comment, is a separate write that needs its own approval.
+
+  If the title edit or the comment is denied, unsupported for the PR's state, or otherwise unavailable, keep every
+  existing tracker link, and record a handoff of the exact approved title to the PR's author or a repository
+  maintainer. Asking them in a PR comment is a write that needs approval. Report the PR's linkage as **incomplete**
+  or **not linked**, as Phase 3 defines. Do not work around the denial: do not use other accounts or tokens, push to
+  the author's branch, open a replacement PR, or add a manual tracker link instead. Do not treat CI history, labels,
+  or bot comments as evidence that the title changed or that the association exists.
+- **PRs:** put one logical change in each PR for each repository and branch. Open each new PR with the verified
+  tracker key in its title from creation, in the repository's title format (for example, `<TRACKER-KEY>: <subject>`,
+  as CONTRIBUTING.md requires). Never open it with `NO-JIRA` or without a key and rename it later. Reference only the
+  verified tracker key in the description and commit messages, where the repository's conventions allow keys there.
+  Link the canonical guide, and include only public information. OpenShift CI's Jira integration reads the key in a PR
+  title (see the `jira/valid-reference` label in CONTRIBUTING.md) and, where configured, associates the PR with that
+  issue. Treat opening such a PR as a link write. If the tracker gate has not passed, do not open it. Report it as
+  blocked, or ask. After opening it, recheck the association as in step 5 above, without adding a manual link. Push to
+  your fork unless the repository's process says otherwise.
+- **Parallel PRs:** independent approved PRs may proceed in parallel once their prerequisites, including the tracker
+  gate and the candidate gate, are met. Sequence PRs that depend on or overlap with each other. Recheck for an
+  existing PR before opening each one, so that no duplicate is opened. All tracker writes go through one writer, one
+  at a time (see Tracker reconciliation).
 - **Review follow-through:** the agent that opens a branching PR owns its follow-through through merge and until
   the task is verified. This is separate from the repository's reviewers and approvers. Their decisions are not
   replaced.
@@ -284,38 +464,50 @@ other approved items, link no pre-existing PR, and report the candidates as not 
 
 ## Phase 6 — Verify and report
 
-A task is complete only when it is **verified** as defined in Phase 3. Task verification depends on implementation
-and validation evidence, not on tracker link status. Tracker linkage is reported separately below. The branching
-work as a whole is complete only when every task is verified, tracker linkage is complete, the tracker status is
-reconciled with no unresolved discrepancy, and the docs closeout in Phase 7 is complete. An opened PR is still in
-progress. Report every task, including tasks that were not approved or not executed, in exactly one of these status
-groups: Verified, In progress, Missing, Blocked, or Deferred. For each PR opened under the approved plan that is not
-verified, also give its review monitoring state or its handoff. Then report Tracker and Guide drift:
+A task is complete only when it is **verified** as defined in Phase 3. Task verification depends on implementation and
+validation evidence, not on tracker link status. Tracker linkage is reported separately below. The branching work as a
+whole is complete only when every task is verified, tracker linkage is complete, the tracker status is reconciled with
+no unresolved discrepancy, the candidate gate holds when rechecked live, and the docs closeout in Phase 7 is complete.
+An opened PR is still in progress. Report every task, including tasks that were not approved or not executed, in
+exactly one of these status groups: Verified, In progress, Missing, Blocked, or Deferred. For each PR opened under the
+approved plan that is not verified, also give its review monitoring state or its handoff. Then report Tracker and
+Guide drift:
 
 - **Verified:** PR or commit links and validation links.
 - **In progress:** link, what remains, and owner.
 - **Missing:** the task, its owner (or unknown), and the next action. Cite any closed, unmerged PR as context.
 - **Blocked:** blocker and who can clear it.
 - **Deferred:** trigger condition and owner. Deferred items do not count as done.
-- **Tracker:** its link, and confirmation that every approved link and every new PR, run, and dashboard created
-  under the plan is linked to it, or is listed as missing for a human to add. List separately the candidate PRs
-  that were not approved for linking and the ones whose linkage is unknown. Do not count them as linked. Do not
-  report tracker linkage as complete while any of them remain. They do not lower the verification requirement for
-  any task. If the tracker gate did not pass, report linking as blocked, with the reason. Tracker linkage is
-  complete only when every required link exists on the tracker. Links listed for a human to add do not count.
-  Also report the status section's state: its as-of time and any remaining discrepancies, or a blocked or
-  unapproved update with the reason (see Tracker reconciliation).
+- **Tracker:** its link, and confirmation that every approved link and every new PR, run, and dashboard created under
+  the plan is linked to it, or is listed as missing for a human to add. A PR is linked through the tracker key in its
+  title. A PR that lacks it is listed with its failed or handed-off title repair, not as a link for a human to add.
+  For each PR, report the title result and the association separately (see Phase 3). List each PR whose title is
+  linked but whose association is absent or not observable, with which one it is. List separately the candidate PRs
+  that were not approved for linking (other than those discarded as invalid), the PRs in the title conflict list, and
+  the ones whose linkage is unknown. Do not count any of them as linked. Do not report tracker linkage as complete
+  while any of them remain. They do not lower the verification requirement for any task, and task verification does
+  not depend on them. If the tracker gate did not pass, report linking and the writes that wait on it as blocked, with
+  the reason. Tracker linkage is complete only when every required link exists on the tracker and every required PR is
+  linked. An absent or unverified association keeps it incomplete until the association is observed or the user
+  resolves the reported discrepancy. For a pre-existing candidate, only the resolutions in Candidate gate apply. Never
+  resolve it with a manual link. Links and title edits listed for a human to make do not count. Report the candidates
+  discarded as invalid separately, with any reasons given. They are not counted as linked, and they do not keep tracker
+  linkage incomplete.
+  Also report the status section's state: its as-of time and any remaining discrepancies, or a blocked, unapproved,
+  or pending (candidate gate open) update with the reason (see Tracker reconciliation).
+- **Candidate gate:** its state when rechecked live, each unresolved candidate with its resolution path (see
+  Candidate gate), and each candidate discarded as invalid, with the requester's reason if one was given.
 - **Guide drift:** places where the guide no longer matches the repositories or the work. These are inputs to
   the closeout in Phase 7, together with the closeout's status. In the first report, that status is "Not complete
   (not started)". Reporting drift does not close it.
 
 ## Phase 7 — Closeout: keep the canonical guide current
 
-This phase is required before the branching work is declared complete. Start it once the Phase 6 report exists,
-even while tasks are still in progress, blocked, or deferred. It does not depend on the completion it gates. Before
+This phase is required before the branching work is declared complete. Start it once the Phase 6 report exists, even
+while tasks are still in progress, blocked, or deferred. It does not depend on the completion it gates. Before
 declaring completion, re-run the comparison if the inventory or evidence has changed since the last review. Also
-recheck tracker linkage, including any docs PR created in this phase, and reconcile the tracker status section.
-This phase does not waive task verification, required tracker links, or scope approval.
+recheck tracker linkage, including any docs PR created in this phase, recheck the candidate gate live, and reconcile
+the tracker status section. This phase does not waive task verification, required tracker links, or scope approval.
 
 1. **Compare.** Re-read the current canonical guide from upstream `main`. Compare it with the complete inventory and
    evidence across all repositories and branches, including conditional and deferred tasks and the guide drift
@@ -338,9 +530,10 @@ This phase does not waive task verification, required tracker links, or scope ap
    that names this docs scope before any docs write, unless that exact docs PR was already in the approved plan. A
    generic approval does not cover it.
 5. **Execute and verify.** Execute the approved docs writes under the Phase 5 rules, including the fresh-state and
-   duplicate rechecks and the PR rules. A docs PR opened under the approved plan is new work, so link it to the
-   tracker once the tracker gate passes. A reused pre-existing docs PR is a candidate. Link it only if the user
-   selected it. Track the docs PR to merge. Then read the canonical source on upstream `main` and confirm
+   duplicate rechecks and the PR rules. A docs PR opened under the approved plan is new work. Open it only after the
+   tracker gate passes, with the verified tracker key in its title from creation (see PRs in Phase 5). A reused
+   pre-existing docs PR is a candidate. Link it only through an approved title repair, and only if the user
+   selected it (see Phase 4). Track the docs PR to merge. Then read the canonical source on upstream `main` and confirm
    that the approved update is there. An open, in-review, or blocked docs PR does not complete the closeout. Review
    follow-through in Phase 5 applies to a docs PR opened under the plan. A reused pre-existing docs PR stays with its
    author.
@@ -369,19 +562,22 @@ The status section is not the approved plan either. Never derive approval or tas
   Name where that section lives, and reuse an existing checklist on the tracker instead of adding a second one.
   Any other tracker write needs its own approval. If the class is not approved, report reconciliation as not
   approved. The branching work then cannot be declared complete.
-- **Status section.** Once the tracker gate in Phase 5 passes, keep one clearly identified current status section
-  on the tracker. It records the as-of time and the release and branch scope. For each task, it records the
-  status (including in progress, missing, blocked, and deferred), the owner or unknown, the blocker or trigger,
-  the next action, the validation evidence, the link state, and, for PRs opened under the plan, the review
-  monitoring state or handoff. It also records the Phase 7 closeout status.
-  Record a task whose evidence you could not check as blocked, with the access needed, not as its last known
-  status. The as-of time is the time of the evidence actually checked. Never set it later than that.
-- **Checkpoints.** Reconcile at the start of approved execution, and after material changes made by people or by
-  this run, such as PR or CI changes, blockers, handoffs, and guide updates. Also reconcile before pausing or
-  handing off, and at the Phase 7 closeout. Reconciliation happens at these checkpoints, not continuously in the
-  background. A checkpoint update that records live state stays within the approved class. It may not add new
-  links or new scope. Write the closeout reconciliation only after the closeout outcome is known (after step 5, or
-  on recording "Complete, no gaps"), so steps 1–4 of Phase 7 stay read-only.
+- **Status section.** Once the tracker gate in Phase 5 and the candidate gate pass, keep one clearly identified
+  current status section on the tracker. It records the as-of time and the release and branch scope. For each task, it
+  records the status (including in progress, missing, blocked, and deferred), the owner or unknown, the blocker or
+  trigger, the next action, the validation evidence, the link state (for PRs: linked, title linked with the
+  association not verified, incomplete, not linked, or unknown), and, for PRs opened under the plan, the review
+  monitoring state or handoff. It also records the candidate gate state, each candidate discarded as invalid with its
+  reason if one was given, and the Phase 7 closeout status. Record a task whose evidence you could not check as
+  blocked, with the access needed, not as its last known status. The as-of time is the time of the evidence actually
+  checked. Never set it later than that.
+- **Checkpoints.** Reconcile at the start of approved execution, and after material changes made by people or by this
+  run, such as PR or CI changes, blockers, handoffs, and guide updates. Also reconcile before pausing or handing off,
+  and at the Phase 7 closeout. Reconciliation happens at these checkpoints, not continuously in the background. While
+  the candidate gate is open, a checkpoint only compares and reports the update as pending. A checkpoint update that
+  records live state stays within the approved class. It may not add new links or new scope. Write the closeout
+  reconciliation only after the closeout outcome is known (after step 5, or on recording "Complete, no gaps"), so
+  steps 1–4 of Phase 7 stay read-only.
 - **Writing.** Write only approved tracker updates. When PRs progress in parallel, route all tracker writes,
   including links and status updates, through a single writer, one at a time, so that no update overwrites
   another. Re-read the tracker immediately before writing, update only the agreed section, and preserve human
@@ -404,13 +600,14 @@ The status section is not the approved plan either. Never derive approval or tas
 On resume, or in a new session, do the following:
 
 1. Re-read the guide.
-2. Redo Phases 1–3 from the live state, including the tracker search, the existing tracker links, and the search
-   for candidate PRs. Do not trust earlier reports. Present any newly found candidates for selection. PRs created
-   under the last approved plan stay in the new-work class and are not candidates. Recheck the closeout state in
-   Phase 7 from live state, including any docs PR and the canonical source on upstream `main`. Run the tracker
-   reconciliation comparison. Recheck the review state and any handoff of each PR opened under the approved plan.
-   Do not assume that monitoring from an earlier session is still active. Confirm it, re-arrange it within the
-   approved scope, or record a handoff.
+2. Redo Phases 1–3 from the live state, including the tracker search, the existing tracker links, each PR's live title
+   and association, and the search for candidate PRs. Do not trust earlier reports. Present any newly found candidates
+   for selection, and recheck the candidate gate live before any write that it does not allow. PRs created under the
+   last approved plan stay in the new-work class and are not candidates. Recheck the closeout state in Phase 7 from
+   live state, including any docs PR and the canonical source on upstream `main`. Run the tracker reconciliation
+   comparison. Recheck the review state and any handoff of each PR opened under the approved plan. Do not assume that
+   monitoring from an earlier session is still active. Confirm it, re-arrange it within the approved scope, or record
+   a handoff.
 3. Compare the results with the last approved plan. That plan comes from this conversation or from the user. Do not
    store it with a write. If it is unavailable, treat the run as fresh and require full approval.
 4. If the scope changed materially, ask for reapproval.
