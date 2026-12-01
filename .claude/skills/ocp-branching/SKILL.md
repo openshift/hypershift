@@ -114,13 +114,20 @@ Assign each status from evidence only:
 
 - **verified**: merged in every target branch, and the named validation was observed passing. Cite the PR or commit
   and the check, run, or dashboard as evidence. Citing evidence does not link it to the tracker.
-- **in progress**: an open PR exists, or the change is merged but has no validation evidence yet.
+- **in progress**: an open PR exists, the change is merged but has no validation evidence yet, or the task is
+  partially covered and no remaining branch makes it blocked or deferred (see below).
 - **missing**: all prerequisites are met, and no implemented change and no open or merged PR covers the task. A
   closed, unmerged PR does not change this status.
 - **blocked**: a prerequisite, an external dependency, or access is missing. Name the blocker and who can clear it.
   If you could not check something, mark it blocked and say what access is needed. Do not report it as done.
 - **deferred**: intentionally postponed by a gate (for example, GA) or by a user decision. Record the trigger
   condition.
+
+A task with several target branches gets exactly one status. When it is verified on some target branches but not on
+others, it is partially covered: it is neither verified nor missing. Classify it from its remaining branches: blocked
+if any remaining branch is blocked, otherwise deferred if a gate or a user decision postpones every remaining branch,
+otherwise in progress, even when no PR exists yet for a remaining branch. Name the verified branches and each
+remaining branch with its next action. Never report a partially covered task as covering every branch.
 
 Search each target repository for pre-existing PRs that are relevant to a task, whether or not a Jira issue or the
 tracker references them. Search open, merged, and closed PRs by target branch, version names, changed paths, and task
@@ -159,12 +166,12 @@ record the following:
   `jira/valid-reference`, bot comments, posted commands, and CI history are not evidence of either the title or the
   association. Record any other Jira key in the title, because Phase 4 must preserve it or surface it.
 
-Use candidate PRs as evidence regardless of their linkage. Do not plan new work that duplicates what an open or
-merged candidate already covers on the same target branch. A closed, unmerged PR is context only. If closed,
-unmerged PRs are the only PRs for unfinished work, classify the task as **missing** when the prerequisites are met
-and nothing else covers it, and cite the closed PR. Do not reopen or replace it automatically. Reopening it or
-opening a new PR is a planned write that needs approval. An open or merged PR without the named validation is
-still **in progress**, not verified.
+Use candidate PRs as evidence regardless of their linkage. Do not plan new work that duplicates what an open or merged
+candidate already covers on the same target branch. A closed, unmerged PR is context only. For a task with no verified
+target branch, if closed, unmerged PRs are the only PRs for unfinished work, classify the task as **missing** when the
+prerequisites are met and nothing else covers it, and cite the closed PR. Do not reopen or replace it automatically.
+Reopening it or opening a new PR is a planned write that needs approval. An open or merged PR without the named
+validation is still **in progress**, not verified.
 
 The following checks add evidence and validation to the guide's tasks. They do not replace the guide's instructions:
 
@@ -303,12 +310,13 @@ in one of two ways. Until then, only the writes listed below that the gate allow
   tracker key, and the live tracker's links include an entry whose URL matches the PR. A readback by an identified
   person with tracker access counts. Record who checked, when, and what they saw. An unsupported claim does not count.
 - **Discarded as invalid:** the requester explicitly discarded that PR as an invalid candidate and named it by URL, or
-  by repository and number. That explicit discard is enough. Record the PR and when the decision was given, and record
-  the reason if the requester gives one. Do not require a reason, and do not ask a follow-up question only to get one.
-  A discarded PR is not edited or linked, is not presented for repair again, and is reported with its reason, if any.
-  A discard carries over to a resumed or new session only from this conversation or from the user, like the approved
-  plan, never from the tracker's status section. If the PR's live state changes materially (for example, it is
-  reopened, gets new commits, or its title changes), present it again.
+  by repository and number. An explicit rejection of the named PR as unrelated to the branching work, or to every task
+  it was presented for, is such a discard. That explicit discard is enough. Record the PR and when the decision was
+  given, and record the reason if the requester gives one. Do not require a reason, and do not ask a follow-up
+  question only to get one. A discarded PR is not edited or linked, is not presented for repair again, and is reported
+  with its reason, if any. A discard carries over to a resumed or new session only from this conversation or from the
+  user, like the approved plan, never from the tracker's status section. If the PR's live state changes materially
+  (for example, it is reopened, gets new commits, or its title changes), present it again.
 
 Nothing else resolves a candidate. Silence, approval of the plan or scope alone, a disposition that covers only some
 candidates, an exclusion without the invalid disposition, a posted `/retitle` or other comment, an existing manual
@@ -540,15 +548,19 @@ the tracker status section. This phase does not waive task verification, require
 
 Report exactly one closeout outcome:
 
-- **Complete, updated:** every approved update is verified in the canonical source on upstream `main`. Cite the
-  merged PR and the file.
+- **Complete, updated:** at least one acknowledged canonical gap exists, every acknowledged gap has an approved
+  update, and each of those updates is verified in the canonical source on upstream `main`. Cite the merged PR and the
+  file for each one. A difference that the user decided is not a canonical gap is recorded as a classification with
+  its reason (see Complete, no gaps) and needs no update. If any acknowledged gap lacks an approved update that is
+  verified on upstream `main`, the outcome is Not complete.
 - **Complete, no gaps:** the full comparison found no canonical gaps. Record this explicitly with the evidence
   compared and each difference judged not to be a gap, with its reason. Do not open a PR. If the user decides
   that a difference is not a canonical gap, record that decision and its reason as a classification, not as an
   unapproved update.
 - **Not complete:** list what is missing, its owner (or unknown), and the next action. This applies when coverage
   cannot be verified (for example, because evidence or access is missing), when a docs PR is open or blocked, or
-  when the update for an acknowledged gap was not approved.
+  when the update for an acknowledged gap was not approved. It also applies while any acknowledged gap remains
+  without a verified merged update, even when the updates for other gaps are verified.
 
 ## Tracker reconciliation
 
