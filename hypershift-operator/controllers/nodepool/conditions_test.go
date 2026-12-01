@@ -1653,6 +1653,7 @@ func TestNodePoolReconciler_SetAllNodesHealthyCondition(t *testing.T) {
 		name            string
 		hc              *hyperv1.HostedCluster
 		machineAge      time.Duration
+		machines        []*v1beta2.Machine // optional; when nil a default machine without NodeHealthy condition is used
 		wantContains    []string
 		wantNotContains []string
 	}{
@@ -1711,6 +1712,67 @@ func TestNodePoolReconciler_SetAllNodesHealthyCondition(t *testing.T) {
 				"Nodes may be unable to reach the API server",
 			},
 		},
+		{
+			name: "When AWS machines are stalled in NodeInspectionFailed past threshold it should include connectivity hint",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: []*v1beta2.Machine{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-1",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-15 * time.Minute)),
+					},
+					Status: v1beta2.MachineStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               string(v1beta2.MachineNodeHealthyCondition),
+								Status:             metav1.ConditionFalse,
+								Reason:             v1beta2.NodeInspectionFailedV1Beta1Reason,
+								Message:            "failed to inspect node",
+								LastTransitionTime: metav1.NewTime(time.Now().Add(-15 * time.Minute)),
+							},
+						},
+					},
+				},
+			},
+			wantContains: []string{
+				"configured API server endpoint",
+				"Nodes may be unable to reach the API server",
+			},
+		},
+		{
+			name: "When AWS machines have recent NodeInspectionFailed it should not include connectivity hint",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: []*v1beta2.Machine{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-1",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
+					},
+					Status: v1beta2.MachineStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               string(v1beta2.MachineNodeHealthyCondition),
+								Status:             metav1.ConditionFalse,
+								Reason:             v1beta2.NodeInspectionFailedV1Beta1Reason,
+								Message:            "failed to inspect node",
+								LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
+							},
+						},
+					},
+				},
+			},
+			wantNotContains: []string{
+				"Nodes may be unable to reach the API server",
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -1731,15 +1793,18 @@ func TestNodePoolReconciler_SetAllNodesHealthyCondition(t *testing.T) {
 				},
 			}
 
-			// Machine without NodeHealthy condition — triggers WaitingForNodeRef.
-			machines := []*v1beta2.Machine{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:              "machine-1",
-						CreationTimestamp: metav1.NewTime(time.Now().Add(-tc.machineAge)),
+			machines := tc.machines
+			if machines == nil {
+				// Default: machine without NodeHealthy condition — triggers WaitingForNodeRef.
+				machines = []*v1beta2.Machine{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:              "machine-1",
+							CreationTimestamp: metav1.NewTime(time.Now().Add(-tc.machineAge)),
+						},
+						Status: v1beta2.MachineStatus{},
 					},
-					Status: v1beta2.MachineStatus{},
-				},
+				}
 			}
 
 			r := &NodePoolReconciler{}

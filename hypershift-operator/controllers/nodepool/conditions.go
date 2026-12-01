@@ -746,7 +746,7 @@ func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodeP
 		}
 	} else {
 		numNotHealthy := 0
-		hasStalledWaitingForNodeRef := false
+		hasStalledConnectivity := false
 		now := time.Now()
 		messageMap := make(map[string][]string)
 
@@ -760,7 +760,7 @@ func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodeP
 				mapMessage := fmt.Sprintf("Machine %s: %s\n", machine.Name, mapReason)
 				messageMap[mapReason] = append(messageMap[mapReason], mapMessage)
 				if isMachineWaitingForNodeRefStalled(machine, now) {
-					hasStalledWaitingForNodeRef = true
+					hasStalledConnectivity = true
 				}
 			} else if condition.Status != metav1.ConditionTrue {
 				status = corev1.ConditionFalse
@@ -773,16 +773,17 @@ func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodeP
 					mapMessage = fmt.Sprintf("Machine %s: %s\n", machine.Name, condition.Reason)
 				}
 				messageMap[mapReason] = append(messageMap[mapReason], mapMessage)
-				if mapReason == capiv1.WaitingForNodeRefV1Beta1Reason && isMachineWaitingForNodeRefStalled(machine, now) {
-					hasStalledWaitingForNodeRef = true
+				if (mapReason == capiv1.WaitingForNodeRefV1Beta1Reason || mapReason == capiv1.NodeInspectionFailedV1Beta1Reason) && isMachineWaitingForNodeRefStalled(machine, now) {
+					hasStalledConnectivity = true
 				}
 			}
 		}
 		if numNotHealthy > 0 {
 			reason, message = aggregateMachineReasonsAndMessages(messageMap, numMachines, numNotHealthy, aggregatorMachineStateHealthy)
-			// Append platform-specific connectivity hint only once a machine has been
-			// stalled in WaitingForNodeRef past the bootstrap grace window.
-			if hasStalledWaitingForNodeRef {
+			// Append platform-specific connectivity hint when a machine has been
+			// stalled in WaitingForNodeRef or NodeInspectionFailed past the bootstrap
+			// grace window.
+			if hasStalledConnectivity {
 				hint := nodeConnectivityHint(hc)
 				if hint != "" && len(message)+1+len(hint) <= maxGlobalMessageLength {
 					message = message + "\n" + hint
@@ -819,7 +820,8 @@ func azureUsesPrivateLink(hc *hyperv1.HostedCluster) bool {
 }
 
 // nodeConnectivityHint returns a platform-specific troubleshooting hint when
-// nodes appear stalled waiting to register with the API server (WaitingForNodeRef).
+// nodes appear stalled waiting to register with the API server
+// (WaitingForNodeRef or NodeInspectionFailed).
 func nodeConnectivityHint(hc *hyperv1.HostedCluster) string {
 	if hc == nil {
 		return ""
