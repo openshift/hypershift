@@ -10,6 +10,7 @@ These are a set of tasks we need to perform on every OCP branching. We need to:
 1. Update the Renovate configuration to include the new release branch - [Update Renovate](#update-renovate-configuration)
 1. Update the GitHub Actions branch filters and verify the checks on the new release branch - [Update GitHub Actions](#update-github-actions-branch-filters)
 1. Update the OpenShift Release repository to fix the step registry configuration files - [OpenShift/Release](#openshiftrelease-repository)
+1. Update the node pool version matrix and release inputs in the OpenShift Release repository - [Update Node Pool Versions and Release Inputs](#update-node-pool-versions-and-release-inputs)
 1. Update TestGrid to include the new OCP version tests - [TestGrid](#update-testgrid)
 1. Add upgrade-from-.0 periodic jobs for ROSA and ARO HCP once the new version is GA - [Upgrade-from-.0 Periodics](#add-upgrade-from-0-periodic-jobs)
 
@@ -18,6 +19,7 @@ These are a set of tasks we need to perform on every OCP branching. We need to:
 
     - There are at least two accepted nightly payloads for the new release.
     - The supported versions in the HyperShift repository are updated.
+    - The node pool version matrices and release inputs in `openshift/release` match the new version.
 
 ---
 ### HyperShift Repository
@@ -118,6 +120,66 @@ We should also ensure that the latest release branch is using the Hypershift Ope
 [Example Release Branch PR (4.21)](https://github.com/openshift/release/pull/69341/files)
 
 [Example Release Branch PR (4.22)](https://github.com/openshift/release/pull/78912/files)
+
+#### Update Node Pool Versions and Release Inputs
+
+Test Platform updates the shared step registry, but the HyperShift-specific matrices and release inputs under `ci-operator/config/openshift/hypershift/` need a manual pass on every branching.
+
+**Node pool skew matrix.** HyperShift supports n-3 skew (`ValidateVersionSkew` in `support/supportedversion/version.go`), and OCP 5.x normalizes onto 4.x (`5.0` == `4.23`), so a HostedCluster at 5.2 requires NodePools at 4.22 or newer. The e2e suites also hardcode the expected skew outcome per level: `test/e2e/nodepool_test.go` registers N1..N3 as supported and N4 as unsupported.
+
+Find every place that pins a NodePool release:
+
+```shell
+grep -n "NODEPOOL_N._VERSION\|n[1-4]minor" ci-operator/config/openshift/hypershift/*.yaml
+```
+
+Update:
+
+- `openshift-hypershift-main.yaml`: `NODEPOOL_N1_VERSION` .. `NODEPOOL_N4_VERSION` for `e2e-aws`, `e2e-aws-minimal`, `e2e-aws-techpreview`, `e2e-aks` and `e2e-aks-autonode`
+- `openshift-hypershift-release-<version>.yaml`: the same tests in the new branch's own presubmit config
+- `openshift-hypershift-release-<version>__periodics.yaml`: the `multi-n1minor` .. `multi-n4minor` candidates, consumed as `OCP_IMAGE_N1` .. `OCP_IMAGE_N4`, and the non-multi `n1minor` candidate consumed as `OCP_IMAGE_N1`
+
+Leave alone on purpose:
+
+- `e2e-aws-5-0` and `e2e-aks-5-0`, which run a 5.0 HostedCluster and keep the older matrix
+- `e2e-v2-aws` and `e2e-v2-azure-self-managed`, which only set `NODEPOOL_N1_VERSION`; that value stays within n-3 across a branching
+
+For a 5.2 HostedCluster the matrix is `5.1 / 5.0 / 4.22 / 4.21`: N-1 and N-2 stay on 5.x, N-3 is the 4.22 skew boundary, and N-4 stays outside the window as the negative case. A stale matrix shows up as:
+
+```text
+incorrect condition: wanted SupportedVersionSkew=True, got SupportedVersionSkew=False: UnsupportedSkew(NodePool minor version 4.21 is less than 4.22, which is the minimum NodePool version compatible with the 5.2 HostedCluster)
+```
+
+[Example PR for the 5.2 matrix](https://github.com/openshift/release/pull/89608)
+
+**Release inputs.** Candidates under `releases:` accept `relative`, which asks the release controller for an older validated payload (`relative: 1` is the previous accepted release in the stream). ci-operator resolves every declared release into the job graph whether or not a job consumes it, so a declaration nothing uses can still fail jobs that are not multi-arch at all. When the stream has a single accepted payload, `e2e-aws` itself fails in 0s:
+
+```text
+could not resolve inputs: could not determine inputs for step [release:multi-initial]: failed to resolve release multi-initial: failed to request latest release: server responded with 404: no tags exist within the release that satisfy the request
+```
+
+Two cases:
+
+- **Declared but not consumed.** Check with `grep -rn "release:multi-initial" ci-operator/step-registry`. If nothing references it, delete the declaration: that removes the dependency without changing what any test does. [Example PR for the 5.2 cleanup](https://github.com/openshift/release/pull/89638)
+- **Consumed as an upgrade baseline** (the periodics pass it as `OCP_IMAGE_PREVIOUS`). Keep `relative: 1`. Dropping it would make "previous release" equal to the current one and turn the upgrade into a no-op.
+
+If a `relative` value does have to change, `make ci-operator-config` must produce no diff, and determinize strips `relative: 0`, so omit the field rather than setting it to zero.
+
+!!! note
+    Waiting for a second accepted payload can deadlock when the release a suite needs `relative: 1` from is itself gated by a blocking verify job: the verify job cannot start until a second nightly is accepted, and no nightly is accepted until that job passes. For the multi-arch stream the blocking job is `hypershift-e2e-aks-multi-x-ax`, declared in `core-services/release-controller/_releases/release-ocp-<version>-multi.json`. Ways out, and who decides:
+
+    - Test Platform can mark that verify job `optional` in the same file while the stream stabilises.
+    - TRT/ART can force-accept a payload.
+    - Test Platform can replace the same-stream `relative: 1` input with the release controller's `upgradeFrom: Previous`.
+
+    None of these is a config edit in the HyperShift repo; each needs agreement with the owning team.
+
+To check the current state of a stream:
+
+```shell
+VERSION=<version>   # the release being branched, e.g. 5.3
+curl -s "https://multi.ocp.releases.ci.openshift.org/api/v1/releasestream/${VERSION}.0-0.nightly-multi/tags" | jq -r '.tags[] | "\(.name) \(.phase)"'
+```
 
 ---
 
