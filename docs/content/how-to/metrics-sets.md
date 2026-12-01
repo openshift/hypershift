@@ -42,7 +42,16 @@ The following components can be specified:
 * cvo
 * olm
 * catalogOperator
+* machineApprover
 * registryOperator
 * nodeTuningOperator
 * controlPlaneOperator
 * hostedClusterConfigOperator
+
+For control-plane payloads 5.2 and later, machine-approver metrics use an HTTPS
+ServiceMonitor with a root-CA-signed serving certificate and the existing
+`metrics-client` scraper certificate. `Telemetry` forwards
+`mapi_current_pending_csr` and `mapi_max_pending_csr`. `SRE` accepts a
+`machineApprover` relabel configuration; if omitted, its metrics are unfiltered.
+`All` forwards every machine-approver metric. Earlier payloads do not expose
+the machine-approver metrics Service or ServiceMonitor.

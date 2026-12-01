@@ -138,6 +138,7 @@ The metrics-proxy dynamically discovers all ServiceMonitors and PodMonitors in t
 | node-tuning-operator | 60000 | Tuning operator health metrics |
 | olm-operator | 8443 | `csv_succeeded`, operator lifecycle metrics |
 | catalog-operator | 8443 | Catalog source sync metrics |
+| machine-approver (control-plane payload 5.2+) | 9192 | `mapi_current_pending_csr`, `mapi_max_pending_csr` |
 
 **PodMonitor-based** (all metrics passed through, no filtering):
 
