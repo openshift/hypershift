@@ -356,6 +356,10 @@ func OLMOperatorServingCertSecret(ns string) *corev1.Secret {
 	return secretFor(ns, "olm-operator-serving-cert")
 }
 
+func MachineApproverServingCertSecret(ns string) *corev1.Secret {
+	return secretFor(ns, "machine-approver-tls")
+}
+
 func OLMCatalogOperatorServingCertSecret(ns string) *corev1.Secret {
 	return secretFor(ns, "catalog-operator-serving-cert")
 }

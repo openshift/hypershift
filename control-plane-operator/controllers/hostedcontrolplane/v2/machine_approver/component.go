@@ -40,6 +40,12 @@ func (a *machineApprover) NeedsManagementKASAccess() bool {
 func NewComponent() component.ControlPlaneComponent {
 	return component.NewDeploymentComponent(ComponentName, &machineApprover{}).
 		WithAdaptFunction(adaptDeployment).
+		WithManifestAdapter("metrics-service.yaml", component.WithPredicate(monitoringEnabled)).
+		WithManifestAdapter(
+			"servicemonitor.yaml",
+			component.WithAdaptFunction(adaptServiceMonitor),
+			component.WithPredicate(monitoringEnabled),
+		).
 		WithPredicate(predicate).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{}).
 		Build()

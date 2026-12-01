@@ -51,6 +51,7 @@ type MetricsSetConfig struct {
 	CVO                             []prometheusoperatorv1.RelabelConfig `json:"cvo,omitempty"`
 	OLM                             []prometheusoperatorv1.RelabelConfig `json:"olm,omitempty"`
 	CatalogOperator                 []prometheusoperatorv1.RelabelConfig `json:"catalogOperator,omitempty"`
+	MachineApprover                 []prometheusoperatorv1.RelabelConfig `json:"machineApprover,omitempty"`
 	RegistryOperator                []prometheusoperatorv1.RelabelConfig `json:"registryOperator,omitempty"`
 	KubeScheduler                   []prometheusoperatorv1.RelabelConfig `json:"kubeScheduler,omitempty"`
 	KubeSchedulerResourceMetrics    []prometheusoperatorv1.RelabelConfig `json:"kubeSchedulerResourceMetrics,omitempty"`
@@ -417,6 +418,21 @@ func OLMRelabelConfigs(set MetricsSet) []prometheusoperatorv1.RelabelConfig {
 				SourceLabels: []prometheusoperatorv1.LabelName{"__name__"},
 			},
 		}
+	}
+}
+
+func MachineApproverRelabelConfigs(set MetricsSet) []prometheusoperatorv1.RelabelConfig {
+	switch set {
+	case MetricsSetTelemetry:
+		return []prometheusoperatorv1.RelabelConfig{{
+			Action:       "keep",
+			Regex:        "mapi_(current|max)_pending_csr",
+			SourceLabels: []prometheusoperatorv1.LabelName{"__name__"},
+		}}
+	case MetricsSetSRE:
+		return sreMetricsSetConfig.MachineApprover
+	default:
+		return nil
 	}
 }
 
