@@ -138,6 +138,7 @@ const (
 	clusterDeletionRequeueDuration      = 5 * time.Second
 	ReportingGracePeriodRequeueDuration = 25 * time.Second
 
+	ImageStreamCAPI            = "cluster-capi-controllers"
 	ImageStreamAutoscalerImage = "cluster-autoscaler"
 
 	controlPlaneOperatorSubcommandsLabel                 = "io.openshift.hypershift.control-plane-operator-subcommands"
@@ -3578,12 +3579,27 @@ func (r *HostedClusterReconciler) reconcileCAPIManager(cpContext controlplanecom
 	}
 
 	imageOverride := hcluster.Annotations[hyperv1.ClusterAPIManagerImage]
+	var usesBackwardCompatibleImage bool
 
-	if imageOverride == "" {
-		imageOverride = backwardcompat.GetBackwardCompatibleCAPIImage(releaseVersion)
+	// When machine management is disabled the CAPI manager component reconciles
+	// into its cleanup path, which must not be blocked by the pinned image
+	// lookup (e.g. when the pull secret is unavailable or the pinned release
+	// cannot be resolved).
+	_, machineManagementDisabled := cpContext.HCP.Annotations[hyperv1.DisableMachineManagement]
+	if imageOverride == "" && !machineManagementDisabled {
+		pullSecret, err := hyperutil.GetPullSecretBytes(cpContext, r.Client, hcluster)
+		if err != nil {
+			return err
+		}
+
+		imageOverride, err = backwardcompat.GetBackwardCompatibleCAPIImage(cpContext, pullSecret, r.RegistryProvider.GetReleaseProvider(), releaseVersion, ImageStreamCAPI)
+		if err != nil {
+			return err
+		}
+		usesBackwardCompatibleImage = imageOverride != ""
 	}
 
-	capiManager := capimanagerv2.NewComponent(imageOverride)
+	capiManager := capimanagerv2.NewComponent(imageOverride, usesBackwardCompatibleImage)
 	if err := capiManager.Reconcile(cpContext); err != nil {
 		return fmt.Errorf("failed to reconcile capi manager component: %w", err)
 	}

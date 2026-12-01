@@ -2,8 +2,12 @@ package backwardcompat
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 
 	"github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/imageregistry"
+	"github.com/openshift/hypershift/support/releaseinfo"
 	supportutil "github.com/openshift/hypershift/support/util"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,23 +42,26 @@ func GetBackwardCompatibleConfigHash(config *v1beta1.ClusterConfiguration) (stri
 // writes status through the v1beta2 API. Payloads at 4.20 or below ship a CAPI
 // controller that writes via v1beta1; the v1beta1→v1beta2 conversion
 // causes high congestion on big envs and drops the phase field, leaving it permanently empty.
-// The pinned image is from OCP 4.22 which includes CAPI 1.13. It is the
-// cluster-capi-controllers component from the pinned OCP release payload
-// quay.io/openshift-release-dev/ocp-release@sha256:1dbbdfdde4bb3f3ed4bca965e810a2990a3913990fb4a57072764b771f604554.
-// Keep this as the component image rather than the release payload so
-// reconciliation does not need to look up the entire pinned payload.
-func GetBackwardCompatibleCAPIImage(releaseVersion semver.Version) string {
+// The pinned image is the given component from the pinned OCP 4.22 release payload,
+// which includes CAPI 1.13. The image is resolved through the release provider
+// so registry overrides (ICSP/IDMS) are respected.
+func GetBackwardCompatibleCAPIImage(ctx context.Context, pullSecret []byte, releaseProvider releaseinfo.Provider, releaseVersion semver.Version, component string) (string, error) {
 	const (
-		backwardCompatibleCAPIImage = "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:c5c3e36db897fae332284e1a681044cd6997a70e8cb9059f810385352e7575ac"
-		minUnaffectedVersion        = "4.21.0-0" // 4.20 was the last version to use CAPI v1beta1.
+		pinnedRelease        = "quay.io/openshift-release-dev/ocp-release@sha256:1dbbdfdde4bb3f3ed4bca965e810a2990a3913990fb4a57072764b771f604554"
+		minUnaffectedVersion = "4.21.0-0" // 4.20 was the last version to use CAPI v1beta1.
 	)
 
 	releaseVersion.Pre = nil
 	if releaseVersion.LT(semver.MustParse(minUnaffectedVersion)) {
-		return backwardCompatibleCAPIImage
+		imageOverride, err := imageregistry.GetPayloadImageFromRelease(ctx, releaseProvider, pinnedRelease, component, pullSecret)
+		if err != nil {
+			return "", fmt.Errorf("error getting backwards compatible image for %s:%s: %w", component, pinnedRelease, err)
+		}
+
+		return imageOverride, nil
 	}
 
-	return ""
+	return "", nil
 }
 
 // NormalizeV1Alpha1ClusterImagePolicy rewrites the apiVersion of ClusterImagePolicy
