@@ -2210,6 +2210,9 @@ const (
 var DefaultPersistentVolumeEtcdStorageSize resource.Quantity = resource.MustParse("8Gi")
 
 // ManagedEtcdStorageSpec describes the storage configuration for etcd data.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistentVolume) || has(self.persistentVolume)",message="persistentVolume cannot be removed once set"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.size) || quantity(string(self.persistentVolume.size)).compareTo(quantity('8Gi')) >= 0",message="persistentVolume.size must be at least 8Gi when persistentVolume is added after creation"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.storageClassName)",message="persistentVolume.storageClassName cannot be set when persistentVolume is added after creation"
 type ManagedEtcdStorageSpec struct {
 	// type is the kind of persistent storage implementation to use for etcd.
 	// Only PersistentVolume is supported at the moment.
@@ -2245,6 +2248,7 @@ type ManagedEtcdStorageSpec struct {
 
 // PersistentVolumeEtcdStorageSpec is the configuration for PersistentVolume
 // etcd storage.
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.storageClassName) == has(self.storageClassName)",message="storageClassName cannot be added or removed after creation"
 type PersistentVolumeEtcdStorageSpec struct {
 	// storageClassName is the StorageClass of the data volume for each etcd member.
 	// See https://kubernetes.io/docs/concepts/storage/persistent-volumes#class-1.
@@ -2257,11 +2261,12 @@ type PersistentVolumeEtcdStorageSpec struct {
 
 	// size is the minimum size of the data volume for each etcd member.
 	// Default is 8Gi.
-	// This field is immutable
+	// This field can be increased but cannot be decreased. Increasing it expands
+	// the existing etcd volumes, which requires a StorageClass that allows volume
+	// expansion. It does not change the etcd backend quota.
 	// +optional
 	// +kubebuilder:default="8Gi"
-	// +immutable
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf", message="Etcd PV storage size is immutable"
+	// +kubebuilder:validation:XValidation:rule="quantity(string(self)).compareTo(quantity(string(oldSelf))) >= 0",message="etcd persistentVolume size cannot be decreased"
 	Size *resource.Quantity `json:"size,omitempty"`
 }
 

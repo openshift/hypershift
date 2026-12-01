@@ -3937,12 +3937,15 @@ spec:
                                 description: |-
                                   size is the minimum size of the data volume for each etcd member.
                                   Default is 8Gi.
-                                  This field is immutable
+                                  This field can be increased but cannot be decreased. Increasing it expands
+                                  the existing etcd volumes, which requires a StorageClass that allows volume
+                                  expansion. It does not change the etcd backend quota.
                                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                                 x-kubernetes-int-or-string: true
                                 x-kubernetes-validations:
-                                - message: Etcd PV storage size is immutable
-                                  rule: self == oldSelf
+                                - message: etcd persistentVolume size cannot be decreased
+                                  rule: quantity(string(self)).compareTo(quantity(string(oldSelf)))
+                                    >= 0
                               storageClassName:
                                 description: |-
                                   storageClassName is the StorageClass of the data volume for each etcd member.
@@ -3953,6 +3956,10 @@ spec:
                                 - message: storageClassName is immutable
                                   rule: self == oldSelf
                             type: object
+                            x-kubernetes-validations:
+                            - message: storageClassName cannot be added or removed
+                                after creation
+                              rule: has(oldSelf.storageClassName) == has(self.storageClassName)
                           restoreSnapshotURL:
                             description: |-
                               restoreSnapshotURL allows an optional URL to be provided where
@@ -3989,6 +3996,17 @@ spec:
                         - message: restoreSnapshotURL cannot be added or removed after
                             creation
                           rule: has(self.restoreSnapshotURL) == has(oldSelf.restoreSnapshotURL)
+                        - message: persistentVolume cannot be removed once set
+                          rule: '!has(oldSelf.persistentVolume) || has(self.persistentVolume)'
+                        - message: persistentVolume.size must be at least 8Gi when
+                            persistentVolume is added after creation
+                          rule: has(oldSelf.persistentVolume) || !has(self.persistentVolume)
+                            || !has(self.persistentVolume.size) || quantity(string(self.persistentVolume.size)).compareTo(quantity('8Gi'))
+                            >= 0
+                        - message: persistentVolume.storageClassName cannot be set
+                            when persistentVolume is added after creation
+                          rule: has(oldSelf.persistentVolume) || !has(self.persistentVolume)
+                            || !has(self.persistentVolume.storageClassName)
                     required:
                     - storage
                     type: object
