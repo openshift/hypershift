@@ -7141,6 +7141,15 @@ A failure here indicates that the role or the key are invalid, or the role doesn
 <td><p>ValidAzureKMSConfig indicates whether the given KMS input for the Azure platform is valid and operational
 A failure here indicates that the input is invalid, or permissions are missing to use the encryption key.</p>
 </td>
+</tr><tr><td><p>&#34;ValidConsoleConfiguration&#34;</p></td>
+<td><p>ValidConsoleConfiguration indicates if the requested console placement
+configuration is valid. It is set on the HostedControlPlane by the
+control plane operator once spec.console is set, and propagated to the
+HostedCluster.
+A failure here requires external user intervention to resolve
+e.g. the console hostname cannot be derived from the API endpoint
+hostname and spec.console.hostname is not set.</p>
+</td>
 </tr><tr><td><p>&#34;ValidGCPCredentials&#34;</p></td>
 <td><p>ValidGCPCredentials indicates if GCP credentials are valid and operational
 for the HostedCluster. This includes service account authentication and
