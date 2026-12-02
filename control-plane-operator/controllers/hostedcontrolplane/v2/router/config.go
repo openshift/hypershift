@@ -12,7 +12,6 @@ import (
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
 	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/support/azureutil"
-	"github.com/openshift/hypershift/support/capabilities"
 	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/netutil"
@@ -20,6 +19,7 @@ import (
 	routev1 "github.com/openshift/api/route/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,15 +28,11 @@ import (
 const (
 	routerConfigKey = "haproxy.cfg"
 
-	// consoleServiceName is the name of the ClusterIP Service the
-	// console-operator creates for the console operand in the HCP namespace
-	// in control-plane placement mode.
+	// consoleServiceName is the ClusterIP Service the console-operator
+	// creates for the console operand in the HCP namespace in placement mode;
+	// it serves TLS on port 8443 (the operator rewrites the upstream 443->8443
+	// service so the platform router can dial the ClusterIP directly).
 	consoleServiceName = "console"
-	// consoleServicePort is the port the console Service serves TLS on. In
-	// placement mode the operator rewrites the upstream 443->8443 service to
-	// serve 8443 directly (the platform router dials the ClusterIP), where
-	// the console bridge pod terminates TLS from the platform-provided
-	// certificate.
 	consoleServicePort = int32(8443)
 )
 
@@ -106,31 +102,23 @@ type backendDesc struct {
 }
 
 // reconcileConsoleBackend resolves the console backend for the HAProxy
-// config, or nil when the console is not served through the router. The gate
-// mirrors the console-operator component's: the Console capability must be
-// enabled and the console hostname must resolve (spec.console.hostname, else
-// api->console derivation). Unlike the component it does not resolve the
-// serving certificate - the router only proxies TLS, it never terminates it.
+// config, or nil when the console is not served through the router. The
+// gate is the shared console placement gate, so the router only proxies the
+// console when the console-operator component runs; the router never
+// terminates TLS, so the serving certificate is not resolved here.
 //
-// The console Service is created by the console-operator operand, not by the
-// CPO, so it may not exist yet when the gate first passes; the error return
-// requeues the reconciliation until it does (the same wait the Azure router
-// readiness check performs for the CPO-owned routes).
+// The console Service is created by the console-operator operand, not by
+// the CPO, so it may not exist yet when the gate first passes. Node
+// bootstrap must never depend on the console: when the Service is missing
+// or has no ClusterIP yet, the console backend is simply left out and the
+// existing periodic requeue plus the config-hash rollout pick it up once
+// the Service is ready.
 func reconcileConsoleBackend(cpContext component.WorkloadContext) (*backendDesc, error) {
-	if !capabilities.IsConsoleCapabilityEnabled(cpContext.HCP.Spec.Capabilities) {
-		return nil, nil
+	var placement consoleoperator.ConsolePlacement
+	if consoleoperator.ConsolePlacementRequested(cpContext.HCP) {
+		placement = consoleoperator.EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version())
 	}
-
-	// The router must proxy the same hostname the operator serves the
-	// console on, so the hostname comes from the shared spec.console
-	// resolution rather than from the operator-managed Route object.
-	hostname, err := consoleoperator.ResolveConsoleHostname(cpContext.HCP)
-	if err != nil {
-		return nil, err
-	}
-	if hostname == "" {
-		// The console hostname cannot be derived yet; the console-operator
-		// component is gated off as well, so there is no backend to serve.
+	if !placement.Enabled {
 		return nil, nil
 	}
 
@@ -141,15 +129,18 @@ func reconcileConsoleBackend(cpContext component.WorkloadContext) (*backendDesc,
 		},
 	}
 	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(svc), svc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("failed to get the console service: %w", err)
 	}
 	if svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == "None" {
-		return nil, fmt.Errorf("waiting for ClusterIP on the console service")
+		return nil, nil
 	}
 
 	return &backendDesc{
 		Name:                 "console",
-		HostName:             hostname,
+		HostName:             placement.ConsoleHostname,
 		DestinationServiceIP: svc.Spec.ClusterIP,
 		DestinationPort:      consoleServicePort,
 	}, nil

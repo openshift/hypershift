@@ -139,55 +139,95 @@ func TestReconcileConsoleBackend(t *testing.T) {
 		}
 	}
 
+	// requestConsole opts into console placement without an explicit
+	// hostname, so the console hostname is derived from the API endpoint.
+	requestConsole := hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"}
+
 	testCases := []struct {
 		name        string
 		hcp         *hyperv1.HostedControlPlane
+		userVersion string
 		objects     []client.Object
 		expected    *backendDesc
 		expectedErr string
 	}{
+		{
+			name: "When console placement is not requested, it should return no backend",
+			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
+				Status:     hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
+			},
+			userVersion: "9.9.9",
+			objects:     []client.Object{consoleService("10.0.0.42")},
+		},
 		{
 			name: "When the console capability is disabled, it should return no backend",
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
+					Console:      requestConsole,
 				},
 				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
-			objects: []client.Object{consoleService("10.0.0.42")},
+			userVersion: "9.9.9",
+			objects:     []client.Object{consoleService("10.0.0.42")},
+		},
+		{
+			name: "When the user release is below the version floor, it should return no backend",
+			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
+			},
+			userVersion: "4.21.0",
+			objects:     []client.Object{consoleService("10.0.0.42")},
+		},
+		{
+			name: "When the API endpoint hostname cannot be mapped, it should return no backend without an error",
+			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: requestConsole,
+				},
+				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "k8s-123.elb.amazonaws.com"}},
+			},
+			userVersion: "9.9.9",
 		},
 		{
 			name: "When the console hostname cannot be derived yet, it should return no backend",
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Status:     hyperv1.HostedControlPlaneStatus{},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: requestConsole,
+				},
 			},
+			userVersion: "9.9.9",
 		},
 		{
-			name: "When the API endpoint hostname cannot be mapped, it should return the error",
+			name: "When the console service does not exist yet, it should return no backend and no error",
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Status:     hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "k8s-123.elb.amazonaws.com"}},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: requestConsole,
+				},
+				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
-			expectedErr: "cannot derive the console hostname",
+			userVersion: "9.9.9",
 		},
 		{
-			name: "When the console service does not exist yet, it should return an error",
+			name: "When the console service has no ClusterIP yet, it should return no backend and no error",
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Status:     hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: requestConsole,
+				},
+				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
-			expectedErr: "failed to get the console service",
-		},
-		{
-			name: "When the console service has no ClusterIP yet, it should return an error",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Status:     hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
+			userVersion: "9.9.9",
 			objects:     []client.Object{consoleService("")},
-			expectedErr: "waiting for ClusterIP on the console service",
 		},
 		{
 			name: "When the console is enabled and the service is ready, it should return the console backend",
@@ -198,10 +238,29 @@ func TestReconcileConsoleBackend(t *testing.T) {
 				},
 				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
-			objects: []client.Object{consoleService("10.0.0.42")},
+			userVersion: "9.9.9",
+			objects:     []client.Object{consoleService("10.0.0.42")},
 			expected: &backendDesc{
 				Name:                 "console",
 				HostName:             "console.explicit.example.com",
+				DestinationServiceIP: "10.0.0.42",
+				DestinationPort:      consoleServicePort,
+			},
+		},
+		{
+			name: "When no hostname is set, it should derive the backend hostname from the API endpoint",
+			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: requestConsole,
+				},
+				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
+			},
+			userVersion: "9.9.9",
+			objects:     []client.Object{consoleService("10.0.0.42")},
+			expected: &backendDesc{
+				Name:                 "console",
+				HostName:             "console.example.com",
 				DestinationServiceIP: "10.0.0.42",
 				DestinationPort:      consoleServicePort,
 			},
@@ -213,9 +272,10 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			t.Parallel()
 
 			cpContext := component.WorkloadContext{
-				Context: t.Context(),
-				Client:  fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(tc.objects...).Build(),
-				HCP:     tc.hcp,
+				Context:                  t.Context(),
+				Client:                   fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(tc.objects...).Build(),
+				HCP:                      tc.hcp,
+				UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)),
 			}
 
 			backend, err := reconcileConsoleBackend(cpContext)
