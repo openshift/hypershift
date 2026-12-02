@@ -3,6 +3,7 @@ package cvo
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -31,11 +32,12 @@ func TestPreparePayloadScript(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
-		platformType hyperv1.PlatformType
-		oauthEnabled bool
-		featureSet   configv1.FeatureSet
-		assertions   func(g Gomega, script string)
+		name                    string
+		platformType            hyperv1.PlatformType
+		oauthEnabled            bool
+		featureSet              configv1.FeatureSet
+		consolePlacementEnabled bool
+		assertions              func(g Gomega, script string)
 	}{
 		{
 			name:         "When platform is AWS and oauth is enabled, it should not remove the oauth console manifest",
@@ -92,31 +94,47 @@ func TestPreparePayloadScript(t *testing.T) {
 			},
 		},
 		{
-			// The in-guest console-operator deployment is replaced by a hosted
-			// control-plane component, so the deployment manifest must be omitted
-			// from the payload on every platform.
-			name:         "When platform is AWS, it should remove the console-operator deployment manifest",
-			platformType: hyperv1.AWSPlatform,
-			oauthEnabled: true,
-			featureSet:   configv1.Default,
+			// The in-guest console-operator deployment is omitted only when the
+			// shared placement gate says the console-operator runs as a control-plane
+			// component; without the opt-in a pre-existing cluster keeps it.
+			name:                    "When platform is AWS and console placement is disabled, it should keep the console-operator deployment manifest",
+			platformType:            hyperv1.AWSPlatform,
+			oauthEnabled:            true,
+			featureSet:              configv1.Default,
+			consolePlacementEnabled: false,
+			assertions: func(g Gomega, script string) {
+				g.Expect(script).NotTo(ContainSubstring("0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"))
+			},
+		},
+		{
+			name:                    "When platform is AWS and console placement is enabled, it should remove the console-operator deployment manifest",
+			platformType:            hyperv1.AWSPlatform,
+			oauthEnabled:            true,
+			featureSet:              configv1.Default,
+			consolePlacementEnabled: true,
 			assertions: func(g Gomega, script string) {
 				g.Expect(script).To(ContainSubstring("rm -f /var/payload/release-manifests/0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"))
 			},
 		},
 		{
-			name:         "When platform is IBMCloud, it should still remove the console-operator deployment manifest",
-			platformType: hyperv1.IBMCloudPlatform,
-			oauthEnabled: true,
-			featureSet:   configv1.Default,
+			// The console-operator component runs on all platforms, so the omit
+			// must not be skipped for IBM Cloud the way the storage operator omits
+			// are (they are excluded from manifestsToOmit below).
+			name:                    "When platform is IBMCloud and console placement is enabled, it should not skip the console-operator deployment omit",
+			platformType:            hyperv1.IBMCloudPlatform,
+			oauthEnabled:            true,
+			featureSet:              configv1.Default,
+			consolePlacementEnabled: true,
 			assertions: func(g Gomega, script string) {
 				g.Expect(script).To(ContainSubstring("rm -f /var/payload/release-manifests/0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"))
 			},
 		},
 		{
-			name:         "When platform is PowerVS, it should still remove the console-operator deployment manifest",
-			platformType: hyperv1.PowerVSPlatform,
-			oauthEnabled: true,
-			featureSet:   configv1.Default,
+			name:                    "When platform is PowerVS and console placement is enabled, it should still remove the console-operator deployment manifest",
+			platformType:            hyperv1.PowerVSPlatform,
+			oauthEnabled:            true,
+			featureSet:              configv1.Default,
+			consolePlacementEnabled: true,
 			assertions: func(g Gomega, script string) {
 				g.Expect(script).To(ContainSubstring("rm -f /var/payload/release-manifests/0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"))
 			},
@@ -216,7 +234,7 @@ func TestPreparePayloadScript(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
 
-			script := preparePayloadScript(tt.platformType, tt.oauthEnabled, tt.featureSet)
+			script := preparePayloadScript(tt.platformType, tt.oauthEnabled, tt.featureSet, tt.consolePlacementEnabled)
 			tt.assertions(g, script)
 		})
 	}
@@ -257,24 +275,29 @@ func TestResourcesToRemove(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
-		platformType hyperv1.PlatformType
-		assertions   func(g Gomega, resources []string)
+		name                    string
+		platformType            hyperv1.PlatformType
+		consolePlacementEnabled bool
+		assertions              func(g Gomega, resources []string)
 	}{
 		{
-			name:         "When platform is IBMCloud, it should return IBM-specific resources without CRDs",
-			platformType: hyperv1.IBMCloudPlatform,
+			name:                    "When platform is IBMCloud, it should return IBM-specific resources without CRDs",
+			platformType:            hyperv1.IBMCloudPlatform,
+			consolePlacementEnabled: false,
 			assertions: func(g Gomega, resources []string) {
 				g.Expect(resources).To(ContainElement("packageserver-pdb"))
 				g.Expect(resources).To(ContainElement("network-operator"))
 				g.Expect(resources).To(ContainElement("default-account-cluster-network-operator"))
 				g.Expect(resources).To(ContainElement("cluster-node-tuning-operator"))
 				g.Expect(resources).To(ContainElement("cluster-image-registry-operator"))
-				g.Expect(resources).To(ContainElement("console-operator"))
 				g.Expect(resources).NotTo(ContainElement("machineconfigs.machineconfiguration.openshift.io"))
 				g.Expect(resources).NotTo(ContainElement("machineconfigpools.machineconfiguration.openshift.io"))
 				g.Expect(resources).NotTo(ContainElement("kube-storage-version-migrator-operator"))
 				g.Expect(resources).NotTo(ContainElement("migrator"))
+				// Console placement is not enabled, so the in-guest console
+				// operator and its operands must stay untouched.
+				g.Expect(resources).NotTo(ContainElement("console-operator"))
+				g.Expect(resources).NotTo(ContainElement("console"))
 			},
 		},
 		{
@@ -289,8 +312,19 @@ func TestResourcesToRemove(t *testing.T) {
 			},
 		},
 		{
-			name:         "When platform is AWS (default), it should return the full list including CRDs and storage operators",
-			platformType: hyperv1.AWSPlatform,
+			name:                    "When console placement is enabled on IBMCloud, it should remove the console operator and its guest operands",
+			platformType:            hyperv1.IBMCloudPlatform,
+			consolePlacementEnabled: true,
+			assertions: func(g Gomega, resources []string) {
+				g.Expect(resources).To(ContainElement("console-operator"))
+				g.Expect(resources).To(ContainElement("console"))
+				g.Expect(resources).To(ContainElement("downloads"))
+			},
+		},
+		{
+			name:                    "When platform is AWS (default), it should return the full list including CRDs and storage operators",
+			platformType:            hyperv1.AWSPlatform,
+			consolePlacementEnabled: true,
 			assertions: func(g Gomega, resources []string) {
 				g.Expect(resources).To(ContainElement("packageserver-pdb"))
 				g.Expect(resources).To(ContainElement("machineconfigs.machineconfiguration.openshift.io"))
@@ -304,11 +338,14 @@ func TestResourcesToRemove(t *testing.T) {
 				g.Expect(resources).To(ContainElement("kube-storage-version-migrator-operator"))
 				g.Expect(resources).To(ContainElement("migrator"))
 				g.Expect(resources).To(ContainElement("console-operator"))
+				g.Expect(resources).To(ContainElement("console"))
+				g.Expect(resources).To(ContainElement("downloads"))
 			},
 		},
 		{
-			name:         "When platform is GCP, it should return the full list including GCP PD CSI driver operator and controller",
-			platformType: hyperv1.GCPPlatform,
+			name:                    "When platform is GCP, it should return the full list including GCP PD CSI driver operator and controller",
+			platformType:            hyperv1.GCPPlatform,
+			consolePlacementEnabled: true,
 			assertions: func(g Gomega, resources []string) {
 				g.Expect(resources).To(ContainElement("cluster-storage-operator"))
 				g.Expect(resources).To(ContainElement("csi-snapshot-controller-operator"))
@@ -318,10 +355,11 @@ func TestResourcesToRemove(t *testing.T) {
 			},
 		},
 		{
-			name:         "When platform is IBMCloud, it should return fewer resources than the default platform",
-			platformType: hyperv1.IBMCloudPlatform,
+			name:                    "When platform is IBMCloud, it should return fewer resources than the default platform",
+			platformType:            hyperv1.IBMCloudPlatform,
+			consolePlacementEnabled: true,
 			assertions: func(g Gomega, resources []string) {
-				defaultResources := extractResourceNames(resourcesToRemove(hyperv1.AWSPlatform))
+				defaultResources := extractResourceNames(resourcesToRemove(hyperv1.AWSPlatform, true))
 				g.Expect(len(resources)).To(BeNumerically("<", len(defaultResources)),
 					"IBMCloud should have fewer resources to remove than the default platform")
 			},
@@ -333,11 +371,51 @@ func TestResourcesToRemove(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
 
-			objects := resourcesToRemove(tt.platformType)
+			objects := resourcesToRemove(tt.platformType, tt.consolePlacementEnabled)
 			names := extractResourceNames(objects)
 			tt.assertions(g, names)
 		})
 	}
+}
+
+// consoleOperandKeys returns kind/namespace/name keys for the console
+// operator and its guest operands in the resourcesToRemove list.
+func consoleOperandKeys(objects []client.Object) []string {
+	var keys []string
+	for _, obj := range objects {
+		namespace := obj.GetNamespace()
+		if namespace != "openshift-console" && namespace != "openshift-console-operator" {
+			continue
+		}
+		keys = append(keys, fmt.Sprintf("%T/%s/%s", obj, namespace, obj.GetName()))
+	}
+	return keys
+}
+
+func TestResourcesToRemoveConsoleOperands(t *testing.T) {
+	t.Parallel()
+
+	t.Run("When console placement is enabled, it should remove the console operator and its guest operands", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		keys := consoleOperandKeys(resourcesToRemove(hyperv1.AWSPlatform, true))
+		g.Expect(keys).To(ConsistOf(
+			"*v1.Deployment/openshift-console-operator/console-operator",
+			"*v1.Deployment/openshift-console/console",
+			"*v1.Deployment/openshift-console/downloads",
+			"*v1.Service/openshift-console/console",
+			"*v1.Service/openshift-console/downloads",
+			"*v1.Route/openshift-console/console",
+		))
+	})
+
+	t.Run("When console placement is disabled, it should not remove any console resource", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		g.Expect(consoleOperandKeys(resourcesToRemove(hyperv1.AWSPlatform, false))).To(BeEmpty())
+	})
 }
 
 func extractResourceNames(objects []client.Object) []string {

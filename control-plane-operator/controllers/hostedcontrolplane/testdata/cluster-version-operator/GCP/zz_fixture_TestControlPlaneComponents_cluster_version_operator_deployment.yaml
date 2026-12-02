@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: b62413e30543fff96263d0f81a43efb99a74b991a69983c28e09802903e7826d
+    hypershift.openshift.io/desired-state-hash: 847c8126a745d085930e0679f873fe4625b92fa6f9ae914635ac5e5b2124b8bd
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-version-operator
@@ -210,7 +210,6 @@ spec:
           rm -f /var/payload/release-manifests/0000_50_cluster-csi-snapshot-controller-operator_07_deployment-ibm-cloud-managed.yaml
           rm -f /var/payload/release-manifests/0000_50_cluster-kube-storage-version-migrator-operator_07_deployment-ibm-cloud-managed.yaml
           rm -f /var/payload/release-manifests/0000_50_cluster-kube-storage-version-migrator-operator_09_clusteroperator.yaml
-          rm -f /var/payload/release-manifests/0000_50_console-operator_07-operator-ibm-cloud-managed.yaml
           rm -f /var/payload/release-manifests/0000_03_marketplace-operator_02_operatorhub.cr.yaml
           cat > /var/payload/release-manifests/0000_01_cleanup.yaml <<EOF
           ---
@@ -219,22 +218,6 @@ spec:
           metadata:
             name: packageserver-pdb
             namespace: openshift-operator-lifecycle-manager
-            annotations:
-              include.release.openshift.io/ibm-cloud-managed: "true"
-              release.openshift.io/delete: "true"
-          ---
-          apiVersion: apiextensions.k8s.io/v1
-          kind: CustomResourceDefinition
-          metadata:
-            name: machineconfigs.machineconfiguration.openshift.io
-            annotations:
-              include.release.openshift.io/ibm-cloud-managed: "true"
-              release.openshift.io/delete: "true"
-          ---
-          apiVersion: apiextensions.k8s.io/v1
-          kind: CustomResourceDefinition
-          metadata:
-            name: machineconfigpools.machineconfiguration.openshift.io
             annotations:
               include.release.openshift.io/ibm-cloud-managed: "true"
               release.openshift.io/delete: "true"
@@ -274,11 +257,18 @@ spec:
               include.release.openshift.io/ibm-cloud-managed: "true"
               release.openshift.io/delete: "true"
           ---
-          apiVersion: apps/v1
-          kind: Deployment
+          apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
           metadata:
-            name: console-operator
-            namespace: openshift-console-operator
+            name: machineconfigs.machineconfiguration.openshift.io
+            annotations:
+              include.release.openshift.io/ibm-cloud-managed: "true"
+              release.openshift.io/delete: "true"
+          ---
+          apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: machineconfigpools.machineconfiguration.openshift.io
             annotations:
               include.release.openshift.io/ibm-cloud-managed: "true"
               release.openshift.io/delete: "true"

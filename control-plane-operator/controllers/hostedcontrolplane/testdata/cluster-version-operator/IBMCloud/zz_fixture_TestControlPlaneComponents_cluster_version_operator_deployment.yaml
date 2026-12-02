@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: da6746e0c771737035dbc17ba6282a3ec5ee9e4d4bfa8e1aa967a4952eb062a3
+    hypershift.openshift.io/desired-state-hash: 0c5bf2c07a132d521b4791405bd4993e047ad9aaa72de9c5c98f482fcf2bfb6d
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-version-operator
@@ -195,7 +195,6 @@ spec:
           rm -f /var/payload/release-manifests/0000_50_cloud-credential-operator_01-operator-config.yaml
           rm -f /var/payload/release-manifests/0000_50_cluster-authentication-operator_02_config.cr.yaml
           rm -f /var/payload/release-manifests/0000_90_etcd-operator_03_prometheusrule.yaml
-          rm -f /var/payload/release-manifests/0000_50_console-operator_07-operator-ibm-cloud-managed.yaml
           rm -f /var/payload/release-manifests/0000_03_marketplace-operator_02_operatorhub.cr.yaml
           cat > /var/payload/release-manifests/0000_01_cleanup.yaml <<EOF
           ---
@@ -239,15 +238,6 @@ spec:
           metadata:
             name: cluster-image-registry-operator
             namespace: openshift-image-registry
-            annotations:
-              include.release.openshift.io/ibm-cloud-managed: "true"
-              release.openshift.io/delete: "true"
-          ---
-          apiVersion: apps/v1
-          kind: Deployment
-          metadata:
-            name: console-operator
-            namespace: openshift-console-operator
             annotations:
               include.release.openshift.io/ibm-cloud-managed: "true"
               release.openshift.io/delete: "true"
