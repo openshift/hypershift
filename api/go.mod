@@ -4,8 +4,8 @@ go 1.26.0
 
 require (
 	github.com/openshift/api v0.0.0-20261117143457-152287f4050b
-	k8s.io/api v0.37.1
-	k8s.io/apimachinery v0.37.1
+	k8s.io/api v0.37.3
+	k8s.io/apimachinery v0.37.3
 	k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3
 )
 
