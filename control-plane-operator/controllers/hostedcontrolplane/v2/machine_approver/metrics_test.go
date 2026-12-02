@@ -102,7 +102,7 @@ func checkMetricsServingResources(t *testing.T) {
 	}
 }
 
-func TestAdaptServiceMonitor(t *testing.T) {
+func TestMetricsService(t *testing.T) {
 	obj, _, err := assets.LoadManifestTemplated(ComponentName, "metrics-service.yaml", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +111,10 @@ func TestAdaptServiceMonitor(t *testing.T) {
 	if service.Name != "machine-approver" || service.Spec.Selector["app"] != ComponentName || service.Labels["app"] != ComponentName || len(service.Spec.Ports) != 1 || service.Spec.Ports[0].Name != "https" || service.Spec.Ports[0].TargetPort.StrVal != "https" || service.Spec.Ports[0].Port != 9192 {
 		t.Fatalf("Service does not select the named HTTPS metrics port: %+v", service)
 	}
-	obj, _, err = assets.LoadManifestTemplated(ComponentName, "servicemonitor.yaml", nil)
+}
+
+func TestAdaptServiceMonitor(t *testing.T) {
+	obj, _, err := assets.LoadManifestTemplated(ComponentName, "servicemonitor.yaml", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,18 +127,18 @@ func TestAdaptServiceMonitor(t *testing.T) {
 	for key, value := range map[string]string{
 		"hypershift.openshift.io/metrics-job":       "machine-approver",
 		"hypershift.openshift.io/metrics-namespace": "openshift-cluster-machine-approver",
-		"hypershift.openshift.io/metrics-service":   service.Name,
+		"hypershift.openshift.io/metrics-service":   "machine-approver",
 		"hypershift.openshift.io/metrics-endpoint":  "https",
 	} {
 		if sm.Annotations[key] != value {
 			t.Errorf("scrape discovery annotation %s = %q, want %q", key, sm.Annotations[key], value)
 		}
 	}
-	if sm.Name != "cluster-machine-approver" || sm.Labels["app"] != ComponentName || sm.Spec.Selector.MatchLabels["app"] != service.Labels["app"] || len(sm.Spec.NamespaceSelector.MatchNames) != 1 || sm.Spec.NamespaceSelector.MatchNames[0] != "hcp" {
+	if sm.Name != "cluster-machine-approver" || sm.Labels["app"] != ComponentName || sm.Spec.Selector.MatchLabels["app"] != ComponentName || len(sm.Spec.NamespaceSelector.MatchNames) != 1 || sm.Spec.NamespaceSelector.MatchNames[0] != "hcp" {
 		t.Fatalf("ServiceMonitor does not select the HCP Service: %+v", sm.Spec)
 	}
 	ep := sm.Spec.Endpoints[0]
-	if ep.Port != service.Spec.Ports[0].Name || ep.Scheme == nil || string(*ep.Scheme) != "https" || ep.TLSConfig == nil || ep.TLSConfig.ServerName == nil || *ep.TLSConfig.ServerName != "machine-approver.hcp.svc" || ep.TLSConfig.CA.ConfigMap.Name != "root-ca" || ep.TLSConfig.Cert.Secret.Name != "metrics-client" || ep.TLSConfig.KeySecret.Name != "metrics-client" {
+	if ep.Port != "https" || ep.Scheme == nil || string(*ep.Scheme) != "https" || ep.TLSConfig == nil || ep.TLSConfig.ServerName == nil || *ep.TLSConfig.ServerName != "machine-approver.hcp.svc" || ep.TLSConfig.CA.ConfigMap.Name != "root-ca" || ep.TLSConfig.Cert.Secret.Name != "metrics-client" || ep.TLSConfig.KeySecret.Name != "metrics-client" {
 		t.Fatalf("ServiceMonitor HTTPS TLS references are incorrect: %+v", ep)
 	}
 	if len(ep.MetricRelabelConfigs) != 2 || ep.MetricRelabelConfigs[0].Regex != "mapi_(current|max)_pending_csr" || ep.MetricRelabelConfigs[1].TargetLabel != "_id" || *ep.MetricRelabelConfigs[1].Replacement != "test-id" {
