@@ -2593,57 +2593,6 @@ spec:
                         type: string
                     type: object
                 type: object
-              console:
-                description: |-
-                  console specifies the externally visible console configuration for the
-                  hosted cluster: the hostnames the console and CLI downloads are served
-                  on, and the secret providing the console serving certificate. It is
-                  propagated from the HostedCluster spec by the hypershift-operator.
-                minProperties: 1
-                properties:
-                  downloadsHostname:
-                    description: |-
-                      downloadsHostname is the externally visible hostname the CLI downloads
-                      are served on (e.g., downloads.example.com).
-                      When unset, it is derived from the console hostname by replacing its
-                      leading label with "downloads" (console.example.com ->
-                      downloads.example.com).
-                    maxLength: 253
-                    minLength: 1
-                    type: string
-                    x-kubernetes-validations:
-                    - message: downloadsHostname must be a lowercase DNS name (e.g.,
-                        downloads.example.com)
-                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
-                  hostname:
-                    description: |-
-                      hostname is the externally visible hostname the web console is served
-                      on (e.g., console.example.com).
-                      When unset, it is derived from the hosted cluster's API endpoint
-                      hostname by replacing the leading "api" label with "console"
-                      (api.example.com -> console.example.com).
-                    maxLength: 253
-                    minLength: 1
-                    type: string
-                    x-kubernetes-validations:
-                    - message: hostname must be a lowercase DNS name (e.g., console.example.com)
-                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
-                  servingCertSecretName:
-                    description: |-
-                      servingCertSecretName is the name of a kubernetes.io/tls secret (with
-                      tls.crt/tls.key) in the hosted control plane namespace that provides the
-                      console serving certificate.
-                      When unset, the control plane operator reuses the API server serving
-                      certificate if it covers the console hostname, and otherwise creates a
-                      certificate for the console hostname signed by the control plane root
-                      CA.
-                    maxLength: 253
-                    minLength: 1
-                    type: string
-                    x-kubernetes-validations:
-                    - message: servingCertSecretName must be a valid DNS1123 subdomain
-                      rule: self == "" || self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
-                type: object
               controlPlaneReleaseImage:
                 description: |-
                   controlPlaneReleaseImage specifies the desired OCP release payload for

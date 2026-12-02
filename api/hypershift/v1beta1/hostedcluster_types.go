@@ -665,6 +665,7 @@ type HostedClusterSpec struct {
 	// (and "downloads" for CLI downloads), and the control plane operator
 	// provides a serving certificate for the derived console hostname.
 	// +optional
+	// +openshift:enable:FeatureGate=ConsolePlacement
 	Console ConsoleConfig `json:"console,omitzero"`
 
 	// controllerAvailabilityPolicy specifies the availability policy applied to critical control plane components like the Kube API Server.

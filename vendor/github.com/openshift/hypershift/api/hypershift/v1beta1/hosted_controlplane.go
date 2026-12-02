@@ -163,6 +163,7 @@ type HostedControlPlaneSpec struct {
 	// on, and the secret providing the console serving certificate. It is
 	// propagated from the HostedCluster spec by the hypershift-operator.
 	// +optional
+	// +openshift:enable:FeatureGate=ConsolePlacement
 	Console ConsoleConfig `json:"console,omitzero"`
 
 	// services defines metadata about how control plane services are published
