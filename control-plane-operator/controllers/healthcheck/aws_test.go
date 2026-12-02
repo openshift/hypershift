@@ -141,14 +141,14 @@ func TestClassifyIdentityProviderError(t *testing.T) {
 			expectedMessage: "AWS identity provider validation failed: AccessDenied: Not authorized",
 		},
 		{
-			name: "When error wraps STS AccessDenied with roleARN, it should prepend role context",
+			name: "When error wraps STS AccessDenied with roleARN, it should include control plane operator role context",
 			err: fmt.Errorf("operation error EC2: DescribeVpcEndpoints, %w",
 				fmt.Errorf("failed to retrieve credentials, %w",
 					&smithy.GenericAPIError{Code: "AccessDenied", Message: "Not authorized"})),
 			roleARN:         "arn:aws:iam::123456789012:role/my-cpo-role",
 			expectedStatus:  metav1.ConditionFalse,
 			expectedReason:  hyperv1.InvalidIdentityProvider,
-			expectedMessage: "Role arn:aws:iam::123456789012:role/my-cpo-role: AWS identity provider validation failed: AccessDenied: Not authorized",
+			expectedMessage: "AWS identity provider validation failed for control plane operator role arn:aws:iam::123456789012:role/my-cpo-role: AccessDenied: Not authorized",
 		},
 		{
 			name: "When error wraps STS IDPRejectedClaim, it should return False with InvalidIdentityProvider",
@@ -316,7 +316,7 @@ func TestAWSHealthCheckIdentityProviderWithMockEC2(t *testing.T) {
 			expectedStatus:   metav1.ConditionFalse,
 			expectedReason:   hyperv1.InvalidIdentityProvider,
 			expectedErrNil:   false,
-			messageSubstring: "Role arn:aws:iam::111111111111:role/test-cpo-role:",
+			messageSubstring: "for control plane operator role arn:aws:iam::111111111111:role/test-cpo-role:",
 		},
 		{
 			name:             "When DescribeVpcEndpoints returns STS ExpiredTokenException, it should set condition False with InvalidIdentityProvider",

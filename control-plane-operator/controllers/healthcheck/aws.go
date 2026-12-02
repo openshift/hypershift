@@ -88,7 +88,8 @@ var requestIDPattern = regexp.MustCompile(`,?\s*(?:RequestID|HostID): [^\s,]+`)
 // returns the condition (status, reason, message) for ValidAWSIdentityProvider.
 //
 // When roleARN is non-empty and the error is a terminal STS auth failure,
-// the role ARN is prepended to the message for diagnostic context (Case 3.1).
+// the control plane operator role ARN is included in the message for
+// diagnostic context (Case 3.1).
 //
 // After the migration to AWS SDK v2, credential errors from
 // WebIdentityRoleProvider.Retrieve are wrapped with plain fmt.Errorf — no
@@ -105,7 +106,7 @@ func classifyIdentityProviderError(err error, roleARN string) (metav1.ConditionS
 		if stsAuthErrorCodes.Has(code) {
 			msg := fmt.Sprintf("AWS identity provider validation failed: %s: %s", code, apiErr.ErrorMessage())
 			if roleARN != "" {
-				msg = fmt.Sprintf("Role %s: %s", roleARN, msg)
+				msg = fmt.Sprintf("AWS identity provider validation failed for control plane operator role %s: %s: %s", roleARN, code, apiErr.ErrorMessage())
 			}
 			return metav1.ConditionFalse, hyperv1.InvalidIdentityProvider, msg
 		}
