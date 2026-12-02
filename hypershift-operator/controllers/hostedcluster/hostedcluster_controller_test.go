@@ -904,6 +904,43 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 	}
 }
 
+//nolint:hypershiftlinter // testfuncstructure: consolidate-under-TestReconcileHostedControlPlane is impossible while the legacy allowlisted per-topic tests (AdditionalTrustBundle, LabelSync, ...) exist; this follows their shape
+func TestReconcileHostedControlPlaneConsole(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		console hyperv1.ConsoleConfig
+	}{
+		{
+			name:    "When console is not specified it should leave HCP console empty",
+			console: hyperv1.ConsoleConfig{},
+		},
+		{
+			name: "When console is specified it should copy it to HCP",
+			console: hyperv1.ConsoleConfig{
+				Hostname:              "console.example.com",
+				ServingCertSecretName: "my-console-cert",
+				DownloadsHostname:     "downloads.example.com",
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			hostedCluster := &hyperv1.HostedCluster{}
+			hostedCluster.Spec.Console = test.console
+			hostedControlPlane := &hyperv1.HostedControlPlane{}
+			g := NewGomegaWithT(t)
+
+			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, func() (map[string]string, error) { return nil, nil })
+			g.Expect(err).ToNot(HaveOccurred())
+
+			g.Expect(hostedControlPlane.Spec.Console).To(BeEquivalentTo(test.console))
+		})
+	}
+}
+
 func TestReconcileHostedControlPlaneMonitoring(t *testing.T) {
 	t.Parallel()
 
