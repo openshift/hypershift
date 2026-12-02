@@ -7,7 +7,9 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/api/util/ipnet"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -336,34 +338,8 @@ func TestAdaptStatefulSetForShard(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
-		// Simulate template-rendered STS: labels and serviceName already set for shard.
-		sts := &appsv1.StatefulSet{
-			Spec: appsv1.StatefulSetSpec{
-				Selector:    &metav1.LabelSelector{MatchLabels: map[string]string{"app": "etcd-events"}},
-				ServiceName: "etcd-discovery-events",
-				Template: corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "etcd-events"}},
-					Spec: corev1.PodSpec{
-						Containers: []corev1.Container{
-							{Name: ComponentName, Env: []corev1.EnvVar{}},
-							{Name: "etcd-metrics"},
-						},
-						InitContainers: []corev1.Container{
-							{Name: "ensure-dns", Args: []string{"-c", "placeholder"}},
-							{Name: "reset-member", Args: []string{"-c", "placeholder"}},
-						},
-						Volumes: []corev1.Volume{
-							{Name: "peer-tls", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "etcd-peer-tls"}}},
-							{Name: "server-tls", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "etcd-server-tls"}}},
-							{Name: "client-tls", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "etcd-client-tls"}}},
-						},
-					},
-				},
-				VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
-					{Spec: corev1.PersistentVolumeClaimSpec{}},
-				},
-			},
-		}
+		sts, err := assets.LoadStatefulSetManifestTemplated(ComponentName, etcdTemplateData("etcd-events"))
+		g.Expect(err).NotTo(HaveOccurred())
 
 		shard := hyperv1.ManagedEtcdShardSpec{
 			Name:     "events",
@@ -392,12 +368,21 @@ func TestAdaptStatefulSetForShard(t *testing.T) {
 			},
 		}
 
-		err := adaptStatefulSetForShard(cpContext, sts, shard)
+		err = adaptStatefulSetForShard(cpContext, sts, shard)
 		g.Expect(err).ToNot(HaveOccurred())
 
 		// Labels
 		g.Expect(sts.Spec.Selector.MatchLabels["app"]).To(Equal("etcd-events"))
 		g.Expect(sts.Spec.Template.Labels["app"]).To(Equal("etcd-events"))
+
+		containers := sts.Spec.Template.Spec.Containers
+		container := podspec.FindContainer(ComponentName, containers)
+		g.Expect(container).To(HaveField("Command", []string{"/bin/sh", "-c", etcdStartupScript}))
+		g.Expect(podspec.FindEnvVar("ETCD_LISTEN_PEER_URLS", container.Env)).To(BeNil())
+		g.Expect(podspec.FindEnvVar("ETCD_LISTEN_CLIENT_URLS", container.Env)).To(BeNil())
+		g.Expect(podspec.FindEnvVar("ETCD_LISTEN_METRICS_URLS", container.Env)).To(HaveField("Value", "https://0.0.0.0:2382"))
+		metrics := podspec.FindContainer("etcd-metrics", containers)
+		g.Expect(metrics).To(HaveField("Args", ContainElements("--listen-addr=127.0.0.1:2383", "--metrics-addr=https://0.0.0.0:2381")))
 
 		// Replicas
 		g.Expect(*sts.Spec.Replicas).To(Equal(int32(3)))
@@ -424,33 +409,8 @@ func TestAdaptStatefulSetForShard_IPv6WithDefrag(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)
 
-	// Simulate template-rendered STS for shard.
-	sts := &appsv1.StatefulSet{
-		Spec: appsv1.StatefulSetSpec{
-			Selector:    &metav1.LabelSelector{MatchLabels: map[string]string{"app": "etcd-events"}},
-			ServiceName: "etcd-discovery-events",
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "etcd-events"}},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{
-						{Name: ComponentName, Env: []corev1.EnvVar{}},
-						{Name: "etcd-metrics"},
-					},
-					InitContainers: []corev1.Container{
-						{Name: "ensure-dns", Args: []string{"-c", "placeholder"}},
-						{Name: "reset-member", Args: []string{"-c", "placeholder"}},
-					},
-					Volumes: []corev1.Volume{
-						{Name: "peer-tls", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "etcd-peer-tls"}}},
-						{Name: "server-tls", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "etcd-server-tls"}}},
-					},
-				},
-			},
-			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
-				{Spec: corev1.PersistentVolumeClaimSpec{}},
-			},
-		},
-	}
+	sts, err := assets.LoadStatefulSetManifestTemplated(ComponentName, etcdTemplateData("etcd-events"))
+	g.Expect(err).NotTo(HaveOccurred())
 
 	shard := hyperv1.ManagedEtcdShardSpec{
 		Name:     "events",
@@ -479,27 +439,17 @@ func TestAdaptStatefulSetForShard_IPv6WithDefrag(t *testing.T) {
 		},
 	}
 
-	err := adaptStatefulSetForShard(cpContext, sts, shard)
+	err = adaptStatefulSetForShard(cpContext, sts, shard)
 	g.Expect(err).ToNot(HaveOccurred())
 
-	// IPv6 listen URLs should use bracket notation
-	var foundIPv6Peer, foundIPv6Client bool
-	for _, c := range sts.Spec.Template.Spec.Containers {
-		if c.Name == ComponentName {
-			for _, env := range c.Env {
-				if env.Name == "ETCD_LISTEN_PEER_URLS" {
-					g.Expect(env.Value).To(ContainSubstring("[$(POD_IP)]"))
-					foundIPv6Peer = true
-				}
-				if env.Name == "ETCD_LISTEN_CLIENT_URLS" {
-					g.Expect(env.Value).To(ContainSubstring("[$(POD_IP)]"))
-					foundIPv6Client = true
-				}
-			}
-		}
-	}
-	g.Expect(foundIPv6Peer).To(BeTrue())
-	g.Expect(foundIPv6Client).To(BeTrue())
+	containers := sts.Spec.Template.Spec.Containers
+	container := podspec.FindContainer(ComponentName, containers)
+	g.Expect(container).To(HaveField("Command", []string{"/bin/sh", "-c", etcdStartupScript}))
+	g.Expect(podspec.FindEnvVar("ETCD_LISTEN_PEER_URLS", container.Env)).To(BeNil())
+	g.Expect(podspec.FindEnvVar("ETCD_LISTEN_CLIENT_URLS", container.Env)).To(BeNil())
+	g.Expect(podspec.FindEnvVar("ETCD_LISTEN_METRICS_URLS", container.Env)).To(HaveField("Value", "https://[::]:2382"))
+	metrics := podspec.FindContainer("etcd-metrics", containers)
+	g.Expect(metrics).To(HaveField("Args", ContainElements("--listen-addr=[::1]:2383", "--metrics-addr=https://[::]:2381")))
 
 	// HA shard with HighlyAvailable should get defrag container
 	var hasDefrag bool
