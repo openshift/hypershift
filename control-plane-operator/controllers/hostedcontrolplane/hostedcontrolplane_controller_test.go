@@ -596,6 +596,97 @@ func newEtcdTestHCP(managementType hyperv1.EtcdManagementType) *hyperv1.HostedCo
 	return hcp
 }
 
+func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		console        hyperv1.ConsoleConfig
+		apiHost        string
+		userVersion    string
+		expectedStatus metav1.ConditionStatus
+		expectedReason string
+		expectMessage  string
+	}{
+		{
+			name:           "When the console hostname is explicitly set, it should report a valid configuration",
+			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			apiHost:        "api.example.com",
+			userVersion:    "9.9.9",
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: "ConsoleConfigurationValid",
+		},
+		{
+			name:           "When the hostname cannot be derived from the API endpoint, it should tell the user to set spec.console.hostname",
+			console:        hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+			apiHost:        "k8s-123.elb.amazonaws.com",
+			userVersion:    "9.9.9",
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleHostnameNotDerivable",
+			expectMessage:  "set spec.console.hostname explicitly",
+		},
+		{
+			name:           "When the user release is below the floor, it should report the unsupported release",
+			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			userVersion:    "4.21.0",
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleReleaseUnsupported",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			g := NewWithT(t)
+
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test", Name: "test", UID: "test-hcp-uid"},
+				Spec:       hyperv1.HostedControlPlaneSpec{Console: tc.console},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: tc.apiHost},
+				},
+			}
+			r := &HostedControlPlaneReconciler{
+				Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp).Build(),
+			}
+
+			err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)))
+			g.Expect(err).ToNot(HaveOccurred())
+
+			condition := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))
+			g.Expect(condition).ToNot(BeNil())
+			g.Expect(condition.Status).To(Equal(tc.expectedStatus))
+			g.Expect(condition.Reason).To(Equal(tc.expectedReason))
+			if tc.expectMessage != "" {
+				g.Expect(condition.Message).To(ContainSubstring(tc.expectMessage))
+			}
+		})
+	}
+
+	t.Run("When console placement is not requested, it should remove a stale condition", func(t *testing.T) {
+		t.Parallel()
+
+		g := NewWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test", Name: "test", UID: "test-hcp-uid"},
+			Status: hyperv1.HostedControlPlaneStatus{Conditions: []metav1.Condition{{
+				Type:   string(hyperv1.ValidConsoleConfiguration),
+				Status: metav1.ConditionFalse,
+				Reason: "ConsoleHostnameNotDerivable",
+			}}},
+		}
+		r := &HostedControlPlaneReconciler{
+			Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp).Build(),
+		}
+
+		err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, nil)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))).To(BeNil())
+	})
+}
+
 type etcdTestOperations struct {
 	createOrUpdateCalls int
 	reads               int

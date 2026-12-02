@@ -1532,6 +1532,10 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		}
 	}
 
+	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider); err != nil {
+		return fmt.Errorf("failed to reconcile ValidConsoleConfiguration condition: %w", err)
+	}
+
 	if err := r.cleanupClusterNetworkOperatorResources(ctx, hcp, r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute)); err != nil {
 		return fmt.Errorf("failed to reconcile cluster network operator operands: %w", err)
 	}
@@ -2507,6 +2511,42 @@ func (r *HostedControlPlaneReconciler) cleanupOldRedHatMarketplaceCatalogResourc
 		}
 	}
 	return nil
+}
+
+// reconcileValidConsoleConfigurationCondition reports the state of the
+// shared console placement gate on the HostedControlPlane. When spec.console
+// is set (placement requested), the ValidConsoleConfiguration condition
+// reports whether the placement gate passes; a console hostname that cannot
+// be derived from the API endpoint disables placement (instead of erroring
+// the reconciliation) and the condition tells the user to set
+// spec.console.hostname. When placement is not requested, any stale
+// condition is removed so an opt-out does not keep reporting.
+func (r *HostedControlPlaneReconciler) reconcileValidConsoleConfigurationCondition(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider) error {
+	if !consoleoperatorv2.ConsolePlacementRequested(hcp) {
+		return statuspatching.PatchStatus(ctx, r.Client, hcp, func() error {
+			meta.RemoveStatusCondition(&hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))
+			return nil
+		})
+	}
+
+	placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version())
+	condition := metav1.Condition{
+		Type:               string(hyperv1.ValidConsoleConfiguration),
+		Status:             metav1.ConditionTrue,
+		Reason:             "ConsoleConfigurationValid",
+		Message:            "Console placement is enabled",
+		ObservedGeneration: hcp.Generation,
+	}
+	if !placement.Enabled {
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = placement.DisabledReason
+		condition.Message = placement.DisabledMessage
+	}
+
+	return statuspatching.PatchStatus(ctx, r.Client, hcp, func() error {
+		meta.SetStatusCondition(&hcp.Status.Conditions, condition)
+		return nil
+	})
 }
 
 func (r *HostedControlPlaneReconciler) reconcileValidIDPConfigurationCondition(ctx context.Context, hcp *hyperv1.HostedControlPlane, releaseImageProvider imageprovider.ReleaseImageProvider, oauthHost string, oauthPort int32) error {
