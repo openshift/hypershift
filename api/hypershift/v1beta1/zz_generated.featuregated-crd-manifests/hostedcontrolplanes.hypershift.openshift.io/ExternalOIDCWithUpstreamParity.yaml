@@ -3053,8 +3053,9 @@ spec:
                     minLength: 1
                     type: string
                     x-kubernetes-validations:
-                    - message: downloadsHostname must be a valid DNS name (e.g., downloads.example.com)
-                      rule: self == "" || self.matches('^(?:(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}|[a-zA-Z0-9-]+)$')
+                    - message: downloadsHostname must be a lowercase DNS name (e.g.,
+                        downloads.example.com)
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                   hostname:
                     description: |-
                       hostname is the externally visible hostname the web console is served
@@ -3066,8 +3067,8 @@ spec:
                     minLength: 1
                     type: string
                     x-kubernetes-validations:
-                    - message: hostname must be a valid DNS name (e.g., console.example.com)
-                      rule: self == "" || self.matches('^(?:(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}|[a-zA-Z0-9-]+)$')
+                    - message: hostname must be a lowercase DNS name (e.g., console.example.com)
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                   servingCertSecretName:
                     description: |-
                       servingCertSecretName is the name of a kubernetes.io/tls secret (with

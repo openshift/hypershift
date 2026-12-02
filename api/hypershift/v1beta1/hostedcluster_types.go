@@ -1243,7 +1243,7 @@ type ConsoleConfig struct {
 	// When unset, it is derived from the hosted cluster's API endpoint
 	// hostname by replacing the leading "api" label with "console"
 	// (api.example.com -> console.example.com).
-	// +kubebuilder:validation:XValidation:rule=`self == "" || self.matches('^(?:(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}|[a-zA-Z0-9-]+)$')`,message="hostname must be a valid DNS name (e.g., console.example.com)"
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="hostname must be a lowercase DNS name (e.g., console.example.com)"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:example: "console.example.com"
@@ -1268,7 +1268,7 @@ type ConsoleConfig struct {
 	// When unset, it is derived from the console hostname by replacing its
 	// leading label with "downloads" (console.example.com ->
 	// downloads.example.com).
-	// +kubebuilder:validation:XValidation:rule=`self == "" || self.matches('^(?:(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}|[a-zA-Z0-9-]+)$')`,message="downloadsHostname must be a valid DNS name (e.g., downloads.example.com)"
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="downloadsHostname must be a lowercase DNS name (e.g., downloads.example.com)"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:example: "downloads.example.com"
