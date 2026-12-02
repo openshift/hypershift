@@ -213,6 +213,12 @@ var (
 		// IBM Cloud and PowerVS are excluded below.
 		"0000_50_cluster-kube-storage-version-migrator-operator_07_deployment-ibm-cloud-managed.yaml",
 		"0000_50_cluster-kube-storage-version-migrator-operator_09_clusteroperator.yaml",
+		// The in-guest console-operator is replaced by a hosted control-plane
+		// component that runs the operator in the HCP namespace. Omit the
+		// deployment to avoid a CVO delete/recreate fight; the removal entry in
+		// resourcesToRemove below cleans it up on upgrade. The component runs on
+		// all platforms, so this is not excluded for IBM Cloud and PowerVS.
+		"0000_50_console-operator_07-operator-ibm-cloud-managed.yaml",
 		// Omitted this file in order to allow the HCCO to create the resource. This allows us to reconcile and sync
 		// the HCP.Configuration.operatorhub with OperatorHub object in the HostedCluster. This will only occur once.
 		// From that point the HCCO will use the OperatorHub object in the HostedCluster as a source of truth.
@@ -318,6 +324,7 @@ func resourcesToRemove(platformType hyperv1.PlatformType) []client.Object {
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "default-account-cluster-network-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-node-tuning-operator", Namespace: "openshift-cluster-node-tuning-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-image-registry-operator", Namespace: "openshift-image-registry"}},
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "console-operator", Namespace: "openshift-console-operator"}},
 		}
 	default:
 		return []client.Object{
@@ -328,6 +335,7 @@ func resourcesToRemove(platformType hyperv1.PlatformType) []client.Object {
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "default-account-cluster-network-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-node-tuning-operator", Namespace: "openshift-cluster-node-tuning-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-image-registry-operator", Namespace: "openshift-image-registry"}},
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "console-operator", Namespace: "openshift-console-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-storage-operator", Namespace: "openshift-cluster-storage-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "csi-snapshot-controller-operator", Namespace: "openshift-cluster-storage-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "aws-ebs-csi-driver-operator", Namespace: "openshift-cluster-csi-drivers"}},

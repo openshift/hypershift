@@ -92,6 +92,36 @@ func TestPreparePayloadScript(t *testing.T) {
 			},
 		},
 		{
+			// The in-guest console-operator deployment is replaced by a hosted
+			// control-plane component, so the deployment manifest must be omitted
+			// from the payload on every platform.
+			name:         "When platform is AWS, it should remove the console-operator deployment manifest",
+			platformType: hyperv1.AWSPlatform,
+			oauthEnabled: true,
+			featureSet:   configv1.Default,
+			assertions: func(g Gomega, script string) {
+				g.Expect(script).To(ContainSubstring("rm -f /var/payload/release-manifests/0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"))
+			},
+		},
+		{
+			name:         "When platform is IBMCloud, it should still remove the console-operator deployment manifest",
+			platformType: hyperv1.IBMCloudPlatform,
+			oauthEnabled: true,
+			featureSet:   configv1.Default,
+			assertions: func(g Gomega, script string) {
+				g.Expect(script).To(ContainSubstring("rm -f /var/payload/release-manifests/0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"))
+			},
+		},
+		{
+			name:         "When platform is PowerVS, it should still remove the console-operator deployment manifest",
+			platformType: hyperv1.PowerVSPlatform,
+			oauthEnabled: true,
+			featureSet:   configv1.Default,
+			assertions: func(g Gomega, script string) {
+				g.Expect(script).To(ContainSubstring("rm -f /var/payload/release-manifests/0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"))
+			},
+		},
+		{
 			// NOTE: configv1.Default is "", but adaptDeployment normalizes it to "Default"
 			// before calling preparePayloadScript. We pass the normalized value here.
 			name:         "When featureSet is Default, it should include Default in the feature-set filter script",
@@ -240,6 +270,7 @@ func TestResourcesToRemove(t *testing.T) {
 				g.Expect(resources).To(ContainElement("default-account-cluster-network-operator"))
 				g.Expect(resources).To(ContainElement("cluster-node-tuning-operator"))
 				g.Expect(resources).To(ContainElement("cluster-image-registry-operator"))
+				g.Expect(resources).To(ContainElement("console-operator"))
 				g.Expect(resources).NotTo(ContainElement("machineconfigs.machineconfiguration.openshift.io"))
 				g.Expect(resources).NotTo(ContainElement("machineconfigpools.machineconfiguration.openshift.io"))
 				g.Expect(resources).NotTo(ContainElement("kube-storage-version-migrator-operator"))
@@ -272,6 +303,7 @@ func TestResourcesToRemove(t *testing.T) {
 				g.Expect(resources).To(ContainElement("csi-snapshot-controller"))
 				g.Expect(resources).To(ContainElement("kube-storage-version-migrator-operator"))
 				g.Expect(resources).To(ContainElement("migrator"))
+				g.Expect(resources).To(ContainElement("console-operator"))
 			},
 		},
 		{
