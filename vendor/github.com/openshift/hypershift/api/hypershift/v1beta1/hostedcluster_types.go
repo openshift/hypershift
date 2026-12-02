@@ -657,6 +657,16 @@ type HostedClusterSpec struct {
 	// +optional
 	KubeAPIServerDNSName string `json:"kubeAPIServerDNSName,omitempty"`
 
+	// console specifies the externally visible console configuration for the
+	// hosted cluster: the hostnames the console and CLI downloads are served
+	// on, and the secret providing the console serving certificate.
+	// When unset, the hostnames are derived from the hosted cluster's API
+	// endpoint hostname by replacing the leading "api" label with "console"
+	// (and "downloads" for CLI downloads), and the control plane operator
+	// provides a serving certificate for the derived console hostname.
+	// +optional
+	Console ConsoleConfig `json:"console,omitzero"`
+
 	// controllerAvailabilityPolicy specifies the availability policy applied to critical control plane components like the Kube API Server.
 	// Possible values are HighlyAvailable and SingleReplica. The default value is HighlyAvailable.
 	// This field is immutable.
@@ -1222,6 +1232,48 @@ type RoutePublishingStrategy struct {
 	// +kubebuilder:validation:MinLength=1
 	// +optional
 	Hostname string `json:"hostname,omitempty"`
+}
+
+// ConsoleConfig specifies the externally visible console configuration for
+// the hosted cluster.
+// +kubebuilder:validation:MinProperties=1
+type ConsoleConfig struct {
+	// hostname is the externally visible hostname the web console is served
+	// on (e.g., console.example.com).
+	// When unset, it is derived from the hosted cluster's API endpoint
+	// hostname by replacing the leading "api" label with "console"
+	// (api.example.com -> console.example.com).
+	// +kubebuilder:validation:XValidation:rule=`self == "" || self.matches('^(?:(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}|[a-zA-Z0-9-]+)$')`,message="hostname must be a valid DNS name (e.g., console.example.com)"
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:example: "console.example.com"
+	// +optional
+	Hostname string `json:"hostname,omitempty"`
+
+	// servingCertSecretName is the name of a kubernetes.io/tls secret (with
+	// tls.crt/tls.key) in the hosted control plane namespace that provides the
+	// console serving certificate.
+	// When unset, the control plane operator reuses the API server serving
+	// certificate if it covers the console hostname, and otherwise creates a
+	// certificate for the console hostname signed by the control plane root
+	// CA.
+	// +kubebuilder:validation:XValidation:rule=`self == "" || self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')`,message="servingCertSecretName must be a valid DNS1123 subdomain"
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	ServingCertSecretName string `json:"servingCertSecretName,omitempty"`
+
+	// downloadsHostname is the externally visible hostname the CLI downloads
+	// are served on (e.g., downloads.example.com).
+	// When unset, it is derived from the console hostname by replacing its
+	// leading label with "downloads" (console.example.com ->
+	// downloads.example.com).
+	// +kubebuilder:validation:XValidation:rule=`self == "" || self.matches('^(?:(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}|[a-zA-Z0-9-]+)$')`,message="downloadsHostname must be a valid DNS name (e.g., downloads.example.com)"
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:example: "downloads.example.com"
+	// +optional
+	DownloadsHostname string `json:"downloadsHostname,omitempty"`
 }
 
 // DNSSpec specifies the DNS configuration for the hosted cluster ingress.
