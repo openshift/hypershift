@@ -17,14 +17,15 @@ const (
 	// when no Retry-After header is present or parseable.
 	defaultRateLimitRetryAfter = 5 * time.Minute
 
-	// Azure ARM error codes used for diagnostic classification.
-	ErrorCodeRequestDisallowedByPolicy = "RequestDisallowedByPolicy"
-	ErrorCodeQuotaExceeded             = "QuotaExceeded"
-	ErrorCodeOperationNotAllowed       = "OperationNotAllowed"
-	ErrorCodeAllocationFailed          = "AllocationFailed"
-	ErrorCodeConflictingResourceName   = "ConflictingResourceName"
-	ErrorCodeRoleAssignmentExists      = "RoleAssignmentExists"
-	ErrorCodeSkuNotAvailable           = "SkuNotAvailable"
+	// Deliberate subset of Azure ARM error codes used for diagnostic classification;
+	// unrecognized codes intentionally fall through to HTTP status-code handling.
+	errorCodeRequestDisallowedByPolicy = "RequestDisallowedByPolicy"
+	errorCodeQuotaExceeded             = "QuotaExceeded"
+	errorCodeOperationNotAllowed       = "OperationNotAllowed"
+	errorCodeAllocationFailed          = "AllocationFailed"
+	errorCodeConflictingResourceName   = "ConflictingResourceName"
+	errorCodeRoleAssignmentExists      = "RoleAssignmentExists"
+	errorCodeSkuNotAvailable           = "SkuNotAvailable"
 )
 
 // IsAzureNotFoundError checks if an error is an Azure 404 Not Found response.
@@ -115,11 +116,11 @@ func ClassifyAzureError(err error) (requeueAfter time.Duration, message string) 
 		// 3. StatusCode fallback for unrecognized ErrorCodes.
 		switch respErr.StatusCode {
 		case http.StatusForbidden:
-			return 10 * time.Minute, "Azure API permission denied, check service principal permissions"
+			return requeueDurationForStatusCode(respErr.StatusCode), "Azure API permission denied, check service principal permissions"
 		case http.StatusConflict:
-			return 30 * time.Second, "Azure resource conflict, retrying"
+			return requeueDurationForStatusCode(respErr.StatusCode), "Azure resource conflict, retrying"
 		default:
-			return 2 * time.Minute, fmt.Sprintf("Azure API error (HTTP %d): %s", respErr.StatusCode, respErr.ErrorCode)
+			return requeueDurationForStatusCode(respErr.StatusCode), fmt.Sprintf("Azure API error (HTTP %d): %s", respErr.StatusCode, respErr.ErrorCode)
 		}
 	}
 	return 2 * time.Minute, fmt.Sprintf("Unexpected error: %s", err.Error())
@@ -138,11 +139,17 @@ func requeueDurationForStatusCode(statusCode int) time.Duration {
 
 // classifyByErrorCode returns (message, true) when the ErrorCode maps to a
 // known diagnostic classification, or ("", false) when unrecognized.
+//
+// Requeue intervals are intentionally left derived from the HTTP status code
+// via requeueDurationForStatusCode rather than overridden per error code: this
+// keeps the diagnostic enrichment strictly message-only without changing
+// existing reconciliation cadence. Tuning per-code backoff (e.g. for
+// SkuNotAvailable or AllocationFailed) can be evaluated separately.
 func classifyByErrorCode(code string, err error) (string, bool) {
 	switch code {
-	case ErrorCodeRequestDisallowedByPolicy:
+	case errorCodeRequestDisallowedByPolicy:
 		msg := "Azure resource creation blocked by policy"
-		policyName, assignmentID := ExtractPolicyDetails(err)
+		policyName, assignmentID := extractPolicyDetails(err)
 		switch {
 		case policyName != "" && assignmentID != "":
 			msg = fmt.Sprintf("Azure resource creation blocked by policy %q (assignment: %s)", policyName, assignmentID)
@@ -152,18 +159,18 @@ func classifyByErrorCode(code string, err error) (string, bool) {
 			msg = fmt.Sprintf("Azure resource creation blocked by policy (assignment: %s)", assignmentID)
 		}
 		return msg, true
-	case ErrorCodeQuotaExceeded:
+	case errorCodeQuotaExceeded:
 		return "Azure quota exceeded", true
-	case ErrorCodeOperationNotAllowed:
+	case errorCodeOperationNotAllowed:
 		// Non-429 OperationNotAllowed is a quota/limit issue, not throttling.
 		return "Azure operation not allowed, check subscription quota and resource limits", true
-	case ErrorCodeAllocationFailed:
+	case errorCodeAllocationFailed:
 		return "Azure allocation failed; requested resource capacity may not be available in the requested zone", true
-	case ErrorCodeConflictingResourceName:
+	case errorCodeConflictingResourceName:
 		return "Azure resource name conflict; purge soft-deleted resource or choose a different name", true
-	case ErrorCodeRoleAssignmentExists:
+	case errorCodeRoleAssignmentExists:
 		return "Azure role assignment already exists", true
-	case ErrorCodeSkuNotAvailable:
+	case errorCodeSkuNotAvailable:
 		return "Azure SKU not available in the requested region or zone", true
 	default:
 		return "", false
@@ -175,7 +182,7 @@ type armAdditionalInfo struct {
 	Info struct {
 		PolicyDefinitionDisplayName string `json:"policyDefinitionDisplayName"`
 		PolicyDefinitionName        string `json:"policyDefinitionName"`
-		PolicyAssignmentId          string `json:"policyAssignmentId"`
+		PolicyAssignmentID          string `json:"policyAssignmentId"`
 		PolicyAssignmentDisplayName string `json:"policyAssignmentDisplayName"`
 		PolicyAssignmentName        string `json:"policyAssignmentName"`
 	} `json:"info"`
@@ -190,7 +197,7 @@ func extractFromAdditionalInfo(entries []armAdditionalInfo) (policyName, assignm
 		if policyName == "" {
 			policyName = entry.Info.PolicyDefinitionName
 		}
-		assignmentID = entry.Info.PolicyAssignmentId
+		assignmentID = entry.Info.PolicyAssignmentID
 		if assignmentID == "" {
 			assignmentID = entry.Info.PolicyAssignmentName
 		}
@@ -204,12 +211,17 @@ func extractFromAdditionalInfo(entries []armAdditionalInfo) (policyName, assignm
 	return "", ""
 }
 
-// ExtractPolicyDetails parses a RequestDisallowedByPolicy error body to
+// extractPolicyDetails parses a RequestDisallowedByPolicy error body to
 // extract the policy name and assignment ID from ARM's PolicyViolation
 // additionalInfo metadata (either top-level error.additionalInfo or nested
 // under error.details[].additionalInfo). Returns empty strings on parse
 // failure (defensive).
-func ExtractPolicyDetails(err error) (policyName, assignmentID string) {
+//
+// Note: azruntime.Payload reads and replaces err's underlying *http.Response
+// Body with a buffered reader so repeated calls on the same error are
+// idempotent; because it mutates the response in place, it is not safe to call
+// concurrently on a shared *azcore.ResponseError.
+func extractPolicyDetails(err error) (policyName, assignmentID string) {
 	var respErr *azcore.ResponseError
 	if !errors.As(err, &respErr) {
 		return "", ""

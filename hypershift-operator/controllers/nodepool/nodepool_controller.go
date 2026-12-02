@@ -346,6 +346,13 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		r.setOSImageStreamStatus(nodePool, machines)
 	}
 
+	var stallRequeueAfter time.Duration
+	recordStallRequeue := func(d time.Duration) {
+		if d > 0 && (stallRequeueAfter == 0 || d < stallRequeueAfter) {
+			stallRequeueAfter = d
+		}
+	}
+
 	// Loop over all conditions.
 	// Order matter as conditions might choose to short circuit returning ctrl.Result or error.
 	signalConditions := []func(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error){
@@ -363,8 +370,16 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		r.updatingVersionCondition,
 		// Conditition that depends on a valid config/token.
 		r.validGeneratedPayloadCondition,
-		r.reachedIgnitionEndpointCondition,
-		r.machineAndNodeConditions,
+		func(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
+			res, requeueAfter, err := r.reachedIgnitionEndpointCondition(ctx, nodePool, hcluster)
+			recordStallRequeue(requeueAfter)
+			return res, err
+		},
+		func(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
+			res, requeueAfter, err := r.machineAndNodeConditions(ctx, nodePool, hcluster)
+			recordStallRequeue(requeueAfter)
+			return res, err
+		},
 		r.validPlatformConfigCondition,
 		// TODO(alberto): consider moving here:
 		// NodePoolUpdatingPlatformMachineTemplateConditionType,
@@ -501,7 +516,7 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		}
 		nodePool.Annotations[nodePoolAnnotationCurrentConfigVersion] = targetPayloadConfigHash
 		nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig] = targetRolloutConfigHash
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: stallRequeueAfter}, nil
 	}
 
 	if err := capi.Reconcile(ctx); err != nil {
@@ -522,16 +537,20 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		var vmNotFound *azureinstancetype.VMSizeNotFoundError
 		if coreerrors.As(err, &vmNotFound) {
 			log.Error(err, "Permanent error setting scale-from-zero annotations; verify the VM size exists in this region")
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: stallRequeueAfter}, nil
 		}
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{}, err
 		}
 		log.Error(err, "Failed to set scale-from-zero annotations, will retry")
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		retryAfter := 30 * time.Second
+		if stallRequeueAfter > 0 && stallRequeueAfter < retryAfter {
+			retryAfter = stallRequeueAfter
+		}
+		return ctrl.Result{RequeueAfter: retryAfter}, nil
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: stallRequeueAfter}, nil
 }
 
 func (r *NodePoolReconciler) token(ctx context.Context, hcluster *hyperv1.HostedCluster, nodePool *hyperv1.NodePool) (*Token, error) {
@@ -1471,6 +1490,10 @@ const (
 )
 
 func aggregateMachineReasonsAndMessages(messageMap map[string][]string, numMachines, numNotReady int, state string) (string, string) {
+	return aggregateMachineReasonsAndMessagesWithMaxLength(messageMap, numMachines, numNotReady, state, maxGlobalMessageLength)
+}
+
+func aggregateMachineReasonsAndMessagesWithMaxLength(messageMap map[string][]string, numMachines, numNotReady int, state string, maxLength int) (string, string) {
 	msgBuilder := &strings.Builder{}
 	reasons := make([]string, len(messageMap))
 
@@ -1491,7 +1514,7 @@ func aggregateMachineReasonsAndMessages(messageMap map[string][]string, numMachi
 		// regardless of Kubernetes list order, avoiding unnecessary status updates.
 		sort.Strings(messageMap[reason])
 		reasonBlock := aggregateMachineMessages(messageMap[reason])
-		if msgBuilder.Len()+len(reasonBlock)+len(endOfGlobalMessage) > maxGlobalMessageLength {
+		if msgBuilder.Len()+len(reasonBlock)+len(endOfGlobalMessage) > maxLength {
 			msgBuilder.WriteString(endOfGlobalMessage)
 			break
 		}

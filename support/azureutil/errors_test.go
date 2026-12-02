@@ -191,6 +191,7 @@ func TestClassifyAzureError(t *testing.T) {
 		name            string
 		err             error
 		expectedRequeue time.Duration
+		expectedMessage string
 		messageContains string
 	}{
 		{
@@ -200,7 +201,7 @@ func TestClassifyAzureError(t *testing.T) {
 				RawResponse: &http.Response{Header: http.Header{}},
 			},
 			expectedRequeue: 5 * time.Minute,
-			messageContains: "Azure API rate limit exceeded, retrying",
+			expectedMessage: "Azure API rate limit exceeded, retrying",
 		},
 		{
 			name: "When Azure returns 429 with Retry-After seconds it should use that duration",
@@ -213,7 +214,7 @@ func TestClassifyAzureError(t *testing.T) {
 				},
 			},
 			expectedRequeue: 120 * time.Second,
-			messageContains: "Azure API rate limit exceeded, retrying",
+			expectedMessage: "Azure API rate limit exceeded, retrying",
 		},
 		{
 			name: "When Azure returns 429 with nil RawResponse it should use default 5 minutes",
@@ -222,29 +223,29 @@ func TestClassifyAzureError(t *testing.T) {
 				RawResponse: nil,
 			},
 			expectedRequeue: 5 * time.Minute,
-			messageContains: "Azure API rate limit exceeded, retrying",
+			expectedMessage: "Azure API rate limit exceeded, retrying",
 		},
 		{
 			name: "When Azure returns 429 with OperationNotAllowed ErrorCode it should still classify as rate limit",
 			err: &azcore.ResponseError{
 				StatusCode:  429,
-				ErrorCode:   ErrorCodeOperationNotAllowed,
+				ErrorCode:   errorCodeOperationNotAllowed,
 				RawResponse: &http.Response{Header: http.Header{}},
 			},
 			expectedRequeue: 5 * time.Minute,
-			messageContains: "Azure API rate limit exceeded, retrying",
+			expectedMessage: "Azure API rate limit exceeded, retrying",
 		},
 		{
 			name:            "When Azure returns 403 without ErrorCode it should requeue after 10 minutes",
 			err:             &azcore.ResponseError{StatusCode: 403},
 			expectedRequeue: 10 * time.Minute,
-			messageContains: "Azure API permission denied, check service principal permissions",
+			expectedMessage: "Azure API permission denied, check service principal permissions",
 		},
 		{
 			name:            "When Azure returns 409 without ErrorCode it should requeue after 30 seconds",
 			err:             &azcore.ResponseError{StatusCode: 409},
 			expectedRequeue: 30 * time.Second,
-			messageContains: "Azure resource conflict, retrying",
+			expectedMessage: "Azure resource conflict, retrying",
 		},
 		{
 			name: "When Azure returns 500 it should requeue after 2 minutes",
@@ -253,101 +254,101 @@ func TestClassifyAzureError(t *testing.T) {
 				ErrorCode:  "InternalServerError",
 			},
 			expectedRequeue: 2 * time.Minute,
-			messageContains: "Azure API error (HTTP 500): InternalServerError",
+			expectedMessage: "Azure API error (HTTP 500): InternalServerError",
 		},
 		{
 			name:            "When error is not Azure it should requeue after 2 minutes",
 			err:             errors.New("network timeout"),
 			expectedRequeue: 2 * time.Minute,
-			messageContains: "Unexpected error: network timeout",
+			expectedMessage: "Unexpected error: network timeout",
 		},
 		// ErrorCode-based classification tests
 		{
 			name: "When ErrorCode is RequestDisallowedByPolicy it should return blocked by policy message",
 			err: &azcore.ResponseError{
 				StatusCode: 403,
-				ErrorCode:  ErrorCodeRequestDisallowedByPolicy,
+				ErrorCode:  errorCodeRequestDisallowedByPolicy,
 			},
 			expectedRequeue: 10 * time.Minute,
-			messageContains: "blocked by policy",
+			expectedMessage: "Azure resource creation blocked by policy",
 		},
 		{
 			name: "When ErrorCode is RequestDisallowedByPolicy with PolicyViolation additionalInfo it should include policy name and assignment ID",
 			err: &azcore.ResponseError{
 				StatusCode: 403,
-				ErrorCode:  ErrorCodeRequestDisallowedByPolicy,
+				ErrorCode:  errorCodeRequestDisallowedByPolicy,
 				RawResponse: &http.Response{
 					Body: newReadCloser(`{"error":{"code":"RequestDisallowedByPolicy","message":"Resource was disallowed by policy.","additionalInfo":[{"type":"PolicyViolation","info":{"policyDefinitionDisplayName":"Deny public IP","policyAssignmentId":"/subscriptions/sub-1/providers/Microsoft.Authorization/policyAssignments/deny-public-ip"}}]}}`),
 				},
 			},
 			expectedRequeue: 10 * time.Minute,
-			messageContains: `Azure resource creation blocked by policy "Deny public IP" (assignment: /subscriptions/sub-1/providers/Microsoft.Authorization/policyAssignments/deny-public-ip)`,
+			expectedMessage: `Azure resource creation blocked by policy "Deny public IP" (assignment: /subscriptions/sub-1/providers/Microsoft.Authorization/policyAssignments/deny-public-ip)`,
 		},
 		{
 			name: "When ErrorCode is RequestDisallowedByPolicy with assignment ID only it should include the assignment ID",
 			err: &azcore.ResponseError{
 				StatusCode: 403,
-				ErrorCode:  ErrorCodeRequestDisallowedByPolicy,
+				ErrorCode:  errorCodeRequestDisallowedByPolicy,
 				RawResponse: &http.Response{
 					Body: newReadCloser(`{"error":{"code":"RequestDisallowedByPolicy","message":"Resource was disallowed by policy.","additionalInfo":[{"type":"PolicyViolation","info":{"policyAssignmentId":"/subscriptions/sub-1/providers/Microsoft.Authorization/policyAssignments/deny-public-ip"}}]}}`),
 				},
 			},
 			expectedRequeue: 10 * time.Minute,
-			messageContains: `Azure resource creation blocked by policy (assignment: /subscriptions/sub-1/providers/Microsoft.Authorization/policyAssignments/deny-public-ip)`,
+			expectedMessage: `Azure resource creation blocked by policy (assignment: /subscriptions/sub-1/providers/Microsoft.Authorization/policyAssignments/deny-public-ip)`,
 		},
 		{
 			name: "When ErrorCode is QuotaExceeded it should return quota exceeded message",
 			err: &azcore.ResponseError{
 				StatusCode: 403,
-				ErrorCode:  ErrorCodeQuotaExceeded,
+				ErrorCode:  errorCodeQuotaExceeded,
 			},
 			expectedRequeue: 10 * time.Minute,
-			messageContains: "quota exceeded",
+			expectedMessage: "Azure quota exceeded",
 		},
 		{
 			name: "When ErrorCode is OperationNotAllowed (non-429) it should return operation not allowed message",
 			err: &azcore.ResponseError{
 				StatusCode: 403,
-				ErrorCode:  ErrorCodeOperationNotAllowed,
+				ErrorCode:  errorCodeOperationNotAllowed,
 			},
 			expectedRequeue: 10 * time.Minute,
-			messageContains: "operation not allowed",
+			expectedMessage: "Azure operation not allowed, check subscription quota and resource limits",
 		},
 		{
 			name: "When ErrorCode is AllocationFailed it should return allocation failed message with existing 409 requeue interval",
 			err: &azcore.ResponseError{
 				StatusCode: 409,
-				ErrorCode:  ErrorCodeAllocationFailed,
+				ErrorCode:  errorCodeAllocationFailed,
 			},
 			expectedRequeue: 30 * time.Second,
-			messageContains: "allocation failed",
+			expectedMessage: "Azure allocation failed; requested resource capacity may not be available in the requested zone",
 		},
 		{
 			name: "When ErrorCode is ConflictingResourceName it should return name conflict message with existing 409 requeue interval",
 			err: &azcore.ResponseError{
 				StatusCode: 409,
-				ErrorCode:  ErrorCodeConflictingResourceName,
+				ErrorCode:  errorCodeConflictingResourceName,
 			},
 			expectedRequeue: 30 * time.Second,
-			messageContains: "name conflict",
+			expectedMessage: "Azure resource name conflict; purge soft-deleted resource or choose a different name",
 		},
 		{
 			name: "When ErrorCode is RoleAssignmentExists it should return role assignment message",
 			err: &azcore.ResponseError{
 				StatusCode: 409,
-				ErrorCode:  ErrorCodeRoleAssignmentExists,
+				ErrorCode:  errorCodeRoleAssignmentExists,
 			},
 			expectedRequeue: 30 * time.Second,
-			messageContains: "role assignment",
+			expectedMessage: "Azure role assignment already exists",
 		},
 		{
 			name: "When ErrorCode is SkuNotAvailable it should return SKU not available message with existing 409 requeue interval",
 			err: &azcore.ResponseError{
 				StatusCode: 409,
-				ErrorCode:  ErrorCodeSkuNotAvailable,
+				ErrorCode:  errorCodeSkuNotAvailable,
 			},
 			expectedRequeue: 30 * time.Second,
-			messageContains: "SKU not available",
+			expectedMessage: "Azure SKU not available in the requested region or zone",
 		},
 		{
 			name: "When ErrorCode is unrecognized it should fall through to StatusCode handling",
@@ -356,7 +357,7 @@ func TestClassifyAzureError(t *testing.T) {
 				ErrorCode:  "SomethingUnexpected",
 			},
 			expectedRequeue: 2 * time.Minute,
-			messageContains: "Azure API error (HTTP 500): SomethingUnexpected",
+			expectedMessage: "Azure API error (HTTP 500): SomethingUnexpected",
 		},
 	}
 
@@ -366,7 +367,10 @@ func TestClassifyAzureError(t *testing.T) {
 			if requeue != tt.expectedRequeue {
 				t.Errorf("expected requeue %v, got %v", tt.expectedRequeue, requeue)
 			}
-			if !strings.Contains(message, tt.messageContains) {
+			if tt.expectedMessage != "" && message != tt.expectedMessage {
+				t.Errorf("expected message %q, got %q", tt.expectedMessage, message)
+			}
+			if tt.messageContains != "" && !strings.Contains(message, tt.messageContains) {
 				t.Errorf("expected message to contain %q, got %q", tt.messageContains, message)
 			}
 		})
@@ -375,7 +379,7 @@ func TestClassifyAzureError(t *testing.T) {
 	t.Run("When classifying the same RequestDisallowedByPolicy error twice it should preserve policy details", func(t *testing.T) {
 		err := &azcore.ResponseError{
 			StatusCode: 403,
-			ErrorCode:  ErrorCodeRequestDisallowedByPolicy,
+			ErrorCode:  errorCodeRequestDisallowedByPolicy,
 			RawResponse: &http.Response{
 				Body: newReadCloser(`{"error":{"code":"RequestDisallowedByPolicy","message":"Resource was disallowed by policy.","additionalInfo":[{"type":"PolicyViolation","info":{"policyDefinitionDisplayName":"Deny public IP","policyAssignmentId":"/subscriptions/sub-1/providers/Microsoft.Authorization/policyAssignments/deny-public-ip"}}]}}`),
 			},
@@ -486,7 +490,7 @@ func TestExtractPolicyDetails(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			policy, assignID := ExtractPolicyDetails(tt.err)
+			policy, assignID := extractPolicyDetails(tt.err)
 			if policy != tt.expectedPolicy {
 				t.Errorf("expected policy %q, got %q", tt.expectedPolicy, policy)
 			}
