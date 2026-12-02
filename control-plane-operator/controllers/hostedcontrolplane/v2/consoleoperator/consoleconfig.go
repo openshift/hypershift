@@ -158,9 +158,12 @@ func apiServerCertCoversHostname(cpContext component.WorkloadContext, hostname s
 // certificateCoversHostname reports whether any DNS SAN covers the hostname.
 // A wildcard SAN (*.example.com) covers any single leading label
 // (console.example.com), per RFC 6125; it never covers the empty label or a
-// multi-label prefix.
+// multi-label prefix. Matching is case-insensitive and ignores a single
+// trailing dot, matching how TLS clients compare names.
 func certificateCoversHostname(dnsNames []string, hostname string) bool {
+	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
 	for _, san := range dnsNames {
+		san = strings.ToLower(strings.TrimSuffix(san, "."))
 		if san == hostname {
 			return true
 		}

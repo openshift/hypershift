@@ -191,6 +191,24 @@ func TestCertificateCoversHostname(t *testing.T) {
 			hostname: "example.com",
 			covers:   false,
 		},
+		{
+			name:     "When the SAN differs only in case, it should cover the hostname",
+			dnsNames: []string{"Console.Example.COM"},
+			hostname: "console.example.com",
+			covers:   true,
+		},
+		{
+			name:     "When the hostname has a trailing dot, it should still be covered",
+			dnsNames: []string{"console.example.com"},
+			hostname: "console.example.com.",
+			covers:   true,
+		},
+		{
+			name:     "When the SAN has a trailing dot, it should still cover the hostname",
+			dnsNames: []string{"console.example.com."},
+			hostname: "console.example.com",
+			covers:   true,
+		},
 	}
 
 	for _, tc := range testCases {
