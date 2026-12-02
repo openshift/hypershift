@@ -4,6 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -12,6 +18,7 @@ import (
 	"github.com/openshift/hypershift/cmd/util"
 	hyperapi "github.com/openshift/hypershift/support/api"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	fakediscovery "k8s.io/client-go/discovery/fake"
@@ -22,6 +29,7 @@ import (
 	capiazure "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 
 	"github.com/go-logr/logr"
 )
@@ -151,6 +159,47 @@ func TestDumpCluster(t *testing.T) {
 
 		g.Expect(DumpCluster(t.Context(), opts)).To(MatchError("cannot find oc command"))
 		g.Expect(clientCalls).To(Equal(1), "Azure diagnostics should run before the general dump")
+	})
+
+	t.Run("When dumping the management cluster, it should request ServiceAccounts in every dumped namespace and keep their annotations", func(t *testing.T) {
+		g := NewWithT(t)
+		recordFile := installFakeOC(t)
+		// Keep shared ingress disabled so the dumped namespace set is deterministic.
+		t.Setenv("MANAGED_SERVICE", "")
+		server := newNotFoundDiscoveryServer(t)
+
+		hostedCluster := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "example"},
+			Spec:       hyperv1.HostedClusterSpec{Platform: hyperv1.PlatformSpec{Type: hyperv1.NonePlatform}},
+		}
+		artifactDir := t.TempDir()
+		opts := &DumpOptions{
+			Namespace:   "clusters",
+			Name:        "example",
+			ArtifactDir: artifactDir,
+			Log:         logr.Discard(),
+			Client:      crfake.NewClientBuilder().WithScheme(hyperapi.Scheme).WithObjects(hostedCluster).Build(),
+			ClientProvider: &util.ClientProvider{Config: func(string) (*rest.Config, error) {
+				return &rest.Config{Host: server.URL}, nil
+			}},
+		}
+
+		g.Expect(DumpCluster(t.Context(), opts)).To(Succeed())
+
+		var serviceAccountNamespaces []string
+		for _, call := range inspectCalls(t, recordFile) {
+			g.Expect(call.resources).NotTo(ContainElement("secret"), "the dump must not collect Secrets referenced by ServiceAccounts")
+			if countOf(call.resources, "serviceaccount") == 0 {
+				continue
+			}
+			g.Expect(countOf(call.resources, "serviceaccount")).To(Equal(1))
+			serviceAccountNamespaces = append(serviceAccountNamespaces, call.namespace)
+		}
+		g.Expect(serviceAccountNamespaces).To(Equal([]string{"clusters-example", "clusters", "hypershift"}))
+
+		for _, namespace := range serviceAccountNamespaces {
+			expectSyntheticServiceAccountArtifact(t, artifactDir, namespace)
+		}
 	})
 }
 
@@ -427,6 +476,113 @@ func TestBuildDumpResourceList(t *testing.T) {
 		if fmt.Sprint(resourceTypes(got)) != fmt.Sprint(want) {
 			t.Fatalf("expected resource types %v, got %v", want, resourceTypes(got))
 		}
+		// want is derived from coreResources, so assert ServiceAccount explicitly.
+		NewWithT(t).Expect(resourceTypes(got)).To(ContainElement("serviceaccount"))
+	})
+
+	t.Run("When no optional or platform resources are registered, it should still include ServiceAccount from the core resources", func(t *testing.T) {
+		g := NewWithT(t)
+		hostedCluster := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "example"},
+			Spec:       hyperv1.HostedClusterSpec{Platform: hyperv1.PlatformSpec{Type: hyperv1.NonePlatform}},
+		}
+		c := crfake.NewClientBuilder().WithScheme(hyperapi.Scheme).WithObjects(hostedCluster).Build()
+		fakeDiscoveryClient := &fakediscovery.FakeDiscovery{Fake: &clientgotesting.Fake{}}
+
+		opts := &DumpOptions{Namespace: "clusters", Name: "example", Log: logr.Discard()}
+		got, err := buildDumpResourceList(context.Background(), c, fakeDiscoveryClient, opts, false)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(countOf(resourceTypes(got), "serviceaccount")).To(Equal(1))
+	})
+}
+
+func TestResourceTypes(t *testing.T) {
+	t.Run("When given the core resources, it should include the core serviceaccount type", func(t *testing.T) {
+		g := NewWithT(t)
+		g.Expect(resourceTypes(coreResources)).To(Equal([]string{
+			"daemonset.apps",
+			"deployment.apps",
+			"replicaset.apps",
+			"statefulset.apps",
+			"job.batch",
+			"cronjob.batch",
+			"configmap",
+			"endpoints",
+			"event",
+			"persistentvolumeclaim",
+			"pod",
+			"replicationcontroller",
+			"service",
+			"serviceaccount",
+		}))
+	})
+
+	t.Run("When given the KubeVirt external infra resources, it should include serviceaccount alongside KubeVirt types", func(t *testing.T) {
+		g := NewWithT(t)
+		got := strings.Split(kvExtResourcesList, ",")
+		g.Expect(countOf(got, "serviceaccount")).To(Equal(1))
+		g.Expect(got).To(ContainElements(
+			"datavolume.cdi.kubevirt.io",
+			"virtualmachine.kubevirt.io",
+			"virtualmachineinstance.kubevirt.io",
+		))
+	})
+}
+
+func TestDumpGuestCluster(t *testing.T) {
+	t.Run("When dumping a guest cluster, it should request ServiceAccounts cluster-wide and preserve their annotations in the artifacts", func(t *testing.T) {
+		g := NewWithT(t)
+		recordFile := installFakeOC(t)
+		server := newNotFoundDiscoveryServer(t)
+		kubeconfig := writeSyntheticKubeconfig(t, server.URL)
+		destDir := t.TempDir()
+
+		g.Expect(DumpGuestCluster(t.Context(), logr.Discard(), kubeconfig, destDir)).To(Succeed())
+
+		calls := inspectCalls(t, recordFile)
+		g.Expect(calls).To(HaveLen(1))
+		call := calls[0]
+		g.Expect(call.namespace).To(BeEmpty(), "the guest cluster dump must stay cluster-wide")
+		g.Expect(call.destDir).To(Equal(destDir))
+		g.Expect(call.kubeconfig).To(Equal(kubeconfig))
+		// Karpenter types are absent because discovery reports them as not registered.
+		g.Expect(call.resources).To(Equal([]string{
+			"daemonset.apps",
+			"deployment.apps",
+			"replicaset.apps",
+			"statefulset.apps",
+			"job.batch",
+			"cronjob.batch",
+			"configmap",
+			"endpoints",
+			"event",
+			"persistentvolumeclaim",
+			"pod",
+			"replicationcontroller",
+			"service",
+			"serviceaccount",
+			"customresourcedefinition.apiextensions.k8s.io",
+			"controllerrevision.apps",
+			"clusteroperator.config.openshift.io",
+			"namespace",
+			"node",
+			"persistentvolume",
+			"clusterrole.rbac.authorization.k8s.io",
+			"clusterrolebinding.rbac.authorization.k8s.io",
+			"role.rbac.authorization.k8s.io",
+			"rolebinding.rbac.authorization.k8s.io",
+			"securitycontextconstraints.security.openshift.io",
+			"csidriver.storage.k8s.io",
+			"csinode.storage.k8s.io",
+			"storageclass.storage.k8s.io",
+			"volumeattachment.storage.k8s.io",
+			"volumesnapshotclass.snapshot.storage.k8s.io",
+			"volumesnapshotcontent.snapshot.storage.k8s.io",
+			"validatingadmissionpolicy.admissionregistration.k8s.io",
+			"validatingadmissionpolicybinding.admissionregistration.k8s.io",
+		}))
+
+		expectSyntheticServiceAccountArtifact(t, destDir, fakeOCDefaultNamespace)
 	})
 }
 
@@ -601,4 +757,193 @@ func TestNewDumpCommand(t *testing.T) {
 			})
 		}
 	})
+}
+
+const (
+	// fakeOCDefaultNamespace is the artifact namespace the fake oc uses for
+	// cluster-wide (no -n) inspect calls.
+	fakeOCDefaultNamespace = "synthetic-ns"
+
+	// syntheticServiceAccountList imitates what oc adm inspect writes for
+	// ServiceAccounts. All values are synthetic placeholders. The secret
+	// references are names only and must be kept as-is, never dereferenced.
+	syntheticServiceAccountList = `apiVersion: v1
+kind: ServiceAccountList
+items:
+- apiVersion: v1
+  kind: ServiceAccount
+  metadata:
+    name: synthetic-dump-sa
+    namespace: __NAMESPACE__
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/synthetic-dump-role
+      azure.workload.identity/client-id: 00000000-0000-0000-0000-000000000000
+      hypershift.openshift.io/synthetic-fixture: "true"
+  secrets:
+  - name: synthetic-dump-sa-dockercfg
+  imagePullSecrets:
+  - name: synthetic-dump-sa-dockercfg
+`
+
+	// fakeOCScript records every invocation, one tab-separated line per call,
+	// and for adm inspect calls that request serviceaccount writes the
+	// synthetic fixture using the oc adm inspect artifact layout.
+	fakeOCScript = `#!/bin/sh
+printf '%s\t' "$@" >> "$FAKE_OC_RECORD"
+printf '\n' >> "$FAKE_OC_RECORD"
+[ "$1" = "adm" ] && [ "$2" = "inspect" ] || exit 0
+shift 2
+dest=""
+ns="` + fakeOCDefaultNamespace + `"
+resources=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dest-dir) dest="$2"; shift 2 ;;
+    -n) ns="$2"; shift 2 ;;
+    --kubeconfig|--as) shift 2 ;;
+    *) resources="$1"; shift ;;
+  esac
+done
+case ",$resources," in
+  *,serviceaccount,*) ;;
+  *) exit 0 ;;
+esac
+mkdir -p "$dest/namespaces/$ns/core"
+sed "s/__NAMESPACE__/$ns/" "$FAKE_OC_FIXTURE" > "$dest/namespaces/$ns/core/serviceaccounts.yaml"
+`
+)
+
+// installFakeOC puts a fake oc executable first on PATH and returns the file
+// in which it records its invocations.
+func installFakeOC(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake oc executable is a POSIX shell script")
+	}
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "oc"), []byte(fakeOCScript), 0o755); err != nil {
+		t.Fatalf("failed to write fake oc: %v", err)
+	}
+	fixtureFile := filepath.Join(t.TempDir(), "serviceaccounts.yaml")
+	if err := os.WriteFile(fixtureFile, []byte(syntheticServiceAccountList), 0o644); err != nil {
+		t.Fatalf("failed to write synthetic fixture: %v", err)
+	}
+	recordFile := filepath.Join(t.TempDir(), "oc-calls")
+	t.Setenv("FAKE_OC_RECORD", recordFile)
+	t.Setenv("FAKE_OC_FIXTURE", fixtureFile)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return recordFile
+}
+
+// newNotFoundDiscoveryServer returns an API server stub that answers 404 to
+// every request, so discovery reports optional resources as not registered.
+func newNotFoundDiscoveryServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	return server
+}
+
+// writeSyntheticKubeconfig writes a kubeconfig that points at the given server.
+func writeSyntheticKubeconfig(t *testing.T, serverURL string) string {
+	t.Helper()
+	kubeconfig := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: synthetic
+  cluster:
+    server: %s
+contexts:
+- name: synthetic
+  context:
+    cluster: synthetic
+    user: synthetic
+current-context: synthetic
+users:
+- name: synthetic
+  user: {}
+`, serverURL)
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(path, []byte(kubeconfig), 0o600); err != nil {
+		t.Fatalf("failed to write kubeconfig: %v", err)
+	}
+	return path
+}
+
+// fakeOCInspectCall is one recorded oc adm inspect invocation.
+type fakeOCInspectCall struct {
+	namespace  string
+	destDir    string
+	kubeconfig string
+	resources  []string
+}
+
+// inspectCalls parses the oc adm inspect invocations recorded by the fake oc.
+func inspectCalls(t *testing.T, recordFile string) []fakeOCInspectCall {
+	t.Helper()
+	data, err := os.ReadFile(recordFile)
+	if err != nil {
+		t.Fatalf("failed to read fake oc record: %v", err)
+	}
+	var calls []fakeOCInspectCall
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		args := strings.Split(strings.TrimSuffix(line, "\t"), "\t")
+		if len(args) < 2 || args[0] != "adm" || args[1] != "inspect" {
+			continue
+		}
+		var call fakeOCInspectCall
+		for i := 2; i < len(args); i++ {
+			switch args[i] {
+			case "--dest-dir":
+				i++
+				call.destDir = args[i]
+			case "-n":
+				i++
+				call.namespace = args[i]
+			case "--kubeconfig":
+				i++
+				call.kubeconfig = args[i]
+			case "--as":
+				i++
+			default:
+				call.resources = append(call.resources, strings.Split(args[i], ",")...)
+			}
+		}
+		calls = append(calls, call)
+	}
+	return calls
+}
+
+// expectSyntheticServiceAccountArtifact asserts that the synthetic
+// ServiceAccount artifact for a namespace exists and kept its metadata.
+func expectSyntheticServiceAccountArtifact(t *testing.T, artifactDir, namespace string) {
+	t.Helper()
+	g := NewWithT(t)
+	data, err := os.ReadFile(filepath.Join(artifactDir, "namespaces", namespace, "core", "serviceaccounts.yaml"))
+	g.Expect(err).NotTo(HaveOccurred())
+
+	list := &corev1.ServiceAccountList{}
+	g.Expect(yaml.Unmarshal(data, list)).To(Succeed())
+	g.Expect(list.Items).To(HaveLen(1))
+	serviceAccount := list.Items[0]
+	g.Expect(serviceAccount.Name).To(Equal("synthetic-dump-sa"))
+	g.Expect(serviceAccount.Namespace).To(Equal(namespace))
+	g.Expect(serviceAccount.Annotations).To(Equal(map[string]string{
+		"eks.amazonaws.com/role-arn":                "arn:aws:iam::123456789012:role/synthetic-dump-role",
+		"azure.workload.identity/client-id":         "00000000-0000-0000-0000-000000000000",
+		"hypershift.openshift.io/synthetic-fixture": "true",
+	}))
+	g.Expect(serviceAccount.Secrets).To(Equal([]corev1.ObjectReference{{Name: "synthetic-dump-sa-dockercfg"}}))
+	g.Expect(serviceAccount.ImagePullSecrets).To(Equal([]corev1.LocalObjectReference{{Name: "synthetic-dump-sa-dockercfg"}}))
+}
+
+// countOf returns how many times value occurs in values.
+func countOf(values []string, value string) int {
+	count := 0
+	for _, v := range values {
+		if v == value {
+			count++
+		}
+	}
+	return count
 }
