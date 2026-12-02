@@ -112,6 +112,9 @@ func resolveDownloadsHostname(hcp *hyperv1.HostedControlPlane, consoleHostname s
 // the console hostname (an api.example.com certificate does not cover
 // console.example.com unless it is a wildcard), else the component-managed
 // console-serving-cert secret reconciled from the control plane root CA.
+// The DisablePKIReconciliation annotation opts out of the last fallback: the
+// component never signs certificates then, so the user must set
+// servingCertSecretName.
 func resolveServingCertSecretName(cpContext component.WorkloadContext, consoleHostname string) (string, error) {
 	if cfg := cpContext.HCP.Spec.Console; cfg.ServingCertSecretName != "" {
 		return cfg.ServingCertSecretName, nil
@@ -121,6 +124,13 @@ func resolveServingCertSecretName(cpContext component.WorkloadContext, consoleHo
 		return "", err
 	} else if covers {
 		return manifests.KASServerCertSecret(cpContext.HCP.Namespace).Name, nil
+	}
+
+	if _, disabled := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; disabled {
+		return "", fmt.Errorf(
+			"spec.console.servingCertSecretName must be set when the %s annotation is set and the API server serving certificate does not cover the console hostname",
+			hyperv1.DisablePKIReconciliationAnnotation,
+		)
 	}
 
 	return ConsoleServingCertSecretName, nil
@@ -176,30 +186,50 @@ func certificateCoversHostname(dnsNames []string, hostname string) bool {
 	return false
 }
 
+// isConsoleServingCertReconciled reports whether the component-managed
+// console-serving-cert secret is the resolved serving certificate source and
+// must be reconciled: no user-provided servingCertSecretName, a resolvable
+// console hostname, and no covering API server certificate. The
+// DisablePKIReconciliation annotation disables it too: the component never
+// signs certificates then, so the user must set servingCertSecretName.
+// When the predicate is false the framework deletes an existing
+// HCP-owned secret, so a transition to a user-provided or covering
+// certificate cleans up after itself.
+func isConsoleServingCertReconciled(cpContext component.WorkloadContext) bool {
+	if _, disabled := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; disabled {
+		return false
+	}
+	if cpContext.HCP.Spec.Console.ServingCertSecretName != "" {
+		return false
+	}
+
+	consoleHostname, err := ResolveConsoleHostname(cpContext.HCP)
+	if err != nil || consoleHostname == "" {
+		return false
+	}
+
+	covers, err := apiServerCertCoversHostname(cpContext, consoleHostname)
+	if err != nil {
+		// A lookup error must not delete the secret; keep reconciling it and
+		// let the adapter surface the error for a retry.
+		return true
+	}
+	return !covers
+}
+
 // adaptConsoleServingCertSecret reconciles the console serving certificate
-// into the console-serving-cert secret when it is the resolved source: a
-// certificate for the console hostname signed by the control plane root CA.
-// It is skipped when spec.console.servingCertSecretName is set or the API
-// server serving certificate covers the console hostname.
+// into the console-serving-cert secret: a certificate for the console
+// hostname signed by the control plane root CA. It is only called when the
+// manifest predicate says the secret is the resolved source (see
+// isConsoleServingCertReconciled).
 func adaptConsoleServingCertSecret(cpContext component.WorkloadContext, secret *corev1.Secret) error {
 	if cpContext.SkipCertificateSigning {
 		return nil
 	}
 
-	// A user-provided secret or a covering API server certificate wins over
-	// the component-managed certificate.
-	if cfg := cpContext.HCP.Spec.Console; cfg.ServingCertSecretName != "" {
-		return nil
-	}
-
 	consoleHostname, err := ResolveConsoleHostname(cpContext.HCP)
-	if err != nil || consoleHostname == "" {
+	if err != nil {
 		return err
-	}
-	if covers, err := apiServerCertCoversHostname(cpContext, consoleHostname); err != nil {
-		return err
-	} else if covers {
-		return nil
 	}
 
 	caSecret := manifests.RootCASecret(cpContext.HCP.Namespace)

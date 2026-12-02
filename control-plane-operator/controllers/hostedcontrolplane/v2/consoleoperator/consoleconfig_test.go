@@ -236,8 +236,10 @@ func TestResolveServingCertSecretName(t *testing.T) {
 	testCases := []struct {
 		name         string
 		console      hyperv1.ConsoleConfig
+		annotations  map[string]string
 		objects      func(t *testing.T) []client.Object
 		expectedName string
+		expectedErr  string
 	}{
 		{
 			name:         "When spec.console.servingCertSecretName is set, it should win over every other source",
@@ -269,6 +271,22 @@ func TestResolveServingCertSecretName(t *testing.T) {
 			name:         "When the API server certificate secret does not exist, it should fall back to the component secret",
 			expectedName: ConsoleServingCertSecretName,
 		},
+		{
+			name:        "When PKI reconciliation is disabled and no covering certificate exists, it should require a user-provided secret",
+			annotations: map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
+			objects: func(t *testing.T) []client.Object {
+				return []client.Object{kasServerCert(t, "api.example.com")}
+			},
+			expectedErr: "spec.console.servingCertSecretName must be set",
+		},
+		{
+			name:        "When PKI reconciliation is disabled and the API server certificate covers the hostname, it should be reused",
+			annotations: map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
+			objects: func(t *testing.T) []client.Object {
+				return []client.Object{kasServerCert(t, "api.example.com", "console.example.com")}
+			},
+			expectedName: "kas-server-crt",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -280,13 +298,20 @@ func TestResolveServingCertSecretName(t *testing.T) {
 			if tc.objects != nil {
 				objects = tc.objects(t)
 			}
+			hcp := testHCP(tc.console, "api.example.com")
+			hcp.Annotations = tc.annotations
 			cpContext := component.WorkloadContext{
 				Context: t.Context(),
 				Client:  newFakeClient(objects...),
-				HCP:     testHCP(tc.console, "api.example.com"),
+				HCP:     hcp,
 			}
 
 			name, err := resolveServingCertSecretName(cpContext, "console.example.com")
+			if tc.expectedErr != "" {
+				g.Expect(err).To(HaveOccurred())
+				g.Expect(err.Error()).To(ContainSubstring(tc.expectedErr))
+				return
+			}
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(name).To(Equal(tc.expectedName))
 		})
@@ -376,7 +401,7 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 		cpContext := component.WorkloadContext{
 			Context: t.Context(),
 			Client:  newFakeClient(rootCA(t)),
-			HCP:     testHCP(hyperv1.ConsoleConfig{}, "api.example.com"),
+			HCP:     testHCP(hyperv1.ConsoleConfig{Hostname: "console.example.com"}, "api.example.com"),
 		}
 
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: ConsoleServingCertSecretName, Namespace: "clusters-example"}}
@@ -392,50 +417,15 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 		g.Expect(dnsNames).To(ContainElement("console.example.com"))
 	})
 
-	t.Run("When the API server certificate covers the console hostname, it should not touch the secret", func(t *testing.T) {
-		t.Parallel()
-		g := NewWithT(t)
-
-		kasServerCert := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: manifests.KASServerCertSecret("").Name, Namespace: "clusters-example"},
-			Data: map[string][]byte{
-				corev1.TLSCertKey: selfSignedCertWithSANs(t, "api.example.com", "console.example.com"),
-			},
-		}
-		cpContext := component.WorkloadContext{
-			Context: t.Context(),
-			Client:  newFakeClient(kasServerCert, rootCA(t)),
-			HCP:     testHCP(hyperv1.ConsoleConfig{}, "api.example.com"),
-		}
-
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: ConsoleServingCertSecretName, Namespace: "clusters-example"}}
-		g.Expect(adaptConsoleServingCertSecret(cpContext, secret)).To(Succeed())
-		g.Expect(secret.Data).To(BeEmpty())
-	})
-
-	t.Run("When spec.console.servingCertSecretName is set, it should not touch the secret", func(t *testing.T) {
+	t.Run("When certificate signing is skipped, it should not touch the secret", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
 		cpContext := component.WorkloadContext{
-			Context: t.Context(),
-			Client:  newFakeClient(rootCA(t)),
-			HCP:     testHCP(hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"}, "api.example.com"),
-		}
-
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: ConsoleServingCertSecretName, Namespace: "clusters-example"}}
-		g.Expect(adaptConsoleServingCertSecret(cpContext, secret)).To(Succeed())
-		g.Expect(secret.Data).To(BeEmpty())
-	})
-
-	t.Run("When the console hostname cannot be derived yet, it should not touch the secret", func(t *testing.T) {
-		t.Parallel()
-		g := NewWithT(t)
-
-		cpContext := component.WorkloadContext{
-			Context: t.Context(),
-			Client:  newFakeClient(rootCA(t)),
-			HCP:     testHCP(hyperv1.ConsoleConfig{}, ""),
+			Context:                t.Context(),
+			Client:                 newFakeClient(rootCA(t)),
+			HCP:                    testHCP(hyperv1.ConsoleConfig{Hostname: "console.example.com"}, "api.example.com"),
+			SkipCertificateSigning: true,
 		}
 
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: ConsoleServingCertSecretName, Namespace: "clusters-example"}}
@@ -450,7 +440,7 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 		cpContext := component.WorkloadContext{
 			Context: t.Context(),
 			Client:  newFakeClient(),
-			HCP:     testHCP(hyperv1.ConsoleConfig{}, "api.example.com"),
+			HCP:     testHCP(hyperv1.ConsoleConfig{Hostname: "console.example.com"}, "api.example.com"),
 		}
 
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: ConsoleServingCertSecretName, Namespace: "clusters-example"}}
@@ -458,4 +448,80 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(err.Error()).To(ContainSubstring("failed to get the root CA secret"))
 	})
+}
+
+func TestIsConsoleServingCertReconciled(t *testing.T) {
+	t.Parallel()
+
+	kasServerCert := func(t *testing.T, dnsNames ...string) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: manifests.KASServerCertSecret("").Name, Namespace: "clusters-example"},
+			Data: map[string][]byte{
+				corev1.TLSCertKey: selfSignedCertWithSANs(t, dnsNames...),
+			},
+		}
+	}
+
+	testCases := []struct {
+		name     string
+		console  hyperv1.ConsoleConfig
+		apiHost  string
+		annotate bool
+		objects  func(t *testing.T) []client.Object
+		expected bool
+	}{
+		{
+			name:     "When it is the resolved source, it should be reconciled",
+			console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			apiHost:  "api.example.com",
+			expected: true,
+		},
+		{
+			name:    "When spec.console.servingCertSecretName is set, it should not be reconciled",
+			console: hyperv1.ConsoleConfig{Hostname: "console.example.com", ServingCertSecretName: "my-console-cert"},
+			apiHost: "api.example.com",
+		},
+		{
+			name:    "When the API server certificate covers the console hostname, it should not be reconciled",
+			console: hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			apiHost: "api.example.com",
+			objects: func(t *testing.T) []client.Object {
+				return []client.Object{kasServerCert(t, "api.example.com", "console.example.com")}
+			},
+		},
+		{
+			name:     "When PKI reconciliation is disabled, it should not be reconciled",
+			console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			apiHost:  "api.example.com",
+			annotate: true,
+		},
+		{
+			name:    "When the console hostname cannot be derived, it should not be reconciled",
+			console: hyperv1.ConsoleConfig{ServingCertSecretName: "unused"},
+			apiHost: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			var objects []client.Object
+			if tc.objects != nil {
+				objects = tc.objects(t)
+			}
+			hcp := testHCP(tc.console, tc.apiHost)
+			if tc.annotate {
+				hcp.Annotations = map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"}
+			}
+			cpContext := component.WorkloadContext{
+				Context: t.Context(),
+				Client:  newFakeClient(objects...),
+				HCP:     hcp,
+			}
+
+			g.Expect(isConsoleServingCertReconciled(cpContext)).To(Equal(tc.expected))
+		})
+	}
 }

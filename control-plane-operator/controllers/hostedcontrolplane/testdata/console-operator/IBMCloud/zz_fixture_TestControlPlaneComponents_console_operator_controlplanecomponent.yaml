@@ -22,9 +22,6 @@ status:
   - group: ""
     kind: ConfigMap
     name: console-operator-config
-  - group: ""
-    kind: Secret
-    name: console-serving-cert
   - group: rbac.authorization.k8s.io
     kind: Role
     name: console-operator
