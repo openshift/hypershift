@@ -9,6 +9,7 @@ import (
 
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
+	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
 	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/support/azureutil"
@@ -116,7 +117,8 @@ type backendDesc struct {
 func reconcileConsoleBackend(cpContext component.WorkloadContext) (*backendDesc, error) {
 	var placement consoleoperator.ConsolePlacement
 	if consoleoperator.ConsolePlacementRequested(cpContext.HCP) {
-		placement = consoleoperator.EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version())
+		gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
+		placement = consoleoperator.EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version(), gateEnabled)
 	}
 	if !placement.Enabled {
 		return nil, nil

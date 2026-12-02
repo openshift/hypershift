@@ -8,83 +8,147 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 )
 
+func TestConsolePlacementRequested(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		console  hyperv1.ConsoleConfig
+		expected bool
+	}{
+		{
+			name:     "When spec.console is not set, it should not request placement",
+			expected: false,
+		},
+		{
+			name:     "When spec.console is set, it should request placement",
+			console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			expected: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			g := NewWithT(t)
+
+			hcp := &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{Console: tc.console},
+			}
+			g.Expect(ConsolePlacementRequested(hcp)).To(Equal(tc.expected))
+		})
+	}
+}
+
 func TestEvaluateConsolePlacement(t *testing.T) {
 	t.Parallel()
+
+	// requestConsole opts into console placement without an explicit
+	// hostname, so the console hostname is derived from the API endpoint.
+	requestConsole := hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"}
 
 	testCases := []struct {
 		name             string
 		console          hyperv1.ConsoleConfig
 		capabilities     *hyperv1.Capabilities
+		platform         hyperv1.PlatformType
 		apiHost          string
 		userVersion      string
+		featureGateOn    bool
 		expectedEnabled  bool
 		expectedHostname string
 		expectedReason   string
 	}{
 		{
 			name:            "When spec.console is not set, it should stay disabled with no reason",
+			platform:        hyperv1.GCPPlatform,
 			apiHost:         "api.example.com",
 			userVersion:     "9.9.9",
+			featureGateOn:   true,
 			expectedEnabled: false,
+		},
+		{
+			name:            "When the feature gate is disabled, it should report the feature gate reason",
+			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			platform:        hyperv1.GCPPlatform,
+			userVersion:     "9.9.9",
+			expectedEnabled: false,
+			expectedReason:  "ConsoleFeatureGateDisabled",
+		},
+		{
+			name:            "When the platform is not GCP, it should report the platform reason",
+			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			platform:        hyperv1.AWSPlatform,
+			userVersion:     "9.9.9",
+			featureGateOn:   true,
+			expectedEnabled: false,
+			expectedReason:  "ConsolePlatformUnsupported",
 		},
 		{
 			name:            "When the Console capability is disabled, it should report the capability reason",
 			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
 			capabilities:    &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
+			platform:        hyperv1.GCPPlatform,
 			userVersion:     "9.9.9",
+			featureGateOn:   true,
 			expectedEnabled: false,
 			expectedReason:  "ConsoleCapabilityDisabled",
 		},
 		{
 			name:            "When the user release is below the floor, it should report the release reason",
 			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			platform:        hyperv1.GCPPlatform,
 			userVersion:     "4.21.0",
+			featureGateOn:   true,
 			expectedEnabled: false,
 			expectedReason:  "ConsoleReleaseUnsupported",
 		},
 		{
 			name:            "When the user release version cannot be parsed, it should report the release reason",
 			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			platform:        hyperv1.GCPPlatform,
 			userVersion:     "not-a-version",
+			featureGateOn:   true,
 			expectedEnabled: false,
 			expectedReason:  "ConsoleReleaseUnsupported",
 		},
 		{
-			name: "When the endpoint hostname cannot be mapped, it should disable with the derivation reason",
-			console: hyperv1.ConsoleConfig{
-				// Console placement is requested without an explicit hostname,
-				// so the console hostname must be derived from the endpoint.
-				ServingCertSecretName: "my-console-cert",
-			},
+			name:            "When the endpoint hostname cannot be mapped, it should disable with the derivation reason",
+			console:         requestConsole,
+			platform:        hyperv1.GCPPlatform,
 			apiHost:         "k8s-123.elb.amazonaws.com",
 			userVersion:     "9.9.9",
+			featureGateOn:   true,
 			expectedEnabled: false,
 			expectedReason:  "ConsoleHostnameNotDerivable",
 		},
 		{
-			name: "When the API endpoint is not known yet, it should disable with the pending reason",
-			console: hyperv1.ConsoleConfig{
-				ServingCertSecretName: "my-console-cert",
-			},
+			name:            "When the API endpoint is not known yet, it should disable with the pending reason",
+			console:         requestConsole,
+			platform:        hyperv1.GCPPlatform,
 			userVersion:     "9.9.9",
+			featureGateOn:   true,
 			expectedEnabled: false,
 			expectedReason:  "ConsoleHostnamePending",
 		},
 		{
 			name:             "When an explicit hostname is set, it should enable with that hostname",
 			console:          hyperv1.ConsoleConfig{Hostname: "console.explicit.example.com"},
+			platform:         hyperv1.GCPPlatform,
 			apiHost:          "api.example.com",
 			userVersion:      "9.9.9",
+			featureGateOn:    true,
 			expectedEnabled:  true,
 			expectedHostname: "console.explicit.example.com",
 		},
 		{
-			name: "When no hostname is set, it should enable with the derived hostname",
-			console: hyperv1.ConsoleConfig{
-				ServingCertSecretName: "my-console-cert",
-			},
+			name:             "When no hostname is set, it should enable with the derived hostname",
+			console:          requestConsole,
+			platform:         hyperv1.GCPPlatform,
 			apiHost:          "api.example.com",
 			userVersion:      "9.9.9",
+			featureGateOn:    true,
 			expectedEnabled:  true,
 			expectedHostname: "console.example.com",
 		},
@@ -98,6 +162,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 
 			hcp := &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform:     hyperv1.PlatformSpec{Type: tc.platform},
 					Capabilities: tc.capabilities,
 					Console:      tc.console,
 				},
@@ -106,7 +171,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 				},
 			}
 
-			placement := EvaluateConsolePlacement(hcp, tc.userVersion)
+			placement := EvaluateConsolePlacement(hcp, tc.userVersion, tc.featureGateOn)
 			g.Expect(placement.Enabled).To(Equal(tc.expectedEnabled))
 			g.Expect(placement.ConsoleHostname).To(Equal(tc.expectedHostname))
 			g.Expect(placement.DisabledReason).To(Equal(tc.expectedReason))

@@ -2,6 +2,7 @@ package consoleoperator
 
 import (
 	oapiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/oapi"
+	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
 
@@ -62,11 +63,14 @@ func NewComponent() component.ControlPlaneComponent {
 }
 
 // isConsoleComponentEnabled gates the component on the shared console
-// placement gate (see EvaluateConsolePlacement): console placement is
-// opt-in via spec.console and requires a release whose console-operator
-// image supports it. A console hostname that cannot be derived disables the
-// component (the gate surfaces a condition telling the user to set
-// spec.console.hostname) instead of erroring the reconciliation.
+// placement gate (see EvaluateConsolePlacement): the ConsolePlacement
+// feature gate must be enabled in this operator (learned from
+// HYPERSHIFT_FEATURESET), the control plane must run on GCP, and console
+// placement must be requested via spec.console with a resolvable hostname.
+// A console hostname that cannot be derived disables the component (the
+// gate surfaces a condition telling the user to set spec.console.hostname)
+// instead of erroring the reconciliation.
 func isConsoleComponentEnabled(cpContext component.WorkloadContext) (bool, error) {
-	return EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version()).Enabled, nil
+	gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
+	return EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version(), gateEnabled).Enabled, nil
 }

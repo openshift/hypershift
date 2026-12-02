@@ -39,7 +39,7 @@ var (
 	// anywhere would make the CPO stand its ignition components down with nothing serving them. A later
 	// change adds it to a feature set once the operator side is merged.
 	ignitionPayloadSystemFeature = featuregates.NewFeature(IgnitionPayloadSystem)
-	consolePlacementFeature     = featuregates.NewFeature(ConsolePlacement, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	consolePlacementFeature      = featuregates.NewFeature(ConsolePlacement, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {

@@ -2,11 +2,13 @@ package router
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
 	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/support/api"
@@ -14,6 +16,7 @@ import (
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/testutil"
 
+	configv1 "github.com/openshift/api/config/v1"
 	routev1 "github.com/openshift/api/route/v1"
 
 	corev1 "k8s.io/api/core/v1"
@@ -23,6 +26,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+// The console backend resolution reads the process-wide ConsolePlacement
+// feature gate, so enable it for the whole package like the operator does at
+// startup when running the TechPreviewNoUpgrade feature set. Gate-off
+// behavior is covered by TestEvaluateConsolePlacement in the consoleoperator
+// package.
+func TestMain(m *testing.M) {
+	featuregates.ConfigureFeatureSet(string(configv1.TechPreviewNoUpgrade))
+	os.Exit(m.Run())
+}
 
 func TestGenerateRouterConfig(t *testing.T) {
 	const testNS = "test-ns"
@@ -155,7 +168,21 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			name: "When console placement is not requested, it should return no backend",
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
+				Spec:       hyperv1.HostedControlPlaneSpec{Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform}},
 				Status:     hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
+			},
+			userVersion: "9.9.9",
+			objects:     []client.Object{consoleService("10.0.0.42")},
+		},
+		{
+			name: "When the platform is not GCP, it should return no backend",
+			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+					Console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
 			userVersion: "9.9.9",
 			objects:     []client.Object{consoleService("10.0.0.42")},
@@ -165,6 +192,7 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform:     hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
 					Capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
 					Console:      requestConsole,
 				},
@@ -178,7 +206,8 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
 				},
 				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
@@ -190,7 +219,8 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: requestConsole,
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  requestConsole,
 				},
 				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "k8s-123.elb.amazonaws.com"}},
 			},
@@ -201,7 +231,8 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: requestConsole,
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  requestConsole,
 				},
 			},
 			userVersion: "9.9.9",
@@ -211,7 +242,8 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: requestConsole,
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  requestConsole,
 				},
 				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
@@ -222,7 +254,8 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: requestConsole,
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  requestConsole,
 				},
 				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
@@ -234,7 +267,8 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: hyperv1.ConsoleConfig{Hostname: "console.explicit.example.com"},
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  hyperv1.ConsoleConfig{Hostname: "console.explicit.example.com"},
 				},
 				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},
@@ -252,7 +286,8 @@ func TestReconcileConsoleBackend(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: requestConsole,
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  requestConsole,
 				},
 				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
 			},

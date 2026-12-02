@@ -1,17 +1,30 @@
 package consoleoperator
 
 import (
+	"os"
 	"testing"
 
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	"github.com/openshift/hypershift/support/api"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/testutil"
 
+	configv1 "github.com/openshift/api/config/v1"
+
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+// The component predicate reads the process-wide ConsolePlacement feature
+// gate, so enable it for the whole package like the operator does at
+// startup when running the TechPreviewNoUpgrade feature set. Gate-off
+// behavior is covered by TestEvaluateConsolePlacement.
+func TestMain(m *testing.M) {
+	featuregates.ConfigureFeatureSet(string(configv1.TechPreviewNoUpgrade))
+	os.Exit(m.Run())
+}
 
 func TestIsConsoleComponentEnabled(t *testing.T) {
 	t.Parallel()
@@ -25,8 +38,22 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 		{
 			name: "When console placement is not requested, it should return false",
 			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+				},
 				Status: hyperv1.HostedControlPlaneStatus{
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
+				},
+			},
+			userVersion: "9.9.9",
+			expected:    false,
+		},
+		{
+			name: "When the platform is not GCP, it should return false",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+					Console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
 				},
 			},
 			userVersion: "9.9.9",
@@ -36,6 +63,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			name: "When the capability is disabled, it should return false",
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform:     hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
 					Capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
 					Console:      hyperv1.ConsoleConfig{Hostname: "console.example.com"},
 				},
@@ -47,7 +75,8 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			name: "When the user release is below the version floor, it should return false",
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
 				},
 			},
 			userVersion: "4.21.0",
@@ -57,8 +86,10 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			name: "When the API endpoint hostname cannot be mapped, it should return false without an error",
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
-					// Console placement is requested without an explicit hostname,
-					// so the console hostname must be derived from the endpoint.
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					// Console placement is requested without an explicit
+					// hostname, so the console hostname must be derived from
+					// the endpoint.
 					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
 				},
 				Status: hyperv1.HostedControlPlaneStatus{
@@ -72,7 +103,8 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			name: "When the console hostname cannot be derived yet, it should return false",
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
 				},
 			},
 			userVersion: "9.9.9",
@@ -82,7 +114,8 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			name: "When the console placement resolves, it should return true",
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
 				},
 				Status: hyperv1.HostedControlPlaneStatus{
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},

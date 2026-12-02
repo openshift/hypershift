@@ -1532,7 +1532,7 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		}
 	}
 
-	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider); err != nil {
+	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider, featuregates.Gate().Enabled(featuregates.ConsolePlacement)); err != nil {
 		return fmt.Errorf("failed to reconcile ValidConsoleConfiguration condition: %w", err)
 	}
 
@@ -2520,8 +2520,10 @@ func (r *HostedControlPlaneReconciler) cleanupOldRedHatMarketplaceCatalogResourc
 // be derived from the API endpoint disables placement (instead of erroring
 // the reconciliation) and the condition tells the user to set
 // spec.console.hostname. When placement is not requested, any stale
-// condition is removed so an opt-out does not keep reporting.
-func (r *HostedControlPlaneReconciler) reconcileValidConsoleConfigurationCondition(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider) error {
+// condition is removed so an opt-out does not keep reporting. The
+// ConsolePlacement feature gate state is passed in by the caller (read from
+// this operator's feature set).
+func (r *HostedControlPlaneReconciler) reconcileValidConsoleConfigurationCondition(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider, featureGateEnabled bool) error {
 	if !consoleoperatorv2.ConsolePlacementRequested(hcp) {
 		return statuspatching.PatchStatus(ctx, r.Client, hcp, func() error {
 			meta.RemoveStatusCondition(&hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))
@@ -2529,7 +2531,7 @@ func (r *HostedControlPlaneReconciler) reconcileValidConsoleConfigurationConditi
 		})
 	}
 
-	placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version())
+	placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version(), featureGateEnabled)
 	condition := metav1.Condition{
 		Type:               string(hyperv1.ValidConsoleConfiguration),
 		Status:             metav1.ConditionTrue,

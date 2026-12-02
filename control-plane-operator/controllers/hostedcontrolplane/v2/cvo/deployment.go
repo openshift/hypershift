@@ -10,6 +10,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/common"
 	consoleoperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
+	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	hyperapi "github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/awsutil"
 	"github.com/openshift/hypershift/support/capabilities"
@@ -71,7 +72,8 @@ func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadC
 	// must be a no-op and keeps its in-guest console-operator.
 	var consolePlacementEnabled bool
 	if consoleoperatorv2.ConsolePlacementRequested(cpContext.HCP) {
-		consolePlacementEnabled = consoleoperatorv2.EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version()).Enabled
+		gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
+		consolePlacementEnabled = consoleoperatorv2.EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version(), gateEnabled).Enabled
 	}
 
 	// The CVO prepare-payload script needs the ReleaseImage digest for disconnected environments.

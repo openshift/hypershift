@@ -43,7 +43,12 @@ func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
 }
 
 // EvaluateConsolePlacement evaluates the shared console placement gate.
-// Placement is enabled only when all of the following hold:
+// The caller passes the state of the ConsolePlacement feature gate in this
+// operator process (the CPO learns it from HYPERSHIFT_FEATURESET, which the
+// HO propagates). Placement is enabled only when all of the following hold:
+//   - the ConsolePlacement feature gate is enabled,
+//   - the hosted control plane runs on GCP, the only platform whose private
+//     router can serve the console for now,
 //   - spec.console is explicitly set (opt-in; the capability helpers alone
 //     cannot gate this because they default to enabled),
 //   - the Console capability is not disabled,
@@ -56,9 +61,23 @@ func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
 // instead of erroring, so a pre-existing cluster degrades to its in-guest
 // console rather than failing reconciliation. An explicitly set but invalid
 // hostname is rejected by CEL validation at admission instead.
-func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersion string) ConsolePlacement {
+func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersion string, featureGateEnabled bool) ConsolePlacement {
 	if !ConsolePlacementRequested(hcp) {
 		return ConsolePlacement{}
+	}
+
+	if !featureGateEnabled {
+		return consolePlacementDisabled("ConsoleFeatureGateDisabled",
+			"the ConsolePlacement feature gate is disabled in the HyperShift operator, so console placement is disabled; run the operator with the TechPreviewNoUpgrade feature set to use it")
+	}
+
+	if hcp.Spec.Platform.Type != hyperv1.GCPPlatform {
+		platform := string(hcp.Spec.Platform.Type)
+		if platform == "" {
+			platform = "unknown"
+		}
+		return consolePlacementDisabled("ConsolePlatformUnsupported",
+			"console placement requires a GCP hosted control plane; "+platform+" hosted control planes keep the in-guest console-operator")
 	}
 
 	if !capabilities.IsConsoleCapabilityEnabled(hcp.Spec.Capabilities) {

@@ -602,25 +602,52 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 	testCases := []struct {
 		name           string
 		console        hyperv1.ConsoleConfig
+		platform       hyperv1.PlatformType
 		apiHost        string
 		userVersion    string
+		featureGateOn  bool
 		expectedStatus metav1.ConditionStatus
 		expectedReason string
 		expectMessage  string
 	}{
 		{
-			name:           "When the console hostname is explicitly set, it should report a valid configuration",
+			name:           "When the placement resolves, it should report a valid configuration",
 			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
 			apiHost:        "api.example.com",
 			userVersion:    "9.9.9",
+			featureGateOn:  true,
 			expectedStatus: metav1.ConditionTrue,
 			expectedReason: "ConsoleConfigurationValid",
 		},
 		{
-			name:           "When the hostname cannot be derived from the API endpoint, it should tell the user to set spec.console.hostname",
-			console:        hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+			name:           "When the feature gate is disabled, it should report the feature gate reason",
+			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "9.9.9",
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleFeatureGateDisabled",
+		},
+		{
+			name:           "When the platform is not GCP, it should report the platform reason",
+			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			platform:       hyperv1.AWSPlatform,
+			userVersion:    "9.9.9",
+			featureGateOn:  true,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsolePlatformUnsupported",
+		},
+		{
+			name: "When the hostname cannot be derived from the API endpoint, it should tell the user to set spec.console.hostname",
+			console: hyperv1.ConsoleConfig{
+				// Console placement is requested without an explicit hostname,
+				// so the console hostname must be derived from the endpoint.
+				ServingCertSecretName: "my-console-cert",
+			},
+			platform:       hyperv1.GCPPlatform,
 			apiHost:        "k8s-123.elb.amazonaws.com",
 			userVersion:    "9.9.9",
+			featureGateOn:  true,
 			expectedStatus: metav1.ConditionFalse,
 			expectedReason: "ConsoleHostnameNotDerivable",
 			expectMessage:  "set spec.console.hostname explicitly",
@@ -628,7 +655,9 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 		{
 			name:           "When the user release is below the floor, it should report the unsupported release",
 			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
 			userVersion:    "4.21.0",
+			featureGateOn:  true,
 			expectedStatus: metav1.ConditionFalse,
 			expectedReason: "ConsoleReleaseUnsupported",
 		},
@@ -642,7 +671,10 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 
 			hcp := &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test", Name: "test", UID: "test-hcp-uid"},
-				Spec:       hyperv1.HostedControlPlaneSpec{Console: tc.console},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: tc.platform},
+					Console:  tc.console,
+				},
 				Status: hyperv1.HostedControlPlaneStatus{
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: tc.apiHost},
 				},
@@ -651,7 +683,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 				Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp).Build(),
 			}
 
-			err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)))
+			err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)), tc.featureGateOn)
 			g.Expect(err).ToNot(HaveOccurred())
 
 			condition := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))
@@ -681,7 +713,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 			Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp).Build(),
 		}
 
-		err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, nil)
+		err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, nil, false)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))).To(BeNil())
 	})
