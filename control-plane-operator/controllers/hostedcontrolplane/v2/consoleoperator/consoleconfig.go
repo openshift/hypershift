@@ -42,7 +42,7 @@ type consoleConfig struct {
 // derived yet (the API endpoint is not known or does not start with the
 // "api" label), which gates the component until the configuration resolves.
 func resolveConsoleConfig(cpContext component.WorkloadContext) (*consoleConfig, error) {
-	consoleHostname, err := resolveConsoleHostname(cpContext.HCP)
+	consoleHostname, err := ResolveConsoleHostname(cpContext.HCP)
 	if err != nil {
 		return nil, err
 	}
@@ -62,13 +62,18 @@ func resolveConsoleConfig(cpContext component.WorkloadContext) (*consoleConfig, 
 	}, nil
 }
 
-// resolveConsoleHostname resolves the externally visible console hostname:
+// ResolveConsoleHostname resolves the externally visible console hostname:
 // spec.console.hostname when set, else the API endpoint hostname with its
 // leading "api" label replaced by "console" (api.example.com ->
 // console.example.com). It returns an empty string when the API endpoint is
 // not known yet or does not start with the "api" label, in which case the
 // console hostname must be set explicitly via spec.console.hostname.
-func resolveConsoleHostname(hcp *hyperv1.HostedControlPlane) (string, error) {
+//
+// It is shared by everything that must agree on the console hostname: the
+// console-operator component (which passes it to the operator as
+// --console-route-hostname) and the HCP private router (which proxies it as
+// an SNI match).
+func ResolveConsoleHostname(hcp *hyperv1.HostedControlPlane) (string, error) {
 	if cfg := hcp.Spec.Console; cfg.Hostname != "" {
 		return cfg.Hostname, nil
 	}
@@ -184,7 +189,7 @@ func adaptConsoleServingCertSecret(cpContext component.WorkloadContext, secret *
 		return nil
 	}
 
-	consoleHostname, err := resolveConsoleHostname(cpContext.HCP)
+	consoleHostname, err := ResolveConsoleHostname(cpContext.HCP)
 	if err != nil || consoleHostname == "" {
 		return err
 	}

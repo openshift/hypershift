@@ -96,7 +96,7 @@ func TestResolveConsoleHostname(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
 
-			hostname, err := resolveConsoleHostname(testHCP(tc.console, tc.apiEndpointHost))
+			hostname, err := ResolveConsoleHostname(testHCP(tc.console, tc.apiEndpointHost))
 			if tc.expectedErr != "" {
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(ContainSubstring(tc.expectedErr))
