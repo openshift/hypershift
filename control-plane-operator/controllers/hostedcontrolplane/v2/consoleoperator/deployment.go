@@ -43,12 +43,13 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 				"--console-url=https://"+consoleCfg.ConsoleHostname,
 				"--downloads-url=https://"+consoleCfg.DownloadsHostname,
 			)
-			// --console-route-hostname is deliberately not passed for now: the
-			// GCP-HCP private router SNI-matches on the hostname and does not
-			// need the Route object, and creating it requires write access the
-			// read-only Role does not grant (a guaranteed Forbidden/Degraded).
-			// Open decision: management clusters with a route-based router may
-			// need it once more platforms adopt placement mode.
+			// --console-route-hostname is deliberately not passed: the CPO owns
+			// the console Route (and, on private clusters, the ExternalName
+			// service that provides its DNS), so the operator must not create its
+			// own Route - its Role is read-only for Routes and creating one would
+			// be a guaranteed Forbidden/Degraded. The console-operator flag
+			// itself stays untouched for standard-router management clusters
+			// where a deployer wants the operator to own the Route.
 		}
 	})
 

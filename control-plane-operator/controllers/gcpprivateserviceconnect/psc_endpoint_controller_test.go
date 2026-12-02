@@ -1043,6 +1043,54 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 			expected: map[string]string{},
 		},
 		{
+			name: "When console placement is enabled, it should return the console hostname",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
+					Conditions: []metav1.Condition{{
+						Type:   string(hyperv1.ValidConsoleConfiguration),
+						Status: metav1.ConditionTrue,
+						Reason: "ConsoleConfigurationValid",
+					}},
+				},
+			},
+			expected: map[string]string{
+				"console": "console.example.com",
+			},
+		},
+		{
+			name: "When console placement is requested but the gate is not passing, it should not return the console hostname",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
+					Conditions: []metav1.Condition{{
+						Type:   string(hyperv1.ValidConsoleConfiguration),
+						Status: metav1.ConditionFalse,
+						Reason: "ConsoleReleaseUnsupported",
+					}},
+				},
+			},
+			expected: map[string]string{},
+		},
+		{
+			name: "When console placement is requested with no condition yet, it should not return the console hostname",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
+				},
+			},
+			expected: map[string]string{},
+		},
+		{
 			name: "When Route has no hostname, it should return empty map",
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{

@@ -10,9 +10,11 @@ import (
 	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	consoleoperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
 	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/support/config"
 	"github.com/openshift/hypershift/support/gcputil"
+	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
 	"github.com/openshift/hypershift/support/upsert"
@@ -541,6 +543,8 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx conte
 				svc = cpomanifests.KubeAPIServerExternalPrivateService(hcp.Namespace)
 			case "oauth":
 				svc = cpomanifests.OauthServerExternalPrivateService(hcp.Namespace)
+			case "console":
+				svc = cpomanifests.ConsoleExternalPrivateService(hcp.Namespace)
 			}
 			if _, err := r.CreateOrUpdate(ctx, r, svc, func() error {
 				log.Info("Reconciling external name service for GCP PSC", "service", svc.Name, "externalName", externalName)
@@ -551,6 +555,15 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx conte
 		}
 		if len(errs) > 0 {
 			return ctrl.Result{}, fmt.Errorf("failed to create external services for private PSC endpoints: %w", utilerrors.NewAggregate(errs))
+		}
+		// Unlike the api and oauth hostnames (immutable strategy fields),
+		// console placement can be turned off day 2: remove the console
+		// external service when the placement gate no longer reports it.
+		if _, ok := externalNames["console"]; !ok {
+			consoleSvc := cpomanifests.ConsoleExternalPrivateService(hcp.Namespace)
+			if _, err := k8sutil.DeleteIfNeeded(ctx, r, consoleSvc); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to delete console external service: %w", err)
+			}
 		}
 	} else {
 		// If the cluster is public, ensure that any ExternalName services are removed
@@ -587,6 +600,18 @@ func hcpExternalNamesGCP(hcp *hyperv1.HostedControlPlane) map[string]string {
 	oauthStrategy := netutil.ServicePublishingStrategyByTypeForHCP(hcp, hyperv1.OAuthServer)
 	if oauthStrategy != nil && oauthStrategy.Type == hyperv1.Route && oauthStrategy.Route != nil && oauthStrategy.Route.Hostname != "" {
 		result["oauth"] = oauthStrategy.Route.Hostname
+	}
+
+	// The console hostname follows the shared console placement gate, whose
+	// result the CPO reports in the ValidConsoleConfiguration condition (True
+	// only when the console-operator runs as a control-plane component); the
+	// hostname itself comes from the same shared resolution. external-dns
+	// ignores the private-labeled console Route, so this ExternalName service
+	// is what produces the DNS record on private clusters.
+	if meta.IsStatusConditionTrue(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration)) {
+		if hostname, err := consoleoperatorv2.ResolveConsoleHostname(hcp); err == nil && hostname != "" {
+			result["console"] = hostname
+		}
 	}
 	return result
 }

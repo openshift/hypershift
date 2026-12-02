@@ -2,13 +2,12 @@ package router
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
-	"github.com/openshift/hypershift/control-plane-operator/featuregates"
+	consoleoperator "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
 	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/support/api"
@@ -16,7 +15,6 @@ import (
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/testutil"
 
-	configv1 "github.com/openshift/api/config/v1"
 	routev1 "github.com/openshift/api/route/v1"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,16 +24,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
-
-// The console backend resolution reads the process-wide ConsolePlacement
-// feature gate, so enable it for the whole package like the operator does at
-// startup when running the TechPreviewNoUpgrade feature set. Gate-off
-// behavior is covered by TestEvaluateConsolePlacement in the consoleoperator
-// package.
-func TestMain(m *testing.M) {
-	featuregates.ConfigureFeatureSet(string(configv1.TechPreviewNoUpgrade))
-	os.Exit(m.Run())
-}
 
 func TestGenerateRouterConfig(t *testing.T) {
 	const testNS = "test-ns"
@@ -103,7 +91,7 @@ func TestGenerateRouterConfig(t *testing.T) {
 		routeList := buildRouteList()
 		svcsNameToIP := buildSvcsNameToIP(routeList)
 
-		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "", nil)
+		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "")
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
@@ -114,25 +102,21 @@ func TestGenerateRouterConfig(t *testing.T) {
 		routeList := buildRouteList()
 		svcsNameToIP := buildSvcsNameToIP(routeList)
 
-		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "my-keyvault.vault.azure.net", nil)
+		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "my-keyvault.vault.azure.net")
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
 		testutil.CompareWithFixture(t, cfg)
 	})
 
-	t.Run("When the console is enabled it should proxy the console route", func(t *testing.T) {
+	t.Run("When the console route is ready it should proxy the console route", func(t *testing.T) {
 		routeList := buildRouteList()
+		console := route(consoleoperator.ConsoleRouteName, withHost("console.example.com"), withSvc(consoleoperator.ConsoleServiceName))
+		routeList.Items = append(routeList.Items, *console)
 		svcsNameToIP := buildSvcsNameToIP(routeList)
+		svcsNameToIP[consoleoperator.ConsoleServiceName] = "10.0.0.42"
 
-		consoleBackend := &backendDesc{
-			Name:                 "console",
-			HostName:             "console.example.com",
-			DestinationServiceIP: "10.0.0.42",
-			DestinationPort:      consoleServicePort,
-		}
-
-		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "", consoleBackend)
+		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "")
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
@@ -140,165 +124,50 @@ func TestGenerateRouterConfig(t *testing.T) {
 	})
 }
 
-func TestReconcileConsoleBackend(t *testing.T) {
+func TestAdaptConfig(t *testing.T) {
 	t.Parallel()
 
 	const testNS = "test-ns"
 
+	// consoleRoute builds the console Route the console-operator component
+	// creates when console placement is enabled (HCP-router labeled); it is
+	// the only route in the namespace, so no other backing Service is needed.
+	consoleRoute := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      consoleoperator.ConsoleRouteName,
+			Namespace: testNS,
+			Labels:    map[string]string{netutil.HCPRouteLabel: testNS},
+		},
+		Spec: routev1.RouteSpec{
+			Host: "console.example.com",
+			To:   routev1.RouteTargetReference{Kind: "Service", Name: consoleoperator.ConsoleServiceName},
+		},
+	}
+
 	consoleService := func(clusterIP string) *corev1.Service {
 		return &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: consoleServiceName, Namespace: testNS},
+			ObjectMeta: metav1.ObjectMeta{Name: consoleoperator.ConsoleServiceName, Namespace: testNS},
 			Spec:       corev1.ServiceSpec{ClusterIP: clusterIP},
 		}
 	}
 
-	// requestConsole opts into console placement without an explicit
-	// hostname, so the console hostname is derived from the API endpoint.
-	requestConsole := hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"}
-
 	testCases := []struct {
-		name        string
-		hcp         *hyperv1.HostedControlPlane
-		userVersion string
-		objects     []client.Object
-		expected    *backendDesc
-		expectedErr string
+		name           string
+		consoleService *corev1.Service
+		expectConsole  bool
 	}{
 		{
-			name: "When console placement is not requested, it should return no backend",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec:       hyperv1.HostedControlPlaneSpec{Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform}},
-				Status:     hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
-			userVersion: "9.9.9",
-			objects:     []client.Object{consoleService("10.0.0.42")},
+			name:           "When the console service does not exist yet, it should generate the config without the console backend and no error",
+			consoleService: nil,
 		},
 		{
-			name: "When the platform is not GCP, it should return no backend",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
-					Console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
-				},
-				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
-			userVersion: "9.9.9",
-			objects:     []client.Object{consoleService("10.0.0.42")},
+			name:           "When the console service has no ClusterIP yet, it should generate the config without the console backend and no error",
+			consoleService: consoleService(""),
 		},
 		{
-			name: "When the console capability is disabled, it should return no backend",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform:     hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
-					Console:      requestConsole,
-				},
-				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
-			userVersion: "9.9.9",
-			objects:     []client.Object{consoleService("10.0.0.42")},
-		},
-		{
-			name: "When the user release is below the version floor, it should return no backend",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
-				},
-				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
-			userVersion: "4.21.0",
-			objects:     []client.Object{consoleService("10.0.0.42")},
-		},
-		{
-			name: "When the API endpoint hostname cannot be mapped, it should return no backend without an error",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  requestConsole,
-				},
-				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "k8s-123.elb.amazonaws.com"}},
-			},
-			userVersion: "9.9.9",
-		},
-		{
-			name: "When the console hostname cannot be derived yet, it should return no backend",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  requestConsole,
-				},
-			},
-			userVersion: "9.9.9",
-		},
-		{
-			name: "When the console service does not exist yet, it should return no backend and no error",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  requestConsole,
-				},
-				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
-			userVersion: "9.9.9",
-		},
-		{
-			name: "When the console service has no ClusterIP yet, it should return no backend and no error",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  requestConsole,
-				},
-				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
-			userVersion: "9.9.9",
-			objects:     []client.Object{consoleService("")},
-		},
-		{
-			name: "When the console is enabled and the service is ready, it should return the console backend",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  hyperv1.ConsoleConfig{Hostname: "console.explicit.example.com"},
-				},
-				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
-			userVersion: "9.9.9",
-			objects:     []client.Object{consoleService("10.0.0.42")},
-			expected: &backendDesc{
-				Name:                 "console",
-				HostName:             "console.explicit.example.com",
-				DestinationServiceIP: "10.0.0.42",
-				DestinationPort:      consoleServicePort,
-			},
-		},
-		{
-			name: "When no hostname is set, it should derive the backend hostname from the API endpoint",
-			hcp: &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  requestConsole,
-				},
-				Status: hyperv1.HostedControlPlaneStatus{ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"}},
-			},
-			userVersion: "9.9.9",
-			objects:     []client.Object{consoleService("10.0.0.42")},
-			expected: &backendDesc{
-				Name:                 "console",
-				HostName:             "console.example.com",
-				DestinationServiceIP: "10.0.0.42",
-				DestinationPort:      consoleServicePort,
-			},
+			name:           "When the console service is ready, it should include the console backend",
+			consoleService: consoleService("10.0.0.42"),
+			expectConsole:  true,
 		},
 	}
 
@@ -306,37 +175,34 @@ func TestReconcileConsoleBackend(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			cpContext := component.WorkloadContext{
-				Context:                  t.Context(),
-				Client:                   fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(tc.objects...).Build(),
-				HCP:                      tc.hcp,
-				UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)),
+			objects := []client.Object{consoleRoute.DeepCopy()}
+			if tc.consoleService != nil {
+				objects = append(objects, tc.consoleService)
 			}
 
-			backend, err := reconcileConsoleBackend(cpContext)
-			if tc.expectedErr != "" {
-				if err == nil {
-					t.Fatalf("expected error containing %q, got nil", tc.expectedErr)
-				}
-				if !strings.Contains(err.Error(), tc.expectedErr) {
-					t.Fatalf("expected error containing %q, got %q", tc.expectedErr, err.Error())
-				}
-				return
+			cpContext := component.WorkloadContext{
+				Context: t.Context(),
+				Client:  fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).Build(),
+				HCP: &hyperv1.HostedControlPlane{
+					ObjectMeta: metav1.ObjectMeta{Namespace: testNS},
+					Spec:       hyperv1.HostedControlPlaneSpec{Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform}},
+				},
 			}
-			if err != nil {
+
+			cm := &corev1.ConfigMap{Data: map[string]string{}}
+			if err := adaptConfig(cpContext, cm); err != nil {
 				t.Fatalf("Unexpected error: %v", err)
 			}
-			if tc.expected == nil {
-				if backend != nil {
-					t.Fatalf("expected no backend, got %+v", backend)
+			cfg := cm.Data[routerConfigKey]
+			if cfg == "" {
+				t.Fatal("expected the router config to be generated")
+			}
+			if tc.expectConsole {
+				if !strings.Contains(cfg, "console.example.com") || !strings.Contains(cfg, "use_backend console") {
+					t.Fatalf("expected the console backend in the config:\n%s", cfg)
 				}
-				return
-			}
-			if backend == nil {
-				t.Fatalf("expected backend %+v, got nil", tc.expected)
-			}
-			if *backend != *tc.expected {
-				t.Fatalf("expected backend %+v, got %+v", tc.expected, backend)
+			} else if strings.Contains(cfg, "console.example.com") {
+				t.Fatalf("expected no console backend in the config:\n%s", cfg)
 			}
 		})
 	}

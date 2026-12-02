@@ -46,6 +46,11 @@ func NewComponent() component.ControlPlaneComponent {
 			component.WithPredicate(isConsoleServingCertReconciled),
 			component.ReconcileExisting(),
 		).
+		WithManifestAdapter(
+			"route.yaml",
+			component.WithAdaptFunction(adaptConsoleRoute),
+			component.WithPredicate(consoleRoutePredicate),
+		).
 		WithDependencies(oapiv2.ComponentName).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
 			KubeconfigVolumeName: "hosted-etc-kube",
