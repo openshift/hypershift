@@ -71,8 +71,8 @@ func resolveConsoleConfig(cpContext component.WorkloadContext) (*consoleConfig, 
 //
 // It is shared by everything that must agree on the console hostname: the
 // console-operator component (which passes it to the operator as
-// --console-route-hostname) and the HCP private router (which proxies it as
-// an SNI match).
+// --console-url) and the HCP private router (which proxies it as an SNI
+// match).
 func ResolveConsoleHostname(hcp *hyperv1.HostedControlPlane) (string, error) {
 	if cfg := hcp.Spec.Console; cfg.Hostname != "" {
 		return cfg.Hostname, nil
