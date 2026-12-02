@@ -1,0 +1,40 @@
+package consoleoperator
+
+import (
+	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+)
+
+func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Deployment) error {
+	podspec.UpdateContainer(ComponentName, deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
+		version := cpContext.UserReleaseImageProvider.Version()
+		podspec.UpsertEnvVars(c, []corev1.EnvVar{
+			{Name: "RELEASE_VERSION", Value: version},
+			{Name: "OPERATOR_IMAGE_VERSION", Value: version},
+			// The operator's own image comes from the control plane release via
+			// the deployment asset. The images below are stamped into resources
+			// the operator creates for the console operand (the bridge
+			// deployment, the cli-artifacts downloads server and its oauth-proxy
+			// TLS sidecar), which run in this namespace but serve the guest
+			// cluster's users at the guest's version: they are data plane
+			// workloads, so they must come from the user release.
+			{Name: "CONSOLE_IMAGE", Value: cpContext.UserReleaseImageProvider.GetImage("console")},
+			{Name: "DOWNLOADS_IMAGE", Value: cpContext.UserReleaseImageProvider.GetImage("cli-artifacts")},
+			{Name: "OAUTH_PROXY_IMAGE", Value: cpContext.UserReleaseImageProvider.GetImage("oauth-proxy")},
+		})
+	})
+
+	// The minted token must carry the guest cluster's OIDC issuer as its
+	// audience so the guest kube-apiserver accepts it.
+	podspec.UpdateContainer("client-token-minter", deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
+		c.Args = append(c.Args, "--token-audience", cpContext.HCP.Spec.IssuerURL)
+	})
+	podspec.UpdateContainer("init-client-token-minter", deployment.Spec.Template.Spec.InitContainers, func(c *corev1.Container) {
+		c.Args = append(c.Args, "--token-audience", cpContext.HCP.Spec.IssuerURL)
+	})
+
+	return nil
+}
