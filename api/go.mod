@@ -76,3 +76,5 @@ require (
 
 // Use our openshift version of karpenter instead of upstream
 replace github.com/aws/karpenter-provider-aws => github.com/openshift/karpenter-provider-aws v0.0.0-20250409201301-54ec662a99e7
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.18.4-sec.1

@@ -278,3 +278,5 @@ replace sigs.k8s.io/controller-runtime => sigs.k8s.io/controller-runtime v0.19.7
 replace github.com/aws/karpenter-provider-aws => github.com/openshift/karpenter-provider-aws v0.0.0-20250409201301-54ec662a99e7
 
 replace golang.org/x/crypto => github.com/openshift-sustaining/crypto v0.24.0-sec.2
+
+replace github.com/klauspost/compress => github.com/openshift-sustaining/compress v1.18.4-sec.1
