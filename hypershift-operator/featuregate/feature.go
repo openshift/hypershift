@@ -89,6 +89,16 @@ const (
 	// owner: @muraee
 	// alpha: v0.1.84
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
+
+	// ConsolePlacement gates running the console-operator as a hosted control-plane
+	// component serving the console through the control plane instead of the guest.
+	// When enabled (TechPreviewNoUpgrade), spec.console becomes available on
+	// HostedCluster and HostedControlPlane, and the shared placement gate may run
+	// the console-operator component on GCP hosted control planes. The value is
+	// propagated to the control plane operator via HYPERSHIFT_FEATURESET.
+	// owner: hcm-gcp-hcp@redhat.com
+	// alpha: v0.1.84
+	ConsolePlacement featuregate.Feature = "ConsolePlacement"
 )
 
 // Initialize new features here
@@ -106,6 +116,7 @@ var (
 	awsManagedDNSFeature           = featuregates.NewFeature(AWSManagedDNS, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	kubeletHAProxyRoutingFeature   = featuregates.NewFeature(KubeletHAProxyRouting, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	ignitionPayloadSystemFeature   = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	consolePlacementFeature        = featuregates.NewFeature(ConsolePlacement, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -121,6 +132,7 @@ func init() {
 	allFeatures.AddFeature(awsManagedDNSFeature)
 	allFeatures.AddFeature(kubeletHAProxyRoutingFeature)
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
+	allFeatures.AddFeature(consolePlacementFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
