@@ -6,58 +6,45 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/api"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func TestIsConsoleCapabilityEnabled(t *testing.T) {
+func TestIsConsoleComponentEnabled(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
 		name         string
 		capabilities *hyperv1.Capabilities
+		apiHost      string
 		expected     bool
+		expectedErr  bool
 	}{
 		{
-			name:         "When capabilities is nil, it should return true",
+			name:         "When the capability is disabled, it should return false",
+			capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
+			apiHost:      "api.example.com",
+			expected:     false,
+		},
+		{
+			name:         "When the console hostname cannot be derived yet, it should return false",
 			capabilities: nil,
-			expected:     true,
+			apiHost:      "",
+			expected:     false,
 		},
 		{
-			name: "When Console capability is not disabled, it should return true",
-			capabilities: &hyperv1.Capabilities{
-				Disabled: []hyperv1.OptionalCapability{
-					hyperv1.NodeTuningCapability,
-				},
-			},
-			expected: true,
+			name:        "When the API endpoint hostname cannot be mapped, it should return the error",
+			apiHost:     "k8s-123.elb.amazonaws.com",
+			expected:    false,
+			expectedErr: true,
 		},
 		{
-			name: "When Console capability is disabled, it should return false",
-			capabilities: &hyperv1.Capabilities{
-				Disabled: []hyperv1.OptionalCapability{
-					hyperv1.ConsoleCapability,
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "When Console capability is disabled with other capabilities, it should return false",
-			capabilities: &hyperv1.Capabilities{
-				Disabled: []hyperv1.OptionalCapability{
-					hyperv1.IngressCapability,
-					hyperv1.ConsoleCapability,
-					hyperv1.ImageRegistryCapability,
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "When capabilities has empty disabled list, it should return true",
-			capabilities: &hyperv1.Capabilities{
-				Disabled: []hyperv1.OptionalCapability{},
-			},
+			name:     "When the console configuration resolves, it should return true",
+			apiHost:  "api.example.com",
 			expected: true,
 		},
 	}
@@ -76,15 +63,23 @@ func TestIsConsoleCapabilityEnabled(t *testing.T) {
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Capabilities: tc.capabilities,
 				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: tc.apiHost},
+				},
 			}
 
 			cpContext := component.WorkloadContext{
 				Context: t.Context(),
+				Client:  fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
 				HCP:     hcp,
 			}
 
-			result, err := isConsoleCapabilityEnabled(cpContext)
-			g.Expect(err).ToNot(HaveOccurred())
+			result, err := isConsoleComponentEnabled(cpContext)
+			if tc.expectedErr {
+				g.Expect(err).To(HaveOccurred())
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+			}
 			g.Expect(result).To(Equal(tc.expected))
 		})
 	}

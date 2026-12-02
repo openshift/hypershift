@@ -111,6 +111,70 @@ func TestAdaptDeployment(t *testing.T) {
 		})
 	}
 
+	t.Run("When the console configuration resolves, it should append the control-plane placement flags", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := component.WorkloadContext{
+			Context: t.Context(),
+			Client:  newFakeClient(),
+			HCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters-example"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform:  hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+					IssuerURL: "https://example.com/oidc",
+					Console:   hyperv1.ConsoleConfig{},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com", Port: 6443},
+				},
+			},
+			ReleaseImageProvider:     controlPlaneRelease,
+			UserReleaseImageProvider: userRelease,
+		}
+
+		deployment, err := assets.LoadDeploymentManifest(ComponentName)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(adaptDeployment(cpContext, deployment)).To(Succeed())
+
+		container := podspec.FindContainer(ComponentName, deployment.Spec.Template.Spec.Containers)
+		g.Expect(container).ToNot(BeNil())
+		g.Expect(container.Args).To(ContainElement("--placement=control-plane"))
+		g.Expect(container.Args).To(ContainElement("--serving-cert-secret=" + ConsoleServingCertSecretName))
+		g.Expect(container.Args).To(ContainElement("--console-url=https://console.example.com"))
+		g.Expect(container.Args).To(ContainElement("--console-route-hostname=console.example.com"))
+		g.Expect(container.Args).To(ContainElement("--downloads-url=https://downloads.example.com"))
+	})
+
+	t.Run("When the console hostname cannot be derived yet, it should not append the placement flags", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := component.WorkloadContext{
+			Context: t.Context(),
+			Client:  newFakeClient(),
+			HCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters-example"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform:  hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+					IssuerURL: "https://example.com/oidc",
+				},
+			},
+			ReleaseImageProvider:     controlPlaneRelease,
+			UserReleaseImageProvider: userRelease,
+		}
+
+		deployment, err := assets.LoadDeploymentManifest(ComponentName)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(adaptDeployment(cpContext, deployment)).To(Succeed())
+
+		container := podspec.FindContainer(ComponentName, deployment.Spec.Template.Spec.Containers)
+		g.Expect(container).ToNot(BeNil())
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--placement")))
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--serving-cert-secret")))
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--console-url")))
+	})
+
 	t.Run("When the HCP has an issuer URL, it should set the token-minter audience on both minters", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
@@ -173,10 +237,9 @@ func TestConsoleOperatorDeploymentAsset(t *testing.T) {
 	container := podspec.FindContainer(ComponentName, deployment.Spec.Template.Spec.Containers)
 	g.Expect(container).ToNot(BeNil())
 
-	t.Run("When the asset is loaded, it should run the operator in control-plane placement mode against the guest config API", func(t *testing.T) {
+	t.Run("When the asset is loaded, it should run the operator in dual-API mode against the guest config API", func(t *testing.T) {
 		g := NewWithT(t)
 		g.Expect(container.Command).To(Equal([]string{"console", "operator"}))
-		g.Expect(container.Args).To(ContainElement("--placement=control-plane"))
 		// The guest cluster serves CRs and cluster config; leader election
 		// happens over this client too.
 		g.Expect(container.Args).To(ContainElement("--kubeconfig=/configs/hosted"))
@@ -187,11 +250,14 @@ func TestConsoleOperatorDeploymentAsset(t *testing.T) {
 		// ConfigMap, and the operator restarts when it changes.
 		g.Expect(container.Args).To(ContainElement("--config=/var/run/configmaps/config/controller-config.yaml"))
 		g.Expect(container.Args).To(ContainElement("--terminate-on-files=/var/run/configmaps/config/controller-config.yaml"))
-		// The serving-cert secret is created by the exposure story; the
-		// console URL will be passed by the same story once a source exists.
-		g.Expect(container.Args).To(ContainElement("--serving-cert-secret=console-serving-cert"))
+		// The control-plane placement flags are appended by adaptDeployment
+		// once the console configuration resolves; the static asset carries
+		// none of them so the operator never starts half-configured.
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--placement")))
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--serving-cert-secret")))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--console-url")))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--console-route-hostname")))
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--downloads-url")))
 	})
 
 	t.Run("When the asset is loaded, it should resolve the operand namespace from the pod namespace", func(t *testing.T) {

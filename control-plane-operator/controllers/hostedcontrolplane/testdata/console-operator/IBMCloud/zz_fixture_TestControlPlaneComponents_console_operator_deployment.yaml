@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: cd051e7c45795c5996e9ad9a0dbed07f0a8620667b3627bf9c46dcae7aaef46c
+    hypershift.openshift.io/desired-state-hash: d091d8782564eed8554bdf70e449558af845813dcff8cf2ef9399d110510aafd
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: console-operator
@@ -70,8 +70,6 @@ spec:
         - --kubeconfig=/configs/hosted
         - --config-kubeconfig=/configs/hosted
         - --deployment-kubeconfig=/configs/management
-        - --placement=control-plane
-        - --serving-cert-secret=console-serving-cert
         command:
         - console
         - operator

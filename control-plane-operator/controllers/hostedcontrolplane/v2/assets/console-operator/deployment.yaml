@@ -23,10 +23,11 @@ spec:
       # API: custom resources and cluster configuration, read through the
       # minted guest token) and the management cluster (deployment API: the
       # console operand workloads land in this namespace, the HCP namespace,
-      # via the OPERAND_NAMESPACE downward API). Control-plane placement mode
-      # keeps exposure and TLS platform-owned; the serving-cert secret is
-      # created by the exposure story and --console-url will be passed once a
-      # console URL source exists.
+      # via the OPERAND_NAMESPACE downward API). The control-plane placement
+      # flags (--placement, --serving-cert-secret, --console-url,
+      # --console-route-hostname, --downloads-url) are appended by
+      # adaptDeployment once the console configuration resolves; until then
+      # the component is gated off entirely.
       - command:
         - console
         - operator
@@ -36,8 +37,6 @@ spec:
         - --kubeconfig=/configs/hosted
         - --config-kubeconfig=/configs/hosted
         - --deployment-kubeconfig=/configs/management
-        - --placement=control-plane
-        - --serving-cert-secret=console-serving-cert
         env:
         - name: CONSOLE_IMAGE
           value: ""

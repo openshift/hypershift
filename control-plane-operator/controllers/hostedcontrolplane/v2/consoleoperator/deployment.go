@@ -9,6 +9,16 @@ import (
 )
 
 func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Deployment) error {
+	// Resolve the console placement configuration first: the operator is
+	// only started in control-plane placement mode once every value has a
+	// source (its placement validation is fail-fast), and the component
+	// predicate keeps the operator from being created at all while the
+	// console hostname cannot be derived yet.
+	consoleCfg, err := resolveConsoleConfig(cpContext)
+	if err != nil {
+		return err
+	}
+
 	podspec.UpdateContainer(ComponentName, deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
 		version := cpContext.UserReleaseImageProvider.Version()
 		podspec.UpsertEnvVars(c, []corev1.EnvVar{
@@ -25,6 +35,16 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 			{Name: "DOWNLOADS_IMAGE", Value: cpContext.UserReleaseImageProvider.GetImage("cli-artifacts")},
 			{Name: "OAUTH_PROXY_IMAGE", Value: cpContext.UserReleaseImageProvider.GetImage("oauth-proxy")},
 		})
+
+		if consoleCfg != nil {
+			c.Args = append(c.Args,
+				"--placement=control-plane",
+				"--serving-cert-secret="+consoleCfg.ServingCertSecretName,
+				"--console-url=https://"+consoleCfg.ConsoleHostname,
+				"--console-route-hostname="+consoleCfg.ConsoleHostname,
+				"--downloads-url=https://"+consoleCfg.DownloadsHostname,
+			)
+		}
 	})
 
 	// The minted token must carry the guest cluster's OIDC issuer as its
