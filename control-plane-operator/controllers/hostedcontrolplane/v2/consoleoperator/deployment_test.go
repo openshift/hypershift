@@ -142,7 +142,7 @@ func TestAdaptDeployment(t *testing.T) {
 		g.Expect(container.Args).To(ContainElement("--placement=control-plane"))
 		g.Expect(container.Args).To(ContainElement("--serving-cert-secret=" + ConsoleServingCertSecretName))
 		g.Expect(container.Args).To(ContainElement("--console-url=https://console.example.com"))
-		g.Expect(container.Args).To(ContainElement("--console-route-hostname=console.example.com"))
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--console-route-hostname")))
 		g.Expect(container.Args).To(ContainElement("--downloads-url=https://downloads.example.com"))
 	})
 

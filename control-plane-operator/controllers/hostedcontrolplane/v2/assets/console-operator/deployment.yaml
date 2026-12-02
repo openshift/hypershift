@@ -19,15 +19,15 @@ spec:
         name: console-operator
     spec:
       containers:
-      # The operator runs in dual-API mode against the guest cluster (config
-      # API: custom resources and cluster configuration, read through the
-      # minted guest token) and the management cluster (deployment API: the
-      # console operand workloads land in this namespace, the HCP namespace,
-      # via the OPERAND_NAMESPACE downward API). The control-plane placement
-      # flags (--placement, --serving-cert-secret, --console-url,
-      # --console-route-hostname, --downloads-url) are appended by
-      # adaptDeployment once the console configuration resolves; until then
-      # the component is gated off entirely.
+      # The operator runs in dual-API mode: the guest cluster serves the
+      # config API (custom resources and cluster configuration, read
+      # through the minted guest token) while the console operand workloads
+      # land in the management cluster's HCP namespace via the
+      # deployment-kubeconfig. The control-plane placement flags
+      # (--placement, --serving-cert-secret, --console-url,
+      # --downloads-url) are appended by adaptDeployment once the console
+      # configuration resolves; until then the component is gated off
+      # entirely.
       - command:
         - console
         - operator

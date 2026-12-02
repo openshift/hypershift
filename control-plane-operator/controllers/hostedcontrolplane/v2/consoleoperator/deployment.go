@@ -41,9 +41,14 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 				"--placement=control-plane",
 				"--serving-cert-secret="+consoleCfg.ServingCertSecretName,
 				"--console-url=https://"+consoleCfg.ConsoleHostname,
-				"--console-route-hostname="+consoleCfg.ConsoleHostname,
 				"--downloads-url=https://"+consoleCfg.DownloadsHostname,
 			)
+			// --console-route-hostname is deliberately not passed for now: the
+			// GCP-HCP private router SNI-matches on the hostname and does not
+			// need the Route object, and creating it requires write access the
+			// read-only Role does not grant (a guaranteed Forbidden/Degraded).
+			// Open decision: management clusters with a route-based router may
+			// need it once more platforms adopt placement mode.
 		}
 	})
 
