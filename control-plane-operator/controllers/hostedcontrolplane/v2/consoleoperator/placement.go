@@ -1,0 +1,97 @@
+package consoleoperator
+
+import (
+	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/capabilities"
+
+	"github.com/blang/semver"
+)
+
+// MinUserReleaseWithConsolePlacement is the minimum user (data plane) OCP
+// release whose console-operator image ships control-plane placement mode.
+//
+// TODO: 9.9.9 is a placeholder that no existing release satisfies. Replace
+// it with the first OCP release that actually ships console-operator
+// placement mode once the upstream openshift/console-operator pull requests
+// merge; until then the floor keeps real payloads off, which is correct.
+var MinUserReleaseWithConsolePlacement = semver.MustParse("9.9.9")
+
+// ConsolePlacement is the result of evaluating the shared console placement
+// gate. It is consumed by everything that must agree on whether the
+// console-operator runs as a control-plane component: the component
+// predicate, the CVO payload omit/removal and the HCP private router.
+type ConsolePlacement struct {
+	// Enabled is true when the console-operator must run as a control-plane
+	// component for the HostedControlPlane.
+	Enabled bool
+	// ConsoleHostname is the externally visible console hostname. It is set
+	// only when Enabled is true.
+	ConsoleHostname string
+	// DisabledReason and DisabledMessage are set when console placement was
+	// requested via spec.console but cannot be enabled; they are surfaced as
+	// a condition on the HostedControlPlane. They are empty when placement
+	// was not requested at all.
+	DisabledReason  string
+	DisabledMessage string
+}
+
+// ConsolePlacementRequested reports whether console placement is explicitly
+// requested: spec.console is set. Console placement is opt-in; a cluster
+// that does not set spec.console keeps its in-guest console-operator.
+func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
+	return hcp.Spec.Console != hyperv1.ConsoleConfig{}
+}
+
+// EvaluateConsolePlacement evaluates the shared console placement gate.
+// Placement is enabled only when all of the following hold:
+//   - spec.console is explicitly set (opt-in; the capability helpers alone
+//     cannot gate this because they default to enabled),
+//   - the Console capability is not disabled,
+//   - the user release meets MinUserReleaseWithConsolePlacement, and
+//   - the console hostname resolves: spec.console.hostname when set, else
+//     derived from the API endpoint hostname.
+//
+// A hostname that cannot be derived (the API endpoint does not start with
+// the "api" label, e.g. a load balancer or IP host) disables placement
+// instead of erroring, so a pre-existing cluster degrades to its in-guest
+// console rather than failing reconciliation. An explicitly set but invalid
+// hostname is rejected by CEL validation at admission instead.
+func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersion string) ConsolePlacement {
+	if !ConsolePlacementRequested(hcp) {
+		return ConsolePlacement{}
+	}
+
+	if !capabilities.IsConsoleCapabilityEnabled(hcp.Spec.Capabilities) {
+		return consolePlacementDisabled("ConsoleCapabilityDisabled",
+			"the Console capability is disabled, so console placement is disabled; enable the Console capability to run the console-operator as a control-plane component")
+	}
+
+	version, err := semver.ParseTolerant(userReleaseVersion)
+	if err != nil || version.LT(MinUserReleaseWithConsolePlacement) {
+		return consolePlacementDisabled("ConsoleReleaseUnsupported",
+			"console placement requires a user release of "+MinUserReleaseWithConsolePlacement.String()+" or newer, because older console-operator images do not support control-plane placement")
+	}
+
+	hostname, err := ResolveConsoleHostname(hcp)
+	if err != nil {
+		return consolePlacementDisabled("ConsoleHostnameNotDerivable", err.Error())
+	}
+	if hostname == "" {
+		// The API endpoint is not known yet; the hostname will be derived
+		// once it is. This is normal bootstrap progression, not a user error.
+		return consolePlacementDisabled("ConsoleHostnamePending",
+			"the console hostname will be derived from the API endpoint hostname once the API endpoint is known")
+	}
+
+	return ConsolePlacement{
+		Enabled:         true,
+		ConsoleHostname: hostname,
+	}
+}
+
+func consolePlacementDisabled(reason, message string) ConsolePlacement {
+	return ConsolePlacement{
+		DisabledReason:  reason,
+		DisabledMessage: message,
+	}
+}

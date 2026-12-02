@@ -8,8 +8,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
 	component "github.com/openshift/hypershift/support/controlplane-component"
-
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"github.com/openshift/hypershift/support/testutil"
 
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -18,34 +17,79 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name         string
-		capabilities *hyperv1.Capabilities
-		apiHost      string
-		expected     bool
-		expectedErr  bool
+		name        string
+		hcp         *hyperv1.HostedControlPlane
+		userVersion string
+		expected    bool
 	}{
 		{
-			name:         "When the capability is disabled, it should return false",
-			capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
-			apiHost:      "api.example.com",
-			expected:     false,
-		},
-		{
-			name:         "When the console hostname cannot be derived yet, it should return false",
-			capabilities: nil,
-			apiHost:      "",
-			expected:     false,
-		},
-		{
-			name:        "When the API endpoint hostname cannot be mapped, it should return the error",
-			apiHost:     "k8s-123.elb.amazonaws.com",
+			name: "When console placement is not requested, it should return false",
+			hcp: &hyperv1.HostedControlPlane{
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
+				},
+			},
+			userVersion: "9.9.9",
 			expected:    false,
-			expectedErr: true,
 		},
 		{
-			name:     "When the console configuration resolves, it should return true",
-			apiHost:  "api.example.com",
-			expected: true,
+			name: "When the capability is disabled, it should return false",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
+					Console:      hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+				},
+			},
+			userVersion: "9.9.9",
+			expected:    false,
+		},
+		{
+			name: "When the user release is below the version floor, it should return false",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+				},
+			},
+			userVersion: "4.21.0",
+			expected:    false,
+		},
+		{
+			name: "When the API endpoint hostname cannot be mapped, it should return false without an error",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					// Console placement is requested without an explicit hostname,
+					// so the console hostname must be derived from the endpoint.
+					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "k8s-123.elb.amazonaws.com"},
+				},
+			},
+			userVersion: "9.9.9",
+			expected:    false,
+		},
+		{
+			name: "When the console hostname cannot be derived yet, it should return false",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+				},
+			},
+			userVersion: "9.9.9",
+			expected:    false,
+		},
+		{
+			name: "When the console placement resolves, it should return true",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
+				},
+			},
+			userVersion: "9.9.9",
+			expected:    true,
 		},
 	}
 
@@ -55,31 +99,15 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 
 			g := NewWithT(t)
 
-			hcp := &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-hcp",
-					Namespace: "test-namespace",
-				},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Capabilities: tc.capabilities,
-				},
-				Status: hyperv1.HostedControlPlaneStatus{
-					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: tc.apiHost},
-				},
-			}
-
 			cpContext := component.WorkloadContext{
-				Context: t.Context(),
-				Client:  fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
-				HCP:     hcp,
+				Context:                  t.Context(),
+				Client:                   fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
+				HCP:                      tc.hcp,
+				UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)),
 			}
 
 			result, err := isConsoleComponentEnabled(cpContext)
-			if tc.expectedErr {
-				g.Expect(err).To(HaveOccurred())
-			} else {
-				g.Expect(err).ToNot(HaveOccurred())
-			}
+			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(result).To(Equal(tc.expected))
 		})
 	}
