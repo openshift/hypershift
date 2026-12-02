@@ -117,7 +117,7 @@ func TestFilter_Apply(t *testing.T) {
 		{
 			name:          "When machine-approver uses Telemetry, it should forward both pending CSR metrics only",
 			metricsSet:    metrics.MetricsSetTelemetry,
-			componentName: "machine-approver",
+			componentName: "cluster-machine-approver",
 			families: map[string]*dto.MetricFamily{
 				"mapi_current_pending_csr":   createMetricFamily("mapi_current_pending_csr"),
 				"mapi_max_pending_csr":       createMetricFamily("mapi_max_pending_csr"),

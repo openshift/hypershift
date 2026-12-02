@@ -180,7 +180,7 @@ func TestAdaptScrapeConfig(t *testing.T) {
 			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
 		newServiceMonitor("catalog-operator", namespace, "catalog-operator", "metrics", "https", "catalog-operator-metrics",
 			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
-		newServiceMonitor("machine-approver", namespace, "machine-approver", "https-metrics", "https", "machine-approver-metrics",
+		newServiceMonitor("cluster-machine-approver", namespace, "machine-approver", "https", "https", "machine-approver."+namespace+".svc",
 			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
 	}
 
@@ -195,11 +195,11 @@ func TestAdaptScrapeConfig(t *testing.T) {
 		newService("node-tuning-operator", namespace, "node-tuning-operator", "60000", 60000),
 		newService("olm-operator-metrics", namespace, "olm-operator", "metrics", 8443),
 		newService("catalog-operator-metrics", namespace, "catalog-operator", "metrics", 8443),
-		newServiceWithTargetPort("machine-approver-metrics", namespace, "machine-approver", "https-metrics", 9192, intstr.FromString("https-metrics")),
+		newServiceWithTargetPort("machine-approver", namespace, "machine-approver", "https", 9192, intstr.FromString("https")),
 	}
 
 	allObjects := append(serviceMonitors, services...)
-	allObjects = append(allObjects, newPod("machine-approver", namespace, "https-metrics", 9192))
+	allObjects = append(allObjects, newPod("machine-approver", namespace, "https", 9192))
 
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
@@ -268,11 +268,11 @@ func TestAdaptScrapeConfig(t *testing.T) {
 	t.Run("When machine-approver is monitored, it should forward the HTTPS scrape with its client certificate", func(t *testing.T) {
 		g := NewGomegaWithT(t)
 		t.Parallel()
-		approver, ok := findComponent(cfg.Components, "machine-approver")
+		approver, ok := findComponent(cfg.Components, "cluster-machine-approver")
 		g.Expect(ok).To(BeTrue())
 		g.Expect(approver.MetricsPort).To(Equal(int32(9192)))
 		g.Expect(approver.MetricsScheme).To(Equal("https"))
-		g.Expect(approver.TLSServerName).To(Equal("machine-approver-metrics"))
+		g.Expect(approver.TLSServerName).To(Equal("machine-approver." + namespace + ".svc"))
 		g.Expect(approver.CAFile).To(Equal(certBasePath + "/root-ca/ca.crt"))
 		g.Expect(approver.CertFile).To(Equal(certBasePath + "/metrics-client/tls.crt"))
 		g.Expect(approver.KeyFile).To(Equal(certBasePath + "/metrics-client/tls.key"))

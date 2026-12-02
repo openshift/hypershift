@@ -51,7 +51,7 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 				"--metrics-cert-file=/var/run/secrets/metrics-serving/tls.crt",
 				"--metrics-key-file=/var/run/secrets/metrics-serving/tls.key",
 			)
-			c.Ports = append(c.Ports, corev1.ContainerPort{Name: "https-metrics", ContainerPort: 9192, Protocol: corev1.ProtocolTCP})
+			c.Ports = append(c.Ports, corev1.ContainerPort{Name: "https", ContainerPort: 9192, Protocol: corev1.ProtocolTCP})
 			c.VolumeMounts = append(c.VolumeMounts,
 				corev1.VolumeMount{Name: "metrics-serving", MountPath: "/var/run/secrets/metrics-serving", ReadOnly: true},
 				corev1.VolumeMount{Name: "metrics-client-ca", MountPath: "/var/run/secrets/metrics-client-ca", ReadOnly: true},
@@ -60,7 +60,7 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 		deployment.Spec.Template.Spec.Volumes = append(deployment.Spec.Template.Spec.Volumes,
 			corev1.Volume{
 				Name:         "metrics-serving",
-				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "machine-approver-metrics-serving-cert"}},
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "machine-approver-tls"}},
 			},
 			corev1.Volume{
 				Name: "metrics-client-ca",

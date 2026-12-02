@@ -109,7 +109,7 @@ func getRelabelConfigsForComponent(componentName string, metricsSet metrics.Metr
 		return metrics.OLMRelabelConfigs(metricsSet)
 	case "catalog-operator":
 		return metrics.CatalogOperatorRelabelConfigs(metricsSet)
-	case "machine-approver":
+	case "cluster-machine-approver":
 		return metrics.MachineApproverRelabelConfigs(metricsSet)
 	case "node-tuning-operator":
 		return metrics.NTORelabelConfigs(metricsSet)

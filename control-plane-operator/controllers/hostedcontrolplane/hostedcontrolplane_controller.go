@@ -1975,9 +1975,9 @@ func (r *HostedControlPlaneReconciler) reconcileOLMAndMiscCerts(ctx context.Cont
 
 	if machineapproverv2.MetricsSupported(releaseVersion) {
 		if _, disabled := hcp.Annotations[hyperv1.DisableMachineManagement]; !disabled {
-			servingCert := manifests.MachineApproverMetricsServingCertSecret(hcp.Namespace)
+			servingCert := manifests.MachineApproverServingCertSecret(hcp.Namespace)
 			if _, err := createOrUpdate(ctx, r, servingCert, func() error {
-				return pki.ReconcileMachineApproverMetricsServingCertSecret(servingCert, rootCASecret, p.OwnerRef)
+				return pki.ReconcileMachineApproverServingCertSecret(servingCert, rootCASecret, p.OwnerRef)
 			}); err != nil {
 				return fmt.Errorf("failed to reconcile machine approver metrics serving cert: %w", err)
 			}
