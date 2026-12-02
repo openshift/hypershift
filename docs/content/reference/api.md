@@ -590,6 +590,26 @@ This API endpoint only works in OCP version 4.19 or later. Older versions will r
 </tr>
 <tr>
 <td>
+<code>console,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ConsoleConfig">
+ConsoleConfig
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>console specifies the externally visible console configuration for the
+hosted cluster: the hostnames the console and CLI downloads are served
+on, and the secret providing the console serving certificate.
+When unset, the hostnames are derived from the hosted cluster&rsquo;s API
+endpoint hostname by replacing the leading &ldquo;api&rdquo; label with &ldquo;console&rdquo;
+(and &ldquo;downloads&rdquo; for CLI downloads), and the control plane operator
+provides a serving certificate for the derived console hostname.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>controllerAvailabilityPolicy</code></br>
 <em>
 <a href="#hypershift.openshift.io/v1beta1.AvailabilityPolicy">
@@ -7251,6 +7271,76 @@ OIDC client status, and other authentication-related configurations.</p>
 </tr>
 </tbody>
 </table>
+###ConsoleConfig { #hypershift.openshift.io/v1beta1.ConsoleConfig }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.HostedClusterSpec">HostedClusterSpec</a>, 
+<a href="#hypershift.openshift.io/v1beta1.HostedControlPlaneSpec">HostedControlPlaneSpec</a>)
+</p>
+<p>
+<p>ConsoleConfig specifies the externally visible console configuration for
+the hosted cluster.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>hostname</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>hostname is the externally visible hostname the web console is served
+on (e.g., console.example.com).
+When unset, it is derived from the hosted cluster&rsquo;s API endpoint
+hostname by replacing the leading &ldquo;api&rdquo; label with &ldquo;console&rdquo;
+(api.example.com -&gt; console.example.com).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>servingCertSecretName</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>servingCertSecretName is the name of a kubernetes.io/tls secret (with
+tls.crt/tls.key) in the hosted control plane namespace that provides the
+console serving certificate.
+When unset, the control plane operator reuses the API server serving
+certificate if it covers the console hostname, and otherwise creates a
+certificate for the console hostname signed by the control plane root
+CA.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>downloadsHostname</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>downloadsHostname is the externally visible hostname the CLI downloads
+are served on (e.g., downloads.example.com).
+When unset, it is derived from the console hostname by replacing its
+leading label with &ldquo;downloads&rdquo; (console.example.com -&gt;
+downloads.example.com).</p>
+</td>
+</tr>
+</tbody>
+</table>
 ###ControlPlaneComponent { #hypershift.openshift.io/v1beta1.ControlPlaneComponent }
 <p>
 <p>ControlPlaneComponent specifies the state of a ControlPlane Component</p>
@@ -10607,6 +10697,26 @@ This API endpoint only works in OCP version 4.19 or later. Older versions will r
 </tr>
 <tr>
 <td>
+<code>console,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ConsoleConfig">
+ConsoleConfig
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>console specifies the externally visible console configuration for the
+hosted cluster: the hostnames the console and CLI downloads are served
+on, and the secret providing the console serving certificate.
+When unset, the hostnames are derived from the hosted cluster&rsquo;s API
+endpoint hostname by replacing the leading &ldquo;api&rdquo; label with &ldquo;console&rdquo;
+(and &ldquo;downloads&rdquo; for CLI downloads), and the control plane operator
+provides a serving certificate for the derived console hostname.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>controllerAvailabilityPolicy</code></br>
 <em>
 <a href="#hypershift.openshift.io/v1beta1.AvailabilityPolicy">
@@ -11595,6 +11705,23 @@ The DNS entries should be resolvable from the cluster, so this should be manuall
 This field works in conjunction with configuration.APIServer.ServingCerts.NamedCertificates to enable
 access to the API server via a custom domain name. The NamedCertificates provide the TLS certificates
 for the custom domain, while this field triggers the generation of a kubeconfig that uses those certificates.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>console,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ConsoleConfig">
+ConsoleConfig
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>console specifies the externally visible console configuration for the
+hosted cluster: the hostnames the console and CLI downloads are served
+on, and the secret providing the console serving certificate. It is
+propagated from the HostedCluster spec by the hypershift-operator.</p>
 </td>
 </tr>
 <tr>
