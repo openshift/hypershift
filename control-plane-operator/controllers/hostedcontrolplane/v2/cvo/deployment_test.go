@@ -364,6 +364,29 @@ func TestResourcesToRemove(t *testing.T) {
 					"IBMCloud should have fewer resources to remove than the default platform")
 			},
 		},
+		{
+			name:                    "When console placement is enabled, it should remove the console operator and its guest operands",
+			platformType:            hyperv1.AWSPlatform,
+			consolePlacementEnabled: true,
+			assertions: func(g Gomega, resources []string) {
+				keys := consoleOperandKeys(resourcesToRemove(hyperv1.AWSPlatform, true))
+				g.Expect(keys).To(ConsistOf(
+					"*v1.Deployment/openshift-console-operator/console-operator",
+					"*v1.Deployment/openshift-console/console",
+					"*v1.Deployment/openshift-console/downloads",
+					"*v1.Service/openshift-console/console",
+					"*v1.Service/openshift-console/downloads",
+					"*v1.Route/openshift-console/console",
+				))
+			},
+		},
+		{
+			name:         "When console placement is disabled, it should not remove any console resource",
+			platformType: hyperv1.AWSPlatform,
+			assertions: func(g Gomega, resources []string) {
+				g.Expect(consoleOperandKeys(resourcesToRemove(hyperv1.AWSPlatform, false))).To(BeEmpty())
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -390,32 +413,6 @@ func consoleOperandKeys(objects []client.Object) []string {
 		keys = append(keys, fmt.Sprintf("%T/%s/%s", obj, namespace, obj.GetName()))
 	}
 	return keys
-}
-
-func TestResourcesToRemoveConsoleOperands(t *testing.T) {
-	t.Parallel()
-
-	t.Run("When console placement is enabled, it should remove the console operator and its guest operands", func(t *testing.T) {
-		t.Parallel()
-		g := NewWithT(t)
-
-		keys := consoleOperandKeys(resourcesToRemove(hyperv1.AWSPlatform, true))
-		g.Expect(keys).To(ConsistOf(
-			"*v1.Deployment/openshift-console-operator/console-operator",
-			"*v1.Deployment/openshift-console/console",
-			"*v1.Deployment/openshift-console/downloads",
-			"*v1.Service/openshift-console/console",
-			"*v1.Service/openshift-console/downloads",
-			"*v1.Route/openshift-console/console",
-		))
-	})
-
-	t.Run("When console placement is disabled, it should not remove any console resource", func(t *testing.T) {
-		t.Parallel()
-		g := NewWithT(t)
-
-		g.Expect(consoleOperandKeys(resourcesToRemove(hyperv1.AWSPlatform, false))).To(BeEmpty())
-	})
 }
 
 func extractResourceNames(objects []client.Object) []string {
