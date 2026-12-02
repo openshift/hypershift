@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -164,17 +165,43 @@ type GCPPrivateServiceConnectReconciler struct {
 	// dnsClientFactory is overridden by unit tests to inject a fake Cloud DNS client and
 	// avoid requiring GCP credentials. Production cleanup always uses newDNSClient.
 	dnsClientFactory func(context.Context) (*dns.Service, error)
+
+	// cleanupLastActivity tracks, per PSC CR UID, the latest time this process started a
+	// cleanup attempt or observed cleanup progress. It is in-memory and resets on restart.
+	// The first attempt in a process establishes a fresh baseline, so a controller that
+	// starts deleting late (for example, after a restart) is not abandoned before the
+	// reserved IP is attempted. Cleanup that makes no progress is still bounded.
+	cleanupLastActivityMu sync.Mutex
+	cleanupLastActivity   map[types.UID]time.Time
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *GCPPrivateServiceConnectReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	mapHCPToPSC := r.mapHCPToPSC()
+	enqueueOnLabelsChange := r.enqueueOnAccessOrResourceLabelsChange(mgr.GetLogger())
+
 	_, err := ctrl.NewControllerManagedBy(mgr).
 		For(&hyperv1.GCPPrivateServiceConnect{}).
-		// Watch HCP to trigger reconciliation on deletion
-		Watches(
-			&hyperv1.HostedControlPlane{},
-			handler.EnqueueRequestsFromMapFunc(r.mapHCPToPSC()),
-		).
+		// Watch HCP to trigger reconciliation on deletion and on access/resource-label
+		// changes. One handler covers both: the mapper must see Create and Delete, not only
+		// Update, because the informer's initial Create events seed reconciliation for HCPs
+		// that are already deleting, and the synthetic request path relies on the delete
+		// event when no PSC CR is left to watch.
+		Watches(&hyperv1.HostedControlPlane{}, handler.Funcs{
+			CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				enqueueMappedRequests(ctx, mapHCPToPSC, e.Object, q)
+			},
+			UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				enqueueMappedRequests(ctx, mapHCPToPSC, e.ObjectNew, q)
+				enqueueOnLabelsChange(ctx, e, q)
+			},
+			DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				enqueueMappedRequests(ctx, mapHCPToPSC, e.Object, q)
+			},
+			GenericFunc: func(ctx context.Context, e event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				enqueueMappedRequests(ctx, mapHCPToPSC, e.Object, q)
+			},
+		}).
 		WithOptions(controller.Options{
 			// Serialize reconciles because the per-pod client builder is shared mutable state:
 			// concurrent reconciles could race on initializeWithHCP. The synthetic HCP
@@ -189,7 +216,6 @@ func (r *GCPPrivateServiceConnectReconciler) SetupWithManager(mgr ctrl.Manager) 
 				30*time.Second, // max delay
 			),
 		}).
-		Watches(&hyperv1.HostedControlPlane{}, handler.Funcs{UpdateFunc: r.enqueueOnAccessOrResourceLabelsChange(mgr.GetLogger())}).
 		Build(r)
 	if err != nil {
 		return fmt.Errorf("failed setting up with a controller manager: %w", err)
@@ -197,6 +223,13 @@ func (r *GCPPrivateServiceConnectReconciler) SetupWithManager(mgr ctrl.Manager) 
 	r.Client = mgr.GetClient()
 
 	return nil
+}
+
+// enqueueMappedRequests adds the requests produced by a map function to the work queue.
+func enqueueMappedRequests(ctx context.Context, mapFunc handler.MapFunc, obj client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	for _, req := range mapFunc(ctx, obj) {
+		q.Add(req)
+	}
 }
 
 func (r *GCPPrivateServiceConnectReconciler) enqueueOnAccessOrResourceLabelsChange(logger logr.Logger) func(context.Context, event.UpdateEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
@@ -435,15 +468,27 @@ func (r *GCPPrivateServiceConnectReconciler) handlePSCCRDeletion(
 	gcpPSC *hyperv1.GCPPrivateServiceConnect,
 	log logr.Logger,
 ) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(gcpPSC, pscEndpointFinalizer) {
-		// If we previously removed our finalizer, don't delete again and return early
-		return ctrl.Result{}, nil
-	}
-
 	// Always verify the HCP exists before using the builder. Once initialized, the
 	// builder persists in memory, so after the HCP is deleted we'd otherwise reuse the
 	// stale project and region captured from it, wedging the PSC finalizer.
 	hcp, err := r.getHostedControlPlane(ctx, gcpPSC)
+
+	if !controllerutil.ContainsFinalizer(gcpPSC, pscEndpointFinalizer) {
+		// Our finalizer is already gone, so this CR's cleanup completed or was abandoned.
+		// That must not strand the HCP: the HO also holds a finalizer on this CR, and its
+		// ServiceAttachment delete has no timeout, so the object can outlive
+		// pscCleanupDeletionTimeout. If the owning HCP is deleting, drive HCP deletion
+		// directly instead of waiting for a NotFound event that may never come.
+		if err == nil && !hcp.DeletionTimestamp.IsZero() {
+			return r.reconcileHCPDeletion(ctx, hcp, log)
+		}
+		if err != nil && !isHostedControlPlaneGone(err) {
+			// Retry rather than miss the HCP-deleting case because of a transient read.
+			return ctrl.Result{}, fmt.Errorf("failed to get HCP during PSC deletion: %w", err)
+		}
+		return ctrl.Result{}, nil
+	}
+
 	if err != nil {
 		if isHostedControlPlaneGone(err) {
 			// HCP is gone, or the CR has no usable owner reference to find it. Either way
@@ -703,32 +748,34 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileHCPDeletion(
 }
 
 // cleanupPSCGCPResources deletes the GCP resources backing a PSC CR. It returns a zero
-// Result and nil error only once cleanup is complete.
+// Result and nil error only once cleanup is complete. progressed reports whether this
+// attempt advanced cleanup (for example, the forwarding rule became gone), which callers
+// use to refresh the deletion deadline.
 func (r *GCPPrivateServiceConnectReconciler) cleanupPSCGCPResources(
 	ctx context.Context,
 	gcpPSC *hyperv1.GCPPrivateServiceConnect,
 	hcp *hyperv1.HostedControlPlane,
 	log logr.Logger,
-) (ctrl.Result, error) {
+) (ctrl.Result, bool, error) {
 	// Initialize the client builder from the HCP if not already initialized (no-op otherwise)
 	r.gcpClientBuilder.initializeWithHCP(hcp)
 
 	customerGCPClient, err := r.gcpClientBuilder.getClient(ctx)
 	if err != nil {
 		log.Error(err, "Failed to get GCP client for cleanup, will retry")
-		return ctrl.Result{}, fmt.Errorf("failed to get GCP client: %w", err)
+		return ctrl.Result{}, false, fmt.Errorf("failed to get GCP client: %w", err)
 	}
 
-	completed, err := r.reconcileDelete(ctx, gcpPSC, hcp, customerGCPClient, log)
+	completed, progressed, err := r.reconcileDelete(ctx, gcpPSC, hcp, customerGCPClient, log)
 	if err != nil {
 		log.Error(err, "Failed to clean up GCP resources, will retry")
-		return ctrl.Result{}, fmt.Errorf("failed to delete GCP resources for %s: %w", gcpPSC.Name, err)
+		return ctrl.Result{}, progressed, fmt.Errorf("failed to delete GCP resources for %s: %w", gcpPSC.Name, err)
 	}
 	if !completed {
 		log.Info("GCP resource cleanup in progress, waiting")
-		return ctrl.Result{RequeueAfter: pscEndpointDeletionRequeueDuration}, nil
+		return ctrl.Result{RequeueAfter: pscEndpointDeletionRequeueDuration}, progressed, nil
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, true, nil
 }
 
 // cleanupPSCOrSkip runs GCP cleanup for one PSC CR and decides whether the caller may
@@ -753,13 +800,19 @@ func (r *GCPPrivateServiceConnectReconciler) cleanupPSCOrSkip(
 	deletionStart *metav1.Time,
 	log logr.Logger,
 ) (ctrl.Result, error, bool) {
-	result, err := r.cleanupPSCGCPResources(ctx, gcpPSC, hcp, log)
+	result, progressed, err := r.cleanupPSCGCPResources(ctx, gcpPSC, hcp, log)
 	if err == nil && result.IsZero() {
+		r.forgetCleanupActivity(gcpPSC.UID)
 		return ctrl.Result{}, nil, true
 	}
 
-	if reason := pscCleanupTimeoutSkipReason(deletionStart); reason != "" {
+	// Refresh the deadline on each attempt this process makes and whenever cleanup
+	// advances. Without this, a forwarding-rule delete that is slow but progressing can
+	// consume the whole window, and the reserved IP delete is never attempted.
+	effectiveStart := r.noteCleanupAttempt(gcpPSC.UID, deletionStart, progressed)
+	if reason := pscCleanupTimeoutSkipReason(effectiveStart); reason != "" {
 		logSkippedPSCCleanup(log, r.pscGCPResourceNames(gcpPSC, hcp), reason)
+		r.forgetCleanupActivity(gcpPSC.UID)
 		return ctrl.Result{}, nil, true
 	}
 	if err != nil {
@@ -768,13 +821,43 @@ func (r *GCPPrivateServiceConnectReconciler) cleanupPSCOrSkip(
 	return result, nil, false
 }
 
-// pscCleanupTimeoutSkipReason returns a non-empty reason when deletion has been outstanding
-// for longer than pscCleanupDeletionTimeout. Callers must consult it only after a cleanup
-// attempt; see cleanupPSCOrSkip.
-//
-// The clock starts at deletionTimestamp, so a controller that starts deleting late (for
-// example, after a restart) gets a shorter cleanup window. A durable first-attempt
-// timestamp would avoid that but is not tracked today.
+// noteCleanupAttempt records a cleanup attempt for uid and returns the effective deletion
+// start: the later of deletionStart and the latest attempt/progress this process observed.
+// The first attempt in a process establishes a fresh baseline, so a controller that starts
+// deleting late (for example, after a restart) still gets a full cleanup window instead of
+// abandoning cleanup on its first attempt, before the reserved IP is attempted.
+func (r *GCPPrivateServiceConnectReconciler) noteCleanupAttempt(uid types.UID, deletionStart *metav1.Time, progressed bool) *metav1.Time {
+	now := time.Now()
+
+	r.cleanupLastActivityMu.Lock()
+	if r.cleanupLastActivity == nil {
+		r.cleanupLastActivity = make(map[types.UID]time.Time)
+	}
+	last, seen := r.cleanupLastActivity[uid]
+	if !seen || progressed {
+		last = now
+		r.cleanupLastActivity[uid] = last
+	}
+	r.cleanupLastActivityMu.Unlock()
+
+	if deletionStart != nil && deletionStart.After(last) {
+		return deletionStart
+	}
+	return &metav1.Time{Time: last}
+}
+
+// forgetCleanupActivity drops the tracked activity for uid once cleanup finishes or the
+// finalizers are released, so the map does not grow across PSC CR lifetimes.
+func (r *GCPPrivateServiceConnectReconciler) forgetCleanupActivity(uid types.UID) {
+	r.cleanupLastActivityMu.Lock()
+	delete(r.cleanupLastActivity, uid)
+	r.cleanupLastActivityMu.Unlock()
+}
+
+// pscCleanupTimeoutSkipReason returns a non-empty reason when cleanup has been outstanding
+// for longer than pscCleanupDeletionTimeout without progress. Callers must consult it only
+// after a cleanup attempt, with the effective start from noteCleanupAttempt; see
+// cleanupPSCOrSkip.
 func pscCleanupTimeoutSkipReason(deletionStart *metav1.Time) string {
 	if deletionStart == nil {
 		return ""
@@ -785,17 +868,42 @@ func pscCleanupTimeoutSkipReason(deletionStart *metav1.Time) string {
 	return ""
 }
 
-// pscGCPResourceNames returns log key/values naming the GCP resources a PSC CR may own,
-// so abandoned cleanup leaves enough detail to remove leaked resources manually.
-func (r *GCPPrivateServiceConnectReconciler) pscGCPResourceNames(gcpPSC *hyperv1.GCPPrivateServiceConnect, hcp *hyperv1.HostedControlPlane) []any {
-	names := []any{"dnsZones", dnsZonesToDelete(gcpPSC)}
+// pscLeakedResourceNames names the GCP resources a PSC CR may own. A struct keeps the log
+// key/value pairs typed: logr's WithValues requires an even number of entries with string
+// keys, so building the list ad hoc could silently produce a malformed entry.
+type pscLeakedResourceNames struct {
+	dnsZones       []string
+	project        string
+	region         string
+	forwardingRule string
+	address        string
+}
+
+// logValues returns the key/value pairs for logr.WithValues.
+func (n pscLeakedResourceNames) logValues() []any {
+	values := []any{"dnsZones", n.dnsZones}
+	if n.project != "" {
+		values = append(values, "project", n.project, "region", n.region)
+	}
+	if n.forwardingRule != "" {
+		values = append(values, "forwardingRule", n.forwardingRule, "address", n.address)
+	}
+	return values
+}
+
+// pscGCPResourceNames returns the GCP resources a PSC CR may own, so abandoned cleanup
+// leaves enough detail to remove leaked resources manually.
+func (r *GCPPrivateServiceConnectReconciler) pscGCPResourceNames(gcpPSC *hyperv1.GCPPrivateServiceConnect, hcp *hyperv1.HostedControlPlane) pscLeakedResourceNames {
+	names := pscLeakedResourceNames{dnsZones: dnsZonesToDelete(gcpPSC)}
 	if hcp.Spec.Platform.GCP != nil {
-		names = append(names, "project", hcp.Spec.Platform.GCP.Project, "region", hcp.Spec.Platform.GCP.Region)
+		names.project = hcp.Spec.Platform.GCP.Project
+		names.region = hcp.Spec.Platform.GCP.Region
 	}
 	// The endpoint and IP names derive from the service attachment name; without it they
 	// were never created.
 	if gcpPSC.Status.ServiceAttachmentName != "" {
-		names = append(names, "forwardingRule", r.constructEndpointName(gcpPSC), "address", r.constructIPAddressName(gcpPSC))
+		names.forwardingRule = r.constructEndpointName(gcpPSC)
+		names.address = r.constructIPAddressName(gcpPSC)
 	}
 	return names
 }
@@ -803,8 +911,8 @@ func (r *GCPPrivateServiceConnectReconciler) pscGCPResourceNames(gcpPSC *hyperv1
 // logSkippedPSCCleanup reports abandoned PSC cleanup and the GCP resources that may be
 // leaked. It stays at Error level on purpose: a skip leaves cloud resources behind and
 // needs operator action, and there is no event emitted for it.
-func logSkippedPSCCleanup(log logr.Logger, resourceNames []any, reason string) {
-	log.WithValues(resourceNames...).Error(errors.New(reason),
+func logSkippedPSCCleanup(log logr.Logger, resourceNames pscLeakedResourceNames, reason string) {
+	log.WithValues(resourceNames.logValues()...).Error(errors.New(reason),
 		"Skipping GCP PSC cleanup, GCP resources may be leaked; continuing deletion")
 }
 
@@ -1383,7 +1491,7 @@ func (r *GCPPrivateServiceConnectReconciler) updateStatusFromEndpoint(ctx contex
 
 // reconcileDelete handles cleanup when the CR is being deleted.
 // For each resource: delete, check operation status/error, then verify resource is gone.
-func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect, hcp *hyperv1.HostedControlPlane, customerGCPClient *compute.Service, log logr.Logger) (bool, error) {
+func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect, hcp *hyperv1.HostedControlPlane, customerGCPClient *compute.Service, log logr.Logger) (completed bool, progressed bool, err error) {
 	// Clean up DNS zones and records using zone names from PSC status. A DNS failure does
 	// not skip the endpoint/IP deletion below: those don't depend on DNS, and skipping them
 	// would leak them if pscCleanupDeletionTimeout later releases the finalizers.
@@ -1396,16 +1504,18 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context
 		log.Info("DNS cleanup completed successfully")
 	}
 
-	completed, computeErr := r.deletePSCComputeResources(ctx, gcpPSC, customerGCPClient, log)
+	completed, progressed, computeErr := r.deletePSCComputeResources(ctx, gcpPSC, customerGCPClient, log)
 	if dnsErr != nil {
-		return false, errors.Join(dnsErr, computeErr)
+		return false, progressed, errors.Join(dnsErr, computeErr)
 	}
-	return completed, computeErr
+	return completed, progressed, computeErr
 }
 
 // deletePSCComputeResources deletes the PSC endpoint (forwarding rule) and then its reserved
-// IP. It returns true only once both are confirmed deleted.
-func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect, customerGCPClient *compute.Service, log logr.Logger) (bool, error) {
+// IP. It returns completed=true only once both are confirmed deleted. progressed reports
+// that the endpoint became gone during this attempt, so a slow but advancing cleanup does
+// not exhaust the deletion deadline before the IP delete is attempted.
+func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect, customerGCPClient *compute.Service, log logr.Logger) (completed bool, progressed bool, err error) {
 	customerProject := r.gcpClientBuilder.customerProject
 	region := r.gcpClientBuilder.region
 
@@ -1413,7 +1523,7 @@ func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx conte
 	// (their names derive from it), so there's nothing to delete here.
 	if gcpPSC.Status.ServiceAttachmentName == "" {
 		log.Info("No service attachment name recorded, skipping endpoint/IP deletion")
-		return true, nil
+		return true, false, nil
 	}
 
 	// Step 1: Delete PSC endpoint (ForwardingRule)
@@ -1424,7 +1534,7 @@ func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx conte
 	endpointOp, err := customerGCPClient.ForwardingRules.Delete(customerProject, region, endpointName).Context(deleteCtx).Do()
 	if err != nil {
 		if !isNotFoundError(err) {
-			return false, fmt.Errorf("failed to delete PSC endpoint: %w", err)
+			return false, false, fmt.Errorf("failed to delete PSC endpoint: %w", err)
 		}
 		// Already deleted, continue to IP deletion
 		log.Info("PSC endpoint already deleted", "name", endpointName)
@@ -1432,10 +1542,10 @@ func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx conte
 		// Check operation status - DONE doesn't guarantee success, must check Error
 		if endpointOp.Status != "DONE" {
 			log.Info("PSC endpoint deletion in progress", "name", endpointName, "operation", endpointOp.Name, "status", endpointOp.Status)
-			return false, nil
+			return false, false, nil
 		}
 		if endpointOp.Error != nil {
-			return false, fmt.Errorf("PSC endpoint deletion failed: %v", endpointOp.Error.Errors)
+			return false, false, fmt.Errorf("PSC endpoint deletion failed: %v", endpointOp.Error.Errors)
 		}
 
 		// Verify endpoint is actually gone
@@ -1444,12 +1554,15 @@ func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx conte
 		_, err = customerGCPClient.ForwardingRules.Get(customerProject, region, endpointName).Context(getCtx).Do()
 		if err == nil {
 			log.Info("PSC endpoint still exists after DONE, waiting", "name", endpointName)
-			return false, nil
+			return false, false, nil
 		}
 		if !isNotFoundError(err) {
-			return false, fmt.Errorf("failed to verify PSC endpoint deletion: %w", err)
+			return false, false, fmt.Errorf("failed to verify PSC endpoint deletion: %w", err)
 		}
 		log.Info("PSC endpoint deleted", "name", endpointName)
+		// The IP delete only becomes reachable once the endpoint is gone, so this attempt
+		// advanced cleanup even if the IP delete has not completed yet.
+		progressed = true
 	}
 
 	// Step 2: Delete reserved IP address
@@ -1460,7 +1573,7 @@ func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx conte
 	ipOp, err := customerGCPClient.Addresses.Delete(customerProject, region, ipName).Context(ipDeleteCtx).Do()
 	if err != nil {
 		if !isNotFoundError(err) {
-			return false, fmt.Errorf("failed to delete reserved IP: %w", err)
+			return false, progressed, fmt.Errorf("failed to delete reserved IP: %w", err)
 		}
 		// Already deleted
 		log.Info("Reserved IP address already deleted", "name", ipName)
@@ -1468,10 +1581,10 @@ func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx conte
 		// Check operation status - DONE doesn't guarantee success, must check Error
 		if ipOp.Status != "DONE" {
 			log.Info("IP address deletion in progress", "name", ipName, "operation", ipOp.Name, "status", ipOp.Status)
-			return false, nil
+			return false, progressed, nil
 		}
 		if ipOp.Error != nil {
-			return false, fmt.Errorf("IP address deletion failed: %v", ipOp.Error.Errors)
+			return false, progressed, fmt.Errorf("IP address deletion failed: %v", ipOp.Error.Errors)
 		}
 
 		// Verify IP is actually gone
@@ -1480,15 +1593,15 @@ func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx conte
 		_, err = customerGCPClient.Addresses.Get(customerProject, region, ipName).Context(ipGetCtx).Do()
 		if err == nil {
 			log.Info("Reserved IP address still exists after DONE, waiting", "name", ipName)
-			return false, nil
+			return false, progressed, nil
 		}
 		if !isNotFoundError(err) {
-			return false, fmt.Errorf("failed to verify IP address deletion: %w", err)
+			return false, progressed, fmt.Errorf("failed to verify IP address deletion: %w", err)
 		}
 		log.Info("Reserved IP address deleted", "name", ipName)
 	}
 
-	return true, nil // Both resources confirmed deleted
+	return true, true, nil // Both resources confirmed deleted
 }
 
 // Helper functions for resource naming and URL construction

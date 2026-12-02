@@ -1705,11 +1705,14 @@ func TestReconcileHCPDeletion(t *testing.T) {
 		pscPatchConflict bool
 		hcpConditions    []metav1.Condition
 		deletionAge      time.Duration
-		coldBuilder      bool
-		requireClientRun bool
-		expectError      bool
-		expectRequeue    time.Duration
-		expectHCDeleted  bool
+		// cleanupActivityAge seeds the in-memory last-attempt timestamp, simulating
+		// attempts this process has already observed. Zero means a cold process.
+		cleanupActivityAge time.Duration
+		coldBuilder        bool
+		requireClientRun   bool
+		expectError        bool
+		expectRequeue      time.Duration
+		expectHCDeleted    bool
 	}{
 		{
 			name:            "When GCP cleanup succeeds, it should remove PSC and HCP finalizers",
@@ -1795,18 +1798,29 @@ func TestReconcileHCPDeletion(t *testing.T) {
 			clientFactory: func(t *testing.T) func(context.Context) (*compute.Service, error) {
 				return testGCPClientFactory(t, http.StatusInternalServerError, "")
 			},
-			deletionAge:      pscCleanupDeletionTimeout + time.Minute,
-			requireClientRun: true,
-			expectHCDeleted:  true,
+			deletionAge:        pscCleanupDeletionTimeout + time.Minute,
+			cleanupActivityAge: pscCleanupDeletionTimeout + time.Minute,
+			requireClientRun:   true,
+			expectHCDeleted:    true,
 		},
 		{
 			name: "When cleanup is still in progress after the deletion timeout, it should release the finalizers and continue deletion",
 			clientFactory: func(t *testing.T) func(context.Context) (*compute.Service, error) {
 				return testGCPClientFactory(t, http.StatusOK, "PENDING")
 			},
+			deletionAge:        pscCleanupDeletionTimeout + time.Minute,
+			cleanupActivityAge: pscCleanupDeletionTimeout + time.Minute,
+			requireClientRun:   true,
+			expectHCDeleted:    true,
+		},
+		{
+			name: "When cleanup starts late and is still in progress, it should retain finalizers and requeue",
+			clientFactory: func(t *testing.T) func(context.Context) (*compute.Service, error) {
+				return testGCPClientFactory(t, http.StatusOK, "PENDING")
+			},
 			deletionAge:      pscCleanupDeletionTimeout + time.Minute,
 			requireClientRun: true,
-			expectHCDeleted:  true,
+			expectRequeue:    pscEndpointDeletionRequeueDuration,
 		},
 	}
 
@@ -1854,6 +1868,11 @@ func TestReconcileHCPDeletion(t *testing.T) {
 			r := &GCPPrivateServiceConnectReconciler{
 				Client:           fakeClient,
 				gcpClientBuilder: builder,
+			}
+			if tt.cleanupActivityAge > 0 {
+				r.cleanupLastActivity = map[types.UID]time.Time{
+					psc.UID: time.Now().Add(-tt.cleanupActivityAge),
+				}
 			}
 			result, err := r.reconcileHCPDeletion(t.Context(), hcp, testr.New(t))
 			if tt.expectError {
@@ -2494,14 +2513,26 @@ func TestHandlePSCCRDeletion(t *testing.T) {
 		patchConflict bool
 		// hcpConditions are set on the owning HCP's status.
 		hcpConditions []metav1.Condition
+		// hcpFinalizers are set on the owning HCP when it is created.
+		hcpFinalizers []string
+		// hcpDeleting marks the owning HCP as deleting.
+		hcpDeleting bool
+		// pscFinalizers overrides the CR's finalizers. The default is the CPO finalizer
+		// plus an unrelated one.
+		pscFinalizers []string
 		// deletionAge backdates the PSC CR's deletionTimestamp.
 		deletionAge time.Duration
+		// cleanupActivityAge seeds the in-memory last-attempt timestamp, simulating
+		// attempts this process has already observed. Zero means a cold process.
+		cleanupActivityAge time.Duration
 		// requireClientRun asserts that a GCP client was built, proving cleanup was
 		// attempted before any skip decision.
 		requireClientRun        bool
 		expectErr               bool
 		expectRequeueAfter      time.Duration
 		expectFinalizerRetained bool
+		// expectHCPDeleted asserts that HCP deletion was allowed to finish.
+		expectHCPDeleted bool
 	}{
 		{
 			name:               "When builder is initialized but HCP is deleted, it should remove PSC finalizer",
@@ -2586,8 +2617,9 @@ func TestHandlePSCCRDeletion(t *testing.T) {
 			clientFactory: func(t *testing.T) func(context.Context) (*compute.Service, error) {
 				return testGCPClientFactory(t, http.StatusInternalServerError, "")
 			},
-			deletionAge:      pscCleanupDeletionTimeout + time.Minute,
-			requireClientRun: true,
+			deletionAge:        pscCleanupDeletionTimeout + time.Minute,
+			cleanupActivityAge: pscCleanupDeletionTimeout + time.Minute,
+			requireClientRun:   true,
 		},
 		{
 			name:               "When cleanup is still in progress after the PSC deletion timeout, it should release the finalizer",
@@ -2596,8 +2628,9 @@ func TestHandlePSCCRDeletion(t *testing.T) {
 			clientFactory: func(t *testing.T) func(context.Context) (*compute.Service, error) {
 				return testGCPClientFactory(t, http.StatusOK, "PENDING")
 			},
-			deletionAge:      pscCleanupDeletionTimeout + time.Minute,
-			requireClientRun: true,
+			deletionAge:        pscCleanupDeletionTimeout + time.Minute,
+			cleanupActivityAge: pscCleanupDeletionTimeout + time.Minute,
+			requireClientRun:   true,
 		},
 		{
 			name:               "When cleanup is still in progress before the PSC deletion timeout, it should requeue and retain the finalizer",
@@ -2610,6 +2643,52 @@ func TestHandlePSCCRDeletion(t *testing.T) {
 			expectRequeueAfter:      pscEndpointDeletionRequeueDuration,
 			expectFinalizerRetained: true,
 		},
+		{
+			name:               "When cleanup starts after the PSC deletion timeout with no prior attempts, it should get a fresh window and retain the finalizer",
+			builderInitialized: true,
+			createHCP:          true,
+			clientFactory: func(t *testing.T) func(context.Context) (*compute.Service, error) {
+				return testGCPClientFactory(t, http.StatusOK, "PENDING")
+			},
+			deletionAge:             pscCleanupDeletionTimeout + time.Minute,
+			requireClientRun:        true,
+			expectRequeueAfter:      pscEndpointDeletionRequeueDuration,
+			expectFinalizerRetained: true,
+		},
+		{
+			name:               "When the endpoint is gone but the IP delete is still pending after the timeout, it should refresh the window and retain the finalizer",
+			builderInitialized: true,
+			createHCP:          true,
+			clientFactory: func(t *testing.T) func(context.Context) (*compute.Service, error) {
+				return testGCPClientFactoryByPath(t, map[string]string{
+					"/forwardingRules/": "DONE",
+					"/addresses/":       "PENDING",
+				})
+			},
+			deletionAge:             pscCleanupDeletionTimeout + time.Minute,
+			cleanupActivityAge:      pscCleanupDeletionTimeout + time.Minute,
+			requireClientRun:        true,
+			expectRequeueAfter:      pscEndpointDeletionRequeueDuration,
+			expectFinalizerRetained: true,
+		},
+		{
+			name:               "When the PSC finalizer was already removed and the HCP is deleting, it should remove the HCP finalizer",
+			builderInitialized: true,
+			createHCP:          true,
+			hcpDeleting:        true,
+			hcpFinalizers:      []string{hcpGCPPSCFinalizerName},
+			pscFinalizers:      []string{"other-finalizer"},
+			clientFactory:      successfulGCPClientFactory,
+			requireClientRun:   true,
+			expectHCPDeleted:   true,
+		},
+		{
+			name:               "When the PSC finalizer was already removed and the HCP is not deleting, it should leave the HCP finalizer",
+			builderInitialized: true,
+			createHCP:          true,
+			hcpFinalizers:      []string{hcpGCPPSCFinalizerName},
+			pscFinalizers:      []string{"other-finalizer"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -2619,6 +2698,9 @@ func TestHandlePSCCRDeletion(t *testing.T) {
 			scheme := newGCPPSCTestScheme(t)
 			psc := newTestGCPPSC("test-psc", "test-ns", false)
 			psc.Finalizers = []string{pscEndpointFinalizer, "other-finalizer"}
+			if tt.pscFinalizers != nil {
+				psc.Finalizers = tt.pscFinalizers
+			}
 			psc.Status.EndpointIP = "10.0.0.10"
 			if tt.noOwnerReference {
 				psc.OwnerReferences = nil
@@ -2630,6 +2712,10 @@ func TestHandlePSCCRDeletion(t *testing.T) {
 			if tt.createHCP {
 				hcp = newTestGCPHCP("test-hcp", "test-ns")
 				hcp.Status.Conditions = tt.hcpConditions
+				hcp.Finalizers = tt.hcpFinalizers
+				if tt.hcpDeleting {
+					hcp.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				}
 				objs = append(objs, hcp)
 			}
 
@@ -2662,6 +2748,11 @@ func TestHandlePSCCRDeletion(t *testing.T) {
 				}
 			}
 			r := &GCPPrivateServiceConnectReconciler{Client: fakeClient, gcpClientBuilder: builder}
+			if tt.cleanupActivityAge > 0 {
+				r.cleanupLastActivity = map[types.UID]time.Time{
+					psc.UID: time.Now().Add(-tt.cleanupActivityAge),
+				}
+			}
 
 			result, err := r.handlePSCCRDeletion(t.Context(), psc, testr.New(t))
 			if tt.expectErr {
@@ -2684,15 +2775,30 @@ func TestHandlePSCCRDeletion(t *testing.T) {
 			}
 			assert.Contains(t, updatedPSC.Finalizers, "other-finalizer") // Unrelated finalizer always remains
 
-			// PSC-before-HCP ordering guard: cleaning up the PSC must never delete the HCP
-			// or mark it for deletion. Without this, the finalizer assertions above would
-			// still pass even if HCP deletion were (incorrectly) requested during cleanup.
+			// PSC-before-HCP ordering guard: cleaning up the PSC must never delete a live
+			// HCP or mark it for deletion. Without this, the finalizer assertions above
+			// would still pass even if HCP deletion were (incorrectly) requested during
+			// cleanup.
 			if tt.createHCP {
 				updatedHCP := &hyperv1.HostedControlPlane{}
-				require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(hcp), updatedHCP),
-					"HCP must still exist after PSC cleanup")
-				assert.True(t, updatedHCP.DeletionTimestamp.IsZero(),
-					"HCP must not be marked for deletion by PSC cleanup")
+				err := fakeClient.Get(t.Context(), client.ObjectKeyFromObject(hcp), updatedHCP)
+				if tt.expectHCPDeleted {
+					assert.True(t, apierrors.IsNotFound(err),
+						"HCP finalizer should have been removed so deletion can finish")
+					return
+				}
+				require.NoError(t, err, "HCP must still exist after PSC cleanup")
+				if tt.hcpDeleting {
+					assert.False(t, updatedHCP.DeletionTimestamp.IsZero(),
+						"a deleting HCP must stay deleting")
+				} else {
+					assert.True(t, updatedHCP.DeletionTimestamp.IsZero(),
+						"HCP must not be marked for deletion by PSC cleanup")
+				}
+				if len(tt.hcpFinalizers) > 0 {
+					assert.Contains(t, updatedHCP.Finalizers, hcpGCPPSCFinalizerName,
+						"a live HCP must keep the cleanup finalizer for its own deletion")
+				}
 			}
 		})
 	}
@@ -2771,9 +2877,10 @@ func TestReconcileDelete(t *testing.T) {
 			},
 		}
 
-		completed, err := r.reconcileDelete(t.Context(), psc, hcp, svc, testr.New(t))
+		completed, progressed, err := r.reconcileDelete(t.Context(), psc, hcp, svc, testr.New(t))
 		require.NoError(t, err)
 		assert.True(t, completed, "cleanup should be considered complete when nothing was provisioned")
+		assert.False(t, progressed, "nothing was provisioned, so there was nothing to progress")
 		assert.False(t, called, "no GCP API calls should be made when ServiceAttachmentName is empty")
 	})
 
@@ -2802,7 +2909,7 @@ func TestReconcileDelete(t *testing.T) {
 			},
 		}
 
-		completed, err := r.reconcileDelete(t.Context(), psc, hcp, svc, testr.New(t))
+		completed, _, err := r.reconcileDelete(t.Context(), psc, hcp, svc, testr.New(t))
 		require.ErrorContains(t, err, "cloud DNS unavailable")
 		assert.False(t, completed, "cleanup must not complete while DNS cleanup is failing")
 
@@ -3084,6 +3191,45 @@ func testGCPClientFactory(t *testing.T, responseStatus int, operationStatus stri
 		if r.Method == http.MethodGet {
 			statusCode = http.StatusNotFound
 			body = `{"error":{"code":404,"message":"not found"}}`
+		}
+		return &http.Response{
+			Status:        fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
+			StatusCode:    statusCode,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+			Request:       r,
+		}, nil
+	})}
+
+	service, err := compute.NewService(
+		t.Context(),
+		option.WithHTTPClient(httpClient),
+		option.WithoutAuthentication(),
+	)
+	require.NoError(t, err)
+	return func(context.Context) (*compute.Service, error) {
+		return service, nil
+	}
+}
+
+// testGCPClientFactoryByPath returns an operation status selected by request path, so a
+// test can make one resource finish while another is still pending.
+func testGCPClientFactoryByPath(t *testing.T, operationStatusByPath map[string]string) func(context.Context) (*compute.Service, error) {
+	t.Helper()
+	httpClient := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		statusCode := http.StatusOK
+		body := `{"status": "DONE"}`
+		if r.Method == http.MethodGet {
+			statusCode = http.StatusNotFound
+			body = `{"error":{"code":404,"message":"not found"}}`
+		} else {
+			for path, status := range operationStatusByPath {
+				if strings.Contains(r.URL.Path, path) {
+					body = fmt.Sprintf(`{"status": %q}`, status)
+					break
+				}
+			}
 		}
 		return &http.Response{
 			Status:        fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
