@@ -220,6 +220,39 @@ func areLoadBalancersReady(hcp *hyperv1.HostedControlPlane, s InfrastructureStat
 	return true
 }
 
+// ReconcileConsoleRoutes labels the console and downloads Routes the
+// console-operator creates in placement mode. The operator does not know the
+// HCP's visibility, so the CPO owns the labeling (see
+// netutil.LabelRouteForHCP): private-only clusters get the private and
+// internal labels, and the HCP router label is applied or removed per
+// LabelHCPRoutes. Routes the operator has not created yet are skipped
+// without an error; the periodic requeues pick them up. Call this before
+// route admission so the HCP router admits the Routes in the same pass.
+func (r *Reconciler) ReconcileConsoleRoutes(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
+	for _, route := range []*routev1.Route{
+		manifests.ConsoleRoute(hcp.Namespace),
+		manifests.DownloadsRoute(hcp.Namespace),
+	} {
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(route), route); err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err) {
+				// The console-operator has not created the Route yet (or the
+				// management cluster has no Route CRD): nothing to label.
+				continue
+			}
+			return fmt.Errorf("failed to get the %s route: %w", route.Name, err)
+		}
+
+		originalRoute := route.DeepCopy()
+		netutil.LabelRouteForHCP(hcp, route)
+		if !equality.Semantic.DeepEqual(originalRoute.Labels, route.Labels) {
+			if err := r.Client.Patch(ctx, route, client.MergeFrom(originalRoute)); err != nil {
+				return fmt.Errorf("failed to label the %s route: %w", route.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (r *Reconciler) AdmitHCPManagedRoutes(ctx context.Context, hcp *hyperv1.HostedControlPlane, privateRouterHost, externalRouterHost string) error {
 	routeList := &routev1.RouteList{}
 	if err := r.Client.List(ctx, routeList, client.InNamespace(hcp.Namespace)); err != nil {

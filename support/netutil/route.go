@@ -183,3 +183,38 @@ func AddInternalRouteLabel(target crclient.Object) {
 	labels[InternalRouteLabel] = "true"
 	target.SetLabels(labels)
 }
+
+// LabelRouteForHCP applies the router and visibility labels to a Route that
+// an operand created without knowledge of the HCP's visibility (the
+// console-operator's console and downloads Routes): the CPO owns the
+// labeling, the operand owns the Route. Private-only HCPs get the private
+// and internal labels so external-dns ignores the Route (DNS comes from the
+// PSC ExternalName services instead) and the private HCP router serves it;
+// the HCP router label is applied or removed per LabelHCPRoutes so the Route
+// is served by the HCP router or the management cluster's router
+// respectively. Unlike the ApplyManifest path this mutates the object
+// directly, so stale labels are deleted rather than marked for removal.
+func LabelRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Route) {
+	if route.Labels == nil {
+		route.Labels = map[string]string{}
+	}
+
+	if IsPublicHCP(hcp) {
+		// Public or PublicAndPrivate: no visibility labels; external-dns
+		// registers the Route host and the management cluster's router can
+		// serve it.
+		delete(route.Labels, hyperv1.RouteVisibilityLabel)
+		delete(route.Labels, InternalRouteLabel)
+	} else {
+		// Private-only: invisible to external-dns, served by the private HCP
+		// router.
+		route.Labels[hyperv1.RouteVisibilityLabel] = hyperv1.RouteVisibilityPrivate
+		route.Labels[InternalRouteLabel] = "true"
+	}
+
+	if LabelHCPRoutes(hcp) {
+		route.Labels[HCPRouteLabel] = route.Namespace
+	} else {
+		delete(route.Labels, HCPRouteLabel)
+	}
+}

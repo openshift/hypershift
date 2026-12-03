@@ -5,6 +5,8 @@ import (
 	"math/rand"
 	"testing"
 
+	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+
 	routev1 "github.com/openshift/api/route/v1"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -465,4 +467,108 @@ func TestRemoveHCPRouteLabel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLabelRouteForHCP(t *testing.T) {
+	gcpHCP := func(endpointAccess hyperv1.GCPEndpointAccessType, services ...hyperv1.ServicePublishingStrategyMapping) *hyperv1.HostedControlPlane {
+		return &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.GCPPlatform,
+					GCP:  &hyperv1.GCPPlatformSpec{EndpointAccess: endpointAccess},
+				},
+				Services: services,
+			},
+		}
+	}
+
+	routeWithKAS := func(strategyType hyperv1.PublishingStrategyType) hyperv1.ServicePublishingStrategyMapping {
+		return hyperv1.ServicePublishingStrategyMapping{
+			Service: hyperv1.APIServer,
+			ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
+				Type: strategyType,
+				// A Route strategy only means dedicated DNS (and HCP router
+				// labeling) when a hostname is set.
+				Route: &hyperv1.RoutePublishingStrategy{Hostname: "api.example.com"},
+			},
+		}
+	}
+
+	testCases := []struct {
+		name                string
+		hcp                 *hyperv1.HostedControlPlane
+		expectHCPRouteLabel bool
+		expectPrivateLabel  bool
+		expectInternalLabel bool
+	}{
+		{
+			name:                "When the HCP is private, it should label the route private, internal and HCP-router",
+			hcp:                 gcpHCP(hyperv1.GCPEndpointAccessPrivate),
+			expectHCPRouteLabel: true,
+			expectPrivateLabel:  true,
+			expectInternalLabel: true,
+		},
+		{
+			name:                "When the HCP is PublicAndPrivate with a Route strategy, it should label the route for the HCP router only",
+			hcp:                 gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.Route)),
+			expectHCPRouteLabel: true,
+		},
+		{
+			name: "When the HCP is PublicAndPrivate with a LoadBalancer strategy, it should apply no labels",
+			hcp:  gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.LoadBalancer)),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			route := &routev1.Route{
+				ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "test-ns"},
+			}
+			LabelRouteForHCP(tc.hcp, route)
+
+			if tc.expectHCPRouteLabel {
+				if got := route.Labels[HCPRouteLabel]; got != route.Namespace {
+					t.Errorf("expected the HCP route label %q, got %q", route.Namespace, got)
+				}
+			} else if _, ok := route.Labels[HCPRouteLabel]; ok {
+				t.Error("expected no HCP route label")
+			}
+			if tc.expectPrivateLabel {
+				if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
+					t.Errorf("expected the private visibility label, got %q", got)
+				}
+			} else if _, ok := route.Labels[hyperv1.RouteVisibilityLabel]; ok {
+				t.Error("expected no visibility label")
+			}
+			if tc.expectInternalLabel {
+				if got := route.Labels[InternalRouteLabel]; got != "true" {
+					t.Errorf("expected the internal route label, got %q", got)
+				}
+			} else if _, ok := route.Labels[InternalRouteLabel]; ok {
+				t.Error("expected no internal route label")
+			}
+		})
+	}
+
+	t.Run("When the route carries stale labels, it should remove them", func(t *testing.T) {
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.LoadBalancer))
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "console",
+				Namespace: "test-ns",
+				Labels: map[string]string{
+					HCPRouteLabel:                "test-ns",
+					hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate,
+					InternalRouteLabel:           "true",
+				},
+			},
+		}
+		LabelRouteForHCP(hcp, route)
+		for _, label := range []string{HCPRouteLabel, hyperv1.RouteVisibilityLabel, InternalRouteLabel} {
+			if _, ok := route.Labels[label]; ok {
+				t.Errorf("expected the stale label %q to be removed", label)
+			}
+		}
+	})
 }

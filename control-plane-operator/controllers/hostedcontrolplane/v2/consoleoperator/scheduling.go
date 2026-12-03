@@ -77,6 +77,16 @@ type tokenMinterSidecarTemplate struct {
 	KubeconfigSecret        string `json:"kubeconfigSecret"`
 }
 
+// consoleSchedulingPredicate guards the console-scheduling ConfigMap on the
+// console hostname resolving: during bootstrap the API endpoint is not known
+// yet, so the derived hostname does not exist. The component predicate
+// already ensures console placement is enabled; the ConfigMap is created on
+// a later reconcile once the endpoint is known (never an error).
+func consoleSchedulingPredicate(cpContext component.WorkloadContext) bool {
+	consoleHostname, err := ResolveConsoleHostname(cpContext.HCP)
+	return err == nil && consoleHostname != ""
+}
+
 // adaptConsoleSchedulingConfigMap renders the console-scheduling ConfigMap
 // from the HCP: the operand is a request-serving control plane workload, so
 // the scheduling values mirror what the component framework applies to its

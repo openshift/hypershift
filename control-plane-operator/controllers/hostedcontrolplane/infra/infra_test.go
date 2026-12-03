@@ -2811,3 +2811,117 @@ func TestReconcileInfrastructureStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileConsoleRoutes(t *testing.T) {
+	t.Parallel()
+
+	gcpHCP := func(endpointAccess hyperv1.GCPEndpointAccessType) *hyperv1.HostedControlPlane {
+		return &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Name: testClusterName, Namespace: testNamespace},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.GCPPlatform,
+					GCP:  &hyperv1.GCPPlatformSpec{EndpointAccess: endpointAccess},
+				},
+			},
+		}
+	}
+
+	// operandRoute builds a Route the console-operator created: plain, with no
+	// HCP or visibility labels.
+	operandRoute := func(name string) *routev1.Route {
+		return &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+			Spec: routev1.RouteSpec{
+				Host: name + ".example.com",
+				To:   routev1.RouteTargetReference{Kind: "Service", Name: name},
+			},
+		}
+	}
+
+	t.Run("When the operand routes exist on a private HCP, it should label them private, internal and HCP-router", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPrivate)
+		r := NewReconciler(fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithObjects(operandRoute(manifests.ConsoleRouteName), operandRoute(manifests.DownloadsRouteName)).
+			Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp)).To(Succeed())
+
+		for _, route := range []*routev1.Route{
+			manifests.ConsoleRoute(testNamespace),
+			manifests.DownloadsRoute(testNamespace),
+		} {
+			g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+			g.Expect(route.Labels).To(HaveKeyWithValue(netutil.HCPRouteLabel, testNamespace))
+			g.Expect(route.Labels).To(HaveKeyWithValue(hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate))
+			g.Expect(route.Labels).To(HaveKeyWithValue(netutil.InternalRouteLabel, "true"))
+		}
+	})
+
+	t.Run("When the operand routes exist on a PublicAndPrivate HCP, it should label them for the HCP router only", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate)
+		// A KAS Route strategy with a hostname means dedicated DNS, which
+		// labels the external routes for the HCP router.
+		hcp.Spec.Services = []hyperv1.ServicePublishingStrategyMapping{{
+			Service: hyperv1.APIServer,
+			ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
+				Type:  hyperv1.Route,
+				Route: &hyperv1.RoutePublishingStrategy{Hostname: testKASHostname},
+			},
+		}}
+		r := NewReconciler(fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithObjects(operandRoute(manifests.ConsoleRouteName), operandRoute(manifests.DownloadsRouteName)).
+			Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp)).To(Succeed())
+
+		route := manifests.ConsoleRoute(testNamespace)
+		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+		g.Expect(route.Labels).To(HaveKeyWithValue(netutil.HCPRouteLabel, testNamespace))
+		g.Expect(route.Labels).ToNot(HaveKey(hyperv1.RouteVisibilityLabel))
+		g.Expect(route.Labels).ToNot(HaveKey(netutil.InternalRouteLabel))
+	})
+
+	t.Run("When the operand routes carry stale labels, it should remove them", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate)
+		stale := operandRoute(manifests.ConsoleRouteName)
+		stale.Labels = map[string]string{
+			netutil.HCPRouteLabel:        testNamespace,
+			hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate,
+			netutil.InternalRouteLabel:   "true",
+		}
+		r := NewReconciler(fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithObjects(stale).
+			Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp)).To(Succeed())
+
+		route := manifests.ConsoleRoute(testNamespace)
+		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+		g.Expect(route.Labels).ToNot(HaveKey(netutil.HCPRouteLabel))
+		g.Expect(route.Labels).ToNot(HaveKey(hyperv1.RouteVisibilityLabel))
+		g.Expect(route.Labels).ToNot(HaveKey(netutil.InternalRouteLabel))
+	})
+
+	t.Run("When the operand routes do not exist yet, it should not error", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPrivate)
+		r := NewReconciler(fake.NewClientBuilder().WithScheme(api.Scheme).Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp)).To(Succeed())
+	})
+}

@@ -87,6 +87,18 @@ func ConsoleExternalPrivateService(hostedClusterNamespace string) *corev1.Servic
 	}
 }
 
+// DownloadsExternalPrivateService returns the ExternalName Service the GCP PSC
+// controller reconciles for the CLI downloads hostname on private clusters,
+// mirroring ConsoleExternalPrivateService.
+func DownloadsExternalPrivateService(hostedClusterNamespace string) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "downloads-private-external",
+			Namespace: hostedClusterNamespace,
+		},
+	}
+}
+
 func RouterPublicService(ns string) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{

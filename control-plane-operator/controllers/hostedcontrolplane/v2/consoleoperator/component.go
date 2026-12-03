@@ -47,14 +47,9 @@ func NewComponent() component.ControlPlaneComponent {
 			component.ReconcileExisting(),
 		).
 		WithManifestAdapter(
-			"route.yaml",
-			component.WithAdaptFunction(adaptConsoleRoute),
-			component.WithPredicate(consolePlacementResourcePredicate),
-		).
-		WithManifestAdapter(
 			"console-scheduling.yaml",
 			component.WithAdaptFunction(adaptConsoleSchedulingConfigMap),
-			component.WithPredicate(consolePlacementResourcePredicate),
+			component.WithPredicate(consoleSchedulingPredicate),
 		).
 		WithDependencies(oapiv2.ComponentName).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{

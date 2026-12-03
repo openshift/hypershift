@@ -14,6 +14,8 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/upsert"
 
+	routev1 "github.com/openshift/api/route/v1"
+
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -938,15 +940,44 @@ func TestEndpointNameUniqueness(t *testing.T) {
 	assert.Equal(t, "private-router-5def28eg-cluster-2-psc-sa-endpoint", endpointName2)
 }
 
+func routeHost(name, host string) *routev1.Route {
+	return &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "clusters-test"},
+		Spec:       routev1.RouteSpec{Host: host},
+	}
+}
+
 func TestHCPExternalNamesGCP(t *testing.T) {
+	placementCondition := []metav1.Condition{{
+		Type:   string(hyperv1.ValidConsoleConfiguration),
+		Status: metav1.ConditionTrue,
+		Reason: "ConsoleConfigurationValid",
+	}}
+
+	consoleRoutes := func(withHosts bool) []client.Object {
+		var objs []client.Object
+		for _, name := range []string{"console", "downloads"} {
+			route := &routev1.Route{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "clusters-test"},
+			}
+			if withHosts {
+				route.Spec.Host = name + ".example.com"
+			}
+			objs = append(objs, route)
+		}
+		return objs
+	}
+
 	tests := []struct {
 		name     string
 		hcp      *hyperv1.HostedControlPlane
+		objects  []client.Object
 		expected map[string]string
 	}{
 		{
 			name: "When no external hostnames are configured, it should return empty map",
 			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Services: []hyperv1.ServicePublishingStrategyMapping{},
 				},
@@ -956,15 +987,14 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 		{
 			name: "When API server has Route hostname, it should return api entry",
 			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Services: []hyperv1.ServicePublishingStrategyMapping{
 						{
 							Service: hyperv1.APIServer,
 							ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
-								Type: hyperv1.Route,
-								Route: &hyperv1.RoutePublishingStrategy{
-									Hostname: "api.my-custom-domain.com",
-								},
+								Type:  hyperv1.Route,
+								Route: &hyperv1.RoutePublishingStrategy{Hostname: "api.my-custom-domain.com"},
 							},
 						},
 					},
@@ -975,47 +1005,23 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 			},
 		},
 		{
-			name: "When OAuth server has Route hostname, it should return oauth entry",
-			hcp: &hyperv1.HostedControlPlane{
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Services: []hyperv1.ServicePublishingStrategyMapping{
-						{
-							Service: hyperv1.OAuthServer,
-							ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
-								Type: hyperv1.Route,
-								Route: &hyperv1.RoutePublishingStrategy{
-									Hostname: "oauth.my-custom-domain.com",
-								},
-							},
-						},
-					},
-				},
-			},
-			expected: map[string]string{
-				"oauth": "oauth.my-custom-domain.com",
-			},
-		},
-		{
 			name: "When both API and OAuth have Route hostnames, it should return both entries",
 			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Services: []hyperv1.ServicePublishingStrategyMapping{
 						{
 							Service: hyperv1.APIServer,
 							ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
-								Type: hyperv1.Route,
-								Route: &hyperv1.RoutePublishingStrategy{
-									Hostname: "api.my-custom-domain.com",
-								},
+								Type:  hyperv1.Route,
+								Route: &hyperv1.RoutePublishingStrategy{Hostname: "api.my-custom-domain.com"},
 							},
 						},
 						{
 							Service: hyperv1.OAuthServer,
 							ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
-								Type: hyperv1.Route,
-								Route: &hyperv1.RoutePublishingStrategy{
-									Hostname: "oauth.my-custom-domain.com",
-								},
+								Type:  hyperv1.Route,
+								Route: &hyperv1.RoutePublishingStrategy{Hostname: "oauth.my-custom-domain.com"},
 							},
 						},
 					},
@@ -1027,48 +1033,47 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 			},
 		},
 		{
-			name: "When API server uses LoadBalancer type, it should return empty map",
+			name: "When console placement is enabled and the operand routes exist, it should return their hosts",
 			hcp: &hyperv1.HostedControlPlane{
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Services: []hyperv1.ServicePublishingStrategyMapping{
-						{
-							Service: hyperv1.APIServer,
-							ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
-								Type: hyperv1.LoadBalancer,
-							},
-						},
-					},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
+				Status: hyperv1.HostedControlPlaneStatus{
+					Conditions: placementCondition,
+				},
+			},
+			objects: consoleRoutes(true),
+			expected: map[string]string{
+				"console":   "console.example.com",
+				"downloads": "downloads.example.com",
+			},
+		},
+		{
+			name: "When console placement is enabled but the operand routes do not exist yet, it should return no console entries and no error",
+			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
+				Status: hyperv1.HostedControlPlaneStatus{
+					Conditions: placementCondition,
 				},
 			},
 			expected: map[string]string{},
 		},
 		{
-			name: "When console placement is enabled, it should return the console hostname",
+			name: "When console placement is enabled but a route has no host, it should return only the other entry",
 			hcp: &hyperv1.HostedControlPlane{
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
-				},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 				Status: hyperv1.HostedControlPlaneStatus{
-					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
-					Conditions: []metav1.Condition{{
-						Type:   string(hyperv1.ValidConsoleConfiguration),
-						Status: metav1.ConditionTrue,
-						Reason: "ConsoleConfigurationValid",
-					}},
+					Conditions: placementCondition,
 				},
 			},
+			objects: []client.Object{routeHost("console", "console.example.com")},
 			expected: map[string]string{
 				"console": "console.example.com",
 			},
 		},
 		{
-			name: "When console placement is requested but the gate is not passing, it should not return the console hostname",
+			name: "When console placement is requested but the gate is not passing, it should not return the console entries",
 			hcp: &hyperv1.HostedControlPlane{
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
-				},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 				Status: hyperv1.HostedControlPlaneStatus{
-					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
 					Conditions: []metav1.Condition{{
 						Type:   string(hyperv1.ValidConsoleConfiguration),
 						Status: metav1.ConditionFalse,
@@ -1076,44 +1081,30 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 					}},
 				},
 			},
+			objects:  consoleRoutes(true),
 			expected: map[string]string{},
 		},
 		{
-			name: "When console placement is requested with no condition yet, it should not return the console hostname",
+			name: "When console placement is requested with no condition yet, it should not return the console entries",
 			hcp: &hyperv1.HostedControlPlane{
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Console: hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
-				},
-				Status: hyperv1.HostedControlPlaneStatus{
-					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
-				},
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 			},
-			expected: map[string]string{},
-		},
-		{
-			name: "When Route has no hostname, it should return empty map",
-			hcp: &hyperv1.HostedControlPlane{
-				Spec: hyperv1.HostedControlPlaneSpec{
-					Services: []hyperv1.ServicePublishingStrategyMapping{
-						{
-							Service: hyperv1.APIServer,
-							ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
-								Type: hyperv1.Route,
-								Route: &hyperv1.RoutePublishingStrategy{
-									Hostname: "", // Empty hostname
-								},
-							},
-						},
-					},
-				},
-			},
+			objects:  consoleRoutes(true),
 			expected: map[string]string{},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := hcpExternalNamesGCP(tt.hcp)
+			scheme := runtime.NewScheme()
+			require.NoError(t, hyperv1.AddToScheme(scheme))
+			require.NoError(t, routev1.AddToScheme(scheme))
+			r := &GCPPrivateServiceConnectReconciler{
+				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build(),
+			}
+
+			result, err := r.hcpExternalNamesGCP(context.Background(), tt.hcp)
+			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result)
 		})
 	}

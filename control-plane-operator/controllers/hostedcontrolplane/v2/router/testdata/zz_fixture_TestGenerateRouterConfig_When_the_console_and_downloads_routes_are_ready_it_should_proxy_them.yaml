@@ -20,6 +20,7 @@ frontend main
   tcp-request inspect-delay 5s
   tcp-request content accept if { req_ssl_hello_type 1 }
   acl is_console req_ssl_sni -i console.example.com
+  acl is_downloads req_ssl_sni -i downloads.example.com
   acl is_ignition req_ssl_sni -i ignition-server.example.com
   acl is_konnectivity req_ssl_sni -i konnectivity.example.com
   acl is_metrics_forwarder req_ssl_sni -i metrics-forwarder.example.com
@@ -27,6 +28,7 @@ frontend main
   acl is_oauth_internal req_ssl_sni -i oauth-internal.example.com
   acl is_oauth_private req_ssl_sni -i oauth-private.example.com
   use_backend console if is_console
+  use_backend downloads if is_downloads
   use_backend ignition if is_ignition
   use_backend konnectivity if is_konnectivity
   use_backend metrics_forwarder if is_metrics_forwarder
@@ -42,6 +44,9 @@ listen health_check_http_url
 
 backend console
   server console 10.0.0.42:8443
+
+backend downloads
+  server downloads 10.0.0.43:8443
 
 backend ignition
   server ignition 0.0.0.0:443

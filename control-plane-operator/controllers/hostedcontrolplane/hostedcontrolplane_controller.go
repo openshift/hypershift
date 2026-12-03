@@ -1496,6 +1496,13 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		return fmt.Errorf("failed to reconcile metrics config: %w", err)
 	}
 
+	// Label the console-operator-created console and downloads Routes per the
+	// HCP's visibility before route admission, so the HCP router picks them up
+	// in the same pass.
+	if err := infra.NewReconciler(r.Client, r.DefaultIngressDomain).ReconcileConsoleRoutes(ctx, hcp); err != nil {
+		return fmt.Errorf("failed to reconcile console routes: %w", err)
+	}
+
 	if routerutil.UseHCPRouter(hcp) {
 		if err := infra.NewReconciler(r.Client, r.DefaultIngressDomain).
 			AdmitHCPManagedRoutes(ctx, hcp, infraStatus.InternalHCPRouterHost, infraStatus.ExternalHCPRouterHost); err != nil {

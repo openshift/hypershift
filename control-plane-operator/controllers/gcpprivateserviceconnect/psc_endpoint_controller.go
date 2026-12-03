@@ -10,7 +10,7 @@ import (
 	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
-	consoleoperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/support/config"
 	"github.com/openshift/hypershift/support/gcputil"
@@ -18,6 +18,8 @@ import (
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
 	"github.com/openshift/hypershift/support/upsert"
+
+	routev1 "github.com/openshift/api/route/v1"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -532,7 +534,11 @@ func (r *GCPPrivateServiceConnectReconciler) cleanupDNS(ctx context.Context, gcp
 // reconcileExternalServices creates external-dns services for private clusters with external names
 // This enables external-dns to create DNS records for private PSC endpoints with custom hostnames
 func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect, hcp *hyperv1.HostedControlPlane, log logr.Logger) (ctrl.Result, error) { //nolint:unparam // result kept for interface/API consistency
-	if isPublic, externalNames := netutil.IsPublicHCP(hcp), hcpExternalNamesGCP(hcp); !isPublic && len(externalNames) > 0 {
+	externalNames, err := r.hcpExternalNamesGCP(ctx, hcp)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to resolve external names: %w", err)
+	}
+	if isPublic := netutil.IsPublicHCP(hcp); !isPublic && len(externalNames) > 0 {
 		// Only if not public and external names are configured, create services of type ExternalName so external-dns
 		// can create records for them
 		var errs []error
@@ -545,6 +551,8 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx conte
 				svc = cpomanifests.OauthServerExternalPrivateService(hcp.Namespace)
 			case "console":
 				svc = cpomanifests.ConsoleExternalPrivateService(hcp.Namespace)
+			case "downloads":
+				svc = cpomanifests.DownloadsExternalPrivateService(hcp.Namespace)
 			}
 			if _, err := r.CreateOrUpdate(ctx, r, svc, func() error {
 				log.Info("Reconciling external name service for GCP PSC", "service", svc.Name, "externalName", externalName)
@@ -557,12 +565,22 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx conte
 			return ctrl.Result{}, fmt.Errorf("failed to create external services for private PSC endpoints: %w", utilerrors.NewAggregate(errs))
 		}
 		// Unlike the api and oauth hostnames (immutable strategy fields),
-		// console placement can be turned off day 2: remove the console
-		// external service when the placement gate no longer reports it.
-		if _, ok := externalNames["console"]; !ok {
-			consoleSvc := cpomanifests.ConsoleExternalPrivateService(hcp.Namespace)
-			if _, err := k8sutil.DeleteIfNeeded(ctx, r, consoleSvc); err != nil {
-				return ctrl.Result{}, fmt.Errorf("failed to delete console external service: %w", err)
+		// console placement can be turned off day 2: remove the console and
+		// downloads external services when the placement gate no longer
+		// reports them.
+		for _, name := range manifests.ConsoleOperandRouteNames() {
+			if _, ok := externalNames[name]; ok {
+				continue
+			}
+			var staleSvc *corev1.Service
+			switch name {
+			case manifests.ConsoleRouteName:
+				staleSvc = cpomanifests.ConsoleExternalPrivateService(hcp.Namespace)
+			case manifests.DownloadsRouteName:
+				staleSvc = cpomanifests.DownloadsExternalPrivateService(hcp.Namespace)
+			}
+			if _, err := k8sutil.DeleteIfNeeded(ctx, r, staleSvc); err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to delete %s external service: %w", name, err)
 			}
 		}
 	} else {
@@ -590,7 +608,7 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx conte
 }
 
 // hcpExternalNamesGCP extracts external hostnames from HCP configuration for GCP
-func hcpExternalNamesGCP(hcp *hyperv1.HostedControlPlane) map[string]string {
+func (r *GCPPrivateServiceConnectReconciler) hcpExternalNamesGCP(ctx context.Context, hcp *hyperv1.HostedControlPlane) (map[string]string, error) {
 	result := map[string]string{}
 	apiStrategy := netutil.ServicePublishingStrategyByTypeForHCP(hcp, hyperv1.APIServer)
 	if apiStrategy != nil && apiStrategy.Type == hyperv1.Route && apiStrategy.Route != nil && apiStrategy.Route.Hostname != "" {
@@ -602,18 +620,31 @@ func hcpExternalNamesGCP(hcp *hyperv1.HostedControlPlane) map[string]string {
 		result["oauth"] = oauthStrategy.Route.Hostname
 	}
 
-	// The console hostname follows the shared console placement gate, whose
-	// result the CPO reports in the ValidConsoleConfiguration condition (True
-	// only when the console-operator runs as a control-plane component); the
-	// hostname itself comes from the same shared resolution. external-dns
-	// ignores the private-labeled console Route, so this ExternalName service
-	// is what produces the DNS record on private clusters.
+	// The console and downloads hostnames follow the shared console placement
+	// gate, whose result the CPO reports in the ValidConsoleConfiguration
+	// condition (True only when the console-operator runs as a control-plane
+	// component), and are sourced from the Routes the operator creates:
+	// external-dns ignores the private-labeled Routes, so these ExternalName
+	// services are what produce the DNS records on private clusters. Routes
+	// the operator has not created yet produce no entries and no error; the
+	// periodic requeues pick them up.
 	if meta.IsStatusConditionTrue(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration)) {
-		if hostname, err := consoleoperatorv2.ResolveConsoleHostname(hcp); err == nil && hostname != "" {
-			result["console"] = hostname
+		for _, name := range manifests.ConsoleOperandRouteNames() {
+			route := &routev1.Route{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: hcp.Namespace},
+			}
+			if err := r.Get(ctx, client.ObjectKeyFromObject(route), route); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return nil, fmt.Errorf("failed to get the %s route: %w", name, err)
+			}
+			if route.Spec.Host != "" {
+				result[name] = route.Spec.Host
+			}
 		}
 	}
-	return result
+	return result, nil
 }
 
 // reconcileExternalServiceGCP configures external service for GCP PSC endpoint integration

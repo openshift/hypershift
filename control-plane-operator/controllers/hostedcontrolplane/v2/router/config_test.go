@@ -7,7 +7,6 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
-	consoleoperator "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
 	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/support/api"
@@ -109,12 +108,14 @@ func TestGenerateRouterConfig(t *testing.T) {
 		testutil.CompareWithFixture(t, cfg)
 	})
 
-	t.Run("When the console route is ready it should proxy the console route", func(t *testing.T) {
+	t.Run("When the console and downloads routes are ready it should proxy them", func(t *testing.T) {
 		routeList := buildRouteList()
-		console := route(consoleoperator.ConsoleRouteName, withHost("console.example.com"), withSvc(consoleoperator.ConsoleServiceName))
-		routeList.Items = append(routeList.Items, *console)
+		console := route(manifests.ConsoleRouteName, withHost("console.example.com"), withSvc(manifests.ConsoleServiceName))
+		downloads := route(manifests.DownloadsRouteName, withHost("downloads.example.com"), withSvc(manifests.DownloadsServiceName))
+		routeList.Items = append(routeList.Items, *console, *downloads)
 		svcsNameToIP := buildSvcsNameToIP(routeList)
-		svcsNameToIP[consoleoperator.ConsoleServiceName] = "10.0.0.42"
+		svcsNameToIP[manifests.ConsoleServiceName] = "10.0.0.42"
+		svcsNameToIP[manifests.DownloadsServiceName] = "10.0.0.43"
 
 		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "")
 		if err != nil {
@@ -129,45 +130,70 @@ func TestAdaptConfig(t *testing.T) {
 
 	const testNS = "test-ns"
 
-	// consoleRoute builds the console Route the console-operator component
-	// creates when console placement is enabled (HCP-router labeled); it is
-	// the only route in the namespace, so no other backing Service is needed.
-	consoleRoute := &routev1.Route{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      consoleoperator.ConsoleRouteName,
-			Namespace: testNS,
-			Labels:    map[string]string{netutil.HCPRouteLabel: testNS},
-		},
-		Spec: routev1.RouteSpec{
-			Host: "console.example.com",
-			To:   routev1.RouteTargetReference{Kind: "Service", Name: consoleoperator.ConsoleServiceName},
-		},
+	// operandRoutes builds the console and downloads Routes the
+	// console-operator creates when console placement is enabled; they are
+	// the only routes in the namespace, so no other backing Service is
+	// needed.
+	operandRoutes := func() []*routev1.Route {
+		return []*routev1.Route{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      manifests.ConsoleRouteName,
+					Namespace: testNS,
+					Labels:    map[string]string{netutil.HCPRouteLabel: testNS},
+				},
+				Spec: routev1.RouteSpec{
+					Host: "console.example.com",
+					To:   routev1.RouteTargetReference{Kind: "Service", Name: manifests.ConsoleServiceName},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      manifests.DownloadsRouteName,
+					Namespace: testNS,
+					Labels:    map[string]string{netutil.HCPRouteLabel: testNS},
+				},
+				Spec: routev1.RouteSpec{
+					Host: "downloads.example.com",
+					To:   routev1.RouteTargetReference{Kind: "Service", Name: manifests.DownloadsServiceName},
+				},
+			},
+		}
 	}
 
-	consoleService := func(clusterIP string) *corev1.Service {
+	operandService := func(name, clusterIP string) *corev1.Service {
 		return &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: consoleoperator.ConsoleServiceName, Namespace: testNS},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNS},
 			Spec:       corev1.ServiceSpec{ClusterIP: clusterIP},
 		}
 	}
 
 	testCases := []struct {
-		name           string
-		consoleService *corev1.Service
-		expectConsole  bool
+		name             string
+		consoleService   *corev1.Service
+		downloadsService *corev1.Service
+		expectConsole    bool
+		expectDownloads  bool
 	}{
 		{
-			name:           "When the console service does not exist yet, it should generate the config without the console backend and no error",
-			consoleService: nil,
+			name: "When the operand services do not exist yet, it should generate the config without the console backends and no error",
 		},
 		{
-			name:           "When the console service has no ClusterIP yet, it should generate the config without the console backend and no error",
-			consoleService: consoleService(""),
+			name:             "When the operand services have no ClusterIP yet, it should generate the config without the console backends and no error",
+			consoleService:   operandService(manifests.ConsoleServiceName, ""),
+			downloadsService: operandService(manifests.DownloadsServiceName, ""),
 		},
 		{
-			name:           "When the console service is ready, it should include the console backend",
-			consoleService: consoleService("10.0.0.42"),
+			name:           "When only the console service is ready, it should include only the console backend",
+			consoleService: operandService(manifests.ConsoleServiceName, "10.0.0.42"),
 			expectConsole:  true,
+		},
+		{
+			name:             "When the operand services are ready, it should include both backends",
+			consoleService:   operandService(manifests.ConsoleServiceName, "10.0.0.42"),
+			downloadsService: operandService(manifests.DownloadsServiceName, "10.0.0.43"),
+			expectConsole:    true,
+			expectDownloads:  true,
 		},
 	}
 
@@ -175,9 +201,14 @@ func TestAdaptConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			objects := []client.Object{consoleRoute.DeepCopy()}
-			if tc.consoleService != nil {
-				objects = append(objects, tc.consoleService)
+			var objects []client.Object
+			for _, route := range operandRoutes() {
+				objects = append(objects, route.DeepCopy())
+			}
+			for _, svc := range []*corev1.Service{tc.consoleService, tc.downloadsService} {
+				if svc != nil {
+					objects = append(objects, svc)
+				}
 			}
 
 			cpContext := component.WorkloadContext{
@@ -203,6 +234,13 @@ func TestAdaptConfig(t *testing.T) {
 				}
 			} else if strings.Contains(cfg, "console.example.com") {
 				t.Fatalf("expected no console backend in the config:\n%s", cfg)
+			}
+			if tc.expectDownloads {
+				if !strings.Contains(cfg, "downloads.example.com") || !strings.Contains(cfg, "use_backend downloads") {
+					t.Fatalf("expected the downloads backend in the config:\n%s", cfg)
+				}
+			} else if strings.Contains(cfg, "downloads.example.com") {
+				t.Fatalf("expected no downloads backend in the config:\n%s", cfg)
 			}
 		})
 	}
