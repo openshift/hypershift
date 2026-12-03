@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: c122ea7b02407fbfe71999b8a5fbd4219739a14e2fc86a25eb9286cca46e1e30
+    hypershift.openshift.io/desired-state-hash: 344e5d71b7d4792a9ddeadf40882986ae96dbd7eebb74eee0cd07f10e14b20ef
   creationTimestamp: null
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
@@ -71,6 +71,8 @@ spec:
         - --cloud-provider=clusterapi
         - --node-group-auto-discovery=clusterapi:namespace=$(MY_NAMESPACE)
         - --kubeconfig=/mnt/kubeconfig/target-kubeconfig
+        - --kube-client-qps=200
+        - --kube-client-burst=300
         - --clusterapi-cloud-config-authoritative
         - --skip-nodes-with-local-storage=false
         - --alsologtostderr
