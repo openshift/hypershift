@@ -6531,6 +6531,7 @@ func TestEnsureHostedResourcesAreEmpty(t *testing.T) {
 	testCases := []struct {
 		name          string
 		setAROHCP     bool
+		platform      *hyperv1.PlatformSpec
 		annotations   map[string]string
 		secretContent map[string][]byte
 		expectError   bool
@@ -6564,6 +6565,28 @@ func TestEnsureHostedResourcesAreEmpty(t *testing.T) {
 			secretContent: map[string][]byte{"key": []byte("value")},
 			expectError:   true,
 			errorMessage:  "secret test-secret is not empty. Secrets annotated with hypershift.openshift.io/hosted-cluster-sourced must be empty",
+		},
+		{
+			name:          "When GCP has annotation but empty secret, it should pass",
+			platform:      &hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+			annotations:   map[string]string{hyperv1.HostedClusterSourcedAnnotation: "true"},
+			secretContent: map[string][]byte{},
+			expectError:   false,
+		},
+		{
+			name:          "When GCP has annotation and non-empty secret, it should fail",
+			platform:      &hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+			annotations:   map[string]string{hyperv1.HostedClusterSourcedAnnotation: "true"},
+			secretContent: map[string][]byte{"key": []byte("value")},
+			expectError:   true,
+			errorMessage:  "secret test-secret is not empty. Secrets annotated with hypershift.openshift.io/hosted-cluster-sourced must be empty",
+		},
+		{
+			name:          "When AWS has annotation and non-empty secret, it should pass",
+			platform:      &hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+			annotations:   map[string]string{hyperv1.HostedClusterSourcedAnnotation: "true"},
+			secretContent: map[string][]byte{"key": []byte("value")},
+			expectError:   false,
 		},
 	}
 
@@ -6600,6 +6623,9 @@ func TestEnsureHostedResourcesAreEmpty(t *testing.T) {
 				}
 			}
 
+			if tc.platform != nil {
+				hcluster.Spec.Platform = *tc.platform
+			}
 			// Create a Secret that would exist in the cluster
 			secret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{

@@ -487,7 +487,7 @@ const (
 	//
 	// This annotation can only be set on empty resources and currently it's only honored when set on secrets that are
 	// referenced in the HostedCluster `spec.configuration.authentication.oidcProviders[*].oidcClients[*].clientSecret`
-	// and only for the ARO-HCP platform.
+	// and only for the ARO-HCP and GCP platforms.
 	HostedClusterSourcedAnnotation = "hypershift.openshift.io/hosted-cluster-sourced"
 
 	// SkipKASCertificateConflicSANValidation allows skipping the validation of the KAS certificate SANs so they do not conflict with ServicePublishingStrategy Hostname.
