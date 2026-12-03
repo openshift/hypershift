@@ -45,12 +45,169 @@ tests:
             route: {}
     expectedError: "spec.console in body should have at least 1 properties"
 
+  - name: When placement is control-plane alone it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          placement: control-plane
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+
+  - name: When a hostname is set without placement it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          hostname: console.example.com
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "hostname, servingCertSecretName and downloadsHostname require spec.console.placement to be control-plane"
+
+  - name: When placement is guest with a hostname it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          placement: guest
+          hostname: console.example.com
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "hostname, servingCertSecretName and downloadsHostname require spec.console.placement to be control-plane"
+
+  - name: When placement is not a valid value it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          placement: somewhere-else
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "Unsupported value"
+
   - name: When console.hostname is a valid DNS name it should pass
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: HostedCluster
       spec:
         console:
+          placement: control-plane
           hostname: console.example.com
           downloadsHostname: downloads.example.com
           servingCertSecretName: my-console-cert
@@ -92,6 +249,7 @@ tests:
       kind: HostedCluster
       spec:
         console:
+          placement: control-plane
           hostname: Console.Example.COM
         dns:
           baseDomain: example.com
@@ -131,6 +289,7 @@ tests:
       kind: HostedCluster
       spec:
         console:
+          placement: control-plane
           hostname: -console.example.com
         dns:
           baseDomain: example.com
@@ -170,6 +329,7 @@ tests:
       kind: HostedCluster
       spec:
         console:
+          placement: control-plane
           hostname: console..example.com
         dns:
           baseDomain: example.com
@@ -210,6 +370,7 @@ tests:
       kind: HostedCluster
       spec:
         console:
+          placement: control-plane
           downloadsHostname: Downloads!.example.com
         dns:
           baseDomain: example.com
@@ -250,6 +411,7 @@ tests:
       kind: HostedCluster
       spec:
         console:
+          placement: control-plane
           servingCertSecretName: Not_A_Valid.Name
         dns:
           baseDomain: example.com

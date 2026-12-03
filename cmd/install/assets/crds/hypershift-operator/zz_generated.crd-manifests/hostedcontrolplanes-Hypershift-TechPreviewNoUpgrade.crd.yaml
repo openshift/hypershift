@@ -3347,7 +3347,8 @@ spec:
               console:
                 description: |-
                   console specifies the externally visible console configuration for the
-                  hosted cluster: the hostnames the console and CLI downloads are served
+                  hosted cluster: whether the console-operator runs in the control plane
+                  (placement), the hostnames the console and CLI downloads are served
                   on, and the secret providing the console serving certificate. It is
                   propagated from the HostedCluster spec by the hypershift-operator.
                 minProperties: 1
@@ -3379,22 +3380,41 @@ spec:
                     x-kubernetes-validations:
                     - message: hostname must be a lowercase DNS name (e.g., console.example.com)
                       rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                  placement:
+                    description: |-
+                      placement determines where the console-operator runs: control-plane
+                      runs it as a hosted control-plane component serving the console
+                      through the control plane, guest (the default) keeps the in-guest
+                      console-operator.
+                      It is the explicit opt-in for control-plane placement: the other
+                      fields require it, because the presence of optional fields alone is a
+                      fragile intent signal - a future defaulting rule could silently opt
+                      clusters in.
+                    enum:
+                    - control-plane
+                    - guest
+                    type: string
                   servingCertSecretName:
                     description: |-
                       servingCertSecretName is the name of a kubernetes.io/tls secret (with
                       tls.crt/tls.key) in the hosted control plane namespace that provides the
                       console serving certificate.
-                      When unset, the control plane operator reuses the API server serving
-                      certificate if it covers the console hostname, and otherwise creates a
-                      certificate for the console hostname signed by the control plane root
-                      CA.
+                      When unset, the control plane operator provides a certificate for the
+                      console hostname signed by the control plane root CA, which is not
+                      trusted by browsers.
                     maxLength: 253
                     minLength: 1
                     type: string
                     x-kubernetes-validations:
                     - message: servingCertSecretName must be a valid DNS1123 subdomain
-                      rule: self == "" || self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
+                      rule: self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
                 type: object
+                x-kubernetes-validations:
+                - message: hostname, servingCertSecretName and downloadsHostname require
+                    spec.console.placement to be control-plane
+                  rule: '(has(self.hostname) || has(self.servingCertSecretName) ||
+                    has(self.downloadsHostname)) ? (has(self.placement) && self.placement
+                    == ''control-plane'') : true'
               controlPlaneReleaseImage:
                 description: |-
                   controlPlaneReleaseImage specifies the desired OCP release payload for

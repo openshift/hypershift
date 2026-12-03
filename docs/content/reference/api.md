@@ -600,12 +600,16 @@ ConsoleConfig
 <td>
 <em>(Optional)</em>
 <p>console specifies the externally visible console configuration for the
-hosted cluster: the hostnames the console and CLI downloads are served
+hosted cluster: whether the console-operator runs in the control plane
+(placement), the hostnames the console and CLI downloads are served
 on, and the secret providing the console serving certificate.
-When unset, the hostnames are derived from the hosted cluster&rsquo;s API
-endpoint hostname by replacing the leading &ldquo;api&rdquo; label with &ldquo;console&rdquo;
-(and &ldquo;downloads&rdquo; for CLI downloads), and the control plane operator
-provides a serving certificate for the derived console hostname.</p>
+Setting placement to control-plane is the explicit opt-in for running
+the console-operator as a control-plane component; the other fields
+require it. When unset, the hostnames are derived from the hosted
+cluster&rsquo;s API endpoint hostname by replacing the leading &ldquo;api&rdquo; label
+with &ldquo;console&rdquo; (and &ldquo;downloads&rdquo; for CLI downloads), and the control
+plane operator provides a serving certificate for the derived console
+hostname.</p>
 </td>
 </tr>
 <tr>
@@ -7300,6 +7304,27 @@ the hosted cluster.</p>
 <tbody>
 <tr>
 <td>
+<code>placement</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ConsolePlacement">
+ConsolePlacement
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>placement determines where the console-operator runs: control-plane
+runs it as a hosted control-plane component serving the console
+through the control plane, guest (the default) keeps the in-guest
+console-operator.
+It is the explicit opt-in for control-plane placement: the other
+fields require it, because the presence of optional fields alone is a
+fragile intent signal - a future defaulting rule could silently opt
+clusters in.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>hostname</code></br>
 <em>
 string
@@ -7326,10 +7351,9 @@ string
 <p>servingCertSecretName is the name of a kubernetes.io/tls secret (with
 tls.crt/tls.key) in the hosted control plane namespace that provides the
 console serving certificate.
-When unset, the control plane operator reuses the API server serving
-certificate if it covers the console hostname, and otherwise creates a
-certificate for the console hostname signed by the control plane root
-CA.</p>
+When unset, the control plane operator provides a certificate for the
+console hostname signed by the control plane root CA, which is not
+trusted by browsers.</p>
 </td>
 </tr>
 <tr>
@@ -7349,6 +7373,32 @@ downloads.example.com).</p>
 </td>
 </tr>
 </tbody>
+</table>
+###ConsolePlacement { #hypershift.openshift.io/v1beta1.ConsolePlacement }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ConsoleConfig">ConsoleConfig</a>)
+</p>
+<p>
+<p>ConsolePlacement determines where the console-operator runs for the hosted
+cluster.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;control-plane&#34;</p></td>
+<td><p>ConsolePlacementControlPlane runs the console-operator as a hosted
+control-plane component serving the console through the control plane.</p>
+</td>
+</tr><tr><td><p>&#34;guest&#34;</p></td>
+<td><p>ConsolePlacementGuest runs the console-operator in the guest cluster.
+This is the default.</p>
+</td>
+</tr></tbody>
 </table>
 ###ControlPlaneComponent { #hypershift.openshift.io/v1beta1.ControlPlaneComponent }
 <p>
@@ -10716,12 +10766,16 @@ ConsoleConfig
 <td>
 <em>(Optional)</em>
 <p>console specifies the externally visible console configuration for the
-hosted cluster: the hostnames the console and CLI downloads are served
+hosted cluster: whether the console-operator runs in the control plane
+(placement), the hostnames the console and CLI downloads are served
 on, and the secret providing the console serving certificate.
-When unset, the hostnames are derived from the hosted cluster&rsquo;s API
-endpoint hostname by replacing the leading &ldquo;api&rdquo; label with &ldquo;console&rdquo;
-(and &ldquo;downloads&rdquo; for CLI downloads), and the control plane operator
-provides a serving certificate for the derived console hostname.</p>
+Setting placement to control-plane is the explicit opt-in for running
+the console-operator as a control-plane component; the other fields
+require it. When unset, the hostnames are derived from the hosted
+cluster&rsquo;s API endpoint hostname by replacing the leading &ldquo;api&rdquo; label
+with &ldquo;console&rdquo; (and &ldquo;downloads&rdquo; for CLI downloads), and the control
+plane operator provides a serving certificate for the derived console
+hostname.</p>
 </td>
 </tr>
 <tr>
@@ -11728,7 +11782,8 @@ ConsoleConfig
 <td>
 <em>(Optional)</em>
 <p>console specifies the externally visible console configuration for the
-hosted cluster: the hostnames the console and CLI downloads are served
+hosted cluster: whether the console-operator runs in the control plane
+(placement), the hostnames the console and CLI downloads are served
 on, and the secret providing the console serving certificate. It is
 propagated from the HostedCluster spec by the hypershift-operator.</p>
 </td>
