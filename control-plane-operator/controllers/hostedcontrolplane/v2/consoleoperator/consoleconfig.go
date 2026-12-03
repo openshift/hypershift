@@ -17,8 +17,11 @@ import (
 
 // ConsoleServingCertSecretName is the name of the secret the component
 // reconciles the console serving certificate into when
-// spec.console.servingCertSecretName is not set.
-const ConsoleServingCertSecretName = "console-serving-cert"
+// spec.console.servingCertSecretName is not set. The name is deliberately
+// distinct from anything a user would provide: a user-provided secret must
+// never collide with it, because the component cleans this secret up by
+// name when it stops being the resolved serving certificate source.
+const ConsoleServingCertSecretName = "cpo-console-serving-cert"
 
 // consoleConfig is the resolved console placement configuration. It is only
 // populated when every value has a source; the component never starts the
@@ -104,7 +107,7 @@ func resolveDownloadsHostname(hcp *hyperv1.HostedControlPlane, consoleHostname s
 
 // resolveServingCertSecretName resolves the secret providing the console
 // serving certificate: spec.console.servingCertSecretName when set, else the
-// component-managed console-serving-cert secret reconciled from the control
+// component-managed cpo-console-serving-cert secret reconciled from the control
 // plane root CA. The fallback certificate is signed by the control plane root
 // CA and is not trusted by browsers; users who need a publicly trusted
 // certificate must provide servingCertSecretName. The
@@ -126,13 +129,15 @@ func resolveServingCertSecretName(cpContext component.WorkloadContext) (string, 
 }
 
 // isConsoleServingCertReconciled reports whether the component-managed
-// console-serving-cert secret is the resolved serving certificate source and
+// cpo-console-serving-cert secret is the resolved serving certificate source and
 // must be reconciled: no user-provided servingCertSecretName and a resolvable
 // console hostname. The DisablePKIReconciliation annotation disables it too:
 // the component never signs certificates then, so the user must set
 // servingCertSecretName. When the predicate is false the framework deletes
-// an existing HCP-owned secret, so a transition to a user-provided
-// certificate cleans up after itself.
+// an existing secret it owns (see isConsoleServingCertReconciled and the
+// DeleteOnlyIfApplied option on the manifest adapter), so a transition to a
+// user-provided certificate cleans up after itself without touching a
+// secret that merely shares the name.
 func isConsoleServingCertReconciled(cpContext component.WorkloadContext) bool {
 	if _, disabled := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; disabled {
 		return false
@@ -146,7 +151,7 @@ func isConsoleServingCertReconciled(cpContext component.WorkloadContext) bool {
 }
 
 // adaptConsoleServingCertSecret reconciles the console serving certificate
-// into the console-serving-cert secret: a certificate signed by the control
+// into the cpo-console-serving-cert secret: a certificate signed by the control
 // plane root CA covering both external hostnames, the console and the CLI
 // downloads hostnames — the downloads oauth-proxy TLS sidecar mounts the
 // same secret, so a cert without the downloads hostname fails browser

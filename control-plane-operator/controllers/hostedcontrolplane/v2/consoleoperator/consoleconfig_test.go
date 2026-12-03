@@ -148,7 +148,7 @@ func TestResolveServingCertSecretName(t *testing.T) {
 		},
 		{
 			name:         "When spec.console.servingCertSecretName is not set, it should fall back to the component secret",
-			expectedName: ConsoleServingCertSecretName,
+			expectedName: "cpo-console-serving-cert",
 		},
 		{
 			name:        "When PKI reconciliation is disabled, it should require a user-provided secret",

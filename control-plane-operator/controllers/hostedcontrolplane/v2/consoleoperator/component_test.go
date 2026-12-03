@@ -9,11 +9,19 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	"github.com/openshift/hypershift/support/api"
+	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/testutil"
+	"github.com/openshift/hypershift/support/upsert"
 
 	configv1 "github.com/openshift/api/config/v1"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -160,4 +168,127 @@ func TestConsoleOperatorOptions(t *testing.T) {
 	g.Expect(operator.IsRequestServing()).To(BeFalse())
 	g.Expect(operator.MultiZoneSpread()).To(BeFalse())
 	g.Expect(operator.NeedsManagementKASAccess()).To(BeTrue())
+}
+
+// newServingCertTestContext builds a ControlPlaneContext whose console-operator
+// component is enabled: the ConsolePlacement feature gate is on for the whole
+// package (TestMain), the control plane runs on GCP, placement is requested
+// and the console hostname resolves.
+func newServingCertTestContext(t *testing.T, console hyperv1.ConsoleConfig, objects ...client.Object) component.ControlPlaneContext {
+	t.Helper()
+
+	hcp := &hyperv1.HostedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters-example", UID: "hcp-uid"},
+		Spec: hyperv1.HostedControlPlaneSpec{
+			Platform:  hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+			Console:   console,
+			IssuerURL: "https://issuer.example.com",
+		},
+		Status: hyperv1.HostedControlPlaneStatus{
+			ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com", Port: 6443},
+		},
+	}
+
+	// The component depends on the kube-apiserver and openshift-apiserver
+	// components; satisfy both so the manifests reconcile.
+	fakeDependency := func(name string) client.Object {
+		return &hyperv1.ControlPlaneComponent{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: hcp.Namespace},
+			Status: hyperv1.ControlPlaneComponentStatus{
+				Version: testutil.FakeImageProvider().Version(),
+				Conditions: []metav1.Condition{
+					{Type: string(hyperv1.ControlPlaneComponentAvailable), Status: metav1.ConditionTrue},
+					{Type: string(hyperv1.ControlPlaneComponentRolloutComplete), Status: metav1.ConditionTrue},
+				},
+			},
+		}
+	}
+
+	objects = append(objects, fakeDependency("kube-apiserver"), fakeDependency("openshift-apiserver"))
+
+	return component.ControlPlaneContext{
+		Context:                  t.Context(),
+		Client:                   fake.NewClientBuilder().WithScheme(api.Scheme).WithStatusSubresource(&hyperv1.ControlPlaneComponent{}).WithObjects(objects...).Build(),
+		ApplyProvider:            upsert.NewApplyProvider(false),
+		HCP:                      hcp,
+		ReleaseImageProvider:     testutil.FakeImageProvider(),
+		UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("5.0.3")),
+		SkipCertificateSigning:   true,
+	}
+}
+
+func TestConsoleServingCertSecretLifecycle(t *testing.T) {
+	t.Run("When a user secret is named exactly like the fallback, it should not be deleted", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// The user resolves their own serving certificate to a secret that
+		// happens to carry the fallback's name. Give it the HCP owner
+		// reference too (a user managing the secret in the HCP namespace
+		// commonly does): without the ownership check the predicate-false
+		// cleanup path would delete it on every reconcile.
+		userSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      ConsoleServingCertSecretName,
+				Namespace: "clusters-example",
+				OwnerReferences: []metav1.OwnerReference{
+					*config.OwnerRefFrom(&hyperv1.HostedControlPlane{
+						ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "hcp-uid"},
+					}).Reference,
+				},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{corev1.TLSCertKey: []byte("user certificate")},
+		}
+
+		cpContext := newServingCertTestContext(t, hyperv1.ConsoleConfig{
+			Placement:             hyperv1.ConsolePlacementControlPlane,
+			Hostname:              "console.example.com",
+			ServingCertSecretName: ConsoleServingCertSecretName,
+		}, userSecret)
+
+		console := NewComponent()
+		g.Expect(console.Reconcile(cpContext)).To(Succeed())
+
+		// The user's secret must survive the reconcile untouched.
+		got := &corev1.Secret{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(userSecret), got)).To(Succeed())
+		g.Expect(got.Data[corev1.TLSCertKey]).To(Equal([]byte("user certificate")))
+
+		// The resolved name still propagates to the operator unchanged.
+		deployment := &appsv1.Deployment{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKey{Name: ComponentName, Namespace: "clusters-example"}, deployment)).To(Succeed())
+		g.Expect(deployment.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--serving-cert-secret=" + ConsoleServingCertSecretName))
+	})
+
+	t.Run("When the fallback is superseded by a user secret with a different name, it should be cleaned up", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// First reconcile with no user-provided secret: the component creates
+		// and owns the fallback secret.
+		cpContext := newServingCertTestContext(t, hyperv1.ConsoleConfig{
+			Placement: hyperv1.ConsolePlacementControlPlane,
+			Hostname:  "console.example.com",
+		})
+
+		console := NewComponent()
+		g.Expect(console.Reconcile(cpContext)).To(Succeed())
+
+		fallbackKey := client.ObjectKey{Name: ConsoleServingCertSecretName, Namespace: "clusters-example"}
+		fallback := &corev1.Secret{}
+		g.Expect(cpContext.Client.Get(cpContext, fallbackKey, fallback)).To(Succeed())
+		// The apply machinery must have stamped the secret it owns.
+		g.Expect(fallback.Annotations).To(HaveKey("hypershift.openshift.io/desired-state-hash"))
+
+		// The user then brings their own certificate under a different name.
+		cpContext.HCP.Spec.Console.ServingCertSecretName = "user-console-cert"
+		g.Expect(console.Reconcile(cpContext)).To(Succeed())
+
+		// The fallback is cleaned up, and only the user's secret remains.
+		err := cpContext.Client.Get(cpContext, fallbackKey, fallback)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		deployment := &appsv1.Deployment{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKey{Name: ComponentName, Namespace: "clusters-example"}, deployment)).To(Succeed())
+		g.Expect(deployment.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--serving-cert-secret=user-console-cert"))
+	})
 }

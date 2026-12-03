@@ -41,10 +41,14 @@ func NewComponent() component.ControlPlaneComponent {
 		WithAdaptFunction(adaptDeployment).
 		WithPredicate(isConsoleComponentEnabled).
 		WithManifestAdapter(
-			"console-serving-cert.yaml",
+			"cpo-console-serving-cert.yaml",
 			component.WithAdaptFunction(adaptConsoleServingCertSecret),
 			component.WithPredicate(isConsoleServingCertReconciled),
 			component.ReconcileExisting(),
+			// A secret that merely shares the fallback's name (e.g. provided by
+			// an external secret manager) must never be deleted: only clean up
+			// a secret the apply machinery itself wrote.
+			component.DeleteOnlyIfApplied(),
 		).
 		WithManifestAdapter(
 			"console-scheduling.yaml",
