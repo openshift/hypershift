@@ -1,0 +1,6 @@
+apiVersion: hypershift.openshift.io/v1beta1
+kind: ControlPlaneComponent
+metadata:
+  name: ingress-operator
+  namespace: clusters-example
+  resourceVersion: '7'

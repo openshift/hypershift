@@ -1,0 +1,30 @@
+action: PatchStatus
+body:
+  status:
+    conditions:
+    - message: the server could not find the requested resource (get deployments.apps
+        ingress-operator)
+      reason: NotFound
+      status: "False"
+      type: Available
+    - message: the server could not find the requested resource (get deployments.apps
+        ingress-operator)
+      reason: NotFound
+      status: "False"
+      type: RolloutComplete
+    resources:
+    - group: monitoring.coreos.com
+      kind: PodMonitor
+      name: ingress-operator
+    - group: ""
+      kind: Secret
+      name: ingress-operator-service-account-kubeconfig
+controllerInstanceName: ingress-operator
+generateName: ""
+name: ingress-operator
+namespace: clusters-example
+patchType: application/merge-patch+json
+resourceType:
+  Group: hypershift.openshift.io
+  Resource: controlplanecomponents
+  Version: v1beta1

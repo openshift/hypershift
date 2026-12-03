@@ -1,0 +1,12 @@
+apiVersion: hypershift.openshift.io/v1beta1
+kind: HostedControlPlane
+metadata:
+  name: ingress-disabled
+  namespace: clusters-example
+  uid: hcp-uid
+spec:
+  platform:
+    type: None
+  capabilities:
+    disabled:
+    - Ingress
