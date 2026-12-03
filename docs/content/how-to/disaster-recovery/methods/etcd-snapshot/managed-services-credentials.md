@@ -267,7 +267,7 @@ When the controller detects Azure Workload Identity mode:
 
 Self-managed Azure uses the same Workload Identity mechanism as ARO HCP. The credential Secret format, auto-detection logic, and runtime behavior are identical. The differences are in infrastructure setup:
 
-- The managed identity and federated credential are created manually (or via `contrib/self-managed-azure/setup_backup.sh`)
+- The managed identity and federated credential are created manually (or via [`contrib/self-managed-azure/setup_backup.sh`](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/self-managed-azure/setup_backup.sh) in the hypershift-examples repo)
 - The OIDC issuer URL comes from the management cluster (AKS or OCP), not from an ARO HCP environment
 - The storage account is provisioned independently
 

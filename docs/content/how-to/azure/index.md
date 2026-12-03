@@ -41,7 +41,7 @@ Self-managed Azure uses an OpenShift cluster (running on any platform - AWS, Azu
 | **Identity Configuration** | Managed identities file + data plane identities file | Workload identities file |
 | **Secrets Access** | Secrets Store CSI Driver | Projected ServiceAccount tokens |
 | **Setup Complexity** | Higher (Key Vault, service principals, CSI driver) | Moderate (OIDC federation only) |
-| **Automation Scripts** | Available in `contrib/managed-azure/` | Available in `contrib/self-managed-azure/` |
+| **Automation Scripts** | Available in [hypershift-examples `contrib/managed-azure/`](https://github.com/hypershift-community/hypershift-examples/tree/main/contrib/managed-azure) | Available in [hypershift-examples `contrib/self-managed-azure/`](https://github.com/hypershift-community/hypershift-examples/tree/main/contrib/self-managed-azure) |
 
 ## Infrastructure Reference
 
