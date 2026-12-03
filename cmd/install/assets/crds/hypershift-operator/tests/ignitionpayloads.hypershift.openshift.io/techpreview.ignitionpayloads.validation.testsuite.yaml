@@ -20,8 +20,6 @@ tests:
           name: "trust-bundle"
         osImageStream:
           name: "rhel-9"
-        rolloutGlobalConfig:
-          name: "np-1-rollout-global"
         additionalRolloutInputs: "private=true;addr=10.0.0.1;port=6443"
         rolloutConfigMaps:
           - name: "user-cfg"
@@ -194,21 +192,6 @@ tests:
         additionalTrustBundle:
           name: "Not_A_Valid_Name"
     expectedError: "name must consist only of lowercase alphanumeric characters"
-
-  - name: When rolloutGlobalConfig.name is empty it should fail
-    initial: |
-      apiVersion: hypershift.openshift.io/v1beta1
-      kind: IgnitionPayload
-      metadata:
-        name: np-empty-rollout-global-config-name
-        namespace: hcp-ns
-      spec:
-        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
-        pullSecret:
-          name: "pull-secret"
-        rolloutGlobalConfig:
-          name: ""
-    expectedError: "spec.rolloutGlobalConfig.name"
 
   - name: When rolloutConfigMaps contains an entry with empty name it should fail
     initial: |

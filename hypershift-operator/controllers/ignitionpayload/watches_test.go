@@ -33,15 +33,15 @@ func TestReconciler_EnqueueIgnitionPayloadsForConfigMap(t *testing.T) {
 	ctx := context.Background()
 	crA := crWithRefs("a", hyperv1.IgnitionPayloadSpec{RolloutConfigMaps: []hyperv1.ConfigMapReference{{Name: "user-a"}}})
 	crB := crWithRefs("b", hyperv1.IgnitionPayloadSpec{
-		ManagementConfigMaps: []hyperv1.ConfigMapReference{{Name: "haproxy-b"}},
-		RolloutGlobalConfig:  hyperv1.ConfigMapReference{Name: "gc-b"},
+		ManagementConfigMaps:  []hyperv1.ConfigMapReference{{Name: "haproxy-b"}},
+		AdditionalTrustBundle: hyperv1.ConfigMapReference{Name: "tb-b"},
 	})
 	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(crA, crB).Build()
 	r := &Reconciler{Client: c, Namespace: testNS}
 
 	g.Expect(r.enqueueIgnitionPayloadsForConfigMap(ctx, cfgMap(testNS, "user-a", ""))).To(ConsistOf(reqFor("a")))
 	g.Expect(r.enqueueIgnitionPayloadsForConfigMap(ctx, cfgMap(testNS, "haproxy-b", ""))).To(ConsistOf(reqFor("b")))
-	g.Expect(r.enqueueIgnitionPayloadsForConfigMap(ctx, cfgMap(testNS, "gc-b", ""))).To(ConsistOf(reqFor("b")))
+	g.Expect(r.enqueueIgnitionPayloadsForConfigMap(ctx, cfgMap(testNS, "tb-b", ""))).To(ConsistOf(reqFor("b")))
 	g.Expect(r.enqueueIgnitionPayloadsForConfigMap(ctx, cfgMap(testNS, "unrelated", ""))).To(BeEmpty())
 }
 

@@ -13,22 +13,23 @@ const rolloutHashFormulaVersion int64 = 1
 
 // hashInputs carries everything the two hashes need.
 type hashInputs struct {
-	resolved            ResolvedConfig // validated rollout + management manifests
-	releaseVersion      string         // releaseImage.Version()
-	pullSecretName      string
-	pullSecretContent   []byte
-	trustBundleName     string // spec.additionalTrustBundle.Name ("" if unset)
-	trustBundleContent  []byte
-	rolloutGlobalConfig []byte // bytes of the rolloutGlobalConfig ConfigMap ("" if unset)
-	osImageStream       string // spec.osImageStream.Name
+	resolved           ResolvedConfig // validated rollout + management manifests
+	releaseVersion     string         // releaseImage.Version()
+	pullSecretName     string
+	pullSecretContent  []byte
+	trustBundleName    string // spec.additionalTrustBundle.Name ("" if unset)
+	trustBundleContent []byte
+	osImageStream      string // spec.osImageStream.Name
 	// additionalRolloutInputs is the consumer-authored summary of rollout-relevant inputs that
 	// live outside the referenced ConfigMaps (e.g. the API-server endpoint identity carried in the
-	// HAProxy management config). It feeds the rollout hash only, never configHash.
+	// HAProxy management config, or a digest of the hosted cluster's rollout-relevant global
+	// configuration). It feeds the rollout hash only, never configHash.
 	additionalRolloutInputs string
 	// hcConfigHash is backwardcompat.GetBackwardCompatibleConfigHash(hcp.Spec.Configuration) — the
 	// full cluster-configuration gate value CPO writes into the machine-config-server ConfigMap. It
 	// feeds payloadIdentityHash only (a full-config change refreshes the payload for new nodes), not
-	// rolloutHash (whose global-config term is the rollout-relevant subset in rolloutGlobalConfig).
+	// rolloutHash; a consumer that rolls nodes on a global-config change does so through
+	// additionalRolloutInputs.
 	hcConfigHash string
 	// cloudConfigHash hashes the platform cloud-provider config ("" for AWS/None). It feeds
 	// payloadIdentityHash only, matching the old TokenSecretCloudConfigHashKey (never a rollout
@@ -47,7 +48,6 @@ func payloadIdentityHash(in hashInputs) string {
 		in.releaseVersion +
 		string(in.pullSecretContent) +
 		string(in.trustBundleContent) +
-		string(in.rolloutGlobalConfig) +
 		in.osImageStream +
 		in.hcConfigHash +
 		in.cloudConfigHash)
@@ -63,7 +63,6 @@ func rolloutHash(in hashInputs) string {
 		in.releaseVersion +
 		in.pullSecretName +
 		in.trustBundleName +
-		string(in.rolloutGlobalConfig) +
 		in.osImageStream +
 		in.additionalRolloutInputs)
 }

@@ -56,7 +56,15 @@ type Reconciler struct {
 	client.Client
 	// APIReader is an uncached reader. Reconcile reads the CR through it once, so every decision —
 	// the reclaim keep-set and the next rolloutGeneration — is made on committed status, never on an
-	// informer that has not yet observed this controller's last commit.
+	// informer that has not yet observed this controller's last commit. Two more inputs are read
+	// through it, because watch streams for different kinds have no ordering between them:
+	//   - the rollout ConfigMaps, which feed the rollout hash: a cached read could pair the CR's new
+	//     spec with stale ConfigMap contents and commit a rollout of that mix, followed by a second
+	//     rollout once the cache catches up;
+	//   - the HostedControlPlane, whose configuration hash gates the render on the CPO's
+	//     machine-config-server ConfigMap: a consumer only publishes a global-config rollout signal
+	//     once the HostedControlPlane carries that configuration, so an uncached read guarantees
+	//     the render is gated on a configuration at least as new as the signal.
 	APIReader client.Reader
 	Store     payloadstore.PayloadStore
 	Generator *payloadGenerator
@@ -160,6 +168,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// committedGen is the status.current generation this reconcile decides on; commitStatus refuses to
 	// apply a mutation against any other.
 	committedGen := cr.Status.Current.RolloutGeneration
+	// observedGen is the spec generation this reconcile processes, recorded as PayloadGenerated's
+	// observedGeneration so consumers can tell whether status.current reflects their latest spec. It
+	// is captured here, not read from cr inside a status commit: PatchStatus re-reads cr, and the
+	// re-read may carry a newer spec this reconcile never rendered.
+	observedGen := cr.Generation
 
 	// Reclaim first, before (and regardless of) the generation inputs.
 	if err := r.sweepOrphans(ctx, owner, cr); err != nil {
@@ -179,15 +192,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Validation gate: a manifest that fails defaulting/validation sets PayloadGenerated=False and
 	// stops (no hash advance, no token, no rollout). A transient read error (e.g. a ConfigMap that
 	// is briefly absent) is NOT a validation failure and requeues instead.
-	resolved, err := resolveAndValidate(ctx, r.Client, cr)
+	resolved, err := resolveAndValidate(ctx, r.APIReader, r.Client, cr)
 	if err != nil {
 		var ve *validationError
 		if errors.As(err, &ve) {
 			return ctrl.Result{}, statuspatching.PatchStatusCondition(ctx, r.Client, cr, &cr.Status.Conditions, metav1.Condition{
-				Type:    hyperv1.IgnitionPayloadPayloadGeneratedCondition,
-				Status:  metav1.ConditionFalse,
-				Reason:  "InvalidConfig",
-				Message: err.Error(),
+				Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,
+				Status:             metav1.ConditionFalse,
+				Reason:             "InvalidConfig",
+				Message:            err.Error(),
+				ObservedGeneration: observedGen,
 			})
 		}
 		return ctrl.Result{}, err
@@ -225,7 +239,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		pullSecretContent:       inputs.pullSecret,
 		trustBundleName:         cr.Spec.AdditionalTrustBundle.Name,
 		trustBundleContent:      inputs.trustBundle,
-		rolloutGlobalConfig:     inputs.rolloutGlobalConfig,
 		osImageStream:           cr.Spec.OSImageStream.Name,
 		additionalRolloutInputs: cr.Spec.AdditionalRolloutInputs,
 		hcConfigHash:            hcConfigHash,
@@ -264,9 +277,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if cr.Status.Current.RolloutGeneration == 0 || ro != cr.Status.Current.RolloutHash {
-		return r.rollout(ctx, cr, owner, committedGen, identity, ro, gen)
+		return r.rollout(ctx, cr, owner, committedGen, observedGen, identity, ro, gen)
 	}
-	return r.refresh(ctx, cr, owner, committedGen, identity, gen)
+	return r.refresh(ctx, cr, owner, committedGen, observedGen, identity, gen)
 }
 
 // commitStatus applies mutate through statuspatching.PatchStatus, whose re-read is served from the
@@ -305,7 +318,7 @@ func (r *Reconciler) commitStatus(ctx context.Context, cr *hyperv1.IgnitionPaylo
 //
 // The evicted old previous is no longer advertised once committed (at most two generations are, even
 // when rollouts overtake each other); the next reconcile's sweepOrphans frees it.
-func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, committedGen int64, identity, ro string, gen genInputs) (ctrl.Result, error) {
+func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, committedGen, observedGen int64, identity, ro string, gen genInputs) (ctrl.Result, error) {
 	newGen := committedGen + 1
 	// prev is the generation this rollout supersedes; captured by value before the status patch
 	// re-fetches cr, so it survives an optimistic-lock retry (commitStatus guarantees the re-read
@@ -333,7 +346,7 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 			Type: hyperv1.IgnitionPayloadIgnitionReachedCondition, Status: metav1.ConditionFalse,
 			Reason: "NewGeneration", Message: "a new payload generation has not yet been reached by a node",
 		})
-		setPayloadGenerated(cr)
+		setPayloadGenerated(cr, observedGen)
 		return nil
 	}); err != nil {
 		return ctrl.Result{}, err
@@ -349,7 +362,7 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 // ensurePayload compares against the store's recorded hash, not status.configHash, so it also repairs
 // a store entry that diverged from status (e.g. a late Put from an overlapping leader); when the store
 // already matches it costs one store read and no render.
-func (r *Reconciler) refresh(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, committedGen int64, identity string, gen genInputs) (ctrl.Result, error) {
+func (r *Reconciler) refresh(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, committedGen, observedGen int64, identity string, gen genInputs) (ctrl.Result, error) {
 	if _, err := r.Generator.ensurePayload(ctx, owner, committedGen, identity, gen); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -367,7 +380,7 @@ func (r *Reconciler) refresh(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 	// preserves a concurrent serving-tier IgnitionReached write.
 	if err := r.commitStatus(ctx, cr, committedGen, func() error {
 		cr.Status.Current.ConfigHash = identity
-		setPayloadGenerated(cr)
+		setPayloadGenerated(cr, observedGen)
 		return nil
 	}); err != nil {
 		return ctrl.Result{}, err
@@ -375,29 +388,24 @@ func (r *Reconciler) refresh(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 	return ctrl.Result{RequeueAfter: r.tokenRefreshInterval()}, nil
 }
 
-// reconcileInputs are the credential/global-config bytes the CR names, read from its namespace.
+// reconcileInputs are the credential bytes the CR names, read from its namespace.
 type reconcileInputs struct {
-	pullSecret          []byte
-	trustBundle         []byte
-	rolloutGlobalConfig []byte
+	pullSecret  []byte
+	trustBundle []byte
 }
 
-// readInputs reads the pull-secret, trust-bundle, and rollout-global-config the CR references. A
+// readInputs reads the pull-secret and trust-bundle the CR references. A
 // read failure is transient (the referenced object may not exist yet) and bubbles up as a requeue.
 func (r *Reconciler) readInputs(ctx context.Context, cr *hyperv1.IgnitionPayload) (reconcileInputs, error) {
 	pullSecret, err := r.readSecretKey(ctx, cr.Namespace, cr.Spec.PullSecret.Name, corev1.DockerConfigJsonKey)
 	if err != nil {
 		return reconcileInputs{}, err
 	}
-	trustBundle, err := r.readConfigMapKey(ctx, cr.Namespace, cr.Spec.AdditionalTrustBundle.Name, trustBundleKey)
+	trustBundle, err := readConfigMapKey(ctx, r.Client, cr.Namespace, cr.Spec.AdditionalTrustBundle.Name, trustBundleKey)
 	if err != nil {
 		return reconcileInputs{}, err
 	}
-	rolloutGlobalConfig, err := r.readConfigMapKey(ctx, cr.Namespace, cr.Spec.RolloutGlobalConfig.Name, configDataKey)
-	if err != nil {
-		return reconcileInputs{}, err
-	}
-	return reconcileInputs{pullSecret: pullSecret, trustBundle: trustBundle, rolloutGlobalConfig: rolloutGlobalConfig}, nil
+	return reconcileInputs{pullSecret: pullSecret, trustBundle: trustBundle}, nil
 }
 
 // retirePrevious releases the previous generation once the consumer signals it has drained. It is
@@ -421,10 +429,10 @@ func (r *Reconciler) retirePrevious(ctx context.Context, cr *hyperv1.IgnitionPay
 	})
 }
 
-func setPayloadGenerated(cr *hyperv1.IgnitionPayload) {
+func setPayloadGenerated(cr *hyperv1.IgnitionPayload, observedGen int64) {
 	apimeta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
 		Type: hyperv1.IgnitionPayloadPayloadGeneratedCondition, Status: metav1.ConditionTrue, Reason: "AsExpected",
-		Message: "payload generated for the current config",
+		Message: "payload generated for the current config", ObservedGeneration: observedGen,
 	})
 }
 
@@ -500,12 +508,12 @@ func (r *Reconciler) readSecretKey(ctx context.Context, ns, name, key string) ([
 }
 
 // readConfigMapKey returns the bytes under key in the named ConfigMap, or nil if name is empty.
-func (r *Reconciler) readConfigMapKey(ctx context.Context, ns, name, key string) ([]byte, error) {
+func readConfigMapKey(ctx context.Context, reader client.Reader, ns, name, key string) ([]byte, error) {
 	if name == "" {
 		return nil, nil
 	}
 	cm := &corev1.ConfigMap{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, cm); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, cm); err != nil {
 		return nil, err
 	}
 	return []byte(cm.Data[key]), nil
@@ -516,8 +524,9 @@ func (r *Reconciler) readConfigMapKey(ctx context.Context, ns, name, key string)
 // is transient (requeue). Reading the in-namespace HCP keeps the generator consumer-agnostic — it is
 // a namespace-level fact, not a back-reference to any one consumer's NodePool.
 func (r *Reconciler) getHostedControlPlane(ctx context.Context) (*hyperv1.HostedControlPlane, error) {
+	// Uncached: see Reconciler.APIReader.
 	list := &hyperv1.HostedControlPlaneList{}
-	if err := r.List(ctx, list, client.InNamespace(r.Namespace)); err != nil {
+	if err := r.APIReader.List(ctx, list, client.InNamespace(r.Namespace)); err != nil {
 		return nil, err
 	}
 	if len(list.Items) == 0 {

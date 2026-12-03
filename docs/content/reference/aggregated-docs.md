@@ -56725,25 +56725,6 @@ stream, it does not render a payload and reports PayloadGenerated=False.</p>
 </tr>
 <tr>
 <td>
-<code>rolloutGlobalConfig,omitzero</code></br>
-<em>
-<a href="#hypershift.openshift.io/v1beta1.ConfigMapReference">
-ConfigMapReference
-</a>
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>rolloutGlobalConfig references an IgnitionPayload-owned ConfigMap in the
-IgnitionPayload&rsquo;s namespace holding the rollout-relevant subset of the hosted
-cluster&rsquo;s global configuration, canonicalized and authored by the consumer. The
-content is read from the &ldquo;config&rdquo; key and feeds the rollout hash; a ConfigMap
-missing that key contributes nothing. When omitted, no global configuration
-contributes to the payload.</p>
-</td>
-</tr>
-<tr>
-<td>
 <code>additionalRolloutInputs</code></br>
 <em>
 string
@@ -56755,11 +56736,12 @@ string
 that are not otherwise captured by the referenced ConfigMaps. It is folded into the rollout
 hash only (never into configHash), so setting or changing it advances rolloutGeneration and
 rolls running nodes, while the payload bytes (and configHash) are unaffected. Use it to roll
-running nodes for a change the rollout hash would otherwise miss — typically an input that
-lives in a managementConfigMaps ConfigMap (which on its own only refreshes the payload for new
-nodes) but must also roll existing nodes, e.g. the API server endpoint identity (access mode,
-advertise address, port) carried in the apiserver-HAProxy config. It stays out of configHash
-so configHash remains the payload&rsquo;s byte identity. Must be printable ASCII with no whitespace
+running nodes for a change the rollout hash would otherwise miss: an input that lives in a
+managementConfigMaps ConfigMap (which on its own only refreshes the payload for new nodes),
+such as the API server endpoint identity carried in the apiserver-HAProxy config, or a change
+to the hosted cluster&rsquo;s global configuration, which reaches the payload through the control
+plane rather than through any referenced ConfigMap. It stays out of configHash so configHash
+remains the payload&rsquo;s byte identity. Must be printable ASCII with no whitespace
 so the rollout hash stays deterministic. When omitted, no out-of-band input contributes to the
 rollout hash.</p>
 </td>

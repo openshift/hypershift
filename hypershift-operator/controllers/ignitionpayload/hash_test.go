@@ -8,14 +8,13 @@ import (
 
 func baseHashInputs() hashInputs {
 	return hashInputs{
-		resolved:            ResolvedConfig{RolloutManifests: "ROLLOUT", ManagementManifests: "HAPROXY-v1"},
-		releaseVersion:      "4.20.0",
-		pullSecretName:      "ps",
-		pullSecretContent:   []byte("psc"),
-		trustBundleName:     "tb",
-		trustBundleContent:  []byte("tbc"),
-		rolloutGlobalConfig: []byte("gc"),
-		osImageStream:       "rhel-9",
+		resolved:           ResolvedConfig{RolloutManifests: "ROLLOUT", ManagementManifests: "HAPROXY-v1"},
+		releaseVersion:     "4.20.0",
+		pullSecretName:     "ps",
+		pullSecretContent:  []byte("psc"),
+		trustBundleName:    "tb",
+		trustBundleContent: []byte("tbc"),
+		osImageStream:      "rhel-9",
 	}
 }
 
@@ -83,10 +82,7 @@ func TestRolloutHash(t *testing.T) {
 	tb.trustBundleContent = []byte("tbc2")
 	g.Expect(rolloutHash(tb)).To(Equal(ro0))
 
-	// rolloutGlobalConfig / osImageStream / releaseVersion all feed the rollout hash.
-	gc := base
-	gc.rolloutGlobalConfig = []byte("gc2")
-	g.Expect(rolloutHash(gc)).ToNot(Equal(ro0))
+	// osImageStream and releaseVersion feed the rollout hash.
 	os := base
 	os.osImageStream = "rhel-10"
 	g.Expect(rolloutHash(os)).ToNot(Equal(ro0))

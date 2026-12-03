@@ -24,7 +24,6 @@ type IgnitionPayloadSpecApplyConfiguration struct {
 	PullSecret               *SecretReferenceApplyConfiguration        `json:"pullSecret,omitempty"`
 	AdditionalTrustBundle    *ConfigMapReferenceApplyConfiguration     `json:"additionalTrustBundle,omitempty"`
 	OSImageStream            *OSImageStreamReferenceApplyConfiguration `json:"osImageStream,omitempty"`
-	RolloutGlobalConfig      *ConfigMapReferenceApplyConfiguration     `json:"rolloutGlobalConfig,omitempty"`
 	AdditionalRolloutInputs  *string                                   `json:"additionalRolloutInputs,omitempty"`
 	RolloutConfigMaps        []ConfigMapReferenceApplyConfiguration    `json:"rolloutConfigMaps,omitempty"`
 	ManagementConfigMaps     []ConfigMapReferenceApplyConfiguration    `json:"managementConfigMaps,omitempty"`
@@ -66,14 +65,6 @@ func (b *IgnitionPayloadSpecApplyConfiguration) WithAdditionalTrustBundle(value 
 // If called multiple times, the OSImageStream field is set to the value of the last call.
 func (b *IgnitionPayloadSpecApplyConfiguration) WithOSImageStream(value *OSImageStreamReferenceApplyConfiguration) *IgnitionPayloadSpecApplyConfiguration {
 	b.OSImageStream = value
-	return b
-}
-
-// WithRolloutGlobalConfig sets the RolloutGlobalConfig field in the declarative configuration to the given value
-// and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the RolloutGlobalConfig field is set to the value of the last call.
-func (b *IgnitionPayloadSpecApplyConfiguration) WithRolloutGlobalConfig(value *ConfigMapReferenceApplyConfiguration) *IgnitionPayloadSpecApplyConfiguration {
-	b.RolloutGlobalConfig = value
 	return b
 }
 

@@ -3277,7 +3277,6 @@ func (in *IgnitionPayloadSpec) DeepCopyInto(out *IgnitionPayloadSpec) {
 	out.PullSecret = in.PullSecret
 	out.AdditionalTrustBundle = in.AdditionalTrustBundle
 	out.OSImageStream = in.OSImageStream
-	out.RolloutGlobalConfig = in.RolloutGlobalConfig
 	if in.RolloutConfigMaps != nil {
 		in, out := &in.RolloutConfigMaps, &out.RolloutConfigMaps
 		*out = make([]ConfigMapReference, len(*in))
