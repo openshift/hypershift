@@ -3,16 +3,6 @@ ARG COMMIT_HASH
 
 WORKDIR /hypershift
 
-# Copy only the sources that `make product-cli-release` compiles, instead of
-# the whole repository. The list covers the in-repo packages reported by
-# `go list -deps ./product-cli` for every GOOS/GOARCH the release target
-# builds. When product-cli starts importing a package outside these paths,
-# add it here or the image build fails.
-#
-# .git is not copied, so neither Go VCS stamping nor the Makefile's
-# `git rev-parse HEAD` fallback can provide the revision reported by
-# `hcp version`. Pass it explicitly (the Konflux PipelineRuns do this):
-#   podman build -f Containerfile.cli --build-arg COMMIT_HASH=$(git rev-parse HEAD) .
 COPY go.mod go.sum Makefile ./
 COPY vendor/ vendor/
 COPY product-cli/ product-cli/
@@ -38,12 +28,7 @@ COPY cmd/util/ cmd/util/
 COPY cmd/version/ cmd/version/
 COPY pkg/featuregates/ pkg/featuregates/
 COPY pkg/manifests/ pkg/manifests/
-# support/ is shared by most CLI packages; copying it whole keeps the list
-# maintainable. It includes support/manifests.
 COPY support/ support/
-# Operator packages still reached through support/ (support/globalconfig,
-# support/azureutil, support/imageregistry and support/karpenter). Remove
-# each line once the corresponding import is gone.
 COPY control-plane-operator/controllers/hostedcontrolplane/cloud/openstack/ control-plane-operator/controllers/hostedcontrolplane/cloud/openstack/
 COPY control-plane-operator/controllers/hostedcontrolplane/manifests/ control-plane-operator/controllers/hostedcontrolplane/manifests/
 COPY hypershift-operator/controlplaneoperator-overrides/ hypershift-operator/controlplaneoperator-overrides/
