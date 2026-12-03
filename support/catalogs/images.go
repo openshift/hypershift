@@ -9,6 +9,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/imageregistry"
+	"github.com/openshift/hypershift/support/supportedversion"
 	"github.com/openshift/hypershift/support/util"
 
 	"github.com/blang/semver"
@@ -168,15 +169,20 @@ func computeCatalogImages(releaseVersion func() (*semver.Version, error), imageE
 		"redhat-operators":    "",
 	}
 
-	maxCatalogVersion := semver.Version{Major: 4, Minor: 22}
+	// Cap catalog versions to the latest known-good catalog images.
+	maxCatalogVersion := semver.Version{Major: 5, Minor: 0}
+	// 4.x releases are capped separately to the newest 4.x catalog images. This
+	// includes 4.23, the 4.x name of the 5.0 release, which keeps using the 4.22
+	// catalogs; only releases at 5.0 and later resolve 5.0 catalog images.
+	maxV4CatalogVersion := semver.Version{Major: 4, Minor: 22}
 	for catalog := range catalogs {
-		catalogVersion := *version
-		// Cap catalog version to the latest known-good catalog images.
 		// Use semver comparison to correctly handle the 4.x to 5.0 major version boundary.
-		catalogMajorMinor := semver.Version{Major: catalogVersion.Major, Minor: catalogVersion.Minor}
-		if catalogMajorMinor.GT(maxCatalogVersion) {
-			catalogVersion.Major = maxCatalogVersion.Major
-			catalogVersion.Minor = maxCatalogVersion.Minor
+		catalogVersion := semver.Version{Major: version.Major, Minor: version.Minor}
+		switch {
+		case catalogVersion.GT(maxCatalogVersion):
+			catalogVersion = maxCatalogVersion
+		case catalogVersion.Major == maxV4CatalogVersion.Major && catalogVersion.GT(maxV4CatalogVersion):
+			catalogVersion = maxV4CatalogVersion
 		}
 		for i := range supportedVersions {
 			for _, registry := range registries {
@@ -197,7 +203,12 @@ func computeCatalogImages(releaseVersion func() (*semver.Version, error), imageE
 			if i == supportedVersions-1 {
 				return nil, fmt.Errorf("failed to fetch image digest for 4 previous versions of %s", catalog)
 			}
-			catalogVersion.Minor--
+			// Step back one minor version; the version before 5.0 is 4.22.
+			major, minor, err := supportedversion.PreviousMinorVersion(catalogVersion, 1)
+			if err != nil {
+				return nil, fmt.Errorf("failed to determine the catalog version before %d.%d for %s: %w", catalogVersion.Major, catalogVersion.Minor, catalog, err)
+			}
+			catalogVersion = semver.Version{Major: major, Minor: minor}
 		}
 	}
 	return catalogs, nil

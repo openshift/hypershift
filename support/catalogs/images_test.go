@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,10 @@ func TestComputeCatalogImages(t *testing.T) {
 		existingImages    []string
 		registryOverrides map[string][]string
 		expected          map[string]string
+		lookupErrors      map[string]error
+		expectedErr       string
+		// expectedLookups maps a catalog index image name to the images that must be looked up for it, in order.
+		expectedLookups map[string][]string
 	}{
 		{
 			name:           "When all current release images are available, it should use them",
@@ -130,23 +135,197 @@ func TestComputeCatalogImages(t *testing.T) {
 			},
 		},
 		{
-			name:           "When version is 5.0, it should be capped to 4.22 catalog images",
+			name:           "When version is 5.0, it should use 5.0 catalog images",
 			releaseVersion: semver.MustParse("5.0.0"),
 			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"registry.redhat.io/redhat/community-operator-index:v5.0",
+				"registry.redhat.io/redhat/redhat-operator-index:v5.0",
 				"registry.redhat.io/redhat/certified-operator-index:v4.22",
 				"registry.redhat.io/redhat/community-operator-index:v4.22",
 				"registry.redhat.io/redhat/redhat-operator-index:v4.22",
 			},
 			expected: map[string]string{
-				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v4.22",
-				"community-operators": "registry.redhat.io/redhat/community-operator-index:v4.22",
-				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v4.22",
+				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"community-operators": "registry.redhat.io/redhat/community-operator-index:v5.0",
+				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v5.0",
+			},
+			expectedLookups: map[string][]string{
+				"certified-operator-index": {"registry.redhat.io/redhat/certified-operator-index:v5.0"},
+				"community-operator-index": {"registry.redhat.io/redhat/community-operator-index:v5.0"},
+				"redhat-operator-index":    {"registry.redhat.io/redhat/redhat-operator-index:v5.0"},
 			},
 		},
 		{
-			name:           "When version is 5.0 nightly, it should be capped to 4.22 catalog images",
+			name:           "When version is 5.0 nightly, it should use 5.0 catalog images",
 			releaseVersion: semver.MustParse("5.0.0-0.nightly-multi-2026-04-07-214955"),
 			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"registry.redhat.io/redhat/community-operator-index:v5.0",
+				"registry.redhat.io/redhat/redhat-operator-index:v5.0",
+				"registry.redhat.io/redhat/certified-operator-index:v4.22",
+				"registry.redhat.io/redhat/community-operator-index:v4.22",
+				"registry.redhat.io/redhat/redhat-operator-index:v4.22",
+			},
+			expected: map[string]string{
+				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"community-operators": "registry.redhat.io/redhat/community-operator-index:v5.0",
+				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v5.0",
+			},
+		},
+		{
+			name:           "When version is 5.0 and 5.0 images are not available, it should fall back across the major version boundary in order",
+			releaseVersion: semver.MustParse("5.0.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v4.22",
+				"registry.redhat.io/redhat/community-operator-index:v4.21",
+				"registry.redhat.io/redhat/redhat-operator-index:v4.20",
+			},
+			expected: map[string]string{
+				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v4.22",
+				"community-operators": "registry.redhat.io/redhat/community-operator-index:v4.21",
+				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v4.20",
+			},
+			expectedLookups: map[string][]string{
+				"certified-operator-index": {
+					"registry.redhat.io/redhat/certified-operator-index:v5.0",
+					"registry.redhat.io/redhat/certified-operator-index:v4.22",
+				},
+				"community-operator-index": {
+					"registry.redhat.io/redhat/community-operator-index:v5.0",
+					"registry.redhat.io/redhat/community-operator-index:v4.22",
+					"registry.redhat.io/redhat/community-operator-index:v4.21",
+				},
+				"redhat-operator-index": {
+					"registry.redhat.io/redhat/redhat-operator-index:v5.0",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.22",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.21",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.20",
+				},
+			},
+		},
+		{
+			name:           "When version is 5.1, it should be capped to 5.0 catalog images",
+			releaseVersion: semver.MustParse("5.1.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v5.1",
+				"registry.redhat.io/redhat/community-operator-index:v5.1",
+				"registry.redhat.io/redhat/redhat-operator-index:v5.1",
+				"registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"registry.redhat.io/redhat/community-operator-index:v5.0",
+				"registry.redhat.io/redhat/redhat-operator-index:v5.0",
+			},
+			expected: map[string]string{
+				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"community-operators": "registry.redhat.io/redhat/community-operator-index:v5.0",
+				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v5.0",
+			},
+			expectedLookups: map[string][]string{
+				"certified-operator-index": {"registry.redhat.io/redhat/certified-operator-index:v5.0"},
+				"community-operator-index": {"registry.redhat.io/redhat/community-operator-index:v5.0"},
+				"redhat-operator-index":    {"registry.redhat.io/redhat/redhat-operator-index:v5.0"},
+			},
+		},
+		{
+			name:           "When version is 5.2, it should be capped to 5.0 catalog images",
+			releaseVersion: semver.MustParse("5.2.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v5.2",
+				"registry.redhat.io/redhat/community-operator-index:v5.2",
+				"registry.redhat.io/redhat/redhat-operator-index:v5.2",
+				"registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"registry.redhat.io/redhat/community-operator-index:v5.0",
+				"registry.redhat.io/redhat/redhat-operator-index:v5.0",
+			},
+			expected: map[string]string{
+				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"community-operators": "registry.redhat.io/redhat/community-operator-index:v5.0",
+				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v5.0",
+			},
+			expectedLookups: map[string][]string{
+				"certified-operator-index": {"registry.redhat.io/redhat/certified-operator-index:v5.0"},
+				"community-operator-index": {"registry.redhat.io/redhat/community-operator-index:v5.0"},
+				"redhat-operator-index":    {"registry.redhat.io/redhat/redhat-operator-index:v5.0"},
+			},
+		},
+		{
+			name:           "When version is 5.0 and no image exists in the last four versions, it should return an error after four lookups",
+			releaseVersion: semver.MustParse("5.0.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"registry.redhat.io/redhat/community-operator-index:v5.0",
+				"registry.redhat.io/redhat/redhat-operator-index:v4.19",
+			},
+			expectedErr: "failed to fetch image digest for 4 previous versions of redhat-operators",
+			expectedLookups: map[string][]string{
+				"redhat-operator-index": {
+					"registry.redhat.io/redhat/redhat-operator-index:v5.0",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.22",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.21",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.20",
+				},
+			},
+		},
+		{
+			name:           "When looking up a 5.0 catalog image fails, it should return the lookup error without falling back",
+			releaseVersion: semver.MustParse("5.0.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"registry.redhat.io/redhat/community-operator-index:v5.0",
+				"registry.redhat.io/redhat/redhat-operator-index:v4.22",
+			},
+			lookupErrors: map[string]error{
+				"registry.redhat.io/redhat/redhat-operator-index:v5.0": errors.New("failed to get image digest: dial tcp: i/o timeout"),
+			},
+			expectedErr: "failed to get image digest: dial tcp: i/o timeout",
+			expectedLookups: map[string][]string{
+				"redhat-operator-index": {"registry.redhat.io/redhat/redhat-operator-index:v5.0"},
+			},
+		},
+		{
+			name:           "When version is 5.0 and registry overrides are present, it should use the override registries in order and fall back to 4.22",
+			releaseVersion: semver.MustParse("5.0.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v5.0",
+				"registry.redhat.io/redhat/community-operator-index:v5.0",
+				"registry.redhat.io/redhat/redhat-operator-index:v5.0",
+				"example.org/test/certified-operator-index:v5.0",
+				"another.example.org/redhat/community-operator-index:v5.0",
+				"example.org/test/redhat-operator-index:v4.22",
+			},
+			registryOverrides: map[string][]string{
+				"registry.redhat.io/redhat": {
+					"example.org/test",
+					"another.example.org/redhat",
+				},
+			},
+			expected: map[string]string{
+				"certified-operators": "example.org/test/certified-operator-index:v5.0",
+				"community-operators": "another.example.org/redhat/community-operator-index:v5.0",
+				"redhat-operators":    "example.org/test/redhat-operator-index:v4.22",
+			},
+			expectedLookups: map[string][]string{
+				"certified-operator-index": {
+					"example.org/test/certified-operator-index:v5.0",
+				},
+				"community-operator-index": {
+					"example.org/test/community-operator-index:v5.0",
+					"another.example.org/redhat/community-operator-index:v5.0",
+				},
+				"redhat-operator-index": {
+					"example.org/test/redhat-operator-index:v5.0",
+					"another.example.org/redhat/redhat-operator-index:v5.0",
+					"example.org/test/redhat-operator-index:v4.22",
+				},
+			},
+		},
+		{
+			name:           "When version is 4.23, it should keep using 4.22 catalog images",
+			releaseVersion: semver.MustParse("4.23.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v4.23",
+				"registry.redhat.io/redhat/community-operator-index:v4.23",
+				"registry.redhat.io/redhat/redhat-operator-index:v4.23",
 				"registry.redhat.io/redhat/certified-operator-index:v4.22",
 				"registry.redhat.io/redhat/community-operator-index:v4.22",
 				"registry.redhat.io/redhat/redhat-operator-index:v4.22",
@@ -156,19 +335,10 @@ func TestComputeCatalogImages(t *testing.T) {
 				"community-operators": "registry.redhat.io/redhat/community-operator-index:v4.22",
 				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v4.22",
 			},
-		},
-		{
-			name:           "When version is 5.0 and 4.22 not available, it should fall back to earlier versions",
-			releaseVersion: semver.MustParse("5.0.0"),
-			existingImages: []string{
-				"registry.redhat.io/redhat/certified-operator-index:v4.19",
-				"registry.redhat.io/redhat/community-operator-index:v4.19",
-				"registry.redhat.io/redhat/redhat-operator-index:v4.19",
-			},
-			expected: map[string]string{
-				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v4.19",
-				"community-operators": "registry.redhat.io/redhat/community-operator-index:v4.19",
-				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v4.19",
+			expectedLookups: map[string][]string{
+				"certified-operator-index": {"registry.redhat.io/redhat/certified-operator-index:v4.22"},
+				"community-operator-index": {"registry.redhat.io/redhat/community-operator-index:v4.22"},
+				"redhat-operator-index":    {"registry.redhat.io/redhat/redhat-operator-index:v4.22"},
 			},
 		},
 		{
@@ -183,6 +353,62 @@ func TestComputeCatalogImages(t *testing.T) {
 				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v4.22",
 				"community-operators": "registry.redhat.io/redhat/community-operator-index:v4.22",
 				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v4.22",
+			},
+		},
+		{
+			name:           "When version is 4.22 and 4.22 images are not available, it should fall back to previous versions",
+			releaseVersion: semver.MustParse("4.22.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v4.21",
+				"registry.redhat.io/redhat/community-operator-index:v4.20",
+				"registry.redhat.io/redhat/redhat-operator-index:v4.19",
+			},
+			expected: map[string]string{
+				"certified-operators": "registry.redhat.io/redhat/certified-operator-index:v4.21",
+				"community-operators": "registry.redhat.io/redhat/community-operator-index:v4.20",
+				"redhat-operators":    "registry.redhat.io/redhat/redhat-operator-index:v4.19",
+			},
+			expectedLookups: map[string][]string{
+				"redhat-operator-index": {
+					"registry.redhat.io/redhat/redhat-operator-index:v4.22",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.21",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.20",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.19",
+				},
+			},
+		},
+		{
+			name:           "When version is 4.22 and no image exists in the last four versions, it should return an error",
+			releaseVersion: semver.MustParse("4.22.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v4.22",
+				"registry.redhat.io/redhat/community-operator-index:v4.22",
+				"registry.redhat.io/redhat/redhat-operator-index:v4.18",
+			},
+			expectedErr: "failed to fetch image digest for 4 previous versions of redhat-operators",
+			expectedLookups: map[string][]string{
+				"redhat-operator-index": {
+					"registry.redhat.io/redhat/redhat-operator-index:v4.22",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.21",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.20",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.19",
+				},
+			},
+		},
+		{
+			name:           "When the fallback would go below 4.0, it should return an error instead of looking up an underflowed version",
+			releaseVersion: semver.MustParse("4.2.0"),
+			existingImages: []string{
+				"registry.redhat.io/redhat/certified-operator-index:v4.2",
+				"registry.redhat.io/redhat/community-operator-index:v4.2",
+			},
+			expectedErr: "failed to determine the catalog version before 4.0 for redhat-operators: cannot go back 1 minor versions from 4.0.0 (normalized minor 0)",
+			expectedLookups: map[string][]string{
+				"redhat-operator-index": {
+					"registry.redhat.io/redhat/redhat-operator-index:v4.2",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.1",
+					"registry.redhat.io/redhat/redhat-operator-index:v4.0",
+				},
 			},
 		},
 		{
@@ -212,13 +438,32 @@ func TestComputeCatalogImages(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
+			var lookups []string
 			result, err := computeCatalogImages(func() (*semver.Version, error) {
 				return &tc.releaseVersion, nil
 			}, func(image string) (bool, error) {
+				lookups = append(lookups, image)
+				if lookupErr, ok := tc.lookupErrors[image]; ok {
+					return false, lookupErr
+				}
 				return slices.Contains(tc.existingImages, image), nil
 			}, tc.registryOverrides)
-			g.Expect(err).ToNot(HaveOccurred())
-			g.Expect(result).To(Equal(tc.expected))
+			if tc.expectedErr != "" {
+				g.Expect(err).To(MatchError(tc.expectedErr))
+				g.Expect(result).To(BeNil())
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(result).To(Equal(tc.expected))
+			}
+			for indexName, expectedLookups := range tc.expectedLookups {
+				var catalogLookups []string
+				for _, image := range lookups {
+					if strings.Contains(image, "/"+indexName+":") {
+						catalogLookups = append(catalogLookups, image)
+					}
+				}
+				g.Expect(catalogLookups).To(Equal(expectedLookups), "lookups for %s", indexName)
+			}
 		})
 	}
 }
