@@ -3,6 +3,7 @@ package nodepool
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1443,13 +1444,743 @@ func TestReachedIgnitionEndpointCondition(t *testing.T) {
 			ctx := t.Context()
 			r, nodePool, hostedCluster := setupPayloadConditionTest(t, tc.scenario)
 
-			_, err := r.reachedIgnitionEndpointCondition(ctx, nodePool, hostedCluster)
+			_, requeueAfter, err := r.reachedIgnitionEndpointCondition(ctx, nodePool, hostedCluster)
 			g.Expect(err).To(BeNil())
+			g.Expect(requeueAfter).To(BeZero())
 
 			condition := FindStatusCondition(nodePool.Status.Conditions, hyperv1.NodePoolReachedIgnitionEndpoint)
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Status).To(Equal(corev1.ConditionTrue))
 			g.Expect(condition.Reason).To(Equal(hyperv1.AsExpectedReason))
+		})
+	}
+}
+
+func TestIgnitionNotReachedMessage(t *testing.T) {
+	tests := []struct {
+		name            string
+		hc              *hyperv1.HostedCluster
+		includeHint     bool
+		wantContains    []string
+		wantNotContains []string
+	}{
+		{
+			name: "When hint is disabled on AWS it should return neutral message",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			includeHint:     false,
+			wantContains:    []string{"Nodes have not reached the ignition endpoint."},
+			wantNotContains: []string{"Verify"},
+		},
+		{
+			name: "When stalled on AWS it should include security group and published ignition endpoint hints",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			includeHint:  true,
+			wantContains: []string{"Nodes have not reached the ignition endpoint.", "published ignition endpoint"},
+		},
+		{
+			name: "When stalled on Azure private topology it should include NSG and Private Link hints",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type:  hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{Topology: hyperv1.AzureTopologyPrivate},
+					},
+				},
+			},
+			includeHint:  true,
+			wantContains: []string{"NSG rules", "Private Link Service"},
+		},
+		{
+			name: "When stalled on Azure public and private topology it should include NSG and Private Link hints",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type:  hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{Topology: hyperv1.AzureTopologyPublicAndPrivate},
+					},
+				},
+			},
+			includeHint:  true,
+			wantContains: []string{"NSG rules", "Private Link Service"},
+		},
+		{
+			name: "When stalled on Azure public topology it should include NSG hint without Private Link",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type:  hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{Topology: hyperv1.AzureTopologyPublic},
+					},
+				},
+			},
+			includeHint:     true,
+			wantContains:    []string{"NSG rules and network connectivity"},
+			wantNotContains: []string{"Private Link"},
+		},
+		{
+			name: "When stalled on Azure Swift networking it should include NSG hint without Private Link",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{
+							Topology: hyperv1.AzureTopologyPrivate,
+							Private:  hyperv1.AzurePrivateSpec{Type: hyperv1.AzurePrivateTypeSwift},
+						},
+					},
+				},
+			},
+			includeHint:     true,
+			wantContains:    []string{"NSG rules and network connectivity"},
+			wantNotContains: []string{"Private Link"},
+		},
+		{
+			name: "When stalled on KubeVirt platform it should return neutral message",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.KubevirtPlatform},
+				},
+			},
+			includeHint:     true,
+			wantContains:    []string{"Nodes have not reached the ignition endpoint."},
+			wantNotContains: []string{"Verify"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			msg := ignitionNotReachedMessage(tc.hc, tc.includeHint)
+			for _, substr := range tc.wantContains {
+				g.Expect(msg).To(ContainSubstring(substr))
+			}
+			for _, substr := range tc.wantNotContains {
+				g.Expect(msg).NotTo(ContainSubstring(substr))
+			}
+		})
+	}
+}
+
+func TestNodeConnectivityHint(t *testing.T) {
+	tests := []struct {
+		name            string
+		hc              *hyperv1.HostedCluster
+		wantContains    string
+		wantNotContains string
+		wantEmpty       bool
+	}{
+		{
+			name: "When platform is AWS, it should include API server endpoint and NACL hints",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			wantContains: "configured API server endpoint",
+		},
+		{
+			name: "When platform is Azure private topology, it should include NSG and Private Link hints",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type:  hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{Topology: hyperv1.AzureTopologyPrivate},
+					},
+				},
+			},
+			wantContains: "Private Link Service",
+		},
+		{
+			name: "When platform is Azure public and private topology, it should include NSG and Private Link hints",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type:  hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{Topology: hyperv1.AzureTopologyPublicAndPrivate},
+					},
+				},
+			},
+			wantContains: "Private Link Service",
+		},
+		{
+			name: "When platform is Azure public topology, it should include NSG hint without Private Link",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type:  hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{Topology: hyperv1.AzureTopologyPublic},
+					},
+				},
+			},
+			wantContains:    "NSG rules and network connectivity",
+			wantNotContains: "Private Link",
+		},
+		{
+			name: "When platform is Azure Swift networking, it should include NSG hint without Private Link",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{
+							Topology: hyperv1.AzureTopologyPrivate,
+							Private:  hyperv1.AzurePrivateSpec{Type: hyperv1.AzurePrivateTypeSwift},
+						},
+					},
+				},
+			},
+			wantContains:    "NSG rules and network connectivity",
+			wantNotContains: "Private Link",
+		},
+		{
+			name: "When platform is None, it should return empty string",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.NonePlatform},
+				},
+			},
+			wantEmpty: true,
+		},
+		{
+			name: "When platform is KubeVirt, it should return empty string",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.KubevirtPlatform},
+				},
+			},
+			wantEmpty: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			hint := nodeConnectivityHint(tc.hc)
+			if tc.wantEmpty {
+				g.Expect(hint).To(BeEmpty())
+			} else {
+				g.Expect(hint).To(ContainSubstring(tc.wantContains))
+				if tc.wantNotContains != "" {
+					g.Expect(hint).NotTo(ContainSubstring(tc.wantNotContains))
+				}
+			}
+		})
+	}
+}
+
+func TestNodePoolReconciler_SetAllNodesHealthyCondition(t *testing.T) {
+	waitingForNodeRefMachine := func(age time.Duration) []*v1beta2.Machine {
+		return []*v1beta2.Machine{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "machine-1",
+					CreationTimestamp: metav1.NewTime(time.Now().Add(-age)),
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name            string
+		hc              *hyperv1.HostedCluster
+		machines        []*v1beta2.Machine
+		wantContains    []string
+		wantNotContains []string
+		wantRequeue     bool
+		wantRequeueMax  time.Duration // optional upper bound when wantRequeue is true
+	}{
+		{
+			name: "When AWS machines are newly created and WaitingForNodeRef it should stay neutral during scale-up and requeue at threshold",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: waitingForNodeRefMachine(2 * time.Minute),
+			wantNotContains: []string{
+				"Nodes may be unable to reach the API server",
+			},
+			wantRequeue:    true,
+			wantRequeueMax: bootstrapStallThreshold - time.Minute,
+		},
+		{
+			name: "When AWS machines are stalled in WaitingForNodeRef past threshold it should include connectivity hint and not requeue",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: waitingForNodeRefMachine(15 * time.Minute),
+			wantContains: []string{
+				"configured API server endpoint",
+				"Nodes may be unable to reach the API server",
+			},
+			wantRequeue: false,
+		},
+		{
+			name: "When Azure public machines are stalled in WaitingForNodeRef it should omit Private Link",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type:  hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{Topology: hyperv1.AzureTopologyPublic},
+					},
+				},
+			},
+			machines: waitingForNodeRefMachine(15 * time.Minute),
+			wantContains: []string{
+				"NSG rules and network connectivity",
+			},
+			wantNotContains: []string{
+				"Private Link",
+			},
+			wantRequeue: false,
+		},
+		{
+			name: "When KubeVirt machines are newly created and WaitingForNodeRef it should not requeue",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.KubevirtPlatform},
+				},
+			},
+			machines: waitingForNodeRefMachine(2 * time.Minute),
+			wantNotContains: []string{
+				"Nodes may be unable to reach the API server",
+			},
+			wantRequeue: false,
+		},
+		{
+			name: "When KubeVirt machines are stalled in WaitingForNodeRef it should not include connectivity hint",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.KubevirtPlatform},
+				},
+			},
+			machines: waitingForNodeRefMachine(15 * time.Minute),
+			wantNotContains: []string{
+				"Nodes may be unable to reach the API server",
+			},
+			wantRequeue: false,
+		},
+		{
+			name: "When AWS machines are stalled in NodeInspectionFailed past threshold it should include connectivity hint",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: []*v1beta2.Machine{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-1",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-15 * time.Minute)),
+					},
+					Status: v1beta2.MachineStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               string(v1beta2.MachineNodeHealthyCondition),
+								Status:             metav1.ConditionFalse,
+								Reason:             v1beta2.NodeInspectionFailedV1Beta1Reason,
+								Message:            "failed to inspect node",
+								LastTransitionTime: metav1.NewTime(time.Now().Add(-15 * time.Minute)),
+							},
+						},
+					},
+				},
+			},
+			wantContains: []string{
+				"configured API server endpoint",
+				"Nodes may be unable to reach the API server",
+			},
+			wantRequeue: false,
+		},
+		{
+			name: "When AWS machines have recent NodeInspectionFailed it should not include connectivity hint and should requeue",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: []*v1beta2.Machine{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-1",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
+					},
+					Status: v1beta2.MachineStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:               string(v1beta2.MachineNodeHealthyCondition),
+								Status:             metav1.ConditionFalse,
+								Reason:             v1beta2.NodeInspectionFailedV1Beta1Reason,
+								Message:            "failed to inspect node",
+								LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
+							},
+						},
+					},
+				},
+			},
+			wantNotContains: []string{
+				"Nodes may be unable to reach the API server",
+			},
+			wantRequeue:    true,
+			wantRequeueMax: bootstrapStallThreshold - time.Minute,
+		},
+		{
+			name: "When multiple AWS machines are bootstrapping it should requeue for the oldest machine remaining time",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: []*v1beta2.Machine{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-fresh",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Minute)),
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-older",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-7 * time.Minute)),
+					},
+				},
+			},
+			wantNotContains: []string{
+				"Nodes may be unable to reach the API server",
+			},
+			wantRequeue:    true,
+			wantRequeueMax: 4 * time.Minute,
+		},
+		{
+			name: "When one AWS machine is already stalled and another is fresh it should include hint and not requeue",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: []*v1beta2.Machine{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-fresh",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Minute)),
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-stalled",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-12 * time.Minute)),
+					},
+				},
+			},
+			wantContains: []string{
+				"Nodes may be unable to reach the API server",
+			},
+			wantRequeue: false,
+		},
+		{
+			name: "When many unhealthy machines exceed the global message budget it should preserve the connectivity hint within maxGlobalMessageLength",
+			hc: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			machines: func() []*v1beta2.Machine {
+				// Build enough distinct reason buckets with long messages to overflow
+				// maxGlobalMessageLength (3000 bytes), plus one stalled WaitingForNodeRef machine.
+				stalledTime := metav1.NewTime(time.Now().Add(-15 * time.Minute))
+				machines := make([]*v1beta2.Machine, 0, 21)
+				for i := range 20 {
+					machines = append(machines, &v1beta2.Machine{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:              fmt.Sprintf("machine-unhealthy-%02d", i),
+							CreationTimestamp: stalledTime,
+						},
+						Status: v1beta2.MachineStatus{
+							Conditions: []metav1.Condition{
+								{
+									Type:               string(v1beta2.MachineNodeHealthyCondition),
+									Status:             metav1.ConditionFalse,
+									Reason:             fmt.Sprintf("CustomUnhealthyReason%02d", i),
+									Message:            strings.Repeat("x", 200),
+									LastTransitionTime: stalledTime,
+								},
+							},
+						},
+					})
+				}
+				machines = append(machines, &v1beta2.Machine{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "machine-stalled",
+						CreationTimestamp: stalledTime,
+					},
+				})
+				return machines
+			}(),
+			wantContains: []string{
+				endOfGlobalMessage,
+				"Nodes may be unable to reach the API server",
+				"configured API server endpoint",
+			},
+			wantRequeue: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			nodePool := &hyperv1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test-nodepool",
+					Namespace:  "test-ns",
+					Generation: 1,
+				},
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						Type: tc.hc.Spec.Platform.Type,
+					},
+					Replicas: ptr.To[int32](1),
+				},
+			}
+
+			r := &NodePoolReconciler{}
+			requeueAfter := r.setAllNodesHealthyCondition(nodePool, tc.machines, tc.hc)
+
+			if tc.wantRequeue {
+				g.Expect(requeueAfter).To(BeNumerically(">", 0))
+				g.Expect(requeueAfter).To(BeNumerically("<=", bootstrapStallThreshold))
+				if tc.wantRequeueMax > 0 {
+					g.Expect(requeueAfter).To(BeNumerically("<=", tc.wantRequeueMax))
+				}
+			} else {
+				g.Expect(requeueAfter).To(BeZero())
+			}
+
+			condition := FindStatusCondition(nodePool.Status.Conditions, hyperv1.NodePoolAllNodesHealthyConditionType)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(corev1.ConditionFalse))
+			g.Expect(len(condition.Message)).To(BeNumerically("<=", maxGlobalMessageLength))
+			for _, substr := range tc.wantContains {
+				g.Expect(condition.Message).To(ContainSubstring(substr))
+			}
+			for _, substr := range tc.wantNotContains {
+				g.Expect(condition.Message).NotTo(ContainSubstring(substr))
+			}
+		})
+	}
+}
+
+func TestMachineStallRemaining(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name          string
+		machine       *v1beta2.Machine
+		condition     *machineConditionResult
+		wantRemaining time.Duration
+		wantOK        bool
+	}{
+		{
+			name: "When elapsed equals bootstrapStallThreshold exactly, it should report stalled",
+			machine: &v1beta2.Machine{
+				ObjectMeta: metav1.ObjectMeta{
+					CreationTimestamp: metav1.NewTime(now.Add(-bootstrapStallThreshold)),
+				},
+			},
+			condition: &machineConditionResult{
+				LastTransitionTime: metav1.NewTime(now.Add(-bootstrapStallThreshold)),
+			},
+			wantRemaining: 0,
+			wantOK:        true,
+		},
+		{
+			name: "When elapsed is one nanosecond below bootstrapStallThreshold, it should report remaining time",
+			machine: &v1beta2.Machine{
+				ObjectMeta: metav1.ObjectMeta{
+					CreationTimestamp: metav1.NewTime(now.Add(-bootstrapStallThreshold + time.Nanosecond)),
+				},
+			},
+			condition: &machineConditionResult{
+				LastTransitionTime: metav1.NewTime(now.Add(-bootstrapStallThreshold + time.Nanosecond)),
+			},
+			wantRemaining: time.Nanosecond,
+			wantOK:        true,
+		},
+		{
+			name: "When condition has zero LastTransitionTime, it should fall back to machine CreationTimestamp",
+			machine: &v1beta2.Machine{
+				ObjectMeta: metav1.ObjectMeta{
+					CreationTimestamp: metav1.NewTime(now.Add(-bootstrapStallThreshold)),
+				},
+			},
+			condition:     &machineConditionResult{},
+			wantRemaining: 0,
+			wantOK:        true,
+		},
+		{
+			name:          "When neither condition LastTransitionTime nor CreationTimestamp is set, it should return false",
+			machine:       &v1beta2.Machine{},
+			condition:     nil,
+			wantRemaining: 0,
+			wantOK:        false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			remaining, ok := machineStallRemaining(tc.machine, tc.condition, now)
+			g.Expect(ok).To(Equal(tc.wantOK))
+			g.Expect(remaining).To(Equal(tc.wantRemaining))
+		})
+	}
+}
+
+func TestNodePoolReconciler_CreateReachedIgnitionEndpointCondition(t *testing.T) {
+	tests := []struct {
+		name            string
+		platform        hyperv1.PlatformType
+		replicas        *int32
+		autoScaling     *hyperv1.NodePoolAutoScaling
+		secretAge       time.Duration
+		oldCondition    *hyperv1.NodePoolCondition
+		wantContains    []string
+		wantNotContains []string
+		wantRequeue     bool
+	}{
+		{
+			name:            "When NodePool has zero replicas even with old token secret it should keep neutral message and not requeue",
+			platform:        hyperv1.AWSPlatform,
+			replicas:        ptr.To[int32](0),
+			secretAge:       20 * time.Minute,
+			wantContains:    []string{"Nodes have not reached the ignition endpoint."},
+			wantNotContains: []string{"Verify"},
+			wantRequeue:     false,
+		},
+		{
+			name:            "When NodePool expects workers but token secret is fresh it should keep neutral message and requeue",
+			platform:        hyperv1.AWSPlatform,
+			replicas:        ptr.To[int32](1),
+			secretAge:       2 * time.Minute,
+			wantContains:    []string{"Nodes have not reached the ignition endpoint."},
+			wantNotContains: []string{"Verify"},
+			wantRequeue:     true,
+		},
+		{
+			name:         "When NodePool expects workers and token secret is stalled it should include AWS hint and not requeue",
+			platform:     hyperv1.AWSPlatform,
+			replicas:     ptr.To[int32](1),
+			secretAge:    15 * time.Minute,
+			wantContains: []string{"Nodes have not reached the ignition endpoint.", "published ignition endpoint"},
+			wantRequeue:  false,
+		},
+		{
+			name:         "When NodePool uses autoscaling with Min > 0 and token secret is stalled it should include AWS hint",
+			platform:     hyperv1.AWSPlatform,
+			autoScaling:  &hyperv1.NodePoolAutoScaling{Min: ptr.To[int32](1), Max: 3},
+			secretAge:    15 * time.Minute,
+			wantContains: []string{"Nodes have not reached the ignition endpoint.", "published ignition endpoint"},
+			wantRequeue:  false,
+		},
+		{
+			name:      "When token secret rotates during an ongoing stall it should preserve AWS hint using condition LastTransitionTime",
+			platform:  hyperv1.AWSPlatform,
+			replicas:  ptr.To[int32](1),
+			secretAge: 1 * time.Minute,
+			oldCondition: &hyperv1.NodePoolCondition{
+				Type:               hyperv1.NodePoolReachedIgnitionEndpoint,
+				Status:             corev1.ConditionFalse,
+				Reason:             hyperv1.IgnitionNotReached,
+				LastTransitionTime: metav1.NewTime(time.Now().Add(-15 * time.Minute)),
+			},
+			wantContains: []string{"Nodes have not reached the ignition endpoint.", "published ignition endpoint"},
+			wantRequeue:  false,
+		},
+		{
+			name:      "When transitioning from True during a Replace upgrade with a fresh token secret it should keep neutral message and requeue",
+			platform:  hyperv1.AWSPlatform,
+			replicas:  ptr.To[int32](1),
+			secretAge: 1 * time.Minute,
+			oldCondition: &hyperv1.NodePoolCondition{
+				Type:               hyperv1.NodePoolReachedIgnitionEndpoint,
+				Status:             corev1.ConditionTrue,
+				Reason:             hyperv1.AsExpectedReason,
+				LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * time.Hour)),
+			},
+			wantContains:    []string{"Nodes have not reached the ignition endpoint."},
+			wantNotContains: []string{"Verify"},
+			wantRequeue:     true,
+		},
+		{
+			name:            "When platform has no ignition hint and token secret is fresh it should not requeue",
+			platform:        hyperv1.KubevirtPlatform,
+			replicas:        ptr.To[int32](1),
+			secretAge:       2 * time.Minute,
+			wantContains:    []string{"Nodes have not reached the ignition endpoint."},
+			wantNotContains: []string{"Verify"},
+			wantRequeue:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			tokenSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "token-test",
+					Namespace:         "cp-ns",
+					CreationTimestamp: metav1.NewTime(time.Now().Add(-tc.secretAge)),
+				},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(tokenSecret).Build()
+			r := NodePoolReconciler{Client: fakeClient}
+
+			np := &hyperv1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-np", Namespace: "clusters", Generation: 1},
+				Spec: hyperv1.NodePoolSpec{
+					Replicas:    tc.replicas,
+					AutoScaling: tc.autoScaling,
+				},
+			}
+			hc := &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: tc.platform},
+				},
+			}
+
+			cond, requeueAfter, err := r.createReachedIgnitionEndpointCondition(
+				t.Context(),
+				tokenSecret.DeepCopy(),
+				np.Generation,
+				nodePoolExpectsWorkers(np),
+				tc.oldCondition,
+				hc,
+			)
+			g.Expect(err).NotTo(HaveOccurred())
+			if tc.wantRequeue {
+				g.Expect(requeueAfter).To(BeNumerically(">", 0))
+				g.Expect(requeueAfter).To(BeNumerically("<=", bootstrapStallThreshold))
+			} else {
+				g.Expect(requeueAfter).To(BeZero())
+			}
+			g.Expect(cond.Status).To(Equal(corev1.ConditionFalse))
+			g.Expect(cond.Reason).To(Equal(hyperv1.IgnitionNotReached))
+			for _, substr := range tc.wantContains {
+				g.Expect(cond.Message).To(ContainSubstring(substr))
+			}
+			for _, substr := range tc.wantNotContains {
+				g.Expect(cond.Message).NotTo(ContainSubstring(substr))
+			}
 		})
 	}
 }

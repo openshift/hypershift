@@ -2896,7 +2896,8 @@ func TestSetMachineAndNodeConditions(t *testing.T) {
 				},
 			}
 
-			gg.Expect(r.setMachineAndNodeConditions(t.Context(), np, hc)).To(Succeed())
+			_, err := r.setMachineAndNodeConditions(t.Context(), np, hc)
+			gg.Expect(err).To(Succeed())
 
 			cond := FindStatusCondition(np.Status.Conditions, hyperv1.NodePoolAllMachinesReadyConditionType)
 			gg.Expect(cond).ToNot(BeNil())

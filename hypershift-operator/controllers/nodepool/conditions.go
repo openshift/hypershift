@@ -34,6 +34,12 @@ const (
 	reconciliationActiveConditionReason             = "ReconciliationActive"
 	reconciliationPausedConditionReason             = "ReconciliationPaused"
 	reconciliationInvalidPausedUntilConditionReason = "InvalidPausedUntilValue"
+
+	// bootstrapStallThreshold is the minimum time a Machine must remain without a
+	// healthy Node, or a token Secret without the ignition-reached annotation,
+	// before appending platform networking troubleshooting hints, avoiding noisy
+	// advice during normal initial scale-up.
+	bootstrapStallThreshold = 10 * time.Minute
 )
 
 // These are copies pf metav1.Condition to accept hyperv1.NodePoolCondition
@@ -103,9 +109,10 @@ func FindStatusCondition(conditions []hyperv1.NodePoolCondition, conditionType s
 
 // machineConditionResult normalizes a CAPI Machine condition into a common struct.
 type machineConditionResult struct {
-	Status  metav1.ConditionStatus
-	Reason  string
-	Message string
+	Status             metav1.ConditionStatus
+	Reason             string
+	Message            string
+	LastTransitionTime metav1.Time
 }
 
 // findMachineStatusCondition looks up a condition on a CAPI Machine from
@@ -115,9 +122,10 @@ func findMachineStatusCondition(machine *capiv1.Machine, conditionType string) *
 	for i := range machine.Status.Conditions {
 		if machine.Status.Conditions[i].Type == conditionType {
 			return &machineConditionResult{
-				Status:  machine.Status.Conditions[i].Status,
-				Reason:  machine.Status.Conditions[i].Reason,
-				Message: machine.Status.Conditions[i].Message,
+				Status:             machine.Status.Conditions[i].Status,
+				Reason:             machine.Status.Conditions[i].Reason,
+				Message:            machine.Status.Conditions[i].Message,
+				LastTransitionTime: machine.Status.Conditions[i].LastTransitionTime,
 			}
 		}
 	}
@@ -642,16 +650,16 @@ func (r NodePoolReconciler) validGeneratedPayloadCondition(ctx context.Context, 
 	return nil, nil
 }
 
-func (r NodePoolReconciler) reachedIgnitionEndpointCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
+func (r NodePoolReconciler) reachedIgnitionEndpointCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, time.Duration, error) {
 	token, err := r.token(ctx, hcluster, nodePool)
 	if err != nil {
-		return &ctrl.Result{}, fmt.Errorf("error getting token: %w", err)
+		return &ctrl.Result{}, 0, fmt.Errorf("error getting token: %w", err)
 	}
 	// Record the deployed bootstrap hash so effectiveSecrets resolves the
 	// same secret the main reconcile maintains (see
 	// validGeneratedPayloadCondition for the rationale).
 	if err := r.resolveDeployedBootstrapHash(ctx, token, nodePool, hcluster); err != nil {
-		return &ctrl.Result{}, err
+		return &ctrl.Result{}, 0, err
 	}
 	// Use effectiveSecrets to get the correct secret name during management-side drift.
 	// When only management-side content changes (e.g., HAProxy image), the deployed
@@ -665,25 +673,34 @@ func (r NodePoolReconciler) reachedIgnitionEndpointCondition(ctx context.Context
 	//
 	// if ignition is already reached and InPlace upgrade is used, skip recomputing the NodePoolReachedIgnitionEndpoint condition
 	// to avoid resetting the condition to False because of the missing the annotation on the new generated token-secret.
+	var requeueAfter time.Duration
 	if oldReachedIgnitionEndpointCondition == nil || oldReachedIgnitionEndpointCondition.Status != corev1.ConditionTrue || nodePool.Spec.Management.UpgradeType != hyperv1.UpgradeTypeInPlace {
-		reachedIgnitionEndpointCondition, err := r.createReachedIgnitionEndpointCondition(ctx, tokenSecret, nodePool.Generation)
+		reachedIgnitionEndpointCondition, requeue, err := r.createReachedIgnitionEndpointCondition(
+			ctx,
+			tokenSecret,
+			nodePool.Generation,
+			nodePoolExpectsWorkers(nodePool),
+			oldReachedIgnitionEndpointCondition,
+			hcluster,
+		)
 		if err != nil {
-			return &ctrl.Result{}, fmt.Errorf("error setting IgnitionReached condition: %w", err)
+			return &ctrl.Result{}, 0, fmt.Errorf("error setting IgnitionReached condition: %w", err)
 		}
+		requeueAfter = requeue
 
 		SetStatusCondition(&nodePool.Status.Conditions, *reachedIgnitionEndpointCondition)
 	}
-	return nil, nil
+	return nil, requeueAfter, nil
 }
 
-func (r NodePoolReconciler) machineAndNodeConditions(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
+func (r NodePoolReconciler) machineAndNodeConditions(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, time.Duration, error) {
 	// Set AllMachinesReadyCondition.
 	// Get all Machines for NodePool.
-	err := r.setMachineAndNodeConditions(ctx, nodePool, hcluster)
+	requeueAfter, err := r.setMachineAndNodeConditions(ctx, nodePool, hcluster)
 	if err != nil {
-		return &ctrl.Result{}, err
+		return &ctrl.Result{}, 0, err
 	}
-	return nil, nil
+	return nil, requeueAfter, nil
 }
 
 func (r NodePoolReconciler) reconciliationActiveCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
@@ -693,7 +710,7 @@ func (r NodePoolReconciler) reconciliationActiveCondition(ctx context.Context, n
 }
 
 // setMachineAndNodeConditions sets the nodePool's AllMachinesReady and AllNodesHealthy conditions.
-func (r *NodePoolReconciler) setMachineAndNodeConditions(ctx context.Context, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster) error {
+func (r *NodePoolReconciler) setMachineAndNodeConditions(ctx context.Context, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster) (time.Duration, error) {
 	// Get all Machines for NodePool.
 	machines, err := r.getMachinesForNodePool(ctx, nodePool)
 	if err != nil {
@@ -704,32 +721,33 @@ func (r *NodePoolReconciler) setMachineAndNodeConditions(ctx context.Context, no
 			Message:            err.Error(),
 			ObservedGeneration: nodePool.Generation,
 		})
-		return fmt.Errorf("failed to get Machines: %w", err)
+		return 0, fmt.Errorf("failed to get Machines: %w", err)
 	}
 
 	r.setAllMachinesReadyCondition(nodePool, machines)
 
-	r.setAllNodesHealthyCondition(nodePool, machines)
+	requeueAfter := r.setAllNodesHealthyCondition(nodePool, machines, hc)
 
 	err = r.setCIDRConflictCondition(ctx, nodePool, machines, hc)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if nodePool.Spec.Platform.Type == hyperv1.KubevirtPlatform {
 		err = r.setAllMachinesLMCondition(ctx, nodePool, hc)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 
-	return nil
+	return requeueAfter, nil
 }
 
-func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodePool, machines []*capiv1.Machine) {
+func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodePool, machines []*capiv1.Machine, hc *hyperv1.HostedCluster) time.Duration {
 	status := corev1.ConditionTrue
 	reason := hyperv1.AsExpectedReason
 	message := hyperv1.AllIsWellMessage
+	var requeueAfter time.Duration
 
 	if numMachines := len(machines); numMachines == 0 {
 		status = corev1.ConditionFalse
@@ -741,7 +759,20 @@ func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodeP
 		}
 	} else {
 		numNotHealthy := 0
+		hasStalledConnectivity := false
+		var minRemaining time.Duration
+		now := time.Now()
 		messageMap := make(map[string][]string)
+
+		recordMachineStall := func(machine *capiv1.Machine, condition *machineConditionResult) {
+			if remaining, ok := machineStallRemaining(machine, condition, now); ok {
+				if remaining == 0 {
+					hasStalledConnectivity = true
+				} else if minRemaining == 0 || remaining < minRemaining {
+					minRemaining = remaining
+				}
+			}
+		}
 
 		for _, machine := range machines {
 			condition := findMachineStatusCondition(machine, string(capiv1.MachineNodeHealthyCondition))
@@ -752,6 +783,7 @@ func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodeP
 				mapReason := capiv1.WaitingForNodeRefV1Beta1Reason
 				mapMessage := fmt.Sprintf("Machine %s: %s\n", machine.Name, mapReason)
 				messageMap[mapReason] = append(messageMap[mapReason], mapMessage)
+				recordMachineStall(machine, nil)
 			} else if condition.Status != metav1.ConditionTrue {
 				status = corev1.ConditionFalse
 				numNotHealthy++
@@ -763,10 +795,28 @@ func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodeP
 					mapMessage = fmt.Sprintf("Machine %s: %s\n", machine.Name, condition.Reason)
 				}
 				messageMap[mapReason] = append(messageMap[mapReason], mapMessage)
+				if mapReason == capiv1.WaitingForNodeRefV1Beta1Reason || mapReason == capiv1.NodeInspectionFailedV1Beta1Reason {
+					recordMachineStall(machine, condition)
+				}
 			}
 		}
 		if numNotHealthy > 0 {
-			reason, message = aggregateMachineReasonsAndMessages(messageMap, numMachines, numNotHealthy, aggregatorMachineStateHealthy)
+			// Reserve space for the platform-specific connectivity hint before
+			// aggregating per-machine messages so truncation on large NodePools
+			// does not drop the actionable hint.
+			hint := nodeConnectivityHint(hc)
+			budget := maxGlobalMessageLength
+			if hasStalledConnectivity && hint != "" {
+				budget -= len(hint) + 1
+			}
+			reason, message = aggregateMachineReasonsAndMessagesWithMaxLength(messageMap, numMachines, numNotHealthy, aggregatorMachineStateHealthy, budget)
+			if hasStalledConnectivity {
+				if hint != "" && len(message)+1+len(hint) <= maxGlobalMessageLength {
+					message = message + "\n" + hint
+				}
+			} else if minRemaining > 0 && hint != "" {
+				requeueAfter = minRemaining
+			}
 		}
 	}
 
@@ -778,6 +828,58 @@ func (r *NodePoolReconciler) setAllNodesHealthyCondition(nodePool *hyperv1.NodeP
 		ObservedGeneration: nodePool.Generation,
 	}
 	SetStatusCondition(&nodePool.Status.Conditions, *allMachinesHealthyCondition)
+	return requeueAfter
+}
+
+// machineStallRemaining returns how much time remains before a Machine reaches
+// bootstrapStallThreshold, using the already-resolved NodeHealthy condition's
+// LastTransitionTime when set, and falling back to machine.CreationTimestamp
+// when the condition is absent or has a zero LastTransitionTime.
+// When the threshold has already elapsed, it returns (0, true). When neither
+// timestamp is set, it returns (0, false).
+func machineStallRemaining(machine *capiv1.Machine, condition *machineConditionResult, now time.Time) (time.Duration, bool) {
+	var since time.Time
+	switch {
+	case condition != nil && !condition.LastTransitionTime.IsZero():
+		since = condition.LastTransitionTime.Time
+	case !machine.CreationTimestamp.IsZero():
+		since = machine.CreationTimestamp.Time
+	default:
+		return 0, false
+	}
+
+	if elapsed := now.Sub(since); elapsed >= bootstrapStallThreshold {
+		return 0, true
+	} else {
+		return bootstrapStallThreshold - elapsed, true
+	}
+}
+
+func azureUsesPrivateLink(hc *hyperv1.HostedCluster) bool {
+	if hc == nil || hc.Spec.Platform.Type != hyperv1.AzurePlatform {
+		return false
+	}
+	return !netutil.UseSwiftNetworkingHC(hc) && netutil.IsPrivateHC(hc)
+}
+
+// nodeConnectivityHint returns a platform-specific troubleshooting hint when
+// nodes appear stalled waiting to register with the API server
+// (WaitingForNodeRef or NodeInspectionFailed).
+func nodeConnectivityHint(hc *hyperv1.HostedCluster) string {
+	if hc == nil {
+		return ""
+	}
+	switch hc.Spec.Platform.Type {
+	case hyperv1.AWSPlatform:
+		return "Nodes may be unable to reach the API server. Verify security group egress rules allow traffic to the configured API server endpoint, check NACLs and route table configuration."
+	case hyperv1.AzurePlatform:
+		if azureUsesPrivateLink(hc) {
+			return "Nodes may be unable to reach the API server. Verify NSG rules and Private Link Service connectivity."
+		}
+		return "Nodes may be unable to reach the API server. Verify NSG rules and network connectivity."
+	default:
+		return ""
+	}
 }
 
 func (r *NodePoolReconciler) setAllMachinesReadyCondition(nodePool *hyperv1.NodePool, machines []*capiv1.Machine) {
@@ -1045,7 +1147,10 @@ func (r *NodePoolReconciler) setCIDRConflictCondition(ctx context.Context, nodeP
 }
 
 // createReachedIgnitionEndpointCondition creates a condition for the NodePool based on the tokenSecret data.
-func (r NodePoolReconciler) createReachedIgnitionEndpointCondition(ctx context.Context, tokenSecret *corev1.Secret, generation int64) (*hyperv1.NodePoolCondition, error) { //nolint:unparam // error return kept for API consistency
+// When the NodePool expects workers, ignition has not been reached yet, and the platform
+// provides a troubleshooting hint, it also returns the remaining duration until
+// bootstrapStallThreshold so the controller can requeue at the threshold boundary.
+func (r NodePoolReconciler) createReachedIgnitionEndpointCondition(ctx context.Context, tokenSecret *corev1.Secret, generation int64, expectsWorkers bool, oldCondition *hyperv1.NodePoolCondition, hc *hyperv1.HostedCluster) (*hyperv1.NodePoolCondition, time.Duration, error) { //nolint:unparam // error return kept for API consistency
 	var condition *hyperv1.NodePoolCondition
 	if err := r.Get(ctx, crclient.ObjectKeyFromObject(tokenSecret), tokenSecret); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -1065,18 +1170,40 @@ func (r NodePoolReconciler) createReachedIgnitionEndpointCondition(ctx context.C
 				ObservedGeneration: generation,
 			}
 		}
-		return condition, nil
+		return condition, 0, nil
 	}
 
 	if _, ok := tokenSecret.Annotations[TokenSecretIgnitionReachedAnnotation]; !ok {
+		var requeueAfter time.Duration
+		includeHint := false
+		if expectsWorkers {
+			// Prefer the existing False condition's LastTransitionTime so token Secret
+			// rotations during an ongoing stall do not reset the stall clock.
+			// Fall back to tokenSecret.CreationTimestamp on the initial reconcile or
+			// when transitioning from True to False (e.g., Replace upgrade).
+			var since time.Time
+			switch {
+			case oldCondition != nil && oldCondition.Status == corev1.ConditionFalse && !oldCondition.LastTransitionTime.IsZero():
+				since = oldCondition.LastTransitionTime.Time
+			case !tokenSecret.CreationTimestamp.IsZero():
+				since = tokenSecret.CreationTimestamp.Time
+			}
+			if !since.IsZero() {
+				if elapsed := time.Since(since); elapsed >= bootstrapStallThreshold {
+					includeHint = true
+				} else if ignitionNotReachedMessage(hc, true) != ignitionNotReachedMessage(hc, false) {
+					requeueAfter = bootstrapStallThreshold - elapsed
+				}
+			}
+		}
 		condition = &hyperv1.NodePoolCondition{
 			Type:               hyperv1.NodePoolReachedIgnitionEndpoint,
 			Status:             corev1.ConditionFalse,
 			Reason:             hyperv1.IgnitionNotReached,
-			Message:            "",
+			Message:            ignitionNotReachedMessage(hc, includeHint),
 			ObservedGeneration: generation,
 		}
-		return condition, nil
+		return condition, requeueAfter, nil
 	}
 
 	condition = &hyperv1.NodePoolCondition{
@@ -1087,7 +1214,41 @@ func (r NodePoolReconciler) createReachedIgnitionEndpointCondition(ctx context.C
 		ObservedGeneration: generation,
 	}
 
-	return condition, nil
+	return condition, 0, nil
+}
+
+func nodePoolExpectsWorkers(np *hyperv1.NodePool) bool {
+	if np == nil {
+		return false
+	}
+	if np.Spec.Replicas != nil && *np.Spec.Replicas > 0 {
+		return true
+	}
+	if np.Spec.AutoScaling != nil && np.Spec.AutoScaling.Min != nil && *np.Spec.AutoScaling.Min > 0 {
+		return true
+	}
+	return false
+}
+
+// ignitionNotReachedMessage returns a neutral message during normal startup or
+// zero-replica pools, and appends platform-specific troubleshooting guidance
+// once ignition bootstrap appears stalled.
+func ignitionNotReachedMessage(hc *hyperv1.HostedCluster, includeHint bool) string {
+	const base = "Nodes have not reached the ignition endpoint."
+	if !includeHint || hc == nil {
+		return base
+	}
+	switch hc.Spec.Platform.Type {
+	case hyperv1.AWSPlatform:
+		return base + " Verify security group rules allow worker nodes to reach the published ignition endpoint, check NACL rules, DNS resolution, and proxy configuration."
+	case hyperv1.AzurePlatform:
+		if azureUsesPrivateLink(hc) {
+			return base + " Verify NSG rules and Private Link Service connectivity."
+		}
+		return base + " Verify NSG rules and network connectivity."
+	default:
+		return base
+	}
 }
 
 // createValidGeneratedPayloadCondition creates a condition for the NodePool based on the tokenSecret data.
