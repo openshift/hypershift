@@ -2,7 +2,6 @@ package consoleoperator
 
 import (
 	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"strings"
 
@@ -10,18 +9,15 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/support/certs"
 	component "github.com/openshift/hypershift/support/controlplane-component"
-	supportpki "github.com/openshift/hypershift/support/pki"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // ConsoleServingCertSecretName is the name of the secret the component
-// reconciles the console serving certificate into when neither
-// spec.console.servingCertSecretName nor a covering API server certificate
-// provides one.
+// reconciles the console serving certificate into when
+// spec.console.servingCertSecretName is not set.
 const ConsoleServingCertSecretName = "console-serving-cert"
 
 // consoleConfig is the resolved console placement configuration. It is only
@@ -50,7 +46,7 @@ func resolveConsoleConfig(cpContext component.WorkloadContext) (*consoleConfig, 
 		return nil, nil
 	}
 
-	servingCertSecretName, err := resolveServingCertSecretName(cpContext, consoleHostname)
+	servingCertSecretName, err := resolveServingCertSecretName(cpContext)
 	if err != nil {
 		return nil, err
 	}
@@ -108,27 +104,20 @@ func resolveDownloadsHostname(hcp *hyperv1.HostedControlPlane, consoleHostname s
 
 // resolveServingCertSecretName resolves the secret providing the console
 // serving certificate: spec.console.servingCertSecretName when set, else the
-// API server serving certificate secret if its certificate actually covers
-// the console hostname (an api.example.com certificate does not cover
-// console.example.com unless it is a wildcard), else the component-managed
-// console-serving-cert secret reconciled from the control plane root CA.
-// The DisablePKIReconciliation annotation opts out of the last fallback: the
-// component never signs certificates then, so the user must set
-// servingCertSecretName.
-func resolveServingCertSecretName(cpContext component.WorkloadContext, consoleHostname string) (string, error) {
+// component-managed console-serving-cert secret reconciled from the control
+// plane root CA. The fallback certificate is signed by the control plane root
+// CA and is not trusted by browsers; users who need a publicly trusted
+// certificate must provide servingCertSecretName. The
+// DisablePKIReconciliation annotation opts out of the fallback: the component
+// never signs certificates then, so the user must set servingCertSecretName.
+func resolveServingCertSecretName(cpContext component.WorkloadContext) (string, error) {
 	if cfg := cpContext.HCP.Spec.Console; cfg.ServingCertSecretName != "" {
 		return cfg.ServingCertSecretName, nil
 	}
 
-	if covers, err := apiServerCertCoversHostname(cpContext, consoleHostname); err != nil {
-		return "", err
-	} else if covers {
-		return manifests.KASServerCertSecret(cpContext.HCP.Namespace).Name, nil
-	}
-
 	if _, disabled := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; disabled {
 		return "", fmt.Errorf(
-			"spec.console.servingCertSecretName must be set when the %s annotation is set and the API server serving certificate does not cover the console hostname",
+			"spec.console.servingCertSecretName must be set when the %s annotation is set",
 			hyperv1.DisablePKIReconciliationAnnotation,
 		)
 	}
@@ -136,64 +125,13 @@ func resolveServingCertSecretName(cpContext component.WorkloadContext, consoleHo
 	return ConsoleServingCertSecretName, nil
 }
 
-// apiServerCertCoversHostname reports whether the API server serving
-// certificate covers the given hostname. Coverage is determined by the
-// certificate's DNS SANs (exact or single-leading-label wildcard match), not
-// by name equality with the API endpoint hostname.
-func apiServerCertCoversHostname(cpContext component.WorkloadContext, hostname string) (bool, error) {
-	kasServerCert := manifests.KASServerCertSecret(cpContext.HCP.Namespace)
-	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(kasServerCert), kasServerCert); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("failed to get the API server serving certificate secret: %w", err)
-	}
-
-	// GetSANsFromCertificate expects DER bytes, so the PEM envelope must be
-	// decoded first.
-	block, _ := pem.Decode(kasServerCert.Data[corev1.TLSCertKey])
-	if block == nil {
-		// An unparsable certificate cannot be trusted to cover the hostname.
-		return false, nil
-	}
-	dnsNames, _, err := supportpki.GetSANsFromCertificate(block.Bytes)
-	if err == nil {
-		return certificateCoversHostname(dnsNames, hostname), nil
-	}
-	// An unparsable certificate cannot be trusted to cover the hostname; fall
-	// back to the component-managed certificate.
-	return false, nil
-}
-
-// certificateCoversHostname reports whether any DNS SAN covers the hostname.
-// A wildcard SAN (*.example.com) covers any single leading label
-// (console.example.com), per RFC 6125; it never covers the empty label or a
-// multi-label prefix. Matching is case-insensitive and ignores a single
-// trailing dot, matching how TLS clients compare names.
-func certificateCoversHostname(dnsNames []string, hostname string) bool {
-	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
-	for _, san := range dnsNames {
-		san = strings.ToLower(strings.TrimSuffix(san, "."))
-		if san == hostname {
-			return true
-		}
-		if wildcard, ok := strings.CutPrefix(san, "*."); ok {
-			if _, rest, found := strings.Cut(hostname, "."); found && rest == wildcard {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // isConsoleServingCertReconciled reports whether the component-managed
 // console-serving-cert secret is the resolved serving certificate source and
-// must be reconciled: no user-provided servingCertSecretName, a resolvable
-// console hostname, and no covering API server certificate. The
-// DisablePKIReconciliation annotation disables it too: the component never
-// signs certificates then, so the user must set servingCertSecretName.
-// When the predicate is false the framework deletes an existing
-// HCP-owned secret, so a transition to a user-provided or covering
+// must be reconciled: no user-provided servingCertSecretName and a resolvable
+// console hostname. The DisablePKIReconciliation annotation disables it too:
+// the component never signs certificates then, so the user must set
+// servingCertSecretName. When the predicate is false the framework deletes
+// an existing HCP-owned secret, so a transition to a user-provided
 // certificate cleans up after itself.
 func isConsoleServingCertReconciled(cpContext component.WorkloadContext) bool {
 	if _, disabled := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; disabled {
@@ -204,17 +142,7 @@ func isConsoleServingCertReconciled(cpContext component.WorkloadContext) bool {
 	}
 
 	consoleHostname, err := ResolveConsoleHostname(cpContext.HCP)
-	if err != nil || consoleHostname == "" {
-		return false
-	}
-
-	covers, err := apiServerCertCoversHostname(cpContext, consoleHostname)
-	if err != nil {
-		// A lookup error must not delete the secret; keep reconciling it and
-		// let the adapter surface the error for a retry.
-		return true
-	}
-	return !covers
+	return err == nil && consoleHostname != ""
 }
 
 // adaptConsoleServingCertSecret reconciles the console serving certificate

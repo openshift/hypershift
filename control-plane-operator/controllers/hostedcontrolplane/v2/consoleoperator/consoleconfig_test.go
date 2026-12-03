@@ -10,7 +10,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
-	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/certs"
 	component "github.com/openshift/hypershift/support/controlplane-component"
@@ -38,20 +37,6 @@ func testHCP(console hyperv1.ConsoleConfig, apiEndpointHost string) *hyperv1.Hos
 
 func newFakeClient(objects ...client.Object) client.Client {
 	return fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).Build()
-}
-
-// selfSignedCertWithSANs generates a self-signed certificate covering the
-// given DNS names and returns its PEM encoding.
-func selfSignedCertWithSANs(t *testing.T, dnsNames ...string) []byte {
-	_, crt, err := certs.GenerateSelfSignedCertificate(&certs.CertCfg{
-		Subject:  pkix.Name{CommonName: "test", OrganizationalUnit: []string{"openshift"}},
-		DNSNames: dnsNames,
-		Validity: certs.ValidityOneYear,
-	})
-	if err != nil {
-		t.Fatalf("failed to generate certificate: %v", err)
-	}
-	return certs.CertToPem(crt)
 }
 
 func TestResolveConsoleHostname(t *testing.T) {
@@ -146,146 +131,35 @@ func TestResolveDownloadsHostname(t *testing.T) {
 	}
 }
 
-func TestCertificateCoversHostname(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name     string
-		dnsNames []string
-		hostname string
-		covers   bool
-	}{
-		{
-			name:     "When a SAN equals the hostname, it should cover it",
-			dnsNames: []string{"api.example.com", "kubernetes"},
-			hostname: "api.example.com",
-			covers:   true,
-		},
-		{
-			name:     "When no SAN equals the hostname, it should not cover it",
-			dnsNames: []string{"api.example.com"},
-			hostname: "console.example.com",
-			covers:   false,
-		},
-		{
-			name:     "When a wildcard SAN matches the hostname's suffix, it should cover it",
-			dnsNames: []string{"*.example.com"},
-			hostname: "console.example.com",
-			covers:   true,
-		},
-		{
-			name:     "When a wildcard SAN does not match the hostname, it should not cover it",
-			dnsNames: []string{"*.other.com"},
-			hostname: "console.example.com",
-			covers:   false,
-		},
-		{
-			name:     "When a wildcard SAN would need to match multiple labels, it should not cover it",
-			dnsNames: []string{"*.example.com"},
-			hostname: "a.b.example.com",
-			covers:   false,
-		},
-		{
-			name:     "When the hostname equals the wildcard suffix without a leading label, it should not cover it",
-			dnsNames: []string{"*.example.com"},
-			hostname: "example.com",
-			covers:   false,
-		},
-		{
-			name:     "When the SAN differs only in case, it should cover the hostname",
-			dnsNames: []string{"Console.Example.COM"},
-			hostname: "console.example.com",
-			covers:   true,
-		},
-		{
-			name:     "When the hostname has a trailing dot, it should still be covered",
-			dnsNames: []string{"console.example.com"},
-			hostname: "console.example.com.",
-			covers:   true,
-		},
-		{
-			name:     "When the SAN has a trailing dot, it should still cover the hostname",
-			dnsNames: []string{"console.example.com."},
-			hostname: "console.example.com",
-			covers:   true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g := NewWithT(t)
-
-			g.Expect(certificateCoversHostname(tc.dnsNames, tc.hostname)).To(Equal(tc.covers))
-		})
-	}
-}
-
 func TestResolveServingCertSecretName(t *testing.T) {
 	t.Parallel()
-
-	kasServerCert := func(t *testing.T, dnsNames ...string) *corev1.Secret {
-		return &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "kas-server-crt", Namespace: "clusters-example"},
-			Data: map[string][]byte{
-				corev1.TLSCertKey: selfSignedCertWithSANs(t, dnsNames...),
-			},
-		}
-	}
 
 	testCases := []struct {
 		name         string
 		console      hyperv1.ConsoleConfig
 		annotations  map[string]string
-		objects      func(t *testing.T) []client.Object
 		expectedName string
 		expectedErr  string
 	}{
 		{
-			name:         "When spec.console.servingCertSecretName is set, it should win over every other source",
+			name:         "When spec.console.servingCertSecretName is set, it should be used",
 			console:      hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
 			expectedName: "my-console-cert",
 		},
 		{
-			name: "When the API server certificate covers the console hostname, it should be reused",
-			objects: func(t *testing.T) []client.Object {
-				return []client.Object{kasServerCert(t, "api.example.com", "console.example.com")}
-			},
-			expectedName: "kas-server-crt",
-		},
-		{
-			name: "When the API server certificate is a wildcard covering the console hostname, it should be reused",
-			objects: func(t *testing.T) []client.Object {
-				return []client.Object{kasServerCert(t, "*.example.com")}
-			},
-			expectedName: "kas-server-crt",
-		},
-		{
-			name: "When the API server certificate only covers the API hostname, it should fall back to the component secret",
-			objects: func(t *testing.T) []client.Object {
-				return []client.Object{kasServerCert(t, "api.example.com")}
-			},
+			name:         "When spec.console.servingCertSecretName is not set, it should fall back to the component secret",
 			expectedName: ConsoleServingCertSecretName,
 		},
 		{
-			name:         "When the API server certificate secret does not exist, it should fall back to the component secret",
-			expectedName: ConsoleServingCertSecretName,
-		},
-		{
-			name:        "When PKI reconciliation is disabled and no covering certificate exists, it should require a user-provided secret",
+			name:        "When PKI reconciliation is disabled, it should require a user-provided secret",
 			annotations: map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
-			objects: func(t *testing.T) []client.Object {
-				return []client.Object{kasServerCert(t, "api.example.com")}
-			},
 			expectedErr: "spec.console.servingCertSecretName must be set",
 		},
 		{
-			name:        "When PKI reconciliation is disabled and the API server certificate covers the hostname, it should be reused",
-			annotations: map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
-			objects: func(t *testing.T) []client.Object {
-				return []client.Object{kasServerCert(t, "api.example.com", "console.example.com")}
-			},
-			expectedName: "kas-server-crt",
+			name:         "When PKI reconciliation is disabled and servingCertSecretName is set, it should be used",
+			console:      hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+			annotations:  map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
+			expectedName: "my-console-cert",
 		},
 	}
 
@@ -294,19 +168,15 @@ func TestResolveServingCertSecretName(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
 
-			var objects []client.Object
-			if tc.objects != nil {
-				objects = tc.objects(t)
-			}
 			hcp := testHCP(tc.console, "api.example.com")
 			hcp.Annotations = tc.annotations
 			cpContext := component.WorkloadContext{
 				Context: t.Context(),
-				Client:  newFakeClient(objects...),
+				Client:  newFakeClient(),
 				HCP:     hcp,
 			}
 
-			name, err := resolveServingCertSecretName(cpContext, "console.example.com")
+			name, err := resolveServingCertSecretName(cpContext)
 			if tc.expectedErr != "" {
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(ContainSubstring(tc.expectedErr))
@@ -453,21 +323,11 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 func TestIsConsoleServingCertReconciled(t *testing.T) {
 	t.Parallel()
 
-	kasServerCert := func(t *testing.T, dnsNames ...string) *corev1.Secret {
-		return &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: manifests.KASServerCertSecret("").Name, Namespace: "clusters-example"},
-			Data: map[string][]byte{
-				corev1.TLSCertKey: selfSignedCertWithSANs(t, dnsNames...),
-			},
-		}
-	}
-
 	testCases := []struct {
 		name     string
 		console  hyperv1.ConsoleConfig
 		apiHost  string
 		annotate bool
-		objects  func(t *testing.T) []client.Object
 		expected bool
 	}{
 		{
@@ -480,14 +340,6 @@ func TestIsConsoleServingCertReconciled(t *testing.T) {
 			name:    "When spec.console.servingCertSecretName is set, it should not be reconciled",
 			console: hyperv1.ConsoleConfig{Hostname: "console.example.com", ServingCertSecretName: "my-console-cert"},
 			apiHost: "api.example.com",
-		},
-		{
-			name:    "When the API server certificate covers the console hostname, it should not be reconciled",
-			console: hyperv1.ConsoleConfig{Hostname: "console.example.com"},
-			apiHost: "api.example.com",
-			objects: func(t *testing.T) []client.Object {
-				return []client.Object{kasServerCert(t, "api.example.com", "console.example.com")}
-			},
 		},
 		{
 			name:     "When PKI reconciliation is disabled, it should not be reconciled",
@@ -507,17 +359,13 @@ func TestIsConsoleServingCertReconciled(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
 
-			var objects []client.Object
-			if tc.objects != nil {
-				objects = tc.objects(t)
-			}
 			hcp := testHCP(tc.console, tc.apiHost)
 			if tc.annotate {
 				hcp.Annotations = map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"}
 			}
 			cpContext := component.WorkloadContext{
 				Context: t.Context(),
-				Client:  newFakeClient(objects...),
+				Client:  newFakeClient(),
 				HCP:     hcp,
 			}
 
