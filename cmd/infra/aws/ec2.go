@@ -449,7 +449,7 @@ func (o *CreateInfraOptions) CreatePrivateRouteTable(ctx context.Context, l logr
 			return false
 		}
 		// Retry on AWS eventual-consistency errors, honoring ctx so that a
-		// cancelled context (e.g. the cluster-create timeout) stops the retry
+		// canceled context (e.g. the cluster-create timeout) stops the retry
 		// loop immediately instead of sleeping out the remaining backoff.
 		var lastErr error
 		err = wait.ExponentialBackoffWithContext(ctx, retryBackoff, func(ctx context.Context) (bool, error) {
