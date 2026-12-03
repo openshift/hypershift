@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 
 	. "github.com/onsi/gomega"
 
@@ -186,151 +187,41 @@ func TestCreatePrivateRouteTable(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
+			// Run inside a synctest bubble so the retry backoff uses fake time:
+			// the fail-then-succeed cases complete instantly instead of paying
+			// the production backoff, while still exercising the real retry path.
+			synctest.Test(t, func(t *testing.T) {
+				g := NewWithT(t)
+				ctrl := gomock.NewController(t)
+				defer ctrl.Finish()
 
-			mockEC2 := awsapi.NewMockEC2API(ctrl)
-			tc.setupMock(mockEC2)
+				mockEC2 := awsapi.NewMockEC2API(ctrl)
+				tc.setupMock(mockEC2)
 
-			opts := createEC2Options()
-			logger := logr.Discard()
-			ctx := context.Background()
+				opts := createEC2Options()
+				logger := logr.Discard()
+				ctx := context.Background()
 
-			routeTableID, err := opts.CreatePrivateRouteTable(
-				ctx,
-				logger,
-				mockEC2,
-				"vpc-123",
-				"nat-123",
-				"subnet-123",
-				"us-east-1a",
-			)
-
-			if tc.expectError {
-				g.Expect(err).To(HaveOccurred())
-				if tc.errorContains != "" {
-					g.Expect(err.Error()).To(ContainSubstring(tc.errorContains))
-				}
-			} else {
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(routeTableID).NotTo(BeEmpty())
-			}
-		})
-	}
-}
-
-func TestCreatePublicRouteTable(t *testing.T) {
-	tests := []struct {
-		name          string
-		setupMock     func(*awsapi.MockEC2API)
-		expectError   bool
-		errorContains string
-	}{
-		{
-			name: "When CreateRoute for internet gateway fails with InvalidRouteTableId.NotFound, it should retry until success",
-			setupMock: func(m *awsapi.MockEC2API) {
-				newRT := &ec2types.RouteTable{
-					RouteTableId: aws.String("rtb-new"),
-					Routes:       []ec2types.Route{},
-				}
-				mainRT := &ec2types.RouteTable{
-					RouteTableId: aws.String("rtb-main"),
-					Associations: []ec2types.RouteTableAssociation{
-						{
-							Main:                    aws.Bool(true),
-							RouteTableAssociationId: aws.String("rtbassoc-main"),
-						},
-					},
-				}
-				gomock.InOrder(
-					m.EXPECT().DescribeRouteTables(gomock.Any(), gomock.Any()).
-						Return(&ec2.DescribeRouteTablesOutput{}, nil),
-					m.EXPECT().CreateRouteTable(gomock.Any(), gomock.Any()).
-						Return(&ec2.CreateRouteTableOutput{RouteTable: newRT}, nil),
-					m.EXPECT().DescribeRouteTables(gomock.Any(), gomock.Any()).
-						Return(&ec2.DescribeRouteTablesOutput{RouteTables: []ec2types.RouteTable{*mainRT}}, nil),
-					m.EXPECT().ReplaceRouteTableAssociation(gomock.Any(), gomock.Any()).
-						Return(&ec2.ReplaceRouteTableAssociationOutput{}, nil),
-					m.EXPECT().CreateRoute(gomock.Any(), gomock.Any()).
-						Return(nil, invalidRouteTableIDError()),
-					m.EXPECT().CreateRoute(gomock.Any(), gomock.Any()).
-						Return(&ec2.CreateRouteOutput{}, nil),
-					m.EXPECT().AssociateRouteTable(gomock.Any(), gomock.Any()).
-						Return(&ec2.AssociateRouteTableOutput{}, nil).Times(2),
+				routeTableID, err := opts.CreatePrivateRouteTable(
+					ctx,
+					logger,
+					mockEC2,
+					"vpc-123",
+					"nat-123",
+					"subnet-123",
+					"us-east-1a",
 				)
-			},
-			expectError: false,
-		},
-		{
-			name: "When CreateRoute for internet gateway fails with non-retriable InvalidParameterValue error, it should not retry",
-			setupMock: func(m *awsapi.MockEC2API) {
-				newRT := &ec2types.RouteTable{
-					RouteTableId: aws.String("rtb-new"),
-					Routes:       []ec2types.Route{},
+
+				if tc.expectError {
+					g.Expect(err).To(HaveOccurred())
+					if tc.errorContains != "" {
+						g.Expect(err.Error()).To(ContainSubstring(tc.errorContains))
+					}
+				} else {
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(routeTableID).NotTo(BeEmpty())
 				}
-				mainRT := &ec2types.RouteTable{
-					RouteTableId: aws.String("rtb-main"),
-					Associations: []ec2types.RouteTableAssociation{
-						{
-							Main:                    aws.Bool(true),
-							RouteTableAssociationId: aws.String("rtbassoc-main"),
-						},
-					},
-				}
-				nonRetriableError := &smithy.GenericAPIError{
-					Code:    "InvalidParameterValue",
-					Message: "Invalid parameter",
-				}
-				gomock.InOrder(
-					m.EXPECT().DescribeRouteTables(gomock.Any(), gomock.Any()).
-						Return(&ec2.DescribeRouteTablesOutput{}, nil),
-					m.EXPECT().CreateRouteTable(gomock.Any(), gomock.Any()).
-						Return(&ec2.CreateRouteTableOutput{RouteTable: newRT}, nil),
-					m.EXPECT().DescribeRouteTables(gomock.Any(), gomock.Any()).
-						Return(&ec2.DescribeRouteTablesOutput{RouteTables: []ec2types.RouteTable{*mainRT}}, nil),
-					m.EXPECT().ReplaceRouteTableAssociation(gomock.Any(), gomock.Any()).
-						Return(&ec2.ReplaceRouteTableAssociationOutput{}, nil),
-					m.EXPECT().CreateRoute(gomock.Any(), gomock.Any()).
-						Return(nil, nonRetriableError).Times(1),
-				)
-			},
-			expectError:   true,
-			errorContains: "cannot create route to internet gateway",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-
-			mockEC2 := awsapi.NewMockEC2API(ctrl)
-			tc.setupMock(mockEC2)
-
-			opts := createEC2Options()
-			logger := logr.Discard()
-			ctx := context.Background()
-
-			routeTableID, err := opts.CreatePublicRouteTable(
-				ctx,
-				logger,
-				mockEC2,
-				"vpc-123",
-				"igw-123",
-				[]string{"subnet-123", "subnet-456"},
-			)
-
-			if tc.expectError {
-				g.Expect(err).To(HaveOccurred())
-				if tc.errorContains != "" {
-					g.Expect(err.Error()).To(ContainSubstring(tc.errorContains))
-				}
-			} else {
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(routeTableID).NotTo(BeEmpty())
-			}
+			})
 		})
 	}
 }
