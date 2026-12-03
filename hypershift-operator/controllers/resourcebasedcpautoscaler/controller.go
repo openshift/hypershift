@@ -6,9 +6,9 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	schedulingv1alpha1 "github.com/openshift/hypershift/api/scheduling/v1alpha1"
-	controlplaneautoscalermanifests "github.com/openshift/hypershift/hypershift-operator/controllers/manifests/controlplaneautoscaler"
 	pkgmanifests "github.com/openshift/hypershift/pkg/manifests"
 	"github.com/openshift/hypershift/support/k8sutil"
+	controlplaneautoscalermanifests "github.com/openshift/hypershift/support/manifests/controlplaneautoscaler"
 
 	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
 
