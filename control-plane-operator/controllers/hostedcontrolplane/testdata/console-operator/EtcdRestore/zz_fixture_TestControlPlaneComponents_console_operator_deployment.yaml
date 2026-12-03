@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 8dcd14abfa40a83d0afdce76fdbf8e8c9a549fd4f81fa900b866c34debde98b1
+    hypershift.openshift.io/desired-state-hash: 16794c0085ce7e4c588458ce64d6033596cc5e8b220764359c96fbe34eaada47
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: console-operator
@@ -111,6 +111,10 @@ spec:
           name: configs
         - mountPath: /var/run/configmaps/config
           name: config
+        - mountPath: /var/run/secrets/kubernetes.io/hosted
+          name: client-token
+        - mountPath: /etc/certificate/ca
+          name: ca-bundle
         - mountPath: /tmp
           name: tmp-dir
       - args:

@@ -76,6 +76,10 @@ spec:
           name: configs
         - mountPath: /var/run/configmaps/config
           name: config
+        - mountPath: /var/run/secrets/kubernetes.io/hosted
+          name: client-token
+        - mountPath: /etc/certificate/ca
+          name: ca-bundle
       - args:
         - --service-account-namespace
         - openshift-console-operator
