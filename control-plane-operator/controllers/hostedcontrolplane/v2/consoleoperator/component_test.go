@@ -45,7 +45,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
 				},
 			},
-			userVersion: "9.9.9",
+			userVersion: "5.0.3",
 			expected:    false,
 		},
 		{
@@ -56,7 +56,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 				},
 			},
-			userVersion: "9.9.9",
+			userVersion: "5.0.3",
 			expected:    false,
 		},
 		{
@@ -68,7 +68,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					Console:      hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 				},
 			},
-			userVersion: "9.9.9",
+			userVersion: "5.0.3",
 			expected:    false,
 		},
 		{
@@ -96,7 +96,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "k8s-123.elb.amazonaws.com"},
 				},
 			},
-			userVersion: "9.9.9",
+			userVersion: "5.0.3",
 			expected:    false,
 		},
 		{
@@ -107,7 +107,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane},
 				},
 			},
-			userVersion: "9.9.9",
+			userVersion: "5.0.3",
 			expected:    false,
 		},
 		{
@@ -121,7 +121,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
 				},
 			},
-			userVersion: "9.9.9",
+			userVersion: "5.0.3",
 			expected:    true,
 		},
 	}

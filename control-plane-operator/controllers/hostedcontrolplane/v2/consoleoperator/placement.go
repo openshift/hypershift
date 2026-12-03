@@ -10,11 +10,9 @@ import (
 // MinUserReleaseWithConsolePlacement is the minimum user (data plane) OCP
 // release whose console-operator image ships control-plane placement mode.
 //
-// TODO: 9.9.9 is a placeholder that no existing release satisfies. Replace
-// it with the first OCP release that actually ships console-operator
-// placement mode once the upstream openshift/console-operator pull requests
-// merge; until then the floor keeps real payloads off, which is correct.
-var MinUserReleaseWithConsolePlacement = semver.MustParse("9.9.9")
+// 5.0.3 is the first OCP release targeted to ship console-operator
+// placement mode; earlier payloads must keep the guest-side operator.
+var MinUserReleaseWithConsolePlacement = semver.MustParse("5.0.3")
 
 // ConsolePlacement is the result of evaluating the shared console placement
 // gate. It is consumed by everything that must agree on whether the
