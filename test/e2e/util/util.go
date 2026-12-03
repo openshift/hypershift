@@ -2547,12 +2547,12 @@ func EnsureKubeAPIDNSNameCustomCert(t *testing.T, ctx context.Context, mgmtClien
 		err = mgmtClient.Get(ctx, types.NamespacedName{Namespace: hcpNamespace, Name: "kube-apiserver"}, kasDeployment)
 		g.Expect(err).NotTo(HaveOccurred(), "failed to get KAS Deployment before removing the named certificate")
 		kasBaseline := kasRolloutBaseline{
-			namespace:        hcpNamespace,
-			name:             kasDeployment.Name,
-			secretName:       kasCustomCertSecretName,
-			uid:              kasDeployment.UID,
-			generation:       kasDeployment.Generation,
-			referencedSecret: podSpecReferencesSecret(&kasDeployment.Spec.Template.Spec, kasCustomCertSecretName),
+			namespace:    hcpNamespace,
+			name:         kasDeployment.Name,
+			secretName:   kasCustomCertSecretName,
+			uid:          kasDeployment.UID,
+			generation:   kasDeployment.Generation,
+			mountsSecret: podSpecMountsSecret(&kasDeployment.Spec.Template.Spec, kasCustomCertSecretName),
 		}
 
 		// Delete NamedCertificates from the KAS
@@ -2569,21 +2569,13 @@ func EnsureKubeAPIDNSNameCustomCert(t *testing.T, ctx context.Context, mgmtClien
 		// Wait for the KAS rollout that removes the named certificate before deleting its Secret. While the
 		// certificate is still referenced, the HostedCluster controller copies the Secret into the control plane
 		// namespace and the control plane operator fails to reconcile without it.
-		err = waitForNamedCertCleanupRollout(ctx, t.Logf, mgmtClient, kasBaseline, 10*time.Second, kasDeploymentTimeout)
-		if errors.Is(err, errNamedCertRolloutNotObserved) {
-			// The Deployment settled without mounting the Secret, so deleting it below is still safe.
-			t.Error(err)
-		} else {
-			g.Expect(err).NotTo(HaveOccurred(), "KAS Deployment did not finish rolling out without the named certificate")
-		}
+		t.Logf("Waiting for the KAS Deployment to roll out without secret %s", kasCustomCertSecretName)
+		rolloutErr := waitForNamedCertCleanupRollout(ctx, mgmtClient, kasBaseline, 10*time.Second, kasDeploymentTimeout)
 
-		// Delete custom certificate secret
+		// Delete the custom certificate secret even if the wait failed, unless the KAS Deployment still mounts it.
 		t.Log("Deleting custom certificate secret")
-		latestCustomCertSecret := customCertSecret.DeepCopy()
-		err = mgmtClient.Get(ctx, types.NamespacedName{Namespace: hcpNamespace, Name: kasCustomCertSecretName}, latestCustomCertSecret)
-		g.Expect(err).NotTo(HaveOccurred(), "failed to get custom certificate secret")
-		err = mgmtClient.Delete(ctx, latestCustomCertSecret)
-		g.Expect(err).NotTo(HaveOccurred(), "failed to delete custom certificate secret")
+		cleanupErr := deleteUnmountedNamedCertSecret(ctx, mgmtClient, kasBaseline)
+		g.Expect(errors.Join(rolloutErr, cleanupErr)).NotTo(HaveOccurred(), "KAS Deployment did not roll out without the named certificate or its secret was not deleted")
 	})
 }
 

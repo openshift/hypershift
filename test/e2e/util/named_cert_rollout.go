@@ -2,9 +2,7 @@ package util
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/openshift/hypershift/support/podspec"
@@ -19,140 +17,117 @@ import (
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// errNamedCertRolloutNotObserved reports that the kube-apiserver Deployment settled without evidence that the
-// rollout was caused by removing the named certificate.
-var errNamedCertRolloutNotObserved = errors.New("kube-apiserver rollout for the named certificate removal was not observed")
-
-// kasRolloutBaseline is the kube-apiserver Deployment state captured before the named certificate Secret
-// secretName is removed from the HostedCluster configuration.
+// kasRolloutBaseline is the kube-apiserver Deployment observed before the named certificate Secret secretName is
+// removed from the HostedCluster configuration.
 type kasRolloutBaseline struct {
-	namespace        string
-	name             string
-	secretName       string
-	uid              types.UID
-	generation       int64
-	referencedSecret bool
+	namespace    string
+	name         string
+	secretName   string
+	uid          types.UID
+	generation   int64
+	mountsSecret bool
 }
 
-// podSpecReferencesSecret reports whether a volume of the pod spec mounts the named Secret.
-func podSpecReferencesSecret(spec *corev1.PodSpec, secretName string) bool {
+// podSpecMountsSecret reports whether the pod spec has a Secret volume for secretName. The control plane operator
+// mounts named certificates as Secret volumes.
+func podSpecMountsSecret(spec *corev1.PodSpec, secretName string) bool {
 	for _, volume := range spec.Volumes {
 		if volume.Secret != nil && volume.Secret.SecretName == secretName {
 			return true
-		}
-		if volume.Projected == nil {
-			continue
-		}
-		for _, source := range volume.Projected.Sources {
-			if source.Secret != nil && source.Secret.Name == secretName {
-				return true
-			}
 		}
 	}
 	return false
 }
 
-// namedCertCleanupRolloutStatus reports whether the kube-apiserver Deployment has finished rolling out a pod
-// template without the baseline's named certificate Secret. done requires the current pod template to not mount the
-// Secret, no matching pod to be terminating, exactly the desired number of active (non-terminal) matching pods, each
-// Running, Ready and free of the Secret, and the current generation to be observed and fully rolled out. When the
-// baseline template mounted the Secret and the Deployment UID is unchanged, done also requires the generation to
-// have advanced past the baseline, and attributed reports that the rollout is tied to the removal. Otherwise done
-// only reports a settled Deployment and attributed is false. reason describes the first unmet requirement or the
-// completed state.
-func namedCertCleanupRolloutStatus(ctx context.Context, baseline kasRolloutBaseline, current *appsv1.Deployment, pods []corev1.Pod) (done, attributed bool, reason string) {
-	secretName := baseline.secretName
-	attributable := baseline.referencedSecret && current.UID == baseline.uid
-	if podSpecReferencesSecret(&current.Spec.Template.Spec, secretName) {
-		return false, false, fmt.Sprintf("pod template at generation %d still mounts secret %s", current.Generation, secretName)
+// namedCertRolloutComplete reports whether the baseline kube-apiserver Deployment has rolled out a generation newer
+// than the baseline whose template no longer mounts the named certificate Secret: podspec.IsDeploymentReady holds for
+// at least one desired replica, no matching pod is terminating, and each desired replica is a Ready pod without the
+// Secret. It returns an error when the Deployment was recreated, because generations of different objects cannot be
+// compared.
+func namedCertRolloutComplete(ctx context.Context, baseline kasRolloutBaseline, current *appsv1.Deployment, pods []corev1.Pod) (bool, string, error) {
+	if current.UID != baseline.uid {
+		return false, "", fmt.Errorf("deployment %s/%s was recreated (uid %s, pre-removal uid %s)", current.Namespace, current.Name, current.UID, baseline.uid)
 	}
-	if attributable && current.Generation <= baseline.generation {
-		return false, false, fmt.Sprintf("generation %d has not advanced past pre-removal generation %d", current.Generation, baseline.generation)
-	}
-	// Default like podspec.IsDeploymentReady, so a nil replica count is reported instead of never matching.
 	desired := ptr.Deref(current.Spec.Replicas, 0)
-	if desired < 1 {
-		return false, false, fmt.Sprintf("generation %d has no desired replicas", current.Generation)
+	switch {
+	case current.Generation <= baseline.generation:
+		return false, fmt.Sprintf("generation %d has not advanced past %d", current.Generation, baseline.generation), nil
+	case podSpecMountsSecret(&current.Spec.Template.Spec, baseline.secretName):
+		return false, fmt.Sprintf("generation %d still mounts secret %s", current.Generation, baseline.secretName), nil
+	case desired < 1 || !podspec.IsDeploymentReady(ctx, current):
+		return false, fmt.Sprintf("generation %d not rolled out: observed %d, %d desired, %d updated, %d ready, %d available",
+			current.Generation, current.Status.ObservedGeneration, desired, current.Status.UpdatedReplicas,
+			current.Status.ReadyReplicas, current.Status.AvailableReplicas), nil
 	}
-
-	// Check pods before the Deployment counts so that an in-progress rollout reports the specific pod it waits for.
-	var activePods []string
+	var readyPods int32
 	for i := range pods {
 		pod := &pods[i]
 		switch {
 		case pod.DeletionTimestamp != nil:
-			return false, false, fmt.Sprintf("pod %s is terminating", pod.Name)
+			return false, fmt.Sprintf("pod %s is terminating", pod.Name), nil
 		case pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed:
-			// Terminal pods, such as evicted ones, no longer serve and are not active replicas.
+			// Evicted or completed pods are no longer replicas.
 			continue
-		case podSpecReferencesSecret(&pod.Spec, secretName):
-			return false, false, fmt.Sprintf("pod %s still mounts secret %s", pod.Name, secretName)
-		case pod.Status.Phase != corev1.PodRunning || !podspec.IsPodReady(pod):
-			return false, false, fmt.Sprintf("pod %s is not running and ready (phase %s)", pod.Name, pod.Status.Phase)
+		case !podspec.IsPodReady(pod):
+			return false, fmt.Sprintf("pod %s is not ready", pod.Name), nil
+		case podSpecMountsSecret(&pod.Spec, baseline.secretName):
+			return false, fmt.Sprintf("pod %s still mounts secret %s", pod.Name, baseline.secretName), nil
 		}
-		activePods = append(activePods, pod.Name)
+		readyPods++
 	}
-	if len(activePods) != int(desired) {
-		return false, false, fmt.Sprintf("%d active pods, want %d", len(activePods), desired)
+	if readyPods != desired {
+		return false, fmt.Sprintf("%d ready pods, want %d", readyPods, desired), nil
 	}
-	if !podspec.IsDeploymentReady(ctx, current) {
-		return false, false, fmt.Sprintf("generation %d (observed %d) not rolled out: %d desired, %d replicas, %d updated, %d ready, %d available, %d unavailable",
-			current.Generation, current.Status.ObservedGeneration, desired, current.Status.Replicas, current.Status.UpdatedReplicas,
-			current.Status.ReadyReplicas, current.Status.AvailableReplicas, current.Status.UnavailableReplicas)
-	}
-
-	summary := fmt.Sprintf("generation %d rolled out without secret %s to %d ready pods (%s)", current.Generation, secretName, len(activePods), strings.Join(activePods, ", "))
-	switch {
-	case !baseline.referencedSecret:
-		return true, false, summary + ", but the pre-removal pod template did not mount the secret"
-	case !attributable:
-		return true, false, fmt.Sprintf("%s, but the Deployment was recreated (uid %s, pre-removal uid %s)", summary, current.UID, baseline.uid)
-	}
-	return true, true, summary
+	return true, "", nil
 }
 
-// waitForNamedCertCleanupRollout polls the kube-apiserver Deployment and its pods until
-// namedCertCleanupRolloutStatus reports done, the context ends or the timeout elapses. It returns an error wrapping
-// errNamedCertRolloutNotObserved when the Deployment settled but the rollout could not be attributed to the removal.
-func waitForNamedCertCleanupRollout(ctx context.Context, logf func(format string, args ...any), c crclient.Client, baseline kasRolloutBaseline, interval, timeout time.Duration) error {
-	logf("Waiting for Deployment %s/%s to roll out without secret %s (pre-removal uid %s, generation %d, mounted secret: %t)",
-		baseline.namespace, baseline.name, baseline.secretName, baseline.uid, baseline.generation, baseline.referencedSecret)
-	start := time.Now()
-	var lastReason, notObserved string
-	report := func(reason string) {
-		if reason != lastReason {
-			logf("[%s] Deployment %s/%s: %s", time.Since(start).Round(time.Second), baseline.namespace, baseline.name, reason)
-			lastReason = reason
-		}
+// waitForNamedCertCleanupRollout polls the baseline kube-apiserver Deployment and its pods until
+// namedCertRolloutComplete reports the rollout that removed the named certificate, the Deployment is recreated, the
+// context ends or the timeout elapses. A baseline that did not mount the Secret is an error, because the rollout
+// could not be told apart from a Deployment that was already ready.
+func waitForNamedCertCleanupRollout(ctx context.Context, c crclient.Client, baseline kasRolloutBaseline, interval, timeout time.Duration) error {
+	if !baseline.mountsSecret {
+		return fmt.Errorf("deployment %s/%s did not mount secret %s before the named certificate was removed", baseline.namespace, baseline.name, baseline.secretName)
 	}
+	status := "no status yet"
 	err := wait.PollUntilContextTimeout(ctx, interval, timeout, true, func(ctx context.Context) (bool, error) {
 		deployment := &appsv1.Deployment{}
 		if err := c.Get(ctx, crclient.ObjectKey{Namespace: baseline.namespace, Name: baseline.name}, deployment); err != nil {
-			report(fmt.Sprintf("failed to get Deployment: %v", err))
+			// Keep polling through transient API errors; the timeout bounds the wait.
+			status = fmt.Sprintf("failed to get deployment: %v", err)
 			return false, nil
-		}
-		selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
-		if err != nil {
-			return false, fmt.Errorf("invalid selector: %w", err)
 		}
 		pods := &corev1.PodList{}
-		if err := c.List(ctx, pods, crclient.InNamespace(baseline.namespace), crclient.MatchingLabelsSelector{Selector: selector}); err != nil {
-			report(fmt.Sprintf("failed to list pods: %v", err))
+		if err := c.List(ctx, pods, crclient.InNamespace(baseline.namespace), crclient.MatchingLabels(deployment.Spec.Selector.MatchLabels)); err != nil {
+			status = fmt.Sprintf("failed to list pods: %v", err)
 			return false, nil
 		}
-		done, attributed, reason := namedCertCleanupRolloutStatus(ctx, baseline, deployment, pods.Items)
-		report(reason)
-		if done && !attributed {
-			notObserved = reason
+		done, reason, err := namedCertRolloutComplete(ctx, baseline, deployment, pods.Items)
+		if err != nil {
+			return false, err
 		}
+		status = reason
 		return done, nil
 	})
 	if err != nil {
-		return fmt.Errorf("deployment %s/%s did not roll out without secret %s within %s (last status: %s): %w",
-			baseline.namespace, baseline.name, baseline.secretName, time.Since(start).Round(time.Second), lastReason, err)
+		return fmt.Errorf("deployment %s/%s did not roll out without secret %s (last status: %s): %w", baseline.namespace, baseline.name, baseline.secretName, status, err)
 	}
-	if notObserved != "" {
-		return fmt.Errorf("%w: %s", errNamedCertRolloutNotObserved, notObserved)
+	return nil
+}
+
+// deleteUnmountedNamedCertSecret deletes the copied named certificate Secret unless the kube-apiserver Deployment
+// template still mounts it, so that cleanup after a failed rollout check never removes a Secret new pods still need.
+func deleteUnmountedNamedCertSecret(ctx context.Context, c crclient.Client, baseline kasRolloutBaseline) error {
+	deployment := &appsv1.Deployment{}
+	if err := c.Get(ctx, crclient.ObjectKey{Namespace: baseline.namespace, Name: baseline.name}, deployment); err != nil {
+		return fmt.Errorf("not deleting secret %s/%s: %w", baseline.namespace, baseline.secretName, err)
+	}
+	if podSpecMountsSecret(&deployment.Spec.Template.Spec, baseline.secretName) {
+		return fmt.Errorf("not deleting secret %s/%s: deployment %s still mounts it", baseline.namespace, baseline.secretName, baseline.name)
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: baseline.namespace, Name: baseline.secretName}}
+	if err := c.Delete(ctx, secret); err != nil {
+		return fmt.Errorf("failed to delete secret %s/%s: %w", baseline.namespace, baseline.secretName, err)
 	}
 	return nil
 }
