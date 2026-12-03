@@ -2541,6 +2541,20 @@ func EnsureKubeAPIDNSNameCustomCert(t *testing.T, ctx context.Context, mgmtClien
 			g.Expect(updatedHC.Status.CustomKubeconfig).To(BeNil(), "HostedClusterKASCustomKubeconfigis not nil")
 		})
 
+		// Capture the KAS Deployment before removing the named certificate, so that the rollout that removes it
+		// can be told apart from the Deployment that is already ready or from an unrelated update.
+		kasDeployment := &appsv1.Deployment{}
+		err = mgmtClient.Get(ctx, types.NamespacedName{Namespace: hcpNamespace, Name: "kube-apiserver"}, kasDeployment)
+		g.Expect(err).NotTo(HaveOccurred(), "failed to get KAS Deployment before removing the named certificate")
+		kasBaseline := kasRolloutBaseline{
+			namespace:        hcpNamespace,
+			name:             kasDeployment.Name,
+			secretName:       kasCustomCertSecretName,
+			uid:              kasDeployment.UID,
+			generation:       kasDeployment.Generation,
+			referencedSecret: podSpecReferencesSecret(&kasDeployment.Spec.Template.Spec, kasCustomCertSecretName),
+		}
+
 		// Delete NamedCertificates from the KAS
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latestHC := &hyperv1.HostedCluster{}
@@ -2551,6 +2565,17 @@ func EnsureKubeAPIDNSNameCustomCert(t *testing.T, ctx context.Context, mgmtClien
 			return mgmtClient.Update(ctx, latestHC)
 		})
 		g.Expect(err).NotTo(HaveOccurred(), "failed to update hosted cluster")
+
+		// Wait for the KAS rollout that removes the named certificate before deleting its Secret. While the
+		// certificate is still referenced, the HostedCluster controller copies the Secret into the control plane
+		// namespace and the control plane operator fails to reconcile without it.
+		err = waitForNamedCertCleanupRollout(ctx, t.Logf, mgmtClient, kasBaseline, 10*time.Second, kasDeploymentTimeout)
+		if errors.Is(err, errNamedCertRolloutNotObserved) {
+			// The Deployment settled without mounting the Secret, so deleting it below is still safe.
+			t.Error(err)
+		} else {
+			g.Expect(err).NotTo(HaveOccurred(), "KAS Deployment did not finish rolling out without the named certificate")
+		}
 
 		// Delete custom certificate secret
 		t.Log("Deleting custom certificate secret")
