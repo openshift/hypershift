@@ -1,15 +1,11 @@
-apiServerURL: https://api.example.com:6443
 konnectivitySidecar:
-  command:
-  - /usr/bin/control-plane-operator
-  - konnectivity-socks5-proxy
-  - --konnectivity-hostname=konnectivity-server-local
-  - --konnectivity-port=8090
-  - --serving-port=8090
+  command: /usr/bin/control-plane-operator konnectivity-socks5-proxy --konnectivity-hostname=konnectivity-server-local
+    --konnectivity-port=8090 --serving-port=8090
   image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   kubeconfigSecret: service-network-admin-kubeconfig
   proxyCAConfigMap: konnectivity-ca-bundle
   proxyCertSecret: konnectivity-client
+kubeAPIServerEndpoint: api.example.com:6443
 nodeSelector:
   foo: bar
 podLabels:

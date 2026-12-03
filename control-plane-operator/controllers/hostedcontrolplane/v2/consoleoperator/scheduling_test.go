@@ -56,7 +56,7 @@ func TestAdaptConsoleSchedulingConfigMap(t *testing.T) {
 			},
 		},
 		{
-			name: "When the API endpoint is not known yet, it should render an empty apiServerURL",
+			name: "When the API endpoint is not known yet, it should render an empty kubeAPIServerEndpoint",
 			mutate: func(hcp *hyperv1.HostedControlPlane) {
 				hcp.Status.ControlPlaneEndpoint = hyperv1.APIEndpoint{}
 				hcp.Spec.Console = hyperv1.ConsoleConfig{Hostname: "console.example.com"}

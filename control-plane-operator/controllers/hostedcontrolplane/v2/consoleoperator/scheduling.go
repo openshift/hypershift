@@ -3,6 +3,7 @@ package consoleoperator
 import (
 	"fmt"
 	"maps"
+	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
@@ -19,8 +20,12 @@ import (
 const (
 	// schedulingConfigMapKey is the data key of the console-scheduling
 	// ConfigMap (named in the console-scheduling.yaml asset) holding the
-	// scheduling template.
-	schedulingConfigMapKey = "scheduling.yaml"
+	// scheduling template. It is pinned to the console-operator's parser: the
+	// operator reads key "scheduling" from the ConfigMap (see
+	// pkg/console/placement/scheduling.go in the console-operator checkout —
+	// SchedulingConfigMapKey/schedulingConfigMapKey there). The operator's
+	// parser is the contract; this side must match it exactly.
+	schedulingConfigMapKey = "scheduling"
 
 	// socks5ProxyServingPort is the port the konnectivity socks5 proxy
 	// sidecar serves on inside the operand pod (the konnectivity-socks5-proxy
@@ -34,19 +39,25 @@ const (
 // operator never goes Available and its downloads sync degrades with
 // KonnectivityRequired.
 //
-// TODO: the field names follow the enhancement plan; pin them against the
-// operator's template parser once the upstream console-operator placement
-// pull requests merge.
+// CONTRACT, pinned to the operator's parser (pkg/console/placement/
+// scheduling.go in the console-operator checkout, ParseScheduling): the
+// ConfigMap data key is "scheduling", the parser is a strict unmarshal of
+// the Scheduling/KonnectivitySidecar/TokenMinterSidecar types there, and the
+// konnectivity sidecar command is a single whitespace-separated string. The
+// field names and shapes below must match those types exactly — any
+// mismatch (unknown or missing field, list-form command) makes the
+// operator's parse fail or silently fall back to its defaults.
 type consoleSchedulingTemplate struct {
-	// APIServerURL is the hosted cluster kube-apiserver endpoint the operand
-	// connects through. Empty until the endpoint is known; the operator
-	// applies its own default then.
-	APIServerURL      string              `json:"apiServerURL"`
-	Replicas          int32               `json:"replicas"`
-	PriorityClassName string              `json:"priorityClassName"`
-	NodeSelector      map[string]string   `json:"nodeSelector,omitempty"`
-	Tolerations       []corev1.Toleration `json:"tolerations,omitempty"`
-	PodLabels         map[string]string   `json:"podLabels"`
+	// KubeAPIServerEndpoint is the hosted cluster kube-apiserver endpoint
+	// (host:port) the operand's off-cluster bridge dials. Empty until the
+	// endpoint is known; the operator applies its own default then (the
+	// in-namespace HCP kube-apiserver service).
+	KubeAPIServerEndpoint string              `json:"kubeAPIServerEndpoint"`
+	Replicas              int32               `json:"replicas"`
+	PriorityClassName     string              `json:"priorityClassName"`
+	NodeSelector          map[string]string   `json:"nodeSelector,omitempty"`
+	Tolerations           []corev1.Toleration `json:"tolerations,omitempty"`
+	PodLabels             map[string]string   `json:"podLabels"`
 
 	KonnectivitySidecar konnectivitySidecarTemplate `json:"konnectivitySidecar"`
 	TokenMinterSidecar  tokenMinterSidecarTemplate  `json:"tokenMinterSidecar"`
@@ -58,11 +69,13 @@ type consoleSchedulingTemplate struct {
 // defaults), the guest kubeconfig secret, and the konnectivity proxy client
 // certificate and CA references.
 type konnectivitySidecarTemplate struct {
-	Image            string   `json:"image"`
-	Command          []string `json:"command"`
-	KubeconfigSecret string   `json:"kubeconfigSecret"`
-	ProxyCertSecret  string   `json:"proxyCertSecret"`
-	ProxyCAConfigMap string   `json:"proxyCAConfigMap"`
+	Image string `json:"image"`
+	// Command is the sidecar's container command, one whitespace-separated
+	// string (the operator's parser takes a single string, not a list).
+	Command          string `json:"command"`
+	KubeconfigSecret string `json:"kubeconfigSecret"`
+	ProxyCertSecret  string `json:"proxyCertSecret"`
+	ProxyCAConfigMap string `json:"proxyCAConfigMap"`
 }
 
 // tokenMinterSidecarTemplate describes the token-minter sidecar that keeps a
@@ -129,30 +142,31 @@ func adaptConsoleSchedulingConfigMap(cpContext component.WorkloadContext, cm *co
 	}
 	maps.Copy(podLabels, hcp.Spec.Labels)
 
-	apiServerURL := ""
+	kubeAPIServerEndpoint := ""
 	if endpoint := hcp.Status.ControlPlaneEndpoint; endpoint.Host != "" {
-		apiServerURL = fmt.Sprintf("https://%s:%d", endpoint.Host, endpoint.Port)
+		kubeAPIServerEndpoint = fmt.Sprintf("%s:%d", endpoint.Host, endpoint.Port)
 	}
 
 	kubeconfigSecret := manifests.KASServiceKubeconfigSecret(hcp.Namespace).Name
 	template := consoleSchedulingTemplate{
-		APIServerURL:      apiServerURL,
-		Replicas:          replicas,
-		PriorityClassName: config.DefaultPriorityClass,
-		NodeSelector:      hcp.Spec.NodeSelector,
-		Tolerations:       tolerations,
-		PodLabels:         podLabels,
+		KubeAPIServerEndpoint: kubeAPIServerEndpoint,
+		Replicas:              replicas,
+		PriorityClassName:     config.DefaultPriorityClass,
+		NodeSelector:          hcp.Spec.NodeSelector,
+		Tolerations:           tolerations,
+		PodLabels:             podLabels,
 		KonnectivitySidecar: konnectivitySidecarTemplate{
 			// konnectivity-socks5-proxy runs from the combined CPO image via
-			// command, like every other konnectivity sidecar.
+			// command, like every other konnectivity sidecar. The operator's
+			// parser takes the command as one whitespace-separated string.
 			Image: cpContext.ReleaseImageProvider.GetImage(podspec.CPOImageName),
-			Command: []string{
+			Command: strings.Join([]string{
 				"/usr/bin/control-plane-operator",
 				"konnectivity-socks5-proxy",
 				"--konnectivity-hostname=" + manifests.KonnectivityServerLocalService(hcp.Namespace).Name,
 				fmt.Sprintf("--konnectivity-port=%d", kasv2.KonnectivityServerLocalPort),
 				fmt.Sprintf("--serving-port=%d", socks5ProxyServingPort),
-			},
+			}, " "),
 			KubeconfigSecret: kubeconfigSecret,
 			ProxyCertSecret:  manifests.KonnectivityClientSecret(hcp.Namespace).Name,
 			ProxyCAConfigMap: manifests.KonnectivityCAConfigMap(hcp.Namespace).Name,
