@@ -100,6 +100,7 @@ var (
 		&corev1.Pod{},
 		&corev1.ReplicationController{},
 		&corev1.Service{},
+		&corev1.ServiceAccount{},
 	}
 
 	// capiCoreResources holds the core CAPI resources, dumped on every platform
