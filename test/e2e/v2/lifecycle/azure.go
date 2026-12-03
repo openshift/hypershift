@@ -20,6 +20,11 @@ import (
 )
 
 const (
+	// AzurePerformanceVariant identifies the guest selected by the performance CI plan.
+	AzurePerformanceVariant = "perf"
+	// AzurePerformanceInitialReplicas is the starting worker count for that guest.
+	AzurePerformanceInitialReplicas = 2
+
 	defaultAzureCreds     = "/etc/hypershift-ci-jobs-self-managed-azure/credentials.json"
 	defaultAzureLocation  = "centralus"
 	defaultAzureDNSZoneRG = "os4-common"
@@ -162,6 +167,7 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 
 	oneInitialReplica := 1
 	twoInitialReplicas := 2
+	performanceInitialReplicas := AzurePerformanceInitialReplicas
 
 	return []ClusterSpec{
 		{
@@ -170,6 +176,16 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 			CreateArgs:              clusterArgs(publicExtraArgs...),
 			DumpArgs:                []string{"--azure-creds=" + a.creds},
 			InitialNodePoolReplicas: &twoInitialReplicas,
+		},
+		{
+			// Scaling changes the guest's capacity, so the benchmark runs in
+			// isolation from other specs. Use the legacy benchmark's default
+			// etcd encryption configuration.
+			Variant:                 AzurePerformanceVariant,
+			DestroyArgs:             destroyArgs,
+			CreateArgs:              clusterArgs(),
+			DumpArgs:                []string{"--azure-creds=" + a.creds},
+			InitialNodePoolReplicas: &performanceInitialReplicas,
 		},
 		{
 			Variant:                 "private",
