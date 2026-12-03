@@ -36,10 +36,13 @@ type ConsolePlacement struct {
 }
 
 // ConsolePlacementRequested reports whether console placement is explicitly
-// requested: spec.console is set. Console placement is opt-in; a cluster
-// that does not set spec.console keeps its in-guest console-operator.
+// requested: spec.console.placement is control-plane. An absent console
+// object or an absent placement field means guest, the default. placement is
+// the explicit opt-in because the presence of the other optional fields
+// alone is a fragile intent signal - a future defaulting rule could
+// silently opt clusters in (CEL rejects the other fields without it).
 func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
-	return hcp.Spec.Console != hyperv1.ConsoleConfig{}
+	return hcp.Spec.Console.Placement == hyperv1.ConsolePlacementControlPlane
 }
 
 // EvaluateConsolePlacement evaluates the shared console placement gate.
@@ -49,8 +52,9 @@ func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
 //   - the ConsolePlacement feature gate is enabled,
 //   - the hosted control plane runs on GCP, the only platform whose private
 //     router can serve the console for now,
-//   - spec.console is explicitly set (opt-in; the capability helpers alone
-//     cannot gate this because they default to enabled),
+//   - spec.console.placement is control-plane (the explicit opt-in; the
+//     capability helpers alone cannot gate this because they default to
+//     enabled),
 //   - the Console capability is not disabled,
 //   - the user release meets MinUserReleaseWithConsolePlacement, and
 //   - the console hostname resolves: spec.console.hostname when set, else

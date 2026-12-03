@@ -21,8 +21,18 @@ func TestConsolePlacementRequested(t *testing.T) {
 			expected: false,
 		},
 		{
-			name:     "When spec.console is set, it should request placement",
+			name:     "When placement is not set, it should not request placement",
 			console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			expected: false,
+		},
+		{
+			name:     "When placement is guest, it should not request placement",
+			console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementGuest},
+			expected: false,
+		},
+		{
+			name:     "When placement is control-plane, it should request placement",
+			console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane},
 			expected: true,
 		},
 	}
@@ -46,7 +56,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 
 	// requestConsole opts into console placement without an explicit
 	// hostname, so the console hostname is derived from the API endpoint.
-	requestConsole := hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"}
+	requestConsole := hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane}
 
 	testCases := []struct {
 		name             string
@@ -70,7 +80,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 		},
 		{
 			name:            "When the feature gate is disabled, it should report the feature gate reason",
-			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			platform:        hyperv1.GCPPlatform,
 			userVersion:     "9.9.9",
 			expectedEnabled: false,
@@ -78,7 +88,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 		},
 		{
 			name:            "When the platform is not GCP, it should report the platform reason",
-			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			platform:        hyperv1.AWSPlatform,
 			userVersion:     "9.9.9",
 			featureGateOn:   true,
@@ -87,7 +97,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 		},
 		{
 			name:            "When the Console capability is disabled, it should report the capability reason",
-			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			capabilities:    &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
 			platform:        hyperv1.GCPPlatform,
 			userVersion:     "9.9.9",
@@ -97,7 +107,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 		},
 		{
 			name:            "When the user release is below the floor, it should report the release reason",
-			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			platform:        hyperv1.GCPPlatform,
 			userVersion:     "4.21.0",
 			featureGateOn:   true,
@@ -106,7 +116,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 		},
 		{
 			name:            "When the user release version cannot be parsed, it should report the release reason",
-			console:         hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			platform:        hyperv1.GCPPlatform,
 			userVersion:     "not-a-version",
 			featureGateOn:   true,
@@ -134,7 +144,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 		},
 		{
 			name:             "When an explicit hostname is set, it should enable with that hostname",
-			console:          hyperv1.ConsoleConfig{Hostname: "console.explicit.example.com"},
+			console:          hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.explicit.example.com"},
 			platform:         hyperv1.GCPPlatform,
 			apiHost:          "api.example.com",
 			userVersion:      "9.9.9",

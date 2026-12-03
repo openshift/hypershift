@@ -612,7 +612,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 	}{
 		{
 			name:           "When the placement resolves, it should report a valid configuration",
-			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			platform:       hyperv1.GCPPlatform,
 			apiHost:        "api.example.com",
 			userVersion:    "9.9.9",
@@ -622,7 +622,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 		},
 		{
 			name:           "When the feature gate is disabled, it should report the feature gate reason",
-			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			platform:       hyperv1.GCPPlatform,
 			userVersion:    "9.9.9",
 			expectedStatus: metav1.ConditionFalse,
@@ -630,7 +630,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 		},
 		{
 			name:           "When the platform is not GCP, it should report the platform reason",
-			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			platform:       hyperv1.AWSPlatform,
 			userVersion:    "9.9.9",
 			featureGateOn:  true,
@@ -642,7 +642,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 			console: hyperv1.ConsoleConfig{
 				// Console placement is requested without an explicit hostname,
 				// so the console hostname must be derived from the endpoint.
-				ServingCertSecretName: "my-console-cert",
+				Placement: hyperv1.ConsolePlacementControlPlane,
 			},
 			platform:       hyperv1.GCPPlatform,
 			apiHost:        "k8s-123.elb.amazonaws.com",
@@ -654,7 +654,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 		},
 		{
 			name:           "When the user release is below the floor, it should report the unsupported release",
-			console:        hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 			platform:       hyperv1.GCPPlatform,
 			userVersion:    "4.21.0",
 			featureGateOn:  true,

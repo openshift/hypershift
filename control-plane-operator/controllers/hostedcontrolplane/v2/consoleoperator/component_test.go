@@ -53,7 +53,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
-					Console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 				},
 			},
 			userVersion: "9.9.9",
@@ -65,7 +65,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Platform:     hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
 					Capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability}},
-					Console:      hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+					Console:      hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 				},
 			},
 			userVersion: "9.9.9",
@@ -76,7 +76,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 				},
 			},
 			userVersion: "4.21.0",
@@ -104,7 +104,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane},
 				},
 			},
 			userVersion: "9.9.9",
@@ -115,7 +115,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			hcp: &hyperv1.HostedControlPlane{
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
-					Console:  hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane},
 				},
 				Status: hyperv1.HostedControlPlaneStatus{
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
