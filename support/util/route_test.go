@@ -5,6 +5,9 @@ import (
 	"math/rand"
 	"testing"
 
+	routev1 "github.com/openshift/api/route/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	kvalidation "k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -101,4 +104,38 @@ func randSeq(n int) string {
 		b[i] = letters[rand.Intn(len(letters))]
 	}
 	return string(b)
+}
+
+func TestReconcileExternalRouteLabel(t *testing.T) {
+	newRoute := func() *routev1.Route {
+		return &routev1.Route{ObjectMeta: metav1.ObjectMeta{
+			Name:      "ignition-server",
+			Namespace: "test-ns",
+			Labels:    map[string]string{HCPRouteLabel: "test-ns", "other": "label"},
+		}}
+	}
+
+	t.Run("When labelHCPRoutes is true it should set the HCP route label", func(t *testing.T) {
+		route := newRoute()
+		delete(route.Labels, HCPRouteLabel)
+		if err := ReconcileExternalRoute(route, "host.example.com", "", "svc", true); err != nil {
+			t.Fatal(err)
+		}
+		if route.Labels[HCPRouteLabel] != "test-ns" {
+			t.Errorf("expected HCP route label to be set, got labels %v", route.Labels)
+		}
+	})
+
+	t.Run("When labelHCPRoutes is false it should remove a stale HCP route label and keep others", func(t *testing.T) {
+		route := newRoute()
+		if err := ReconcileExternalRoute(route, "host.example.com", "", "svc", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := route.Labels[HCPRouteLabel]; ok {
+			t.Errorf("expected HCP route label to be removed, got labels %v", route.Labels)
+		}
+		if route.Labels["other"] != "label" {
+			t.Errorf("expected other labels to be preserved, got labels %v", route.Labels)
+		}
+	})
 }
