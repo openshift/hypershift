@@ -1,6 +1,7 @@
 package util
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const (
@@ -205,7 +207,7 @@ func TestNamedCertRolloutComplete(t *testing.T) {
 	}
 }
 
-func testKASClient(t *testing.T, objects ...crclient.Object) crclient.Client {
+func testKASClientBuilder(t *testing.T, objects ...crclient.Object) *fake.ClientBuilder {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := appsv1.AddToScheme(scheme); err != nil {
@@ -214,7 +216,7 @@ func testKASClient(t *testing.T, objects ...crclient.Object) crclient.Client {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("failed to add corev1 to scheme: %v", err)
 	}
-	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...)
 }
 
 func TestWaitForNamedCertCleanupRollout(t *testing.T) {
@@ -259,67 +261,83 @@ func TestWaitForNamedCertCleanupRollout(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewWithT(t)
 			pods := testReadyKASPods()
-			c := testKASClient(t, tt.deployment, &pods[0], &pods[1])
+			c := testKASClientBuilder(t, tt.deployment, &pods[0], &pods[1]).Build()
 			err := waitForNamedCertCleanupRollout(t.Context(), c, tt.baseline, 10*time.Millisecond, 200*time.Millisecond)
 			tt.wantErr(g, err)
 		})
 	}
 }
 
-func TestDeleteUnmountedNamedCertSecret(t *testing.T) {
+func TestDeleteNamedCertSecretAfterRollout(t *testing.T) {
 	secretKey := crclient.ObjectKey{Namespace: testKASNamespace, Name: testKASSecretName}
+	terminating := func(pod *corev1.Pod) {
+		pod.DeletionTimestamp = ptr.To(metav1.NewTime(time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)))
+		// The fake client only accepts objects with a deletion timestamp when they also carry a finalizer.
+		pod.Finalizers = []string{"hypershift.openshift.io/test-finalizer"}
+	}
 	tests := []struct {
 		name        string
-		deployment  *appsv1.Deployment
+		extraPod    *corev1.Pod
 		noSecret    bool
 		wantErr     string
-		wantDeleted bool
+		wantDeletes int
+		wantSecret  bool
 	}{
 		{
-			name:        "When the Deployment no longer mounts the secret, it should delete it",
-			deployment:  testKASDeployment(5, false),
-			wantDeleted: true,
+			name:        "When the rollout completes, it should delete the secret",
+			wantDeletes: 1,
 		},
 		{
-			name:       "When the Deployment still mounts the secret, it should keep it and return an error",
-			deployment: testKASDeployment(4, true),
-			wantErr:    "still mounts it",
+			name:       "When the template no longer mounts the secret but an old pod mounting it is terminating, it should keep the secret without deleting it",
+			extraPod:   ptr.To(testKASPod("kube-apiserver-7d9f8b6c5d-old01", true, terminating)),
+			wantErr:    "pod kube-apiserver-7d9f8b6c5d-old01 is terminating",
+			wantSecret: true,
 		},
 		{
-			name:    "When the Deployment cannot be read, it should keep the secret and return an error",
-			wantErr: "not deleting secret",
+			name:       "When the template no longer mounts the secret but an active old pod still mounts it, it should keep the secret without deleting it",
+			extraPod:   ptr.To(testKASPod("kube-apiserver-7d9f8b6c5d-old01", true)),
+			wantErr:    "still mounts secret",
+			wantSecret: true,
 		},
 		{
-			name:       "When the secret does not exist, it should return an error",
-			deployment: testKASDeployment(5, false),
-			noSecret:   true,
-			wantErr:    "failed to delete secret",
+			name:        "When deleting the secret fails after the rollout, it should return the delete error",
+			noSecret:    true,
+			wantErr:     "failed to delete secret clusters-example/example-kas-custom-cert",
+			wantDeletes: 1,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewWithT(t)
-			var objects []crclient.Object
-			if tt.deployment != nil {
-				objects = append(objects, tt.deployment)
+			pods := testReadyKASPods()
+			objects := []crclient.Object{testKASDeployment(5, false), &pods[0], &pods[1]}
+			if tt.extraPod != nil {
+				objects = append(objects, tt.extraPod)
 			}
 			if !tt.noSecret {
 				objects = append(objects, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: secretKey.Namespace, Name: secretKey.Name}})
 			}
-			c := testKASClient(t, objects...)
+			deletes := 0
+			c := testKASClientBuilder(t, objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.DeleteOption) error {
+					deletes++
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
 
-			err := deleteUnmountedNamedCertSecret(t.Context(), c, testKASBaseline)
+			err := deleteNamedCertSecretAfterRollout(t.Context(), c, testKASBaseline, 10*time.Millisecond, 200*time.Millisecond)
 
-			getErr := c.Get(t.Context(), secretKey, &corev1.Secret{})
 			if tt.wantErr != "" {
 				g.Expect(err).To(MatchError(ContainSubstring(tt.wantErr)))
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
 			}
-			if tt.wantDeleted || tt.noSecret {
-				g.Expect(apierrors.IsNotFound(getErr)).To(BeTrue(), "expected no secret, got %v", getErr)
-			} else {
+			g.Expect(deletes).To(Equal(tt.wantDeletes), "unexpected number of delete calls")
+			getErr := c.Get(t.Context(), secretKey, &corev1.Secret{})
+			if tt.wantSecret {
 				g.Expect(getErr).NotTo(HaveOccurred(), "expected the secret to be kept")
+			} else {
+				g.Expect(apierrors.IsNotFound(getErr)).To(BeTrue(), "expected no secret, got %v", getErr)
 			}
 		})
 	}
