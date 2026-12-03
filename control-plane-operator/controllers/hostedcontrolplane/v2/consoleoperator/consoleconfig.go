@@ -146,8 +146,11 @@ func isConsoleServingCertReconciled(cpContext component.WorkloadContext) bool {
 }
 
 // adaptConsoleServingCertSecret reconciles the console serving certificate
-// into the console-serving-cert secret: a certificate for the console
-// hostname signed by the control plane root CA. It is only called when the
+// into the console-serving-cert secret: a certificate signed by the control
+// plane root CA covering both external hostnames, the console and the CLI
+// downloads hostnames — the downloads oauth-proxy TLS sidecar mounts the
+// same secret, so a cert without the downloads hostname fails browser
+// hostname verification on downloads.<domain>. It is only called when the
 // manifest predicate says the secret is the resolved source (see
 // isConsoleServingCertReconciled).
 func adaptConsoleServingCertSecret(cpContext component.WorkloadContext, secret *corev1.Secret) error {
@@ -159,6 +162,7 @@ func adaptConsoleServingCertSecret(cpContext component.WorkloadContext, secret *
 	if err != nil {
 		return err
 	}
+	downloadsHostname := resolveDownloadsHostname(cpContext.HCP, consoleHostname)
 
 	caSecret := manifests.RootCASecret(cpContext.HCP.Namespace)
 	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(caSecret), caSecret); err != nil {
@@ -175,7 +179,7 @@ func adaptConsoleServingCertSecret(cpContext component.WorkloadContext, secret *
 		corev1.TLSCertKey,
 		corev1.TLSPrivateKeyKey,
 		"",
-		[]string{consoleHostname},
+		[]string{consoleHostname, downloadsHostname},
 		nil,
 	)
 }

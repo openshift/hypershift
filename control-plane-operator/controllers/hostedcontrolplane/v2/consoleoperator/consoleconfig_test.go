@@ -264,7 +264,7 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 		}
 	}
 
-	t.Run("When it is the resolved source, it should reconcile a certificate for the console hostname", func(t *testing.T) {
+	t.Run("When it is the resolved source, it should reconcile a certificate for the console and downloads hostnames", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
@@ -284,7 +284,7 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 		g.Expect(block).ToNot(BeNil())
 		dnsNames, _, err := supportpki.GetSANsFromCertificate(block.Bytes)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(dnsNames).To(ContainElement("console.example.com"))
+		g.Expect(dnsNames).To(ConsistOf("console.example.com", "downloads.example.com"))
 	})
 
 	t.Run("When certificate signing is skipped, it should not touch the secret", func(t *testing.T) {
