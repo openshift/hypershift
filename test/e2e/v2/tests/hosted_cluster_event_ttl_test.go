@@ -17,6 +17,7 @@ limitations under the License.
 package tests
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -29,8 +30,14 @@ import (
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
 	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilrand "k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/utils/ptr"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -40,12 +47,52 @@ const (
 	// the assertions below distinguish a propagated value from the default.
 	eventTTLTestMinutes = 30
 
+	// eventTTLMinimumMinutes is the smallest value the API accepts. The expiry spec uses it so the
+	// test waits out a real TTL rather than parking a CI lane for hours.
+	eventTTLMinimumMinutes = 5
+
 	// defaultEventTTL is the value the control plane operator renders when eventTTLMinutes is unset.
 	defaultEventTTL = "180m"
 
 	// hostedClusterCRDName is the HostedCluster CRD, inspected to detect whether the
 	// KubeAPIServerEventTTL-gated eventTTLMinutes field is present in the installed schema.
 	hostedClusterCRDName = "hostedclusters.hypershift.openshift.io"
+
+	// kasDeploymentName is the kube-apiserver deployment in the control plane namespace.
+	kasDeploymentName = "kube-apiserver"
+
+	// kasConfigHashAnnotation is stamped on every control plane pod template by the control plane
+	// component framework. Its value hashes the contents of every ConfigMap and Secret the pod
+	// mounts, kas-config included, so it changes exactly when the rendered kube-apiserver
+	// configuration changes. A deployment still carrying the previous hash is still running the
+	// previous configuration, however healthy it reports itself to be.
+	kasConfigHashAnnotation = "component.hypershift.openshift.io/config-hash"
+
+	// eventTTLProbeNamespace is the hosted cluster namespace the probe events are written to.
+	eventTTLProbeNamespace = "default"
+
+	// eventTTLExpiryBudget bounds the wait, measured from the write, for a 5 minute TTL to actually
+	// remove an event. The kube-apiserver attaches an etcd lease at write time and reuses leases
+	// within a short window, so expiry lands shortly after the TTL rather than exactly on it.
+	eventTTLExpiryBudget = 10 * time.Minute
+
+	// eventTTLRetentionFloor is how long the probe event has to survive, measured from the write.
+	// An immediate read only proves the write landed, and a kube-apiserver that attached a much
+	// shorter lease than it was asked for would still satisfy eventTTLExpiryBudget above. Requiring
+	// the probe to outlive a conservative fraction of the configured 5 minutes rules that out while
+	// leaving room for polling jitter.
+	eventTTLRetentionFloor = 3 * time.Minute
+
+	// eventTTLRestoreSettleWindow is how long the restored default has to hold before cleanup
+	// accepts it, so that a reconcile still carrying the test value cannot re-render it into the
+	// cluster the next spec runs against.
+	eventTTLRestoreSettleWindow = 30 * time.Second
+
+	// hostedClusterRequestTimeout bounds a single hosted cluster API request. The hosted cluster
+	// client carries no request timeout of its own and Gomega cannot interrupt a synchronous
+	// polling callback, so an endpoint that accepts the connection and then stops responding would
+	// otherwise block teardown and every spec that follows.
+	hostedClusterRequestTimeout = 30 * time.Second
 )
 
 func RegisterHostedClusterEventTTLTests(getTestCtx internal.TestContextGetter) {
@@ -100,8 +147,8 @@ func eventTTLMatches(got, want string) (bool, error) {
 // spec.operatorConfiguration.kubeAPIServer.eventTTLMinutes. The field is gated on
 // KubeAPIServerEventTTL, so the HyperShift Operator only installs it in the
 // TechPreviewNoUpgrade CRD variant. On a Default management cluster the field is absent from the
-// schema and the API server silently prunes it from any write, which would otherwise leave this
-// test waiting for a propagation that can never happen.
+// schema and the API server silently prunes it from any write, which would otherwise leave these
+// tests waiting for a propagation that can never happen.
 func eventTTLMinutesInCRDSchema(tc *internal.TestContext) (bool, error) {
 	crd := &apiextensionsv1.CustomResourceDefinition{}
 	if err := tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{Name: hostedClusterCRDName}, crd); err != nil {
@@ -142,6 +189,237 @@ func restoreEventTTLPatch(original *hyperv1.HostedCluster) []byte {
 	}
 }
 
+// onHostedCluster runs a single hosted cluster API call under a deadline-bearing child of ctx.
+// See hostedClusterRequestTimeout for why the deadline is necessary.
+func onHostedCluster(ctx context.Context, call func(context.Context) error) error {
+	reqCtx, cancel := context.WithTimeout(ctx, hostedClusterRequestTimeout)
+	defer cancel()
+	return call(reqCtx)
+}
+
+// readEventTTLProbe reads a probe event back from the hosted cluster under a bounded request
+// context. The result is discarded; only the error matters to the specs below.
+func readEventTTLProbe(ctx context.Context, hostedClusterClient crclient.Client, event *corev1.Event) error {
+	return onHostedCluster(ctx, func(reqCtx context.Context) error {
+		return hostedClusterClient.Get(reqCtx, crclient.ObjectKeyFromObject(event), &corev1.Event{})
+	})
+}
+
+// kasDeployment reads the kube-apiserver deployment from the control plane namespace.
+func kasDeployment(tc *internal.TestContext) (*appsv1.Deployment, error) {
+	deployment := &appsv1.Deployment{}
+	key := crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: kasDeploymentName}
+	if err := tc.MgmtClient.Get(tc.Context, key, deployment); err != nil {
+		return nil, fmt.Errorf("failed to get the %s deployment: %w", kasDeploymentName, err)
+	}
+	return deployment, nil
+}
+
+// kasConfigHash returns the configuration hash currently stamped on the kube-apiserver pod
+// template. See kasConfigHashAnnotation for what the value covers.
+func kasConfigHash(tc *internal.TestContext) (string, error) {
+	deployment, err := kasDeployment(tc)
+	if err != nil {
+		return "", err
+	}
+	hash := deployment.Spec.Template.Annotations[kasConfigHashAnnotation]
+	if hash == "" {
+		return "", fmt.Errorf("%s pod template carries no %s annotation", kasDeploymentName, kasConfigHashAnnotation)
+	}
+	return hash, nil
+}
+
+// expectRenderedEventTTL asserts that the rendered kube-apiserver configuration carries want.
+// It takes a Gomega so that polling callers keep their retry handling.
+func expectRenderedEventTTL(g Gomega, tc *internal.TestContext, want string) {
+	GinkgoHelper()
+	ttl, err := kasEventTTL(tc)
+	g.Expect(err).NotTo(HaveOccurred())
+	matched, err := eventTTLMatches(ttl, want)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(matched).To(BeTrue(), "expected the rendered event-ttl %q, got %q", want, ttl)
+}
+
+// waitForRenderedEventTTL waits for the control plane operator to render want into the
+// kube-apiserver config ConfigMap.
+func waitForRenderedEventTTL(tc *internal.TestContext, want string) {
+	GinkgoHelper()
+	Eventually(func(g Gomega) {
+		expectRenderedEventTTL(g, tc, want)
+	}).WithContext(tc.Context).WithTimeout(10*time.Minute).WithPolling(10*time.Second).Should(Succeed(),
+		"the control plane operator should render --event-ttl %s without recreating the cluster", want)
+}
+
+// waitForKASRolloutComplete waits until the kube-apiserver deployment is serving the pod template
+// that carries the new configuration: the pod template has left supersededConfigHash, the latest
+// generation is observed, and every replica is updated, present, available, and no longer
+// terminating.
+//
+// Rendering --event-ttl into the config ConfigMap only proves the control plane operator agreed
+// with the field. This proves the kube-apiserver itself accepted the value: a flag the
+// kube-apiserver rejects fails at startup, so the new pods would never become available and the
+// old ones would stay up while the ConfigMap already shows the new value.
+//
+// supersededConfigHash is the hash observed before the change. Pass an empty string only when
+// there is no previous configuration to leave behind, because the deployment reaches a fully
+// available state on the old pod template long before the control plane operator replaces it.
+func waitForKASRolloutComplete(tc *internal.TestContext, supersededConfigHash string) {
+	GinkgoHelper()
+	Eventually(func(g Gomega) {
+		deployment, err := kasDeployment(tc)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(deployment.Spec.Replicas).NotTo(BeNil(), "%s deployment should have spec.replicas set", kasDeploymentName)
+
+		// The pod template has to carry the new configuration before its rollout status means
+		// anything. The control plane operator writes ConfigMaps before workloads, so a deployment
+		// it has not reached yet reports its own generation as observed and every replica as
+		// available while still running the previous --event-ttl.
+		hash := deployment.Spec.Template.Annotations[kasConfigHashAnnotation]
+		g.Expect(hash).NotTo(BeEmpty(), "%s pod template should carry the %s annotation", kasDeploymentName, kasConfigHashAnnotation)
+		if supersededConfigHash != "" {
+			g.Expect(hash).NotTo(Equal(supersededConfigHash),
+				"%s pod template still hashes to the configuration that was in place before the change", kasDeploymentName)
+		}
+
+		desired := *deployment.Spec.Replicas
+		g.Expect(deployment.Status.ObservedGeneration).To(BeNumerically(">=", deployment.Generation),
+			"%s deployment status should observe the latest generation", kasDeploymentName)
+		g.Expect(deployment.Status.UpdatedReplicas).To(Equal(desired), "%s should have all replicas updated", kasDeploymentName)
+		g.Expect(deployment.Status.Replicas).To(Equal(desired), "%s should have no surge replicas remaining", kasDeploymentName)
+		g.Expect(deployment.Status.AvailableReplicas).To(Equal(desired), "%s should have all replicas available", kasDeploymentName)
+		// Status.Replicas counts only non-terminating pods, so every check above can hold while a
+		// pod from the previous template is still serving writes on the previous TTL. The field is
+		// nil where the cluster does not track terminating replicas, which reads as none.
+		g.Expect(ptr.Deref(deployment.Status.TerminatingReplicas, 0)).To(BeZero(),
+			"%s pods from the previous rollout should have finished terminating", kasDeploymentName)
+	}).WithContext(tc.Context).WithTimeout(15*time.Minute).WithPolling(10*time.Second).Should(Succeed(),
+		"the %s deployment should roll out and stay available on the new event-ttl", kasDeploymentName)
+}
+
+// restoreEventTTL returns the HostedCluster to the configuration the spec found it in.
+//
+// Reading the default back out of the rendered configuration is not on its own evidence that the
+// restore was processed. A spec that failed early can leave the control plane operator
+// mid-reconcile on the test value: the ConfigMap would still show the default, the check would
+// pass immediately, and the in-flight reconcile would then apply the test value to whichever spec
+// runs next. So wait for the cleared field to reach the HostedControlPlane the control plane
+// operator actually renders from, and then require the default to hold rather than merely be
+// observed once.
+func restoreEventTTL(tc *internal.TestContext, hc *hyperv1.HostedCluster, restorePatch []byte) {
+	GinkgoHelper()
+
+	// Only a value that reached the pod template leaves a rollout to wait for. A spec that failed
+	// before the control plane operator rendered it has no configuration to supersede, and
+	// demanding a new hash would then block until the timeout.
+	supersededConfigHash := ""
+	if rendered, err := kasEventTTL(tc); err == nil {
+		if isDefault, err := eventTTLMatches(rendered, defaultEventTTL); err == nil && !isDefault {
+			if hash, err := kasConfigHash(tc); err == nil {
+				supersededConfigHash = hash
+			}
+		}
+	}
+
+	Expect(tc.MgmtClient.Patch(tc.Context, hc, crclient.RawPatch(types.MergePatchType, restorePatch))).
+		To(Succeed(), "failed to clear eventTTLMinutes from the HostedCluster")
+
+	Eventually(func(g Gomega) {
+		hcp := &hyperv1.HostedControlPlane{}
+		g.Expect(tc.MgmtClient.Get(tc.Context, types.NamespacedName{Namespace: tc.ControlPlaneNamespace, Name: hc.Name}, hcp)).To(Succeed())
+		if hcp.Spec.OperatorConfiguration == nil {
+			return
+		}
+		g.Expect(hcp.Spec.OperatorConfiguration.KubeAPIServer.EventTTLMinutes).To(BeZero())
+	}).WithContext(tc.Context).WithTimeout(5*time.Minute).WithPolling(10*time.Second).Should(Succeed(),
+		"clearing eventTTLMinutes should reach the HostedControlPlane the control plane operator renders from")
+
+	waitForRenderedEventTTL(tc, defaultEventTTL)
+
+	Consistently(func(g Gomega) {
+		expectRenderedEventTTL(g, tc, defaultEventTTL)
+	}).WithContext(tc.Context).WithTimeout(eventTTLRestoreSettleWindow).WithPolling(5*time.Second).Should(Succeed(),
+		"a reconcile still holding the test value should not re-render it after the restore")
+
+	// Leave the control plane settled so a later failure is attributed to the spec that caused it
+	// rather than to whichever spec shares the cluster next.
+	waitForKASRolloutComplete(tc, supersededConfigHash)
+}
+
+// configureEventTTL sets eventTTLMinutes on the HostedCluster, waits for the control plane
+// operator to render it and for the kube-apiserver to come back on the new value, and registers
+// the cleanup that restores the cluster to the configuration it was found in. The field is day-2
+// mutable, so leaving it set would hand the next spec a differently configured cluster.
+func configureEventTTL(tc *internal.TestContext, hc *hyperv1.HostedCluster, minutes int32) {
+	GinkgoHelper()
+
+	restorePatch := restoreEventTTLPatch(hc)
+	DeferCleanup(func() {
+		restoreEventTTL(tc, hc, restorePatch)
+	})
+
+	supersededConfigHash, err := kasConfigHash(tc)
+	Expect(err).NotTo(HaveOccurred())
+
+	patch := []byte(fmt.Sprintf(`{"spec":{"operatorConfiguration":{"kubeAPIServer":{"eventTTLMinutes":%d}}}}`, minutes))
+	Expect(tc.MgmtClient.Patch(tc.Context, hc, crclient.RawPatch(types.MergePatchType, patch))).
+		To(Succeed(), "failed to set eventTTLMinutes to %d on the HostedCluster", minutes)
+
+	waitForRenderedEventTTL(tc, fmt.Sprintf("%dm", minutes))
+	waitForKASRolloutComplete(tc, supersededConfigHash)
+}
+
+// eventTTLProbeEvent builds a synthetic event for the hosted cluster. The involved object is the
+// namespace the event lives in, which keeps it valid without depending on any workload: core v1
+// event validation only requires that the event namespace and the involved object namespace
+// agree, not that the referenced object exists.
+func eventTTLProbeEvent(prefix string) *corev1.Event {
+	now := metav1.Now()
+	return &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("%s-%s", prefix, utilrand.String(8)),
+			Namespace: eventTTLProbeNamespace,
+		},
+		InvolvedObject: corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Namespace",
+			Name:       eventTTLProbeNamespace,
+			Namespace:  eventTTLProbeNamespace,
+		},
+		Reason:         "HyperShiftEventTTLProbe",
+		Message:        "synthetic event written by the HyperShift event TTL e2e test",
+		Type:           corev1.EventTypeNormal,
+		Source:         corev1.EventSource{Component: "hypershift-e2e"},
+		FirstTimestamp: now,
+		LastTimestamp:  now,
+		Count:          1,
+	}
+}
+
+// createEventTTLProbe writes a probe event into the hosted cluster and registers its deletion,
+// returning the event and the moment the write completed. The whole point of the expiry spec is
+// that the kube-apiserver removes these on its own, so the cleanup tolerates an already-deleted
+// event.
+func createEventTTLProbe(tc *internal.TestContext, hostedClusterClient crclient.Client, prefix string) (*corev1.Event, time.Time) {
+	GinkgoHelper()
+
+	event := eventTTLProbeEvent(prefix)
+	Expect(onHostedCluster(tc.Context, func(reqCtx context.Context) error {
+		return hostedClusterClient.Create(reqCtx, event)
+	})).To(Succeed(), "failed to create the %s probe event", prefix)
+	writtenAt := time.Now()
+
+	DeferCleanup(func() {
+		err := onHostedCluster(tc.Context, func(reqCtx context.Context) error {
+			return hostedClusterClient.Delete(reqCtx, event)
+		})
+		if err != nil && !apierrors.IsNotFound(err) {
+			Expect(err).NotTo(HaveOccurred(), "failed to clean up the %s probe event", prefix)
+		}
+	})
+
+	return event, writtenAt
+}
+
 func EventTTLPropagationTest(getTestCtx internal.TestContextGetter) {
 	When("the event TTL is configured on a running HostedCluster", func() {
 		var tc *internal.TestContext
@@ -171,42 +449,60 @@ func EventTTLPropagationTest(getTestCtx internal.TestContextGetter) {
 			if hc.Spec.OperatorConfiguration != nil && hc.Spec.OperatorConfiguration.KubeAPIServer.EventTTLMinutes != 0 {
 				Skip("HostedCluster already sets spec.operatorConfiguration.kubeAPIServer.eventTTLMinutes")
 			}
-
-			// The field is day-2 mutable, so restore the captured configuration rather than
-			// leaving the hosted cluster configured for whichever test runs next.
-			restorePatch := restoreEventTTLPatch(hc)
-			DeferCleanup(func() {
-				Expect(tc.MgmtClient.Patch(tc.Context, hc, crclient.RawPatch(types.MergePatchType, restorePatch))).To(Succeed())
-
-				Eventually(func(g Gomega) {
-					ttl, err := kasEventTTL(tc)
-					g.Expect(err).NotTo(HaveOccurred())
-					matched, err := eventTTLMatches(ttl, defaultEventTTL)
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(matched).To(BeTrue(), "expected the default event-ttl %q, got %q", defaultEventTTL, ttl)
-				}, 10*time.Minute, 10*time.Second).Should(Succeed(), "kube-apiserver should return to the default event-ttl")
-			})
 		})
 
-		It("should render the configured value as the kube-apiserver --event-ttl flag", Label("event-ttl-propagation"), func() {
-			By("confirming the kube-apiserver starts on the 180m default")
+		It("should render the platform default --event-ttl when eventTTLMinutes is unset", Label(internal.InformingLabel), func() {
+			By("reading the rendered kube-apiserver configuration")
+			ttl, err := kasEventTTL(tc)
+			Expect(err).NotTo(HaveOccurred())
+
+			matched, err := eventTTLMatches(ttl, defaultEventTTL)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(matched).To(BeTrue(),
+				"an unconfigured HostedCluster should run the platform default event-ttl %q, got %q", defaultEventTTL, ttl)
+		})
+
+		It("should reject eventTTLMinutes outside the supported range", Label(internal.InformingLabel), func() {
+			// A CRD that wrongly admitted one of the values below would persist it on the shared
+			// HostedCluster, and the assertion that follows would end the spec before anything
+			// restored it, leaving every later spec to skip on an already-configured cluster.
+			// Register the undo before the first write so it runs on unexpected success too.
+			restorePatch := restoreEventTTLPatch(hc)
+			DeferCleanup(func() {
+				current := &hyperv1.HostedCluster{}
+				Expect(tc.MgmtClient.Get(tc.Context, crclient.ObjectKeyFromObject(hc), current)).To(Succeed())
+				if current.Spec.OperatorConfiguration == nil || current.Spec.OperatorConfiguration.KubeAPIServer.EventTTLMinutes == 0 {
+					// Both writes were rejected, which is what this spec expects.
+					return
+				}
+				restoreEventTTL(tc, current, restorePatch)
+			})
+
+			// The bounds are enforced by the CRD schema, so this proves the installed CRD carries
+			// them rather than silently accepting a value the kube-apiserver would choke on.
+			By("rejecting a value below the supported minimum")
+			belowMinimum := []byte(`{"spec":{"operatorConfiguration":{"kubeAPIServer":{"eventTTLMinutes":4}}}}`)
+			err := tc.MgmtClient.Patch(tc.Context, hc, crclient.RawPatch(types.MergePatchType, belowMinimum))
+			Expect(err).To(HaveOccurred(), "eventTTLMinutes below the 5 minute minimum should be rejected at admission")
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a validation error, got %v", err)
+
+			By("rejecting a value above the supported maximum")
+			aboveMaximum := []byte(`{"spec":{"operatorConfiguration":{"kubeAPIServer":{"eventTTLMinutes":181}}}}`)
+			err = tc.MgmtClient.Patch(tc.Context, hc, crclient.RawPatch(types.MergePatchType, aboveMaximum))
+			Expect(err).To(HaveOccurred(), "eventTTLMinutes above the 180 minute maximum should be rejected at admission")
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected a validation error, got %v", err)
+
+			By("confirming the rejected writes left the rendered configuration untouched")
 			ttl, err := kasEventTTL(tc)
 			Expect(err).NotTo(HaveOccurred())
 			matched, err := eventTTLMatches(ttl, defaultEventTTL)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(matched).To(BeTrue(), "an unconfigured HostedCluster should use the default event-ttl, got %q", ttl)
+			Expect(matched).To(BeTrue(), "a rejected write should not change the rendered event-ttl, got %q", ttl)
+		})
 
+		It("should render the configured value as the kube-apiserver --event-ttl flag", Label("event-ttl-propagation", internal.InformingLabel), func() {
 			By("setting eventTTLMinutes on the HostedCluster")
-			patch := []byte(fmt.Sprintf(`{"spec":{"operatorConfiguration":{"kubeAPIServer":{"eventTTLMinutes":%d}}}}`, eventTTLTestMinutes))
-			Expect(tc.MgmtClient.Patch(tc.Context, hc, crclient.RawPatch(types.MergePatchType, patch))).To(Succeed())
-
-			By("waiting for the value to reach the kube-apiserver config")
-			Eventually(func(g Gomega) {
-				ttl, err := kasEventTTL(tc)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(ttl).To(Equal(fmt.Sprintf("%dm", eventTTLTestMinutes)))
-			}, 10*time.Minute, 10*time.Second).Should(Succeed(),
-				"the field should propagate to the kube-apiserver without recreating the cluster")
+			configureEventTTL(tc, hc, eventTTLTestMinutes)
 
 			By("confirming the HostedCluster configuration is still reported as valid")
 			Eventually(func(g Gomega) {
@@ -224,12 +520,80 @@ func EventTTLPropagationTest(getTestCtx internal.TestContextGetter) {
 					}
 				}
 				g.Expect(found).To(BeTrue(), "ValidHostedClusterConfiguration condition not found")
-			}, 5*time.Minute, 10*time.Second).Should(Succeed())
+			}).WithContext(tc.Context).WithTimeout(5 * time.Minute).WithPolling(10 * time.Second).Should(Succeed())
+		})
+
+		It("should expire hosted cluster events once the configured TTL has elapsed", Label(internal.InformingLabel), func() {
+			// This is the user-visible contract: lowering eventTTLMinutes has to make events
+			// actually disappear from the hosted cluster, not merely change a rendered flag.
+			hostedClusterClient, err := tc.GetHostedClusterClient(hc)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("writing a control event while the cluster is still on the default TTL")
+			// The kube-apiserver attaches the TTL as an etcd lease at write time, so this event
+			// keeps the 180m default and must outlive the short-TTL probe below. It is what
+			// separates "the TTL was applied" from "something deleted every event".
+			controlEvent, _ := createEventTTLProbe(tc, hostedClusterClient, "event-ttl-control")
+
+			By("lowering eventTTLMinutes to the supported minimum")
+			configureEventTTL(tc, hc, eventTTLMinimumMinutes)
+
+			By("writing a probe event under the lowered TTL")
+			probeEvent, probeWrittenAt := createEventTTLProbe(tc, hostedClusterClient, "event-ttl-probe")
+
+			By("confirming the probe event survives most of its TTL")
+			Consistently(func(g Gomega) {
+				g.Expect(readEventTTLProbe(tc.Context, hostedClusterClient, probeEvent)).To(Succeed())
+			}).WithContext(tc.Context).
+				WithTimeout(time.Until(probeWrittenAt.Add(eventTTLRetentionFloor))).
+				WithPolling(15*time.Second).Should(Succeed(),
+				"an event written under a %d minute TTL should still be readable %s after it was written",
+				eventTTLMinimumMinutes, eventTTLRetentionFloor)
+
+			By("waiting for the kube-apiserver to expire the probe event")
+			Eventually(func(g Gomega) {
+				err := readEventTTLProbe(tc.Context, hostedClusterClient, probeEvent)
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+					"expected the probe event to be gone, got err=%v", err)
+			}).WithContext(tc.Context).
+				WithTimeout(time.Until(probeWrittenAt.Add(eventTTLExpiryBudget))).
+				WithPolling(15*time.Second).Should(Succeed(),
+				"an event written under a %d minute TTL should be removed within %s of being written",
+				eventTTLMinimumMinutes, eventTTLExpiryBudget)
+
+			By("confirming the control event written under the default TTL is still present")
+			Eventually(func(g Gomega) {
+				g.Expect(readEventTTLProbe(tc.Context, hostedClusterClient, controlEvent)).To(Succeed())
+			}).WithContext(tc.Context).WithTimeout(2*time.Minute).WithPolling(10*time.Second).Should(Succeed(),
+				"an event written before the TTL was lowered should keep its original %s TTL", defaultEventTTL)
+		})
+
+		It("should restore the platform default when eventTTLMinutes is cleared", Label(internal.InformingLabel), func() {
+			// Capture the clearing patch before the field is set: a successful Patch writes the
+			// server's response back into hc, so computing it afterwards would see the
+			// configuration this spec just added and emit a patch that empties kubeAPIServer,
+			// which MinProperties=1 rejects.
+			clearPatch := restoreEventTTLPatch(hc)
+
+			By("setting eventTTLMinutes on the HostedCluster")
+			// configureEventTTL registers the restore as a cleanup, so this spec drives the
+			// change and then asserts the revert explicitly rather than relying on teardown.
+			configureEventTTL(tc, hc, eventTTLTestMinutes)
+
+			By("clearing the field again")
+			configuredConfigHash, err := kasConfigHash(tc)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(tc.MgmtClient.Patch(tc.Context, hc, crclient.RawPatch(types.MergePatchType, clearPatch))).
+				To(Succeed(), "failed to clear eventTTLMinutes from the HostedCluster")
+
+			By("waiting for the kube-apiserver to return to the platform default")
+			waitForRenderedEventTTL(tc, defaultEventTTL)
+			waitForKASRolloutComplete(tc, configuredConfigHash)
 		})
 	})
 }
 
-var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:EventTTL] Hosted Cluster Event TTL", Label("lifecycle", "hosted-cluster-event-ttl"), func() {
+var _ = Describe("[sig-hypershift][Jira:Hypershift][OCPFeatureGate:KubeAPIServerEventTTL] Hosted Cluster Event TTL", Label("lifecycle", "hosted-cluster-event-ttl"), func() {
 	var testCtx *internal.TestContext
 
 	BeforeEach(func() {
