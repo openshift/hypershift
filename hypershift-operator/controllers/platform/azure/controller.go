@@ -366,7 +366,7 @@ func (r *AzurePrivateLinkServiceController) reconcilePrivateLinkService(ctx cont
 	pollCtx, pollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 	defer pollCancel()
 
-	resp, err := poller.PollUntilDone(pollCtx, nil)
+	resp, err := poller.PollUntilDone(pollCtx, &azruntime.PollUntilDoneOptions{Frequency: azureutil.PollFrequency})
 	if err != nil {
 		return r.handleAzureError(ctx, azPLS, "PLSCreationFailed", err)
 	}
@@ -566,7 +566,7 @@ func (r *AzurePrivateLinkServiceController) updatePLSSubscriptions(ctx context.C
 	pollCtx, pollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 	defer pollCancel()
 
-	resp, err := poller.PollUntilDone(pollCtx, nil)
+	resp, err := poller.PollUntilDone(pollCtx, &azruntime.PollUntilDoneOptions{Frequency: azureutil.PollFrequency})
 	if err != nil {
 		return r.handleAzureError(ctx, azPLS, "PLSUpdateFailed", err)
 	}
@@ -638,7 +638,7 @@ func (r *AzurePrivateLinkServiceController) delete(ctx context.Context, azPLS *h
 	deletePollCtx, deletePollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 	defer deletePollCancel()
 
-	_, err = poller.PollUntilDone(deletePollCtx, nil)
+	_, err = poller.PollUntilDone(deletePollCtx, &azruntime.PollUntilDoneOptions{Frequency: azureutil.PollFrequency})
 	if err != nil {
 		if azureutil.IsAzureNotFoundError(err) {
 			log.Info("Private Link Service already deleted during polling", "name", plsName)
@@ -811,7 +811,7 @@ func (r *AzurePrivateLinkServiceController) ensureNATSubnet(ctx context.Context,
 
 	pollCtx, pollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 	defer pollCancel()
-	result, err := poller.PollUntilDone(pollCtx, nil)
+	result, err := poller.PollUntilDone(pollCtx, &azruntime.PollUntilDoneOptions{Frequency: azureutil.PollFrequency})
 	if err != nil {
 		return "", fmt.Errorf("failed waiting for NAT subnet creation: %w", err)
 	}
