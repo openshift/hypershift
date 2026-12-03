@@ -2179,6 +2179,18 @@ func (r *reconciler) reconcileOLM(ctx context.Context, hcp *hyperv1.HostedContro
 		errs = append(errs, fmt.Errorf("failed to delete deprecated redhat-marketplace CatalogSource: %w", err))
 	}
 
+	// Cleanup: delete the package-server-manager-metrics ServiceMonitor that the CVO applied in older releases.
+	// Its manifest is now excluded from the payload (see manifestsToOmit in
+	// control-plane-operator/controllers/hostedcontrolplane/v2/cvo/deployment.go), but excluding a manifest does
+	// not remove an installed object. The CVO-created object lacks the label that the cached client's informers
+	// select on, so look it up through the uncached client. This cleanup can be removed once every release that
+	// can be upgraded from directly already contains it.
+	legacyPackageServerManagerServiceMonitor := manifests.PackageServerManagerMetricsServiceMonitor()
+	if _, err := k8sutil.DeleteIfNeeded(ctx, r.uncachedClient, legacyPackageServerManagerServiceMonitor); err != nil {
+		errs = append(errs, fmt.Errorf("failed to delete legacy ServiceMonitor %s: %w",
+			client.ObjectKeyFromObject(legacyPackageServerManagerServiceMonitor), err))
+	}
+
 	rootCA := cpomanifests.RootCASecret(hcp.Namespace)
 	if err := r.cpClient.Get(ctx, client.ObjectKeyFromObject(rootCA), rootCA); err != nil {
 		errs = append(errs, fmt.Errorf("failed to get root ca cert from control plane namespace: %w", err))
