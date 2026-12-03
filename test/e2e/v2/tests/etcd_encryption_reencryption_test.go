@@ -18,7 +18,11 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -309,6 +313,82 @@ type rotationCase struct {
 	verifyProviderField func(hc *hyperv1.HostedCluster, alternate string)
 }
 
+// dumpKMSProviderLogs captures current and previous logs from all KMS provider sidecar
+// containers in the control plane namespace and writes them to artifactDir. It is called
+// from a DeferCleanup registered after the rotation-revert cleanup so that it fires first
+// (LIFO order). It covers the stall/timeout failure path; stage-2 rollout replaces the
+// stage-1 pods before rotation completes, so logs on the success path are not guaranteed.
+func dumpKMSProviderLogs(ctx context.Context, kubeClient kubernetes.Interface, controlPlaneNamespace, artifactDir string) {
+	if artifactDir == "" {
+		return
+	}
+	if err := os.MkdirAll(artifactDir, 0755); err != nil {
+		GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to create artifact dir %s: %v\n", artifactDir, err)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	pods, err := kubeClient.CoreV1().Pods(controlPlaneNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "app=kube-apiserver",
+	})
+	if err != nil {
+		GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to list KAS pods: %v\n", err)
+		return
+	}
+
+	kmsContainers := map[string]bool{
+		"azure-kms-provider-active": true,
+		"azure-kms-provider-backup": true,
+		"aws-kms-active":            true,
+		"aws-kms-backup":            true,
+	}
+
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		for _, cs := range pod.Status.ContainerStatuses {
+			if !kmsContainers[cs.Name] {
+				continue
+			}
+			for _, previous := range []bool{false, true} {
+				suffix := "current"
+				if previous {
+					suffix = "previous"
+				}
+				req := kubeClient.CoreV1().Pods(controlPlaneNamespace).GetLogs(pod.Name, &corev1.PodLogOptions{
+					Container: cs.Name,
+					Previous:  previous,
+					TailLines: ptr.To(int64(5000)),
+				})
+				logStream, err := req.Stream(ctx)
+				if err != nil {
+					// "not found" is expected for previous logs when the container has never restarted.
+					if previous && strings.Contains(err.Error(), "not found") {
+						continue
+					}
+					GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to stream %s logs for %s/%s: %v\n", suffix, pod.Name, cs.Name, err)
+					continue
+				}
+				logBytes, err := io.ReadAll(logStream)
+				if closeErr := logStream.Close(); closeErr != nil {
+					GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to close log stream for %s/%s: %v\n", pod.Name, cs.Name, closeErr)
+				}
+				if err != nil {
+					GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to read %s logs for %s/%s: %v\n", suffix, pod.Name, cs.Name, err)
+				}
+				if len(logBytes) == 0 {
+					continue
+				}
+				fileName := filepath.Join(artifactDir, fmt.Sprintf("kms-provider-%s-%s-%s.log", pod.Name, cs.Name, suffix))
+				if writeErr := os.WriteFile(fileName, logBytes, 0644); writeErr != nil {
+					GinkgoWriter.Printf("WARNING: dumpKMSProviderLogs: failed to write %s: %v\n", fileName, writeErr)
+				}
+			}
+		}
+	}
+}
+
 // runRotationTest executes the shared rotation lifecycle body for the given rotationCase.
 // It handles: baseline wait, alternate-key precondition, rotate patch, restore cleanup,
 // started/complete waits, status verification, KAS health/logs, and condition bubble-up.
@@ -340,6 +420,13 @@ func runRotationTest(g Gomega, tc *internal.TestContext, rc rotationCase) {
 
 	mgmtKubeClient, err := kubernetes.NewForConfig(tc.MgmtRESTConfig)
 	g.Expect(err).NotTo(HaveOccurred(), "failed to create management cluster kubernetes clientset")
+
+	// Capture KMS provider sidecar logs before the rotation revert replaces the pod.
+	// Registered after the revert DeferCleanup so it fires first (LIFO order), while
+	// any crash-looping container still exists and its logs are still retrievable.
+	DeferCleanup(func() {
+		dumpKMSProviderLogs(tc.Context, mgmtKubeClient, tc.ControlPlaneNamespace, tc.ArtifactDir)
+	})
 
 	kasBaseline := captureKASRestartCounts(g, ctx, tc.MgmtClient, tc.ControlPlaneNamespace)
 	rotateAndWait(g, ctx, tc, hcKey, func(hc *hyperv1.HostedCluster) {
@@ -563,6 +650,12 @@ func AzureKMSConsecutiveKeyRotationTest(getTestCtx internal.TestContextGetter) {
 
 			mgmtKubeClient, err := kubernetes.NewForConfig(tc.MgmtRESTConfig)
 			Expect(err).NotTo(HaveOccurred(), "failed to create management cluster kubernetes clientset")
+
+			// Log capture fires before the revert cleanup (LIFO) so KMS provider
+			// sidecar containers still exist when logs are retrieved.
+			DeferCleanup(func() {
+				dumpKMSProviderLogs(tc.Context, mgmtKubeClient, tc.ControlPlaneNamespace, tc.ArtifactDir)
+			})
 
 			By("Performing first key rotation: original -> alternate")
 			kas1Baseline := captureKASRestartCounts(Default, ctx, tc.MgmtClient, tc.ControlPlaneNamespace)
