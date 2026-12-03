@@ -115,15 +115,12 @@ func waitForNamedCertCleanupRollout(ctx context.Context, c crclient.Client, base
 	return nil
 }
 
-// deleteUnmountedNamedCertSecret deletes the copied named certificate Secret unless the kube-apiserver Deployment
-// template still mounts it, so that cleanup after a failed rollout check never removes a Secret new pods still need.
-func deleteUnmountedNamedCertSecret(ctx context.Context, c crclient.Client, baseline kasRolloutBaseline) error {
-	deployment := &appsv1.Deployment{}
-	if err := c.Get(ctx, crclient.ObjectKey{Namespace: baseline.namespace, Name: baseline.name}, deployment); err != nil {
+// deleteNamedCertSecretAfterRollout deletes the copied named certificate Secret only after
+// waitForNamedCertCleanupRollout confirms that the kube-apiserver rollout removing it has completed. Until then old
+// replicas can still mount the Secret, so after an unsuccessful wait the Secret is left for namespace teardown.
+func deleteNamedCertSecretAfterRollout(ctx context.Context, c crclient.Client, baseline kasRolloutBaseline, interval, timeout time.Duration) error {
+	if err := waitForNamedCertCleanupRollout(ctx, c, baseline, interval, timeout); err != nil {
 		return fmt.Errorf("not deleting secret %s/%s: %w", baseline.namespace, baseline.secretName, err)
-	}
-	if podSpecMountsSecret(&deployment.Spec.Template.Spec, baseline.secretName) {
-		return fmt.Errorf("not deleting secret %s/%s: deployment %s still mounts it", baseline.namespace, baseline.secretName, baseline.name)
 	}
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: baseline.namespace, Name: baseline.secretName}}
 	if err := c.Delete(ctx, secret); err != nil {
