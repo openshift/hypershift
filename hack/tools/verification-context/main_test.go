@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 
 	. "github.com/onsi/gomega"
 )
@@ -351,6 +354,8 @@ func TestSelectRefs(t *testing.T) {
 		{name: "When a HyperShift primary has a HyperShift workdir extra-ref, it should reject the contradiction", metadata: `{"refs":{"org":"openshift","repo":"hypershift"},"extra_refs":[{"org":"` + mirrorOrg + `","repo":"hypershift","workdir":true}]}`, err: "conflicting workdir"},
 		{name: "When a periodic job declares no primary refs, it should allow local inputs", metadata: periodicJobSpec},
 		{name: "When a periodic job carries primary repository environment, it should fail", metadata: periodicJobSpec, owner: "openshift", repo: "release", err: "identity"},
+		{name: "When a base revision alias would override the canonical base, it should fail", metadata: `{"refs":{"org":"openshift","repo":"hypershift","base_sha":"` + strings.Repeat("a", 40) + `","base_\u017fha":"` + strings.Repeat("b", 40) + `","pulls":[{"sha":"` + strings.Repeat("c", 40) + `"}]}}`, err: "noncanonical context field"},
+		{name: "When a workdir alias would select a foreign workdir, it should fail", metadata: `{"refs":{"org":"openshift","repo":"release"},"extra_refs":[{"org":"openshift","repo":"hypershift","wor\u212adir":true}]}`, err: "noncanonical context field"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Parallel()
@@ -375,25 +380,60 @@ func TestSelectRefs(t *testing.T) {
 
 func TestValidateJSON(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []struct {
+	type jsonScenario struct {
 		name, value string
 		valid       bool
-	}{
+		err         string
+	}
+	scenarios := []jsonScenario{
 		{name: "When nested metadata is valid, it should accept it", value: `{"refs":{"org":"openshift"},"extra_refs":[]}`, valid: true},
+		{name: "When every context field is canonical, it should accept it", value: `{"type":"presubmit","refs":{"org":"openshift","repo":"hypershift","base_sha":"a","workdir":false,"pulls":[{"sha":"b"}]},"extra_refs":[{"org":"openshift","repo":"release","workdir":true}]}`, valid: true},
 		{name: "When JSON has trailing data, it should fail", value: `{} {}`},
-		{name: "When JSON has duplicate keys, it should fail", value: `{"refs":{"org":"a","org":"b"}}`},
+		{name: "When JSON has duplicate keys, it should fail", value: `{"refs":{"org":"a","org":"b"}}`, err: "duplicate field"},
 		{name: "When JSON is incomplete, it should fail", value: `{"refs":`},
-		{name: "When top-level refs has a case alias, it should fail", value: `{"refs":{},"Refs":{}}`},
-		{name: "When repository identity has a case alias, it should fail", value: `{"refs":{"repo":"release","Repo":"hypershift"}}`},
-		{name: "When base revision has a case alias, it should fail", value: `{"refs":{"base_sha":"a","Base_Sha":"b"}}`},
-		{name: "When pull revision has a case alias, it should fail", value: `{"refs":{"pulls":[{"sha":"a","SHA":"b"}]}}`},
-		{name: "When job type has a case alias, it should fail", value: `{"type":"periodic","Type":"presubmit"}`},
+		{name: "When a context field is null, it should fail", value: `{"refs":null}`, err: "null metadata is not supported"},
+		{name: "When top-level refs has a case alias, it should fail", value: `{"refs":{},"Refs":{}}`, err: "noncanonical context field"},
+		{name: "When repository identity has a case alias, it should fail", value: `{"refs":{"repo":"release","Repo":"hypershift"}}`, err: "noncanonical context field"},
+		{name: "When base revision has a case alias, it should fail", value: `{"refs":{"base_sha":"a","Base_Sha":"b"}}`, err: "noncanonical context field"},
+		{name: "When pull revision has a case alias, it should fail", value: `{"refs":{"pulls":[{"sha":"a","SHA":"b"}]}}`, err: "noncanonical context field"},
+		{name: "When job type has a case alias, it should fail", value: `{"type":"periodic","Type":"presubmit"}`, err: "noncanonical context field"},
+		{name: "When base revision has a long s alias beside its canonical name, it should fail", value: `{"refs":{"base_sha":"a","base_\u017fha":"b"}}`, err: "noncanonical context field"},
+		{name: "When a pull revision uses only a long s alias, it should fail", value: `{"refs":{"pulls":[{"\u017fha":"a"}]}}`, err: "noncanonical context field"},
+		{name: "When workdir uses an escaped Kelvin sign alias, it should fail", value: `{"extra_refs":[{"wor\u212adir":true}]}`, err: "noncanonical context field"},
 		{name: "When unrelated fields contain null, it should preserve Prow compatibility", value: `{"decoration_config":null}`, valid: true},
-	} {
+		{name: "When unrelated fields contain case folding runes, it should accept them", value: `{"decoration_config":{"\u017fkip":true,"\u212aey":"value"}}`, valid: true},
+	}
+	// Every spelling that encoding/json would bind to a context field must be
+	// rejected unless it is exactly canonical.
+	for _, field := range contextFields {
+		for index, letter := range field {
+			for folded := unicode.SimpleFold(letter); folded != letter; folded = unicode.SimpleFold(folded) {
+				alias := field[:index] + string(folded) + field[index+len(string(letter)):]
+				key, err := json.Marshal(alias)
+				NewWithT(t).Expect(err).NotTo(HaveOccurred())
+				target := reflect.New(reflect.StructOf([]reflect.StructField{{Name: "Field", Type: reflect.TypeOf(""), Tag: reflect.StructTag(`json:"` + field + `"`)}}))
+				NewWithT(t).Expect(json.Unmarshal([]byte(`{`+string(key)+`:"bound"}`), target.Interface())).To(Succeed())
+				NewWithT(t).Expect(target.Elem().Field(0).String()).To(Equal("bound"), "encoding/json must bind %+q to %s", alias, field)
+				scenarios = append(scenarios, jsonScenario{
+					name:  fmt.Sprintf("When %s is spelled as the decoder alias %+q, it should fail", field, alias),
+					value: `{` + string(key) + `:"value"}`,
+					err:   "noncanonical context field",
+				})
+			}
+		}
+	}
+	for _, scenario := range scenarios {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Parallel()
 			err := validateJSON(json.NewDecoder(strings.NewReader(scenario.value)))
-			NewWithT(t).Expect(err == nil).To(Equal(scenario.valid))
+			if scenario.valid {
+				NewWithT(t).Expect(err).NotTo(HaveOccurred())
+				return
+			}
+			NewWithT(t).Expect(err).To(HaveOccurred())
+			if scenario.err != "" {
+				NewWithT(t).Expect(err).To(MatchError(ContainSubstring(scenario.err)))
+			}
 		})
 	}
 }

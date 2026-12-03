@@ -30,6 +30,13 @@ const (
 	modeExtraRefPulls   = "extra-ref-pulls"
 )
 
+// contextFields are the JOB_SPEC field names the resolver decodes.
+// encoding/json binds an object key to a field when the names are equal
+// under Unicode simple case folding, the rule strings.EqualFold implements,
+// so validateJSON rejects every spelling that folds to one of these names
+// unless it is exactly canonical.
+var contextFields = []string{"type", "refs", "extra_refs", "org", "repo", "base_sha", "workdir", "pulls", "sha"}
+
 // Make $(origin) values that change override precedence.
 const (
 	originUndefined   = "undefined"
@@ -288,12 +295,14 @@ func validateJSON(decoder *json.Decoder) error {
 					return fmt.Errorf("duplicate field %q", name)
 				}
 				seen[name] = true
-				switch strings.ToLower(name) {
-				case "type", "refs", "extra_refs", "org", "repo", "base_sha", "workdir", "pulls", "sha":
-					if name != strings.ToLower(name) {
-						return fmt.Errorf("noncanonical context field %q", name)
+				for _, field := range contextFields {
+					if strings.EqualFold(name, field) {
+						if name != field {
+							return fmt.Errorf("noncanonical context field %q", name)
+						}
+						required = true
+						break
 					}
-					required = true
 				}
 			}
 			if err := walk(required); err != nil {
