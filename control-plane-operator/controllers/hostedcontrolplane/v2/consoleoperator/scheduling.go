@@ -1,0 +1,170 @@
+package consoleoperator
+
+import (
+	"fmt"
+	"maps"
+
+	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	kasv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/kas"
+	"github.com/openshift/hypershift/support/config"
+	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
+
+	corev1 "k8s.io/api/core/v1"
+
+	"sigs.k8s.io/yaml"
+)
+
+const (
+	// schedulingConfigMapKey is the data key of the console-scheduling
+	// ConfigMap (named in the console-scheduling.yaml asset) holding the
+	// scheduling template.
+	schedulingConfigMapKey = "scheduling.yaml"
+
+	// socks5ProxyServingPort is the port the konnectivity socks5 proxy
+	// sidecar serves on inside the operand pod (the konnectivity-socks5-proxy
+	// binary's default).
+	socks5ProxyServingPort = 8090
+)
+
+// consoleSchedulingTemplate is the scheduling template rendered into the
+// console-scheduling ConfigMap. The console-operator parses it (upstream
+// pkg/console/placement/scheduling.go) to place its operand: without it the
+// operator never goes Available and its downloads sync degrades with
+// KonnectivityRequired.
+//
+// TODO: the field names follow the enhancement plan; pin them against the
+// operator's template parser once the upstream console-operator placement
+// pull requests merge.
+type consoleSchedulingTemplate struct {
+	// APIServerURL is the hosted cluster kube-apiserver endpoint the operand
+	// connects through. Empty until the endpoint is known; the operator
+	// applies its own default then.
+	APIServerURL      string              `json:"apiServerURL"`
+	Replicas          int32               `json:"replicas"`
+	PriorityClassName string              `json:"priorityClassName"`
+	NodeSelector      map[string]string   `json:"nodeSelector,omitempty"`
+	Tolerations       []corev1.Toleration `json:"tolerations,omitempty"`
+	PodLabels         map[string]string   `json:"podLabels"`
+
+	KonnectivitySidecar konnectivitySidecarTemplate `json:"konnectivitySidecar"`
+	TokenMinterSidecar  tokenMinterSidecarTemplate  `json:"tokenMinterSidecar"`
+}
+
+// konnectivitySidecarTemplate describes the konnectivity socks5 proxy sidecar
+// the operand pod runs to reach the guest cluster's network: image and
+// command (the operator takes both from the template, with its own
+// defaults), the guest kubeconfig secret, and the konnectivity proxy client
+// certificate and CA references.
+type konnectivitySidecarTemplate struct {
+	Image            string   `json:"image"`
+	Command          []string `json:"command"`
+	KubeconfigSecret string   `json:"kubeconfigSecret"`
+	ProxyCertSecret  string   `json:"proxyCertSecret"`
+	ProxyCAConfigMap string   `json:"proxyCAConfigMap"`
+}
+
+// tokenMinterSidecarTemplate describes the token-minter sidecar that keeps a
+// guest service account token minted for the operand: image, the OIDC
+// audience to bind the token to, the guest service account to mint for, and
+// the kubeconfig secret used to mint it.
+type tokenMinterSidecarTemplate struct {
+	Image                   string `json:"image"`
+	Audience                string `json:"audience"`
+	ServiceAccountNamespace string `json:"serviceAccountNamespace"`
+	ServiceAccountName      string `json:"serviceAccountName"`
+	KubeconfigSecret        string `json:"kubeconfigSecret"`
+}
+
+// adaptConsoleSchedulingConfigMap renders the console-scheduling ConfigMap
+// from the HCP: the operand is a request-serving control plane workload, so
+// the scheduling values mirror what the component framework applies to its
+// own deployments (DefaultReplicas, priorityClass, setControlPlaneIsolation,
+// setLabels), and the sidecars mirror the framework's konnectivity and
+// token-minter container injection.
+func adaptConsoleSchedulingConfigMap(cpContext component.WorkloadContext, cm *corev1.ConfigMap) error {
+	hcp := cpContext.HCP
+
+	replicas := int32(2)
+	if hcp.Spec.ControllerAvailabilityPolicy == hyperv1.SingleReplica {
+		replicas = 1
+	}
+
+	tolerations := []corev1.Toleration{
+		{
+			Key:      "hypershift.openshift.io/control-plane",
+			Operator: corev1.TolerationOpEqual,
+			Value:    "true",
+			Effect:   corev1.TaintEffectNoSchedule,
+		},
+		{
+			Key:      hyperv1.HostedClusterLabel,
+			Operator: corev1.TolerationOpEqual,
+			Value:    hcp.Namespace,
+			Effect:   corev1.TaintEffectNoSchedule,
+		},
+	}
+	if hcp.Annotations[hyperv1.TopologyAnnotation] == hyperv1.DedicatedRequestServingComponentsTopology {
+		tolerations = append(tolerations, corev1.Toleration{
+			Key:      hyperv1.RequestServingComponentLabel,
+			Operator: corev1.TolerationOpEqual,
+			Value:    "true",
+			Effect:   corev1.TaintEffectNoSchedule,
+		})
+	}
+
+	podLabels := map[string]string{
+		hyperv1.RequestServingComponentLabel: "true",
+	}
+	maps.Copy(podLabels, hcp.Spec.Labels)
+
+	apiServerURL := ""
+	if endpoint := hcp.Status.ControlPlaneEndpoint; endpoint.Host != "" {
+		apiServerURL = fmt.Sprintf("https://%s:%d", endpoint.Host, endpoint.Port)
+	}
+
+	kubeconfigSecret := manifests.KASServiceKubeconfigSecret(hcp.Namespace).Name
+	template := consoleSchedulingTemplate{
+		APIServerURL:      apiServerURL,
+		Replicas:          replicas,
+		PriorityClassName: config.DefaultPriorityClass,
+		NodeSelector:      hcp.Spec.NodeSelector,
+		Tolerations:       tolerations,
+		PodLabels:         podLabels,
+		KonnectivitySidecar: konnectivitySidecarTemplate{
+			// konnectivity-socks5-proxy runs from the combined CPO image via
+			// command, like every other konnectivity sidecar.
+			Image: cpContext.ReleaseImageProvider.GetImage(podspec.CPOImageName),
+			Command: []string{
+				"/usr/bin/control-plane-operator",
+				"konnectivity-socks5-proxy",
+				"--konnectivity-hostname=" + manifests.KonnectivityServerLocalService(hcp.Namespace).Name,
+				fmt.Sprintf("--konnectivity-port=%d", kasv2.KonnectivityServerLocalPort),
+				fmt.Sprintf("--serving-port=%d", socks5ProxyServingPort),
+			},
+			KubeconfigSecret: kubeconfigSecret,
+			ProxyCertSecret:  manifests.KonnectivityClientSecret(hcp.Namespace).Name,
+			ProxyCAConfigMap: manifests.KonnectivityCAConfigMap(hcp.Namespace).Name,
+		},
+		TokenMinterSidecar: tokenMinterSidecarTemplate{
+			// The token-minter binary ships in the hypershift image, sourced
+			// from the control plane release like the CNO's sidecars.
+			Image:                   cpContext.ReleaseImageProvider.GetImage("token-minter"),
+			Audience:                hcp.Spec.IssuerURL,
+			ServiceAccountNamespace: "openshift-console-operator",
+			ServiceAccountName:      "console-operator",
+			KubeconfigSecret:        kubeconfigSecret,
+		},
+	}
+
+	data, err := yaml.Marshal(template)
+	if err != nil {
+		return fmt.Errorf("failed to marshal the console scheduling template: %w", err)
+	}
+	if cm.Data == nil {
+		cm.Data = map[string]string{}
+	}
+	cm.Data[schedulingConfigMapKey] = string(data)
+	return nil
+}

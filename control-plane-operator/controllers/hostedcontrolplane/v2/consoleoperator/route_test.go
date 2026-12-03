@@ -121,7 +121,7 @@ func TestAdaptConsoleRoute(t *testing.T) {
 	}
 }
 
-func TestConsoleRoutePredicate(t *testing.T) {
+func TestConsolePlacementResourcePredicate(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
@@ -167,7 +167,7 @@ func TestConsoleRoutePredicate(t *testing.T) {
 
 			g := NewWithT(t)
 
-			g.Expect(consoleRoutePredicate(component.WorkloadContext{HCP: tc.hcp})).To(Equal(tc.expected))
+			g.Expect(consolePlacementResourcePredicate(component.WorkloadContext{HCP: tc.hcp})).To(Equal(tc.expected))
 		})
 	}
 }

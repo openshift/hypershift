@@ -28,12 +28,13 @@ const (
 	ConsoleServicePort = int32(8443)
 )
 
-// consoleRoutePredicate guards the Route on the console hostname resolving:
-// during bootstrap the API endpoint is not known yet, so the derived hostname
-// does not exist. The component predicate already ensures console placement
-// is enabled; the Route is created on a later reconcile once the endpoint is
-// known (never an error).
-func consoleRoutePredicate(cpContext component.WorkloadContext) bool {
+// consolePlacementResourcePredicate guards the operand-facing manifests (the
+// console Route and the console-scheduling ConfigMap) on the console hostname
+// resolving: during bootstrap the API endpoint is not known yet, so the
+// derived hostname does not exist. The component predicate already ensures
+// console placement is enabled; the resources are created on a later
+// reconcile once the endpoint is known (never an error).
+func consolePlacementResourcePredicate(cpContext component.WorkloadContext) bool {
 	hostname, err := ResolveConsoleHostname(cpContext.HCP)
 	return err == nil && hostname != ""
 }

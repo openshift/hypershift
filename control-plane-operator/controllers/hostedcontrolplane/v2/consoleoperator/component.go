@@ -49,7 +49,12 @@ func NewComponent() component.ControlPlaneComponent {
 		WithManifestAdapter(
 			"route.yaml",
 			component.WithAdaptFunction(adaptConsoleRoute),
-			component.WithPredicate(consoleRoutePredicate),
+			component.WithPredicate(consolePlacementResourcePredicate),
+		).
+		WithManifestAdapter(
+			"console-scheduling.yaml",
+			component.WithAdaptFunction(adaptConsoleSchedulingConfigMap),
+			component.WithPredicate(consolePlacementResourcePredicate),
 		).
 		WithDependencies(oapiv2.ComponentName).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
