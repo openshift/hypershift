@@ -40,11 +40,9 @@ func (arm64np *NodePoolArm64CreateTest) BuildNodePoolManifest(defaultNodepool hy
 		nodePool.Spec.Platform.AWS.InstanceType = "m6g.large"
 	} else if nodePool.Spec.Platform.Type == hyperv1.AzurePlatform {
 		nodePool.Spec.Platform.Azure.VMSize = "Standard_D4ps_v5"
-		nodePool.Spec.Platform.Azure.Image.Type = hyperv1.AzureMarketplace
-		nodePool.Spec.Platform.Azure.Image.AzureMarketplace.Publisher = "azureopenshift"
-		nodePool.Spec.Platform.Azure.Image.AzureMarketplace.Offer = "aro4"
-		nodePool.Spec.Platform.Azure.Image.AzureMarketplace.SKU = "419-arm"
-		nodePool.Spec.Platform.Azure.Image.AzureMarketplace.Version = "419.6.20250523"
+		// Let the controller select the marketplace image for this NodePool's architecture.
+		// Leaving AzureMarketplace nil signals the controller to auto-detect from the release payload.
+		nodePool.Spec.Platform.Azure.Image = hyperv1.AzureVMImage{Type: hyperv1.AzureMarketplace}
 	}
 
 	return nodePool, nil
