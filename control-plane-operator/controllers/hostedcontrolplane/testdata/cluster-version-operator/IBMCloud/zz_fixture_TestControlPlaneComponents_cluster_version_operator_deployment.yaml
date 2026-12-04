@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 0c5bf2c07a132d521b4791405bd4993e047ad9aaa72de9c5c98f482fcf2bfb6d
+    hypershift.openshift.io/desired-state-hash: 6747f9ab94ea6b33373c7cb35714845ae7ae5ca9d6a6e8fd00bf1056058c08ce
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-version-operator
@@ -256,6 +256,29 @@ spec:
         - mountPath: /var/payload
           name: payload
       - args:
+        - prepare-cvo-bootstrap-manifests
+        - /var/payload
+        command:
+        - /usr/bin/control-plane-operator
+        image: controlplane-operator
+        imagePullPolicy: IfNotPresent
+        name: prepare-bootstrap-manifests
+        resources:
+          requests:
+            cpu: 10m
+            memory: 20Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/payload
+          name: payload
+      - args:
         - -c
         - |
           #!/bin/bash
@@ -273,14 +296,14 @@ spec:
           # an unexpectedly missing CRD from failing on the unexpanded glob; the
           # clusterversion apply below surfaces a clear error instead.
           shopt -s nullglob
-          clusterversion_crds=(/var/payload/manifests/0000_00_cluster-version-operator_01_clusterversions*)
+          clusterversion_crds=(/var/payload/bootstrap-manifests/0000_00_cluster-version-operator_01_clusterversions*)
           if [[ ${#clusterversion_crds[@]} -gt 0 ]]; then
             oc apply -f "${clusterversion_crds[@]}"
           fi
           oc apply -f /tmp/clusterversion.json
           while true; do
             echo "Applying CVO bootstrap manifests..."
-            if oc apply -f /var/payload/manifests; then
+            if oc apply -f /var/payload/bootstrap-manifests; then
               echo "Bootstrap manifests applied successfully."
               break
             fi
