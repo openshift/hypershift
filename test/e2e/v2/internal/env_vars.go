@@ -144,6 +144,11 @@ func init() {
 		false,
 	)
 	RegisterEnvVar(
+		"SHARED_DIR",
+		"Directory for the lifecycle manifest and other files passed between v2 CI steps.",
+		false,
+	)
+	RegisterEnvVar(
 		"KUBECONFIG_SOURCE",
 		"Management-cluster kubeconfig for the source role in a cross-cluster restore test.",
 		false,
