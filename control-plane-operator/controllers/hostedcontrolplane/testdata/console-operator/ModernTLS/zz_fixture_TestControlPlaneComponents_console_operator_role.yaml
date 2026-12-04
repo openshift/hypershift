@@ -2,7 +2,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 6988cc7e68e7dda89a62a315043759fbc12b6a68cec3512123c5be0152414886
+    hypershift.openshift.io/desired-state-hash: a6991dd88cd7eb35b334f7595321d3d99c6d555d30307ffbfaa20cf31f5c8f64
   name: console-operator
   namespace: hcp-namespace
   ownerReferences:
@@ -17,11 +17,7 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - services
   - configmaps
-  - secrets
-  - serviceaccounts
-  - events
   verbs:
   - get
   - list
@@ -30,6 +26,62 @@ rules:
   - update
   - delete
   - patch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - console-oauth-config
+  - session-secret
+  resources:
+  - secrets
+  verbs:
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resourceNames:
+  - cpo-console-serving-cert
+  - cpo-downloads-serving-cert
+  resources:
+  - secrets
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - console
+  - downloads
+  resources:
+  - services
+  verbs:
+  - update
+  - patch
+  - delete
 - apiGroups:
   - apps
   resources:
@@ -39,9 +91,17 @@ rules:
   - list
   - watch
   - create
+- apiGroups:
+  - apps
+  resourceNames:
+  - console
+  - downloads
+  resources:
+  - deployments
+  verbs:
   - update
-  - delete
   - patch
+  - delete
 - apiGroups:
   - route.openshift.io
   resources:
@@ -51,9 +111,17 @@ rules:
   - list
   - watch
   - create
+- apiGroups:
+  - route.openshift.io
+  resourceNames:
+  - console
+  - downloads
+  resources:
+  - routes
+  verbs:
   - update
-  - delete
   - patch
+  - delete
 - apiGroups:
   - policy
   resources:
@@ -63,6 +131,14 @@ rules:
   - list
   - watch
   - create
+- apiGroups:
+  - policy
+  resourceNames:
+  - console
+  - downloads
+  resources:
+  - poddisruptionbudgets
+  verbs:
   - update
-  - delete
   - patch
+  - delete

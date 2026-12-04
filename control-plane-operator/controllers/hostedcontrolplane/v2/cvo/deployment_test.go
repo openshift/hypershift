@@ -376,7 +376,11 @@ func TestResourcesToRemove(t *testing.T) {
 					"*v1.Deployment/openshift-console/downloads",
 					"*v1.Service/openshift-console/console",
 					"*v1.Service/openshift-console/downloads",
+					"*v1.Service/openshift-console/console-redirect",
 					"*v1.Route/openshift-console/console",
+					"*v1.Route/openshift-console/downloads",
+					"*v1.PodDisruptionBudget/openshift-console/console",
+					"*v1.PodDisruptionBudget/openshift-console/downloads",
 				))
 			},
 		},

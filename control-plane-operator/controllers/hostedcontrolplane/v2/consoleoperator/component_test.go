@@ -18,6 +18,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -253,6 +254,52 @@ func newServingCertTestContext(t *testing.T, console hyperv1.ConsoleConfig, obje
 		UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("5.1.0-ec.3")),
 		SkipCertificateSigning:   true,
 	}
+}
+
+func TestAdaptRole(t *testing.T) {
+	t.Parallel()
+
+	readOnlySecretsRule := func(role *rbacv1.Role) *rbacv1.PolicyRule {
+		for i, rule := range role.Rules {
+			if len(rule.Verbs) == 1 && rule.Verbs[0] == "get" && len(rule.Resources) == 1 && rule.Resources[0] == "secrets" {
+				return &role.Rules[i]
+			}
+		}
+		t.Fatal("the Role has no read-only secrets rule")
+		return nil
+	}
+
+	t.Run("When the certificate secrets resolve to the fallbacks, it should scope the get rule to them", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := newServingCertTestContext(t, hyperv1.ConsoleConfig{
+			Placement: hyperv1.ConsolePlacementControlPlane,
+			Hostname:  "console.example.com",
+		})
+		g.Expect(NewComponent().Reconcile(cpContext)).To(Succeed())
+
+		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: ComponentName, Namespace: "clusters-example"}}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(role), role)).To(Succeed())
+		g.Expect(readOnlySecretsRule(role).ResourceNames).To(ConsistOf(ConsoleServingCertSecretName, DownloadsServingCertSecretName))
+	})
+
+	t.Run("When the user provides certificate secrets, it should scope the get rule to those names", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := newServingCertTestContext(t, hyperv1.ConsoleConfig{
+			Placement:              hyperv1.ConsolePlacementControlPlane,
+			Hostname:               "console.example.com",
+			ServingCertSecretName:   "user-console-cert",
+			DownloadsCertSecretName: "user-downloads-cert",
+		})
+		g.Expect(NewComponent().Reconcile(cpContext)).To(Succeed())
+
+		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: ComponentName, Namespace: "clusters-example"}}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(role), role)).To(Succeed())
+		g.Expect(readOnlySecretsRule(role).ResourceNames).To(ConsistOf("user-console-cert", "user-downloads-cert"))
+	})
 }
 
 func TestConsoleServingCertSecretLifecycle(t *testing.T) {

@@ -148,6 +148,20 @@ func (r *GCPPrivateServiceConnectReconciler) SetupWithManager(mgr ctrl.Manager) 
 			MaxConcurrentReconciles: 10,
 		}).
 		Watches(&hyperv1.HostedControlPlane{}, handler.Funcs{UpdateFunc: r.enqueueOnAccessOrResourceLabelsChange(mgr.GetLogger())}).
+		// The console and downloads Routes are created by the console-operator
+		// (they carry no owner references) and hold the hostnames this
+		// controller publishes through the ExternalName services; without a
+		// watch, a newly created Route only converges on the periodic requeue.
+		// The controller is only set up on clusters with the Route CRD
+		// (see setupPrivatePlatformControllers).
+		Watches(&routev1.Route{}, handler.Funcs{
+			CreateFunc: func(ctx context.Context, e event.TypedCreateEvent[client.Object], q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				r.enqueueOnConsoleRouteChange(ctx, e.Object, q)
+			},
+			UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+				r.enqueueOnConsoleRouteChange(ctx, e.ObjectNew, q)
+			},
+		}).
 		Build(r)
 	if err != nil {
 		return fmt.Errorf("failed setting up with a controller manager: %w", err)
@@ -155,6 +169,24 @@ func (r *GCPPrivateServiceConnectReconciler) SetupWithManager(mgr ctrl.Manager) 
 	r.Client = mgr.GetClient()
 
 	return nil
+}
+
+// enqueueOnConsoleRouteChange enqueues the GCPPrivateServiceConnect resources
+// in a console or downloads Route's namespace. Other Routes are ignored: the
+// api and oauth hostnames come from immutable strategy fields and are already
+// covered by the HostedControlPlane watch.
+func (r *GCPPrivateServiceConnectReconciler) enqueueOnConsoleRouteChange(ctx context.Context, route client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	if !manifests.IsConsoleOperandRoute(route.GetName()) {
+		return
+	}
+	gcpPrivateServiceConnectList := &hyperv1.GCPPrivateServiceConnectList{}
+	if err := r.List(ctx, gcpPrivateServiceConnectList, client.InNamespace(route.GetNamespace())); err != nil {
+		ctrl.Log.Error(err, "enqueueOnConsoleRouteChange: cannot list gcpprivateserviceconnects", "namespace", route.GetNamespace())
+		return
+	}
+	for i := range gcpPrivateServiceConnectList.Items {
+		q.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&gcpPrivateServiceConnectList.Items[i])})
+	}
 }
 
 func (r *GCPPrivateServiceConnectReconciler) enqueueOnAccessOrResourceLabelsChange(logger logr.Logger) func(context.Context, event.UpdateEvent, workqueue.TypedRateLimitingInterface[reconcile.Request]) {
@@ -172,15 +204,34 @@ func (r *GCPPrivateServiceConnectReconciler) enqueueOnAccessOrResourceLabelsChan
 		if newHCP.Spec.Platform.GCP != nil && oldHCP.Spec.Platform.GCP != nil &&
 			(newHCP.Spec.Platform.GCP.EndpointAccess != oldHCP.Spec.Platform.GCP.EndpointAccess ||
 				!equality.Semantic.DeepEqual(newHCP.Spec.Platform.GCP.ResourceLabels, oldHCP.Spec.Platform.GCP.ResourceLabels)) {
-			gcpPrivateServiceConnectList := &hyperv1.GCPPrivateServiceConnectList{}
-			if err := r.List(context.Background(), gcpPrivateServiceConnectList, client.InNamespace(newHCP.Namespace)); err != nil {
-				logger.Error(err, "enqueueOnAccessOrResourceLabelsChange: cannot list gcpprivateserviceconnects")
-				return
-			}
-			for i := range gcpPrivateServiceConnectList.Items {
-				q.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&gcpPrivateServiceConnectList.Items[i])})
-			}
+			r.enqueueNamespace(context.Background(), logger, newHCP.Namespace, q)
+			return
 		}
+		// The console and downloads hostnames follow the shared console
+		// placement gate, reported as the ValidConsoleConfiguration condition:
+		// reconcile the ExternalName services when it transitions, so the DNS
+		// records appear or are cleaned up without waiting for the periodic
+		// requeue.
+		if !equality.Semantic.DeepEqual(
+			meta.FindStatusCondition(newHCP.Status.Conditions, string(hyperv1.ValidConsoleConfiguration)),
+			meta.FindStatusCondition(oldHCP.Status.Conditions, string(hyperv1.ValidConsoleConfiguration)),
+		) {
+			r.enqueueNamespace(context.Background(), logger, newHCP.Namespace, q)
+		}
+	}
+}
+
+// enqueueNamespace enqueues every GCPPrivateServiceConnect resource in the
+// namespace (the customer-side controller keeps a 1:1 mapping between HCP and
+// GCPPrivateServiceConnect, so this resolves to at most one request).
+func (r *GCPPrivateServiceConnectReconciler) enqueueNamespace(ctx context.Context, logger logr.Logger, namespace string, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	gcpPrivateServiceConnectList := &hyperv1.GCPPrivateServiceConnectList{}
+	if err := r.List(ctx, gcpPrivateServiceConnectList, client.InNamespace(namespace)); err != nil {
+		logger.Error(err, "enqueueNamespace: cannot list gcpprivateserviceconnects", "namespace", namespace)
+		return
+	}
+	for i := range gcpPrivateServiceConnectList.Items {
+		q.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&gcpPrivateServiceConnectList.Items[i])})
 	}
 }
 

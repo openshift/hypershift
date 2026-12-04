@@ -442,6 +442,11 @@ func (r *HostedControlPlaneReconciler) eventHandlers(scheme *runtime.Scheme, res
 	}
 	if r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute) {
 		handlers = append(handlers, eventHandler{obj: &routev1.Route{}, handler: handler.EnqueueRequestForOwner(scheme, restMapper, &hyperv1.HostedControlPlane{})})
+		// The console-operator-created console and downloads Routes carry no
+		// owner references, so the owner-ref watch above misses them; the CPO
+		// labels them per the HCP's visibility and the router serves them, so
+		// without this watch they only converge on the periodic requeue.
+		handlers = append(handlers, eventHandler{obj: &routev1.Route{}, handler: handler.EnqueueRequestsFromMapFunc(r.hostedControlPlaneForConsoleRoute)})
 	}
 
 	return handlers
@@ -3009,6 +3014,16 @@ func reconcileKubeadminPasswordSecret(secret *corev1.Secret, hcp *hyperv1.Hosted
 		*password = string(existingPassword)
 	}
 	return nil
+}
+
+// hostedControlPlaneForConsoleRoute maps a console or downloads Route event to
+// the HostedControlPlane in its namespace. Other Routes are ignored: they are
+// covered by the owner-reference watch.
+func (r *HostedControlPlaneReconciler) hostedControlPlaneForConsoleRoute(ctx context.Context, resource client.Object) []reconcile.Request {
+	if !manifests.IsConsoleOperandRoute(resource.GetName()) {
+		return nil
+	}
+	return r.hostedControlPlaneInNamespace(ctx, resource)
 }
 
 func (r *HostedControlPlaneReconciler) hostedControlPlaneInNamespace(ctx context.Context, resource client.Object) []reconcile.Request {

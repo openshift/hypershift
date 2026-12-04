@@ -1,11 +1,14 @@
 package consoleoperator
 
 import (
+	"fmt"
+
 	oapiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/oapi"
 	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
@@ -63,6 +66,10 @@ func NewComponent() component.ControlPlaneComponent {
 			component.WithAdaptFunction(adaptConsoleSchedulingConfigMap),
 			component.WithPredicate(consoleSchedulingPredicate),
 		).
+		WithManifestAdapter(
+			"role.yaml",
+			component.WithAdaptFunction(adaptRole),
+		).
 		WithDependencies(oapiv2.ComponentName).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
 			KubeconfigVolumeName: "hosted-etc-kube",
@@ -77,6 +84,34 @@ func NewComponent() component.ControlPlaneComponent {
 			WaitForInfrastructureResource: true,
 		}).
 		Build()
+}
+
+// adaptRole narrows the shipped Role to the resolved console placement
+// configuration: the serving-cert secrets rule's resourceNames are rewritten
+// to the secrets the operator is actually pointed at (--serving-cert-secret
+// and --downloads-serving-cert-secret, the user-provided names or the
+// component-managed fallbacks), so a user-provided certificate secret is
+// readable while the write verbs stay scoped to the operand's own objects.
+func adaptRole(cpContext component.WorkloadContext, role *rbacv1.Role) error {
+	servingCertSecretName, err := resolveServingCertSecretName(cpContext)
+	if err != nil {
+		return err
+	}
+	downloadsCertSecretName, err := resolveDownloadsCertSecretName(cpContext)
+	if err != nil {
+		return err
+	}
+
+	// The read-only serving-cert secrets rule is the only secrets rule with
+	// exactly the get verb (see role.yaml).
+	for i, rule := range role.Rules {
+		if len(rule.Verbs) != 1 || rule.Verbs[0] != "get" || len(rule.Resources) != 1 || rule.Resources[0] != "secrets" {
+			continue
+		}
+		role.Rules[i].ResourceNames = []string{servingCertSecretName, downloadsCertSecretName}
+		return nil
+	}
+	return fmt.Errorf("the console-operator Role has no read-only secrets rule to scope to the serving certificate secrets")
 }
 
 // isConsoleComponentEnabled gates the component on the shared console

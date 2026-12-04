@@ -346,15 +346,21 @@ func resourcesToRemove(platformType hyperv1.PlatformType, consolePlacementEnable
 		// The console-operator moves from the guest to the control plane, so
 		// both the operator deployment and its orphaned guest operands are
 		// removed: the operator deployment (no longer in the payload, kept
-		// here for upgrades) and the console and downloads operands with their
-		// services and route, which the omitted operator can no longer manage.
+		// here for upgrades), the console and downloads operands with their
+		// services, routes, PDBs and the console-redirect service (kept for
+		// upgrades from custom-hostname clusters), which the omitted operator
+		// can no longer manage.
 		resources = append(resources,
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "console-operator", Namespace: "openshift-console-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "openshift-console"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "downloads", Namespace: "openshift-console"}},
 			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "openshift-console"}},
 			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "downloads", Namespace: "openshift-console"}},
+			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "console-redirect", Namespace: "openshift-console"}},
 			&routev1.Route{ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "openshift-console"}},
+			&routev1.Route{ObjectMeta: metav1.ObjectMeta{Name: "downloads", Namespace: "openshift-console"}},
+			&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "openshift-console"}},
+			&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "downloads", Namespace: "openshift-console"}},
 		)
 	}
 	switch platformType {

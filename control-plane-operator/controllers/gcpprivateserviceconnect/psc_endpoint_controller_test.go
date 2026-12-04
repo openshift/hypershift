@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/support/upsert"
 
 	routev1 "github.com/openshift/api/route/v1"
@@ -127,6 +128,89 @@ func TestEnqueueOnResourceLabelsChange(t *testing.T) {
 	reconciler.enqueueOnAccessOrResourceLabelsChange(logr.Discard())(context.Background(), event.UpdateEvent{ObjectOld: oldHCP, ObjectNew: newHCP}, queue)
 
 	require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items)
+}
+
+func TestEnqueueOnConsolePlacementTransition(t *testing.T) {
+	const namespace = "clusters-example"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, hyperv1.AddToScheme(scheme))
+	psc := &hyperv1.GCPPrivateServiceConnect{ObjectMeta: metav1.ObjectMeta{Name: "psc", Namespace: namespace}}
+	reconciler := &GCPPrivateServiceConnectReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(psc).Build(),
+	}
+
+	withCondition := func(status metav1.ConditionStatus) *hyperv1.HostedControlPlane {
+		return &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: namespace},
+			Status: hyperv1.HostedControlPlaneStatus{Conditions: []metav1.Condition{{
+				Type:   string(hyperv1.ValidConsoleConfiguration),
+				Status: status,
+			}}},
+		}
+	}
+
+	t.Run("when the ValidConsoleConfiguration condition transitions, it should enqueue", func(t *testing.T) {
+		queue := &capturePSCQueue{}
+		reconciler.enqueueOnAccessOrResourceLabelsChange(logr.Discard())(context.Background(), event.UpdateEvent{
+			ObjectOld: withCondition(metav1.ConditionFalse),
+			ObjectNew: withCondition(metav1.ConditionTrue),
+		}, queue)
+
+		require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items)
+	})
+
+	t.Run("when the ValidConsoleConfiguration condition is unchanged, it should not enqueue", func(t *testing.T) {
+		queue := &capturePSCQueue{}
+		reconciler.enqueueOnAccessOrResourceLabelsChange(logr.Discard())(context.Background(), event.UpdateEvent{
+			ObjectOld: withCondition(metav1.ConditionTrue),
+			ObjectNew: withCondition(metav1.ConditionTrue),
+		}, queue)
+
+		require.Empty(t, queue.items)
+	})
+
+	t.Run("when the condition disappears on opt-out, it should enqueue", func(t *testing.T) {
+		queue := &capturePSCQueue{}
+		reconciler.enqueueOnAccessOrResourceLabelsChange(logr.Discard())(context.Background(), event.UpdateEvent{
+			ObjectOld: withCondition(metav1.ConditionTrue),
+			ObjectNew: &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: namespace}},
+		}, queue)
+
+		require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items)
+	})
+}
+
+func TestEnqueueOnConsoleRouteChange(t *testing.T) {
+	const namespace = "clusters-example"
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, hyperv1.AddToScheme(scheme))
+	require.NoError(t, routev1.AddToScheme(scheme))
+	psc := &hyperv1.GCPPrivateServiceConnect{ObjectMeta: metav1.ObjectMeta{Name: "psc", Namespace: namespace}}
+	reconciler := &GCPPrivateServiceConnectReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(psc).Build(),
+	}
+
+	t.Run("when a console operand route changes, it should enqueue", func(t *testing.T) {
+		for _, name := range manifests.ConsoleOperandRouteNames() {
+			queue := &capturePSCQueue{}
+			reconciler.enqueueOnConsoleRouteChange(context.Background(), &routev1.Route{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			}, queue)
+
+			require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items, "route %s", name)
+		}
+	})
+
+	t.Run("when another route changes, it should not enqueue", func(t *testing.T) {
+		queue := &capturePSCQueue{}
+		reconciler.enqueueOnConsoleRouteChange(context.Background(), &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{Name: "oauth", Namespace: namespace},
+		}, queue)
+
+		require.Empty(t, queue.items)
+	})
 }
 
 func TestReconcilePSCEndpointCreatesThenLabelsForwardingRule(t *testing.T) {

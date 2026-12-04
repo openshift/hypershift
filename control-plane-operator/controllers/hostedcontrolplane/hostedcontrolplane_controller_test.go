@@ -824,6 +824,7 @@ type etcdTestOperations struct {
 	reads               int
 	writes              []client.Object
 }
+
 func newEtcdTestReconciler(hcp *hyperv1.HostedControlPlane, writeErr error, objects ...client.Object) (*HostedControlPlaneReconciler, *etcdTestOperations) {
 	operations := &etcdTestOperations{}
 	targetKey := client.ObjectKeyFromObject(manifests.EtcdClientSecret(hcp.Namespace))
@@ -1672,13 +1673,13 @@ func TestEventHandling(t *testing.T) {
 	}
 
 	eventHandlerList := r.eventHandlers(c.Scheme(), c.RESTMapper())
-	eventHandlersByObject := make(map[schema.GroupVersionKind]handler.EventHandler, len(eventHandlerList))
-	for _, handler := range eventHandlerList {
-		gvk, err := apiutil.GVKForObject(handler.obj, api.Scheme)
+	eventHandlersByObject := make(map[schema.GroupVersionKind][]handler.EventHandler, len(eventHandlerList))
+	for _, eventHandler := range eventHandlerList {
+		gvk, err := apiutil.GVKForObject(eventHandler.obj, api.Scheme)
 		if err != nil {
-			t.Errorf("failed to get gvk for %T: %v", handler.obj, err)
+			t.Errorf("failed to get gvk for %T: %v", eventHandler.obj, err)
 		}
-		eventHandlersByObject[gvk] = handler.handler
+		eventHandlersByObject[gvk] = append(eventHandlersByObject[gvk], eventHandler.handler)
 	}
 
 	for _, createdObject := range c.created {
@@ -1687,18 +1688,53 @@ func TestEventHandling(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to get gvk for %T: %v", createdObject, err)
 			}
-			handler, found := eventHandlersByObject[gvk]
+			handlers, found := eventHandlersByObject[gvk]
 			if !found {
 				t.Fatalf("reconciler creates %T but has no handler for them", createdObject)
 			}
 
-			fakeQueue := &createTrackingWorkqueue{}
-			handler.Create(t.Context(), event.CreateEvent{Object: createdObject}, fakeQueue)
-
-			if len(fakeQueue.items) != 1 || fakeQueue.items[0].Namespace != hcp.Namespace || fakeQueue.items[0].Name != hcp.Name {
-				t.Errorf("object %+v didn't correctly create event", createdObject)
+			// A GVK can carry more than one handler (e.g. Routes: owner-ref
+			// based plus the console operand's name-based one); the object is
+			// handled correctly when any of them enqueues it.
+			var handled bool
+			var queueItems []reconcile.Request
+			for _, handler := range handlers {
+				fakeQueue := &createTrackingWorkqueue{}
+				handler.Create(t.Context(), event.CreateEvent{Object: createdObject}, fakeQueue)
+				queueItems = append(queueItems, fakeQueue.items...)
+				if len(fakeQueue.items) == 1 && fakeQueue.items[0].Namespace == hcp.Namespace && fakeQueue.items[0].Name == hcp.Name {
+					handled = true
+				}
+			}
+			if !handled {
+				t.Errorf("object %+v didn't correctly create event (queued: %+v)", createdObject, queueItems)
 			}
 		})
+	}
+}
+
+func TestHostedControlPlaneForConsoleRoute(t *testing.T) {
+	t.Parallel()
+
+	const ns = "clusters-test"
+
+	hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "test"}}
+	r := &HostedControlPlaneReconciler{
+		Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).Build(),
+	}
+
+	for _, name := range manifests.ConsoleOperandRouteNames() {
+		requests := r.hostedControlPlaneForConsoleRoute(t.Context(), &routev1.Route{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}})
+		if len(requests) != 1 || requests[0].Namespace != ns || requests[0].Name != "test" {
+			t.Errorf("expected the %s route to map to the HostedControlPlane, got %+v", name, requests)
+		}
+	}
+
+	// Routes that are not the console operand's (they carry HCP owner
+	// references and are handled by the owner-ref watch) must not map.
+	requests := r.hostedControlPlaneForConsoleRoute(t.Context(), &routev1.Route{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "oauth"}})
+	if len(requests) != 0 {
+		t.Errorf("expected no request for a non-console route, got %+v", requests)
 	}
 }
 
