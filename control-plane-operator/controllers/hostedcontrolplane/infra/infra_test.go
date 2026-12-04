@@ -2844,12 +2844,17 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 		g := NewWithT(t)
 
 		hcp := gcpHCP(hyperv1.GCPEndpointAccessPrivate)
+		consoleRoute := operandRoute(manifests.ConsoleRouteName)
+		// A stale annotation from a previous public period must not keep
+		// publishing the platform hostname once external-dns can no longer
+		// source the Route.
+		consoleRoute.Annotations = map[string]string{hyperv1.ExternalDNSHostnameAnnotation: "console.example.com"}
 		r := NewReconciler(fake.NewClientBuilder().
 			WithScheme(api.Scheme).
-			WithObjects(operandRoute(manifests.ConsoleRouteName), operandRoute(manifests.DownloadsRouteName)).
+			WithObjects(consoleRoute, operandRoute(manifests.DownloadsRouteName)).
 			Build(), testIngressDomain)
 
-		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp)).To(Succeed())
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, nil)).To(Succeed())
 
 		for _, route := range []*routev1.Route{
 			manifests.ConsoleRoute(testNamespace),
@@ -2859,10 +2864,22 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 			g.Expect(route.Labels).To(HaveKeyWithValue(netutil.HCPRouteLabel, testNamespace))
 			g.Expect(route.Labels).To(HaveKeyWithValue(hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate))
 			g.Expect(route.Labels).To(HaveKeyWithValue(netutil.InternalRouteLabel, "true"))
+			g.Expect(route.Annotations).ToNot(HaveKey(hyperv1.ExternalDNSHostnameAnnotation))
 		}
 	})
 
-	t.Run("When the operand routes exist on a PublicAndPrivate HCP, it should label them for the HCP router only", func(t *testing.T) {
+	// platformHostnames is the platform hostname map the hosted control plane
+	// controller resolves with consoleoperator.ResolveConsoleOperandHostnames
+	// for an HCP whose API endpoint is api.example.com (the infra package
+	// cannot import the consoleoperator package: it would be an import cycle).
+	platformHostnames := func() map[string]string {
+		return map[string]string{
+			manifests.ConsoleRouteName:   "console.example.com",
+			manifests.DownloadsRouteName: "downloads.example.com",
+		}
+	}
+
+	t.Run("When the operand routes exist on a PublicAndPrivate HCP, it should label them for the HCP router only and annotate the platform hostnames", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
@@ -2881,13 +2898,57 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 			WithObjects(operandRoute(manifests.ConsoleRouteName), operandRoute(manifests.DownloadsRouteName)).
 			Build(), testIngressDomain)
 
-		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp)).To(Succeed())
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
 
 		route := manifests.ConsoleRoute(testNamespace)
 		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
 		g.Expect(route.Labels).To(HaveKeyWithValue(netutil.HCPRouteLabel, testNamespace))
 		g.Expect(route.Labels).ToNot(HaveKey(hyperv1.RouteVisibilityLabel))
 		g.Expect(route.Labels).ToNot(HaveKey(netutil.InternalRouteLabel))
+		g.Expect(route.Annotations).To(HaveKeyWithValue(hyperv1.ExternalDNSHostnameAnnotation, "console.example.com"))
+	})
+
+	t.Run("When a custom hostname is active on a public HCP, it should keep the platform hostname annotated on the Route", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate)
+		custom := operandRoute(manifests.ConsoleRouteName)
+		custom.Spec.Host = "custom.example.com"
+		r := NewReconciler(fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithObjects(custom, operandRoute(manifests.DownloadsRouteName)).
+			Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
+
+		// The Route keeps serving the custom host for traffic while the
+		// external-dns annotation keeps the platform hostname published: the
+		// platform record survives the Route host switch because external-dns
+		// registers the annotation hostnames independently of spec.host.
+		route := manifests.ConsoleRoute(testNamespace)
+		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+		g.Expect(route.Spec.Host).To(Equal("custom.example.com"))
+		g.Expect(route.Annotations).To(HaveKeyWithValue(hyperv1.ExternalDNSHostnameAnnotation, "console.example.com"))
+	})
+
+	t.Run("When the platform hostname does not resolve on a public HCP, it should remove a stale annotation", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate)
+		stale := operandRoute(manifests.ConsoleRouteName)
+		stale.Annotations = map[string]string{hyperv1.ExternalDNSHostnameAnnotation: "console.example.com"}
+		r := NewReconciler(fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithObjects(stale).
+			Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, nil)).To(Succeed())
+
+		route := manifests.ConsoleRoute(testNamespace)
+		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+		g.Expect(route.Annotations).ToNot(HaveKey(hyperv1.ExternalDNSHostnameAnnotation))
 	})
 
 	t.Run("When the operand routes carry stale labels, it should remove them", func(t *testing.T) {
@@ -2906,7 +2967,7 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 			WithObjects(stale).
 			Build(), testIngressDomain)
 
-		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp)).To(Succeed())
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
 
 		route := manifests.ConsoleRoute(testNamespace)
 		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
@@ -2922,6 +2983,6 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 		hcp := gcpHCP(hyperv1.GCPEndpointAccessPrivate)
 		r := NewReconciler(fake.NewClientBuilder().WithScheme(api.Scheme).Build(), testIngressDomain)
 
-		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp)).To(Succeed())
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
 	})
 }

@@ -142,6 +142,28 @@ func ResolveDownloadsHostname(hcp *hyperv1.HostedControlPlane, consoleHostname s
 	return strings.Join(labels, ".")
 }
 
+// ResolveConsoleOperandHostnames resolves the platform hostnames of the
+// console operand Routes, keyed by Route name (console, downloads). It is
+// the DNS-side counterpart of the operator's --console-url/--downloads-url
+// flags: everything that must publish the platform console or downloads
+// hostname (the GCP PSC ExternalName services and the external-dns
+// annotation on the console Routes) resolves it through here so the
+// platform records stay stable regardless of custom hostnames. It returns
+// nil when the console hostname does not resolve: the console-operator
+// then cannot be running in placement mode (the placement gate requires a
+// resolvable hostname), so no console Routes exist to publish hostnames
+// for.
+func ResolveConsoleOperandHostnames(hcp *hyperv1.HostedControlPlane) map[string]string {
+	consoleHostname, err := ResolveConsoleHostname(hcp)
+	if err != nil || consoleHostname == "" {
+		return nil
+	}
+	return map[string]string{
+		manifests.ConsoleRouteName:   consoleHostname,
+		manifests.DownloadsRouteName: ResolveDownloadsHostname(hcp, consoleHostname),
+	}
+}
+
 // resolveServingCertSecretName resolves the secret providing the console
 // serving certificate: spec.console.servingCertSecretName when set, else the
 // component-managed cpo-console-serving-cert secret reconciled from the control
