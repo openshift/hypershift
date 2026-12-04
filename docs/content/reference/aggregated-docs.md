@@ -46256,6 +46256,31 @@ delegation and certificate management.</p>
 </tr>
 </tbody>
 </table>
+###AWSNetworkInterfaceType { #hypershift.openshift.io/v1beta1.AWSNetworkInterfaceType }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.AWSNodePoolPlatform">AWSNodePoolPlatform</a>)
+</p>
+<p>
+<p>AWSNetworkInterfaceType specifies the type of primary network interface for EC2 instances.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;EFA&#34;</p></td>
+<td><p>AWSNetworkInterfaceTypeEFA selects the Elastic Fabric Adapter with Elastic Network Adapter
+(AWS &ldquo;efa&rdquo;) network interface type.</p>
+</td>
+</tr><tr><td><p>&#34;ENA&#34;</p></td>
+<td><p>AWSNetworkInterfaceTypeENA selects the standard Elastic Network Adapter (AWS &ldquo;interface&rdquo;)
+network interface type.</p>
+</td>
+</tr></tbody>
+</table>
 ###AWSNodePoolPlatform { #hypershift.openshift.io/v1beta1.AWSNodePoolPlatform }
 <p>
 (<em>Appears on:</em>
@@ -46430,6 +46455,31 @@ Supported on C8i, M8i, and R8i instance families.
 When omitted, AWS defaults are used (nested virtualization is not enabled).
 To revert to default behavior after setting cpuOptions, remove the entire
 cpuOptions field rather than clearing individual sub-fields.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>networkInterfaceType</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.AWSNetworkInterfaceType">
+AWSNetworkInterfaceType
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>networkInterfaceType specifies the type of network interface to be used for the primary
+network interface on EC2 instances in the NodePool.
+Valid values are &ldquo;ENA&rdquo;, &ldquo;EFA&rdquo;, or omitted.
+Set this to &ldquo;EFA&rdquo; to attach an Elastic Fabric Adapter (with Elastic Network Adapter) for
+low-latency, high-throughput inter-node networking, such as distributed AI/ML or HPC
+workloads. Enabling EFA requires an EFA-compatible EC2 instance type and a security group
+that allows all inbound and outbound traffic to and from itself.
+Set this to &ldquo;ENA&rdquo; to explicitly select the standard Elastic Network Adapter interface.
+When omitted, AWS applies the default standard Elastic Network Adapter behavior.
+Changing this value replaces the EC2 instances in the NodePool. For NodePools using the
+InPlace upgrade type, changing this value affects only instances created after the change;
+existing instances keep their original network interface type.</p>
 </td>
 </tr>
 </tbody>
