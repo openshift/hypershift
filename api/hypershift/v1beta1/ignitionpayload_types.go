@@ -59,8 +59,9 @@ type IgnitionPayloadList struct {
 const (
 	// IgnitionPayloadPayloadGeneratedCondition is set by the PayloadController to
 	// report whether the payload for the current spec has been generated. Its
-	// observedGeneration tracks the spec generation last processed, so consumers can
-	// tell whether status.current reflects the latest spec.
+	// observedGeneration tracks the spec generation last processed, whether generation
+	// succeeded or failed, so consumers can tell whether the generator has seen their latest
+	// spec and, when True, whether status.current reflects it.
 	IgnitionPayloadPayloadGeneratedCondition = "PayloadGenerated"
 	// IgnitionPayloadIgnitionReachedCondition is False after each new rollout until a
 	// node has fetched the current payload, then True: the PayloadController resets it to
@@ -200,10 +201,11 @@ type ConfigMapReference struct {
 type IgnitionPayloadStatus struct {
 	// conditions reports generation and rollout progress. Known condition types are
 	// PayloadGenerated, IgnitionReached, and RetentionLimitReached. PayloadGenerated is True
-	// when the payload for the current spec has been generated; its observedGeneration is the
-	// metadata.generation last processed, so it shows whether current reflects the latest spec.
-	// IgnitionReached is False after each new rollout until a node has fetched the current
-	// payload, then True.
+	// when the payload for the current spec has been generated, and False when the generator
+	// could not generate it (invalid config, unavailable inputs, or a failed render); in both cases
+	// its observedGeneration is the metadata.generation last processed, so it shows whether the
+	// generator has seen the latest spec. IgnitionReached is False after each new rollout until a
+	// node has fetched the current payload, then True.
 	// RetentionLimitReached is True when a generation above spec.retiredRolloutGeneration was
 	// freed because the retention cap was exceeded. At least 1 and at most 100 entries.
 	// +optional

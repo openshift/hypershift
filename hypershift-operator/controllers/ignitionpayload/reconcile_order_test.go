@@ -12,6 +12,7 @@ import (
 	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -212,6 +213,11 @@ func scenarioReclaimIndependentOfInputs(t *testing.T) {
 	g.Expect(reconcileErr(r)).To(HaveOccurred(), "missing input still requeues")
 	cr = getCR(t, c)
 	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(3)), "the floor advance does not wait on generation inputs")
+	cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(cond.Reason).To(Equal("InputsUnavailable"))
+	g.Expect(cond.ObservedGeneration).To(Equal(cr.Generation), "the failure is recorded for the spec it processed")
 
 	// The next reconcile (driven in production by the floor commit's own watch event) reclaims the
 	// released generations, still with the input broken.

@@ -2,6 +2,7 @@ package ignitionpayload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -163,6 +164,7 @@ func TestReconciler_Reconcile(t *testing.T) {
 	t.Run("DeletionFreesPayloadsAndRemovesFinalizer", scenarioDeletionFreesPayloadsAndRemovesFinalizer)
 	t.Run("WatermarkRaisesFloor", scenarioWatermarkRaisesFloor)
 	t.Run("RenderFailureKeepsRetained", scenarioRenderFailureKeepsRetained)
+	t.Run("RenderFailureRecordsObservedGeneration", scenarioRenderFailureRecordsObservedGeneration)
 	t.Run("PullSecretHashContract", scenarioPullSecretHashContract)
 	t.Run("TrustBundleRotationMovesIdentity", scenarioTrustBundleRotationMovesIdentity)
 	t.Run("MissingConfigMapRequeues", scenarioMissingConfigMapRequeues)
@@ -462,7 +464,8 @@ func scenarioReleaseVersionNotPullspec(t *testing.T) {
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)), "new resolved version must roll")
 	g.Expect(cr.Status.Current.RolloutHash).ToNot(Equal(roll1))
 
-	// A Lookup failure is transient: the reconcile errors and does not mark the config invalid.
+	// A Lookup failure is transient: the reconcile errors, reports InputsUnavailable (not InvalidConfig)
+	// for the spec it processed, and leaves status.current alone.
 	frp.err = fmt.Errorf("registry unavailable")
 	cr.Spec.ReleaseImage = "quay.io/ocp@sha256:another"
 	g.Expect(c.Update(context.Background(), cr)).To(Succeed())
@@ -470,7 +473,10 @@ func scenarioReleaseVersionNotPullspec(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 	cr = getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)), "lookup failure must not advance generation")
-	g.Expect(apimeta.IsStatusConditionFalse(cr.Status.Conditions, "PayloadGenerated")).To(BeFalse(), "lookup failure is not a validation failure")
+	cond := apimeta.FindStatusCondition(cr.Status.Conditions, "PayloadGenerated")
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Reason).To(Equal("InputsUnavailable"), "lookup failure is not a validation failure")
+	g.Expect(cond.ObservedGeneration).To(Equal(cr.Generation), "the failure is recorded for the spec it processed")
 }
 
 // scenarioFullConfigAndCloudConfigHashes: the generator computes the MCS gate hash from the
@@ -528,4 +534,40 @@ func scenarioFullConfigAndCloudConfigHashes(t *testing.T) {
 	)
 	reconcileCR(t, r2)
 	g.Expect(fp2.lastCloudConfigHash).ToNot(BeEmpty(), "Azure cloud-config must produce a cloud hash")
+}
+
+// scenarioRenderFailureRecordsObservedGeneration: a render the MCO rejects records PayloadGenerated=False
+// (RenderFailed) for the processed spec generation, on both the rollout and the refresh path, so a
+// consumer gated on observedGeneration can write the corrected config. status.current stays servable.
+func scenarioRenderFailureRecordsObservedGeneration(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, fp := newTestReconciler(t, coreObjs()...)
+	reconcileCR(t, r) // gen 1
+	fp.err = errors.New("render rejected the config")
+
+	expectRenderFailed := func(path string) {
+		t.Helper()
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testNS, Name: "np-1"}})
+		g.Expect(err).To(MatchError(ContainSubstring("render rejected the config")), path)
+		cr := getCR(t, c)
+		cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+		g.Expect(cond).ToNot(BeNil(), path)
+		g.Expect(cond.Status).To(Equal(metav1.ConditionFalse), path)
+		g.Expect(cond.Reason).To(Equal("RenderFailed"), path)
+		g.Expect(cond.ObservedGeneration).To(Equal(cr.Generation), path)
+		g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(1)), path)
+	}
+
+	updateCM(t, c, "haproxy", mc("00-haproxy-v2")) // management-only: refresh path
+	expectRenderFailed("refresh")
+	updateCM(t, c, "user-a", mc("00-user-a-v2")) // rollout input: rollout path
+	expectRenderFailed("rollout")
+
+	// The corrected config renders and rolls out.
+	fp.err = nil
+	reconcileCR(t, r)
+	cr := getCR(t, c)
+	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)))
+	g.Expect(apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)).To(BeTrue())
 }
