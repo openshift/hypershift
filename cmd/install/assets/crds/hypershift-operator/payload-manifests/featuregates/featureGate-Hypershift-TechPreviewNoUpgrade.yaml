@@ -65,6 +65,9 @@
                         "name": "DeterministicLBIP"
                     },
                     {
+                        "name": "AzureGuestPrivateEndpointSubnets"
+                    },
+                    {
                         "name": "AWSManagedDNS"
                     },
                     {

@@ -400,6 +400,8 @@ type AzureNodePoolOSDisk struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.topology) || !has(oldSelf.topology) || (self.topology == 'Public') == (oldSelf.topology == 'Public')",message="transitions between Public and non-Public topology are not supported"
 // +kubebuilder:validation:XValidation:rule="has(self.topology) && (self.topology == 'Private' || self.topology == 'PublicAndPrivate') ? has(self.private) : !has(self.private)",message="private is required when topology is Private or PublicAndPrivate, and forbidden otherwise"
 // +kubebuilder:validation:XValidation:rule="!has(self.private) || self.private.type != 'PrivateLink' || self.azureAuthenticationConfig.azureAuthenticationConfigType != 'WorkloadIdentities' || has(self.azureAuthenticationConfig.workloadIdentities.controlPlaneOperator)",message="workloadIdentities.controlPlaneOperator is required when Private Link is configured with WorkloadIdentities authentication"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=AzureGuestPrivateEndpointSubnets,rule=`!self.?private.?privateLink.?guestPrivateEndpointSubnets.?apiServerSubnetID.hasValue() || self.private.privateLink.guestPrivateEndpointSubnets.apiServerSubnetID.lowerAscii().startsWith(self.vnetID.lowerAscii() + "/subnets/")`,message="apiServerSubnetID must belong to the guest VNet (vnetID)"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=AzureGuestPrivateEndpointSubnets,rule=`!self.?private.?privateLink.?guestPrivateEndpointSubnets.?oauthServerSubnetID.hasValue() || self.private.privateLink.guestPrivateEndpointSubnets.oauthServerSubnetID.lowerAscii().startsWith(self.vnetID.lowerAscii() + "/subnets/")`,message="oauthServerSubnetID must belong to the guest VNet (vnetID)"
 type AzurePlatformSpec struct {
 	// cloud is the Azure cloud environment identifier.
 	//
@@ -811,7 +813,10 @@ type AzurePrivateSpec struct {
 }
 
 // AzurePrivateLinkSpec configures Azure Private Link Service connectivity.
+//
+// TODO(CNTRLPLANE-5172): Remove the admission guard once the selected control plane operator is checked before provisioning.
 // +kubebuilder:validation:MinProperties=1
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=AzureGuestPrivateEndpointSubnets,rule="!has(self.guestPrivateEndpointSubnets)",message="guestPrivateEndpointSubnets requires control plane operator support"
 type AzurePrivateLinkSpec struct {
 	// natSubnetID is the Azure resource ID of the subnet used for Private Link Service NAT IP allocation.
 	// This subnet must have privateLinkServiceNetworkPolicies disabled.
@@ -836,7 +841,49 @@ type AzurePrivateLinkSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=50
 	AdditionalAllowedSubscriptions []AzureSubscriptionID `json:"additionalAllowedSubscriptions,omitempty"`
+
+	// guestPrivateEndpointSubnets selects subnets for Private Endpoints in the guest VNet on self-managed Azure.
+	// When omitted, both endpoints use the subnet specified by spec.platform.azure.subnetID.
+	// This configuration requires Private Endpoint subnet placement support from the control plane operator.
+	// It can only be set when the cluster is created.
+	//
+	// +optional
+	// +immutable
+	// +openshift:enable:FeatureGate=AzureGuestPrivateEndpointSubnets
+	GuestPrivateEndpointSubnets AzureGuestPrivateEndpointSubnets `json:"guestPrivateEndpointSubnets,omitzero"`
 }
+
+// AzureGuestPrivateEndpointSubnets specifies the guest VNet subnets for the API server and OAuth server Private Endpoints.
+//
+// +kubebuilder:validation:MinProperties=1
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="guestPrivateEndpointSubnets is immutable"
+type AzureGuestPrivateEndpointSubnets struct {
+	// apiServerSubnetID is the Azure resource ID of an existing subnet in the guest VNet for the API server Private Endpoint.
+	// This field applies to API server Route publishing and selects the subnet for the private router's Private Endpoint.
+	// When omitted, this endpoint uses the subnet specified by spec.platform.azure.subnetID.
+	// This field is immutable.
+	//
+	// +optional
+	// +immutable
+	APIServerSubnetID AzureGuestEndpointSubnetID `json:"apiServerSubnetID,omitempty"`
+
+	// oauthServerSubnetID is the Azure resource ID of an existing subnet in the guest VNet for the OAuth server Private Endpoint.
+	// This field requires OAuth server LoadBalancer publishing, which creates a dedicated Private Endpoint for OAuth.
+	// When omitted, the dedicated endpoint uses the subnet specified by spec.platform.azure.subnetID.
+	// This field is immutable.
+	//
+	// +optional
+	// +immutable
+	OAuthServerSubnetID AzureGuestEndpointSubnetID `json:"oauthServerSubnetID,omitempty"`
+}
+
+// AzureGuestEndpointSubnetID is a full Azure subnet resource ID for a guest Private Endpoint.
+//
+// +kubebuilder:validation:MinLength=1
+// +kubebuilder:validation:MaxLength=357
+// +kubebuilder:validation:XValidation:rule=`self.matches("^/subscriptions/([0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}|[{][0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}[}])/resourceGroups/[^/]+/providers/Microsoft\\.Network/virtualNetworks/[^/]+/subnets/[^/]+$")`,message="must be a valid Azure subnet resource ID with a subscription UUID"
+// +kubebuilder:validation:XValidation:rule=`self.matches("/subnets/[a-zA-Z0-9]([a-zA-Z0-9_.-]{0,78}[a-zA-Z0-9_])?$")`,message="must end with a valid Azure subnet name"
+type AzureGuestEndpointSubnetID string
 
 // AzureSwiftSpec configures Azure Swift pod networking for private API server access.
 // Swift assigns a private IP from the customer VNet directly to the hosted cluster's
