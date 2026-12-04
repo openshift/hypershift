@@ -30,6 +30,7 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/kas"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/pki"
+	consoleoperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
 	endpointresolverv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/endpoint_resolver"
 	etcdv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/etcd"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/fg"
@@ -750,12 +751,79 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 	})
 }
 
+func TestCleanupConsoleOperatorOperands(t *testing.T) {
+	t.Parallel()
+
+	const ns = "clusters-test"
+
+	newObject := func(obj client.Object) client.Object {
+		obj.SetNamespace(ns)
+		return obj
+	}
+
+	// The operand resources the console-operator leaves behind when console
+	// placement is turned off.
+	operandResources := []client.Object{
+		newObject(manifests.ConsoleOperandDeployment(ns)),
+		newObject(manifests.DownloadsOperandDeployment(ns)),
+		newObject(manifests.ConsoleOperandService(ns)),
+		newObject(manifests.DownloadsOperandService(ns)),
+		newObject(manifests.ConsoleOperandPodDisruptionBudget(ns)),
+		newObject(manifests.DownloadsOperandPodDisruptionBudget(ns)),
+		newObject(manifests.ConsoleRoute(ns)),
+		newObject(manifests.DownloadsRoute(ns)),
+	}
+	for _, cm := range manifests.ConsoleOperandConfigMaps(ns) {
+		operandResources = append(operandResources, newObject(cm))
+	}
+	for _, secret := range manifests.ConsoleOperandSecrets(ns) {
+		operandResources = append(operandResources, newObject(secret))
+	}
+
+	// A user-provided serving certificate secret (spec.console.
+	// servingCertSecretName) and a secret that merely shares a fallback's
+	// name without having been written by the apply machinery must survive;
+	// the CPO-written fallback (desired-state hash annotation) must not.
+	userCertSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "my-console-cert"}}
+	foreignFallbackSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: consoleoperatorv2.ConsoleServingCertSecretName}}
+	cpoFallbackSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: ns,
+		Name:      consoleoperatorv2.DownloadsServingCertSecretName,
+		Annotations: map[string]string{
+			upsert.DesiredStateHashAnnotation: "hash",
+		},
+	}}
+
+	// An unrelated object with the operand's trusted-ca-bundle-like name
+	// shape (the CPO's own CA bundle ConfigMap) must survive: it is not one
+	// of the operand's fixed names.
+	cpoManagedCABundle := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "trusted-ca-bundle-managed"}}
+
+	objects := append(operandResources, userCertSecret, foreignFallbackSecret, cpoFallbackSecret, cpoManagedCABundle)
+	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).Build()
+	r := &HostedControlPlaneReconciler{Client: c}
+
+	hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "test"}}
+	err := r.cleanupConsoleOperatorOperands(t.Context(), hcp, true)
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+
+	g := NewWithT(t)
+	for _, obj := range operandResources {
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))).To(HaveOccurred(), "expected %T %s to be deleted", obj, obj.GetName())
+	}
+	for _, obj := range []client.Object{userCertSecret, foreignFallbackSecret, cpoManagedCABundle} {
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))).ToNot(HaveOccurred(), "expected %T %s to survive", obj, obj.GetName())
+	}
+	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(cpoFallbackSecret), &corev1.Secret{})).To(HaveOccurred(), "expected the CPO-written fallback secret to be deleted")
+}
+
 type etcdTestOperations struct {
 	createOrUpdateCalls int
 	reads               int
 	writes              []client.Object
 }
-
 func newEtcdTestReconciler(hcp *hyperv1.HostedControlPlane, writeErr error, objects ...client.Object) (*HostedControlPlaneReconciler, *etcdTestOperations) {
 	operations := &etcdTestOperations{}
 	targetKey := client.ObjectKeyFromObject(manifests.EtcdClientSecret(hcp.Namespace))

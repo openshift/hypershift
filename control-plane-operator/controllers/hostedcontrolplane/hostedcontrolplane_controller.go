@@ -1547,6 +1547,18 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		return fmt.Errorf("failed to reconcile ValidConsoleConfiguration condition: %w", err)
 	}
 
+	// When console placement is off (spec.console cleared or placement set
+	// to guest, or the gate failing: feature gate, platform, capability,
+	// release floor, hostname), the console-operator component is disabled
+	// and its operand resources in the HCP namespace must be cleaned up:
+	// they carry no owner references, so they would otherwise keep running
+	// and keep the router and external-dns routing to them.
+	if placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version(), featuregates.Gate().Enabled(featuregates.ConsolePlacement), r.ImageOverrides); !placement.Enabled {
+		if err := r.cleanupConsoleOperatorOperands(ctx, hcp, r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute)); err != nil {
+			return fmt.Errorf("failed to clean up the console operator operands: %w", err)
+		}
+	}
+
 	if err := r.cleanupClusterNetworkOperatorResources(ctx, hcp, r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute)); err != nil {
 		return fmt.Errorf("failed to reconcile cluster network operator operands: %w", err)
 	}
@@ -2599,6 +2611,66 @@ func (r *HostedControlPlaneReconciler) reconcileValidIDPConfigurationCondition(c
 		return nil
 	}); err != nil {
 		return fmt.Errorf("failed to patch valid IDP configuration condition: %w", err)
+	}
+	return nil
+}
+
+// cleanupConsoleOperatorOperands removes the console-operator's operand
+// resources from the HCP namespace when console placement is not enabled
+// (placement turned off via spec.console, or the placement gate failing:
+// feature gate, platform, capability, release floor or hostname). The
+// operand resources carry no owner references in placement mode (they live
+// on the management cluster while their owner, the Console CR, lives in the
+// guest), so nothing else garbage-collects them: without this cleanup an
+// opt-out leaks Deployments, Services, Routes, PDBs, ConfigMaps and Secrets
+// in the HCP namespace, and the orphaned Routes keep the HCP router and
+// external-dns routing to stale pods.
+//
+// The CPO never creates these resources, it only removes them by the
+// operand's fixed names (see manifests.ConsoleOperand*). User-provided
+// secrets are not touched: a spec.console.servingCertSecretName secret is
+// never deleted, and the CPO-managed fallback secrets
+// (cpo-console-serving-cert, cpo-downloads-serving-cert) are only deleted
+// when this operator's apply machinery wrote them (the desired-state hash
+// annotation), so a secret that merely shares the name survives. ConfigMaps
+// the console-operator syncs from the guest under guest-chosen names are
+// not enumerable here; their cleanup rides on the console-operator's
+// fixed-name sync of those objects.
+func (r *HostedControlPlaneReconciler) cleanupConsoleOperatorOperands(ctx context.Context, hcp *hyperv1.HostedControlPlane, hasRouteCap bool) error {
+	objects := []client.Object{
+		manifests.ConsoleOperandDeployment(hcp.Namespace),
+		manifests.DownloadsOperandDeployment(hcp.Namespace),
+		manifests.ConsoleOperandService(hcp.Namespace),
+		manifests.DownloadsOperandService(hcp.Namespace),
+		manifests.ConsoleOperandPodDisruptionBudget(hcp.Namespace),
+		manifests.DownloadsOperandPodDisruptionBudget(hcp.Namespace),
+	}
+	for _, cm := range manifests.ConsoleOperandConfigMaps(hcp.Namespace) {
+		objects = append(objects, cm)
+	}
+	for _, secret := range manifests.ConsoleOperandSecrets(hcp.Namespace) {
+		objects = append(objects, secret)
+	}
+	if hasRouteCap {
+		objects = append(objects, manifests.ConsoleRoute(hcp.Namespace), manifests.DownloadsRoute(hcp.Namespace))
+	}
+	for _, resource := range objects {
+		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, resource); err != nil {
+			return fmt.Errorf("failed to delete %T %s: %w", resource, resource.GetName(), err)
+		}
+	}
+
+	// The CPO-managed serving certificate fallback secrets: only delete what
+	// this operator's apply machinery wrote (a user-provided secret sharing
+	// the fallback's name must survive), the DeleteOnlyIfApplied semantics of
+	// the component's manifest adapters.
+	for _, name := range []string{consoleoperatorv2.ConsoleServingCertSecretName, consoleoperatorv2.DownloadsServingCertSecretName} {
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: name}}
+		if _, err := k8sutil.DeleteIfNeededWithPredicate(ctx, r.Client, secret, func(s *corev1.Secret) bool {
+			return s.GetAnnotations()[upsert.DesiredStateHashAnnotation] != ""
+		}); err != nil {
+			return fmt.Errorf("failed to delete %T %s: %w", secret, name, err)
+		}
 	}
 	return nil
 }
