@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: e9dcccd319e8cefa65acc3e1dfd0db4a10622ee24d7e050922ad86b970fbf1e3
+    hypershift.openshift.io/desired-state-hash: 4019549de34f8023fd65729dd189d738bb7abc2f8a78970f4c68ceaff2c58a50
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-version-operator
@@ -390,6 +390,7 @@ spec:
           capabilities:
             drop:
             - ALL
+          readOnlyRootFilesystem: true
           runAsNonRoot: true
         terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
