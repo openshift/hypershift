@@ -226,7 +226,7 @@ func createHostedClustersMetricsCollector(client client.Client, clock clock.Cloc
 		transitionDurationMetric: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    hcmetrics.TransitionDurationMetricName,
 			Help:    transitionDurationMetricHelp,
-			Buckets: []float64{5, 10, 20, 30, 60, 90, 120, 180, 240, 300, 360, 480, 600},
+			Buckets: []float64{5, 10, 20, 30, 60, 90, 120, 180, 240, 300, 360, 480, 600, 720, 900, 1200, 1500, 1800, 2400},
 		}, []string{"condition"}),
 		lastCollectTime: time.UnixMilli(0),
 	}
@@ -362,7 +362,26 @@ func collectFailureConditionCounts(hcluster *hyperv1.HostedCluster, platform hyp
 }
 
 func (c *hostedClustersMetricsCollector) collectTransitionDurationMetrics(hcluster *hyperv1.HostedCluster, currentCollectTime time.Time) {
-	for _, conditionType := range []hyperv1.ConditionType{hyperv1.EtcdAvailable, hyperv1.InfrastructureReady, hyperv1.ExternalDNSReachable, hyperv1.AWSEndpointServiceAvailable, hyperv1.AWSEndpointAvailable, hyperv1.GCPEndpointAvailable, hyperv1.GCPServiceAttachmentAvailable} {
+	for _, conditionType := range []hyperv1.ConditionType{
+		hyperv1.EtcdAvailable,
+		hyperv1.InfrastructureReady,
+		hyperv1.ExternalDNSReachable,
+		hyperv1.AWSEndpointServiceAvailable,
+		hyperv1.AWSEndpointAvailable,
+		hyperv1.GCPEndpointAvailable,
+		hyperv1.GCPServiceAttachmentAvailable,
+		hyperv1.HostedClusterAvailable,
+		hyperv1.KubeAPIServerAvailable,
+		hyperv1.IgnitionEndpointAvailable,
+		hyperv1.DataPlaneConnectionAvailable,
+		hyperv1.ControlPlaneConnectionAvailable,
+		hyperv1.ClusterVersionAvailable,
+		hyperv1.AzurePrivateLinkServiceAvailable,
+		hyperv1.AzureInternalLoadBalancerAvailable,
+		hyperv1.AzurePLSCreated,
+		hyperv1.AzurePrivateEndpointAvailable,
+		hyperv1.AzurePrivateDNSAvailable,
+	} {
 		condition := meta.FindStatusCondition(hcluster.Status.Conditions, string(conditionType))
 		if condition != nil && condition.Status == metav1.ConditionTrue {
 			t := condition.LastTransitionTime.Time

@@ -69,6 +69,7 @@ var (
 		hyperv1.NodePoolReachedIgnitionEndpoint:       void{},
 		hyperv1.NodePoolAllMachinesReadyConditionType: void{},
 		hyperv1.NodePoolAllNodesHealthyConditionType:  void{},
+		hyperv1.NodePoolReadyConditionType:            void{},
 	}
 
 	knownPlatforms = hyperv1.PlatformTypes()
@@ -162,7 +163,7 @@ func createNodePoolsMetricsCollector(ctx context.Context, client client.Client, 
 		transitionDurationMetric: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    npmetrics.TransitionDurationMetricName,
 			Help:    transitionDurationMetricHelp,
-			Buckets: []float64{5, 10, 20, 30, 60, 90, 120, 180, 240, 300, 360, 480, 600},
+			Buckets: []float64{5, 10, 20, 30, 60, 90, 120, 180, 240, 300, 360, 480, 600, 720, 900, 1200, 1500, 1800, 2400},
 		}, []string{"condition"}),
 		lastCollectTime: time.UnixMilli(0),
 	}

@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/clock"
+	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -1222,6 +1223,221 @@ func TestReportVCpusWithKarpenterAutoNode(t *testing.T) {
 
 			if diff := cmp.Diff(vCpusComputationErrorMetricValue, expectedVCpusComputationErrorMetricValue, ignoreUnexportedDto); diff != "" {
 				t.Errorf("vCpus error metric differs from expected: %s", diff)
+			}
+		})
+	}
+}
+
+func findMetricFamily(families []*dto.MetricFamily, name string) *dto.MetricFamily {
+	for _, mf := range families {
+		if mf != nil && mf.GetName() == name {
+			return mf
+		}
+	}
+	return nil
+}
+
+func findHistogramByCondition(mf *dto.MetricFamily, condition string) *dto.Histogram {
+	if mf == nil {
+		return nil
+	}
+	for _, m := range mf.Metric {
+		for _, lp := range m.Label {
+			if lp.GetName() == "condition" && lp.GetValue() == condition {
+				return m.Histogram
+			}
+		}
+	}
+	return nil
+}
+
+func bucketCountAt(hist *dto.Histogram, upperBound float64) (uint64, bool) {
+	for _, b := range hist.GetBucket() {
+		if b.GetUpperBound() == upperBound {
+			return b.GetCumulativeCount(), true
+		}
+	}
+	return 0, false
+}
+
+func TestNodePoolsMetricsCollector_ObserveTransitionDurations(t *testing.T) {
+	createdAt := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	expectedBucketBounds := []float64{5, 10, 20, 30, 60, 90, 120, 180, 240, 300, 360, 480, 600, 720, 900, 1200, 1500, 1800, 2400}
+
+	testCases := []struct {
+		name                   string
+		conditions             []hyperv1.NodePoolCondition
+		expectedConditions     map[string]float64
+		expectedFirstHitBucket map[string]float64
+	}{
+		{
+			name: "When Ready and existing NodePool conditions are true, it should observe transition duration for each",
+			conditions: []hyperv1.NodePoolCondition{
+				{
+					Type:               hyperv1.NodePoolReachedIgnitionEndpoint,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(3 * time.Minute)},
+				},
+				{
+					Type:               hyperv1.NodePoolAllMachinesReadyConditionType,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(5 * time.Minute)},
+				},
+				{
+					Type:               hyperv1.NodePoolAllNodesHealthyConditionType,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(7 * time.Minute)},
+				},
+				{
+					Type:               hyperv1.NodePoolReadyConditionType,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(8 * time.Minute)},
+				},
+			},
+			expectedConditions: map[string]float64{
+				hyperv1.NodePoolReachedIgnitionEndpoint:       180,
+				hyperv1.NodePoolAllMachinesReadyConditionType: 300,
+				hyperv1.NodePoolAllNodesHealthyConditionType:  420,
+				hyperv1.NodePoolReadyConditionType:            480,
+			},
+		},
+		{
+			name: "When Ready condition is false, it should not observe transition duration",
+			conditions: []hyperv1.NodePoolCondition{
+				{
+					Type:               hyperv1.NodePoolReadyConditionType,
+					Status:             corev1.ConditionFalse,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(5 * time.Minute)},
+				},
+			},
+			expectedConditions: map[string]float64{},
+		},
+		{
+			name: "When untracked NodePool condition is true, it should not observe transition duration",
+			conditions: []hyperv1.NodePoolCondition{
+				{
+					Type:               hyperv1.NodePoolUpdatingVersionConditionType,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(5 * time.Minute)},
+				},
+			},
+			expectedConditions: map[string]float64{},
+		},
+		{
+			name: "When NodePool transitions exceed 600 seconds, it should record them in extended histogram buckets up to 2400s",
+			conditions: []hyperv1.NodePoolCondition{
+				{
+					Type:               hyperv1.NodePoolAllMachinesReadyConditionType,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(900 * time.Second)},
+				},
+				{
+					Type:               hyperv1.NodePoolAllNodesHealthyConditionType,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(1500 * time.Second)},
+				},
+				{
+					Type:               hyperv1.NodePoolReadyConditionType,
+					Status:             corev1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: createdAt.Add(2400 * time.Second)},
+				},
+			},
+			expectedConditions: map[string]float64{
+				hyperv1.NodePoolAllMachinesReadyConditionType: 900,
+				hyperv1.NodePoolAllNodesHealthyConditionType:  1500,
+				hyperv1.NodePoolReadyConditionType:            2400,
+			},
+			expectedFirstHitBucket: map[string]float64{
+				hyperv1.NodePoolAllMachinesReadyConditionType: 900,
+				hyperv1.NodePoolAllNodesHealthyConditionType:  1500,
+				hyperv1.NodePoolReadyConditionType:            2400,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			np := &hyperv1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "workers",
+					Namespace:         "clusters",
+					CreationTimestamp: metav1.Time{Time: createdAt},
+				},
+				Spec: hyperv1.NodePoolSpec{
+					ClusterName: "rosa-cluster",
+					Platform: hyperv1.NodePoolPlatform{
+						Type: hyperv1.AWSPlatform,
+					},
+				},
+				Status: hyperv1.NodePoolStatus{
+					Conditions: tc.conditions,
+				},
+			}
+
+			collectTime := createdAt.Add(45 * time.Minute)
+			reg := prometheus.NewPedanticRegistry()
+			reg.MustRegister(createNodePoolsMetricsCollector(
+				t.Context(),
+				fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(np).Build(),
+				nil,
+				clocktesting.NewFakeClock(collectTime),
+			))
+
+			result, err := reg.Gather()
+			if err != nil {
+				t.Fatalf("gathering metrics failed: %v", err)
+			}
+
+			metricFamily := findMetricFamily(result, npmetrics.TransitionDurationMetricName)
+			if len(tc.expectedConditions) == 0 {
+				if metricFamily != nil && len(metricFamily.Metric) > 0 {
+					t.Errorf("expected no transition duration observations, got %d series", len(metricFamily.Metric))
+				}
+				return
+			}
+
+			if metricFamily == nil {
+				t.Fatalf("expected metric %q to be gathered, but it was not found", npmetrics.TransitionDurationMetricName)
+			}
+			if len(metricFamily.Metric) != len(tc.expectedConditions) {
+				t.Errorf("expected %d observed conditions, got %d", len(tc.expectedConditions), len(metricFamily.Metric))
+			}
+
+			for cond, wantSeconds := range tc.expectedConditions {
+				hist := findHistogramByCondition(metricFamily, cond)
+				if hist == nil {
+					t.Errorf("expected condition %q to be observed, but it was not", cond)
+					continue
+				}
+				if hist.GetSampleCount() != 1 {
+					t.Errorf("condition %q: expected sample count 1, got %d", cond, hist.GetSampleCount())
+				}
+				if hist.GetSampleSum() != wantSeconds {
+					t.Errorf("condition %q: expected sample sum %v, got %v", cond, wantSeconds, hist.GetSampleSum())
+				}
+
+				gotBounds := make([]float64, 0, len(hist.GetBucket()))
+				for _, b := range hist.GetBucket() {
+					gotBounds = append(gotBounds, b.GetUpperBound())
+				}
+				if diff := cmp.Diff(expectedBucketBounds, gotBounds); diff != "" {
+					t.Errorf("condition %q: histogram bucket boundaries differ (-want +got):\n%s", cond, diff)
+				}
+
+				if wantBound, ok := tc.expectedFirstHitBucket[cond]; ok {
+					for _, b := range hist.GetBucket() {
+						wantCount := uint64(0)
+						if b.GetUpperBound() >= wantBound {
+							wantCount = 1
+						}
+						if b.GetCumulativeCount() != wantCount {
+							t.Errorf("condition %q: bucket le=%v got count %d, want %d", cond, b.GetUpperBound(), b.GetCumulativeCount(), wantCount)
+						}
+					}
+					if count, ok := bucketCountAt(hist, wantBound); !ok || count != 1 {
+						t.Errorf("condition %q: expected bucket le=%v to exist with count 1, got ok=%v count=%d", cond, wantBound, ok, count)
+					}
+				}
 			}
 		})
 	}
