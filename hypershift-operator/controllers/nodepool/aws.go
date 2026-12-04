@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	"github.com/openshift/hypershift/support/releaseinfo"
 
 	corev1 "k8s.io/api/core/v1"
@@ -115,6 +116,7 @@ func awsMachineTemplateSpec(infraName string, hostedCluster *hyperv1.HostedClust
 
 	applyAWSCPUOptions(nodePool, awsMachineTemplateSpec)
 	applyAWSPlacementOptions(nodePool, awsMachineTemplateSpec)
+	applyAWSNetworkInterfaceType(nodePool, awsMachineTemplateSpec)
 
 	if hostedCluster.Annotations[hyperv1.AWSMachinePublicIPs] == "true" {
 		awsMachineTemplateSpec.Template.Spec.PublicIP = ptr.To(true)
@@ -237,6 +239,19 @@ func applyAWSCPUOptions(nodePool *hyperv1.NodePool, spec *capiaws.AWSMachineTemp
 		spec.Template.Spec.CPUOptions.NestedVirtualization = capiaws.NestedVirtualizationPolicyEnabled
 	case hyperv1.NestedVirtualizationDisabled:
 		spec.Template.Spec.CPUOptions.NestedVirtualization = capiaws.NestedVirtualizationPolicyDisabled
+	}
+}
+
+func applyAWSNetworkInterfaceType(nodePool *hyperv1.NodePool, spec *capiaws.AWSMachineTemplateSpec) {
+	if !featuregate.Gate().Enabled(featuregate.AWSEFA) || nodePool.Spec.Platform.AWS == nil {
+		return
+	}
+
+	switch nodePool.Spec.Platform.AWS.NetworkInterfaceType {
+	case hyperv1.AWSNetworkInterfaceTypeENA:
+		spec.Template.Spec.NetworkInterfaceType = capiaws.NetworkInterfaceTypeENI
+	case hyperv1.AWSNetworkInterfaceTypeEFA:
+		spec.Template.Spec.NetworkInterfaceType = capiaws.NetworkInterfaceTypeEFAWithENAInterface
 	}
 }
 
