@@ -125,7 +125,7 @@ func TestResolveDownloadsHostname(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
 
-			hostname := resolveDownloadsHostname(testHCP(tc.console, ""), tc.consoleHostname)
+			hostname := ResolveDownloadsHostname(testHCP(tc.console, ""), tc.consoleHostname)
 			g.Expect(hostname).To(Equal(tc.expectedHostname))
 		})
 	}

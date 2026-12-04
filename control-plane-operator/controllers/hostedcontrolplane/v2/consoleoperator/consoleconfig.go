@@ -77,7 +77,7 @@ func resolveConsoleConfig(cpContext component.WorkloadContext) (*consoleConfig, 
 
 	return &consoleConfig{
 		ConsoleHostname:         consoleHostname,
-		DownloadsHostname:       resolveDownloadsHostname(cpContext.HCP, consoleHostname),
+		DownloadsHostname:       ResolveDownloadsHostname(cpContext.HCP, consoleHostname),
 		ServingCertSecretName:   servingCertSecretName,
 		DownloadsCertSecretName: downloadsCertSecretName,
 	}, nil
@@ -123,11 +123,17 @@ func ResolveConsoleHostname(hcp *hyperv1.HostedControlPlane) (string, error) {
 	return strings.Join(labels, "."), nil
 }
 
-// resolveDownloadsHostname resolves the externally visible CLI downloads
+// ResolveDownloadsHostname resolves the externally visible CLI downloads
 // hostname: spec.console.downloadsHostname when set, else the console
 // hostname with its leading label replaced by "downloads"
 // (console.example.com -> downloads.example.com).
-func resolveDownloadsHostname(hcp *hyperv1.HostedControlPlane, consoleHostname string) string {
+//
+// It is shared by everything that must agree on the platform downloads
+// hostname: the console-operator component (which passes it to the operator
+// as --downloads-url) and the DNS publishers that must keep the platform
+// hostname record stable (the GCP PSC ExternalName services and the
+// external-dns annotation on the downloads Route).
+func ResolveDownloadsHostname(hcp *hyperv1.HostedControlPlane, consoleHostname string) string {
 	if cfg := hcp.Spec.Console; cfg.DownloadsHostname != "" {
 		return cfg.DownloadsHostname
 	}
@@ -284,7 +290,7 @@ func adaptDownloadsServingCertSecret(cpContext component.WorkloadContext, secret
 	if err != nil {
 		return err
 	}
-	downloadsHostname := resolveDownloadsHostname(cpContext.HCP, consoleHostname)
+	downloadsHostname := ResolveDownloadsHostname(cpContext.HCP, consoleHostname)
 
 	caSecret := manifests.RootCASecret(cpContext.HCP.Namespace)
 	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(caSecret), caSecret); err != nil {

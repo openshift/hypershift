@@ -158,7 +158,7 @@ func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersio
 	// host would put both Routes on one backend. An explicit collision is
 	// rejected by CEL at admission; this guards the derived case (a console
 	// hostname whose leading label is "downloads").
-	if downloadsHostname := resolveDownloadsHostname(hcp, hostname); strings.EqualFold(downloadsHostname, hostname) {
+	if downloadsHostname := ResolveDownloadsHostname(hcp, hostname); strings.EqualFold(downloadsHostname, hostname) {
 		return consolePlacementDisabled("ConsoleHostnameCollision",
 			"the console hostname "+hostname+" and the CLI downloads hostname "+downloadsHostname+" must differ: both resolve to the same load balancer IP behind an SNI-routed passthrough router")
 	}
