@@ -1,8 +1,12 @@
 package forwarder
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 
@@ -12,123 +16,202 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestGetRunningKubeAPIServerPod(t *testing.T) {
+	const cpNamespace = "clusters-example"
+
 	scheme := runtime.NewScheme()
-	_ = corev1.AddToScheme(scheme)
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add corev1 to scheme: %v", err)
+	}
+
+	kasLabels := map[string]string{
+		"app":                              "kube-apiserver",
+		hyperv1.ControlPlaneComponentLabel: "kube-apiserver",
+	}
+	type podOption func(*corev1.Pod)
+	ready := func(pod *corev1.Pod) {
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
+	}
+	notReady := func(pod *corev1.Pod) {
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse})
+	}
+	terminating := func(pod *corev1.Pod) {
+		// The fake client only accepts objects with a deletion timestamp when they also carry a finalizer.
+		deletionTime := metav1.NewTime(time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC))
+		pod.DeletionTimestamp = &deletionTime
+		pod.Finalizers = []string{"hypershift.openshift.io/test-finalizer"}
+	}
+	newPod := func(name string, phase corev1.PodPhase, opts ...podOption) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: cpNamespace,
+				Labels:    kasLabels,
+			},
+			Status: corev1.PodStatus{Phase: phase},
+		}
+		for _, opt := range opts {
+			opt(pod)
+		}
+		return pod
+	}
+
+	listErr := errors.New("the server is currently unable to handle the request")
 
 	tests := []struct {
-		name        string
-		pods        []client.Object
-		cpNamespace string
-		wantErr     bool
+		name string
+		// pods are returned by List in exactly this order.
+		pods        []*corev1.Pod
+		listErr     error
+		wantPod     string
 		errContains string
+		wantErrIs   error
 	}{
 		{
-			name: "When a running kube-apiserver pod exists, it should return the pod",
-			pods: []client.Object{
-				&corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "kube-apiserver-1",
-						Namespace: "test-namespace",
-						Labels: map[string]string{
-							"app":                              "kube-apiserver",
-							hyperv1.ControlPlaneComponentLabel: "kube-apiserver",
-						},
-					},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodRunning,
-					},
-				},
-			},
-			cpNamespace: "test-namespace",
-			wantErr:     false,
+			name:    "When a single running and ready kube-apiserver pod exists, it should return that pod",
+			pods:    []*corev1.Pod{newPod("kube-apiserver-7d9f8b6c5d-abcde", corev1.PodRunning, ready)},
+			wantPod: "kube-apiserver-7d9f8b6c5d-abcde",
 		},
 		{
-			name: "When no running kube-apiserver pod exists, it should return an error",
-			pods: []client.Object{
-				&corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "kube-apiserver-1",
-						Namespace: "test-namespace",
-						Labels: map[string]string{
-							"app":                              "kube-apiserver",
-							hyperv1.ControlPlaneComponentLabel: "kube-apiserver",
-						},
-					},
-					Status: corev1.PodStatus{
-						Phase: corev1.PodPending,
-					},
-				},
+			name: "When several running and ready kube-apiserver pods exist, it should return the first one in list order",
+			pods: []*corev1.Pod{
+				newPod("kube-apiserver-7d9f8b6c5d-zzzzz", corev1.PodRunning, ready),
+				newPod("kube-apiserver-7d9f8b6c5d-aaaaa", corev1.PodRunning, ready),
 			},
-			cpNamespace: "test-namespace",
-			wantErr:     true,
+			wantPod: "kube-apiserver-7d9f8b6c5d-zzzzz",
+		},
+		{
+			name: "When a terminating running and ready pod is listed before a ready pod, it should return the non-terminating ready pod",
+			pods: []*corev1.Pod{
+				newPod("kube-apiserver-7d9f8b6c5d-old01", corev1.PodRunning, ready, terminating),
+				newPod("kube-apiserver-5c4b3a2f1e-new01", corev1.PodRunning, ready),
+			},
+			wantPod: "kube-apiserver-5c4b3a2f1e-new01",
+		},
+		{
+			name: "When a running but not ready pod is listed before a ready pod, it should return the ready pod",
+			pods: []*corev1.Pod{
+				newPod("kube-apiserver-5c4b3a2f1e-new01", corev1.PodRunning, notReady),
+				newPod("kube-apiserver-7d9f8b6c5d-old01", corev1.PodRunning, ready),
+			},
+			wantPod: "kube-apiserver-7d9f8b6c5d-old01",
+		},
+		{
+			name: "When a ready pod is listed before a running but not ready pod, it should return the ready pod",
+			pods: []*corev1.Pod{
+				newPod("kube-apiserver-7d9f8b6c5d-old01", corev1.PodRunning, ready),
+				newPod("kube-apiserver-5c4b3a2f1e-new01", corev1.PodRunning, notReady),
+			},
+			wantPod: "kube-apiserver-7d9f8b6c5d-old01",
+		},
+		{
+			name: "When no eligible pod is ready, it should return the first non-terminating running pod",
+			pods: []*corev1.Pod{
+				newPod("kube-apiserver-7d9f8b6c5d-old01", corev1.PodRunning, ready, terminating),
+				newPod("kube-apiserver-5c4b3a2f1e-new01", corev1.PodRunning, notReady),
+				newPod("kube-apiserver-5c4b3a2f1e-new02", corev1.PodRunning),
+			},
+			wantPod: "kube-apiserver-5c4b3a2f1e-new01",
+		},
+		{
+			name: "When only pending or failed pods report ready, it should return the no running pod error",
+			pods: []*corev1.Pod{
+				newPod("kube-apiserver-5c4b3a2f1e-new01", corev1.PodPending, ready),
+				newPod("kube-apiserver-7d9f8b6c5d-old01", corev1.PodFailed, ready),
+			},
 			errContains: "did not find running kube-apiserver pod",
 		},
 		{
-			name: "When no kube-apiserver pods exist, it should return an error",
-			pods: []client.Object{
-				&corev1.Pod{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "other-pod",
-						Namespace: "test-namespace",
-					},
+			name: "When the only running pods are terminating, it should return the no running pod error",
+			pods: []*corev1.Pod{
+				newPod("kube-apiserver-7d9f8b6c5d-old01", corev1.PodRunning, ready, terminating),
+				newPod("kube-apiserver-7d9f8b6c5d-old02", corev1.PodRunning, notReady, terminating),
+			},
+			errContains: "did not find running kube-apiserver pod",
+		},
+		{
+			name: "When no kube-apiserver pods exist in the control plane namespace, it should return the no running pod error",
+			pods: []*corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: cpNamespace},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver-7d9f8b6c5d-abcde", Namespace: "clusters-other", Labels: kasLabels},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 				},
 			},
-			cpNamespace: "test-namespace",
-			wantErr:     true,
 			errContains: "did not find running kube-apiserver pod",
+		},
+		{
+			name:        "When listing pods fails, it should return the wrapped list error",
+			listErr:     listErr,
+			errContains: "failed to list kube-apiserver pods in control plane namespace",
+			wantErrIs:   listErr,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			objects := make([]client.Object, 0, len(tt.pods))
+			for _, pod := range tt.pods {
+				objects = append(objects, pod)
+			}
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
-				WithObjects(tt.pods...).
+				WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if tt.listErr != nil {
+							return tt.listErr
+						}
+						if err := c.List(ctx, list, opts...); err != nil {
+							return err
+						}
+						// The fake client sorts by name; restore the order declared by the test case.
+						podList := list.(*corev1.PodList)
+						slices.SortStableFunc(podList.Items, func(a, b corev1.Pod) int {
+							return declaredIndex(tt.pods, a.Name) - declaredIndex(tt.pods, b.Name)
+						})
+						return nil
+					},
+				}).
 				Build()
 
-			got, err := GetRunningKubeAPIServerPod(t.Context(), fakeClient, tt.cpNamespace)
+			got, err := GetRunningKubeAPIServerPod(t.Context(), fakeClient, cpNamespace)
 
-			if tt.wantErr {
+			if tt.errContains != "" {
 				if err == nil {
-					t.Error("expected error but got none")
+					t.Fatalf("expected error containing %q, got pod %v", tt.errContains, got)
 				}
-				if tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
+				if !strings.Contains(err.Error(), tt.errContains) {
 					t.Errorf("expected error containing %q, got %v", tt.errContains, err)
 				}
-				return
-			}
-
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-				return
-			}
-
-			if got == nil {
-				t.Error("expected pod but got nil")
-				return
-			}
-
-			if got.Status.Phase != corev1.PodRunning {
-				t.Errorf("expected pod phase to be Running, got %v", got.Status.Phase)
-			}
-
-			if got.Namespace != tt.cpNamespace {
-				t.Errorf("expected pod namespace to be %q, got %q", tt.cpNamespace, got.Namespace)
-			}
-
-			// Verify required labels
-			requiredLabels := map[string]string{
-				"app":                              "kube-apiserver",
-				hyperv1.ControlPlaneComponentLabel: "kube-apiserver",
-			}
-			for key, value := range requiredLabels {
-				if got.Labels[key] != value {
-					t.Errorf("expected pod to have label %q=%q, got %q", key, value, got.Labels[key])
+				if tt.wantErrIs != nil && !errors.Is(err, tt.wantErrIs) {
+					t.Errorf("expected error to wrap %v, got %v", tt.wantErrIs, err)
 				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got == nil {
+				t.Fatal("expected pod but got nil")
+			}
+			if got.Name != tt.wantPod {
+				t.Errorf("expected pod %q, got %q", tt.wantPod, got.Name)
+			}
+			if got.Namespace != cpNamespace {
+				t.Errorf("expected pod namespace %q, got %q", cpNamespace, got.Namespace)
 			}
 		})
 	}
+}
+
+// declaredIndex returns the position of the named pod in the declared list order.
+func declaredIndex(pods []*corev1.Pod, name string) int {
+	return slices.IndexFunc(pods, func(pod *corev1.Pod) bool { return pod.Name == name })
 }
