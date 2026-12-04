@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-logr/logr"
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
@@ -90,7 +91,7 @@ func TestGenerateRouterConfig(t *testing.T) {
 		routeList := buildRouteList()
 		svcsNameToIP := buildSvcsNameToIP(routeList)
 
-		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "")
+		cfg, err := generateRouterConfig(logr.Discard(), routeList, svcsNameToIP, "")
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
@@ -101,7 +102,7 @@ func TestGenerateRouterConfig(t *testing.T) {
 		routeList := buildRouteList()
 		svcsNameToIP := buildSvcsNameToIP(routeList)
 
-		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "my-keyvault.vault.azure.net")
+		cfg, err := generateRouterConfig(logr.Discard(), routeList, svcsNameToIP, "my-keyvault.vault.azure.net")
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
@@ -117,11 +118,75 @@ func TestGenerateRouterConfig(t *testing.T) {
 		svcsNameToIP[manifests.ConsoleServiceName] = "10.0.0.42"
 		svcsNameToIP[manifests.DownloadsServiceName] = "10.0.0.43"
 
-		cfg, err := generateRouterConfig(routeList, svcsNameToIP, "")
+		cfg, err := generateRouterConfig(logr.Discard(), routeList, svcsNameToIP, "")
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}
 		testutil.CompareWithFixture(t, cfg)
+
+		// The console and downloads ACLs and use_backend rules must be
+		// evaluated after every control-plane backend: the routes sort
+		// before the control-plane routes by name, but a console ACL
+		// evaluated first could shadow a control-plane backend on the same
+		// SNI host.
+		consoleIdx := strings.Index(cfg, "use_backend console if is_console")
+		for _, controlPlane := range []string{
+			"use_backend ignition if is_ignition",
+			"use_backend konnectivity if is_konnectivity",
+			"use_backend oauth_private if is_oauth_private",
+			"use_backend oauth if is_oauth",
+			"use_backend oauth_internal if is_oauth_internal",
+			"use_backend metrics_forwarder if is_metrics_forwarder",
+		} {
+			if idx := strings.Index(cfg, controlPlane); idx < 0 || idx > consoleIdx {
+				t.Fatalf("expected %q to be evaluated before the console backend in the config:\n%s", controlPlane, cfg)
+			}
+		}
+	})
+
+	t.Run("When the console route claims a control-plane SNI host it should skip the console backend", func(t *testing.T) {
+		for _, collision := range []struct {
+			name string
+			host string
+		}{
+			{name: "oauth", host: "oauth-public.example.com"},
+			{name: "api", host: "kube-apiserver-public.example.com"},
+			{name: "ignition", host: "ignition-server.example.com"},
+		} {
+			t.Run("when the host is the "+collision.name+" host", func(t *testing.T) {
+				routeList := buildRouteList()
+				console := route(manifests.ConsoleRouteName, withHost(collision.host), withSvc(manifests.ConsoleServiceName))
+				downloads := route(manifests.DownloadsRouteName, withHost("downloads.example.com"), withSvc(manifests.DownloadsServiceName))
+				routeList.Items = append(routeList.Items, *console, *downloads)
+				svcsNameToIP := buildSvcsNameToIP(routeList)
+				svcsNameToIP[manifests.ConsoleServiceName] = "10.0.0.42"
+				svcsNameToIP[manifests.DownloadsServiceName] = "10.0.0.43"
+
+				cfg, err := generateRouterConfig(logr.Discard(), routeList, svcsNameToIP, "")
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+
+				// The console backend must be absent: its Route claimed a
+				// control-plane SNI hostname.
+				if strings.Contains(cfg, "acl is_console") || strings.Contains(cfg, "use_backend console") || strings.Contains(cfg, "backend console") {
+					t.Fatalf("expected no console backend claiming the %s host in the config:\n%s", collision.host, cfg)
+				}
+				// The downloads backend is unaffected and the control-plane
+				// backend for the claimed host stays intact.
+				if !strings.Contains(cfg, "use_backend downloads") {
+					t.Fatalf("expected the downloads backend in the config:\n%s", cfg)
+				}
+				controlPlaneRule := "use_backend " + collision.name + " if is_" + collision.name
+				if collision.name == "api" {
+					// The kube-apiserver host is served by the default backend.
+					controlPlaneRule = "default_backend kube_api"
+				}
+				if !strings.Contains(cfg, controlPlaneRule) {
+					t.Fatalf("expected the %s control-plane backend to stay intact in the config:\n%s", collision.name, cfg)
+				}
+			})
+		}
 	})
 }
 
