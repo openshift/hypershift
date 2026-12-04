@@ -11235,7 +11235,7 @@ title: Azure Etcd Snapshot (Moved)
 This document describes how to set up an Azure Hosted Cluster on an AKS management cluster with an ExternalDNS setup.
 Azure HostedClusters on AKS are supported from OCP 4.19.0+.
 
-This guide provides both automated script-based setup and manual step-by-step instructions. The automated scripts are located in the /contrib/managed-azure folder in the HyperShift repo and can significantly simplify the setup process.
+This guide provides both automated script-based setup and manual step-by-step instructions. The automated scripts are located in the contrib/managed-azure folder of the hypershift-examples repo and can significantly simplify the setup process.
 
 ## Prerequisites
 - Azure CLI
@@ -11252,10 +11252,15 @@ For the quickest setup, you can use the automated scripts:
 
 ### Quick Start with Automation Scripts
 
-1. **Create and enter a dev directory in the root of the Hypershift project**:
+1. **Clone the hypershift-examples repo, then create and enter a dev directory in its root**:
    ```sh
+   git clone https://github.com/hypershift-community/hypershift-examples.git
+   cd hypershift-examples
    mkdir dev && cd dev
    ```
+
+   The `dev/` directory will contain your Azure credentials and generated keys. Do not commit it.
+
 2. **Create your user configuration file**:
    ```sh
    cat <<EOF > user-vars.sh
@@ -11271,6 +11276,8 @@ For the quickest setup, you can use the automated scripts:
    export OIDC_ISSUER_NAME="YOURmanagement"
    EOF
    ```
+
+   `HYPERSHIFT_BINARY_PATH` must point to the `bin/` directory of a separate openshift/hypershift checkout in which you have run `make hypershift`.
 
 3. **Create Azure credentials file** (see Manual Setup Step 2 below for details)
 
@@ -11297,7 +11304,7 @@ For the quickest setup, you can use the automated scripts:
     Three scripts create resources that should be **reused across multiple clusters** to avoid quota issues: setup_MIv3_kv.sh (service principals and Key Vault), setup_oidc_provider.sh (OIDC issuer), and setup_dataplane_identities.sh (data plane identities). Use the `--first-time` flag only for your first cluster setup. For subsequent clusters, run the script without this flag to skip the one-time setup and reuse existing resources.
 
 !!! tip
-    The `--first-time` flag automatically handles the one-time setup resources. If you need to run individual scripts for troubleshooting, you can execute them directly from the contrib/managed-azure folder. For manual Azure authentication, a `login.sh` script is also available.
+    The `--first-time` flag automatically handles the one-time setup resources. If you need to run individual scripts for troubleshooting, you can run them from your `dev/` directory as `../contrib/managed-azure/<script>.sh` after running `source ../contrib/managed-azure/vars.sh`. For manual Azure authentication, a `login.sh` script is also available.
 
 The automated setup runs these scripts in sequence:
 
@@ -11507,7 +11514,7 @@ If you encounter issues with the automated scripts:
 1. **Check prerequisites**: Ensure all required tools are installed and configured
 2. **Verify permissions**: Confirm your service principal has the required permissions
 3. **Review logs**: The scripts use `set -x` for detailed logging
-4. **Partial execution**: Run individual scripts directly from the contrib/managed-azure folder if you need to resume from a specific point
+4. **Partial execution**: Run individual scripts from your `dev/` directory as `../contrib/managed-azure/<script>.sh`, after running `source ../contrib/managed-azure/vars.sh`, if you need to resume from a specific point
 5. **Manual verification**: Use the Azure portal to verify resources were created correctly
 
 For additional help, reach out to #project-hypershift on Red Hat Slack.
@@ -11737,7 +11744,7 @@ This section walks through how to:
     The KMS vault type is immutable. An existing HostedCluster that uses Azure Key Vault cannot migrate to Managed HSM through key rotation; create a new HostedCluster to change between those services.
     Custom Azure Stack Key Vault endpoints are not supported.
 
-There is a `setup_etcd_kv.sh` script in the contrib folder in the HyperShift repo to help automate the first couple of
+There is a `setup_etcd_kv.sh` script in the hypershift-examples repo to help automate the first couple of
 steps mentioned above. For Managed HSM, use `setup_etcd_managed_hsm.sh` instead. This guide will manually walk through the Key Vault setup steps below.
 
 1a) Create a resource group for the key vault that will house the key used for etcd encryption.
@@ -14178,7 +14185,7 @@ Self-managed Azure uses an OpenShift cluster (running on any platform - AWS, Azu
 | **Identity Configuration** | Managed identities file + data plane identities file | Workload identities file |
 | **Secrets Access** | Secrets Store CSI Driver | Projected ServiceAccount tokens |
 | **Setup Complexity** | Higher (Key Vault, service principals, CSI driver) | Moderate (OIDC federation only) |
-| **Automation Scripts** | Available in `contrib/managed-azure/` | Available in `contrib/self-managed-azure/` |
+| **Automation Scripts** | Available in hypershift-examples `contrib/managed-azure/` | Available in hypershift-examples `contrib/self-managed-azure/` |
 
 ## Infrastructure Reference
 
@@ -24327,7 +24334,7 @@ When the controller detects Azure Workload Identity mode:
 
 Self-managed Azure uses the same Workload Identity mechanism as ARO HCP. The credential Secret format, auto-detection logic, and runtime behavior are identical. The differences are in infrastructure setup:
 
-- The managed identity and federated credential are created manually (or via `contrib/self-managed-azure/setup_backup.sh`)
+- The managed identity and federated credential are created manually (or via `contrib/self-managed-azure/setup_backup.sh` in the hypershift-examples repo)
 - The OIDC issuer URL comes from the management cluster (AKS or OCP), not from an ARO HCP environment
 - The storage account is provisioned independently
 

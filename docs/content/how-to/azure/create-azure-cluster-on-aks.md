@@ -3,7 +3,7 @@
 This document describes how to set up an Azure Hosted Cluster on an AKS management cluster with an ExternalDNS setup. 
 Azure HostedClusters on AKS are supported from OCP 4.19.0+.
 
-This guide provides both automated script-based setup and manual step-by-step instructions. The automated scripts are located in the [/contrib/managed-azure folder in the HyperShift repo](https://github.com/openshift/hypershift/tree/main/contrib/managed-azure) and can significantly simplify the setup process.
+This guide provides both automated script-based setup and manual step-by-step instructions. The automated scripts are located in the [contrib/managed-azure folder of the hypershift-examples repo](https://github.com/hypershift-community/hypershift-examples/tree/main/contrib/managed-azure) and can significantly simplify the setup process.
 
 ## Prerequisites
 - Azure CLI
@@ -20,10 +20,15 @@ For the quickest setup, you can use the automated scripts:
 
 ### Quick Start with Automation Scripts
 
-1. **Create and enter a dev directory in the root of the Hypershift project**:
+1. **Clone the hypershift-examples repo, then create and enter a dev directory in its root**:
    ```sh
+   git clone https://github.com/hypershift-community/hypershift-examples.git
+   cd hypershift-examples
    mkdir dev && cd dev
    ```
+
+   The `dev/` directory will contain your Azure credentials and generated keys. Do not commit it.
+
 2. **Create your user configuration file**:
    ```sh
    cat <<EOF > user-vars.sh
@@ -40,6 +45,8 @@ For the quickest setup, you can use the automated scripts:
    EOF
    ```
 
+   `HYPERSHIFT_BINARY_PATH` must point to the `bin/` directory of a separate openshift/hypershift checkout in which you have run `make hypershift`.
+
 3. **Create Azure credentials file** (see Manual Setup Step 2 below for details)
 
 4. **Run the complete automated setup** (authentication is automatic):
@@ -54,7 +61,7 @@ For the quickest setup, you can use the automated scripts:
    ../contrib/managed-azure/setup_all.sh
    ```
    
-   View the script: [setup_all.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_all.sh)
+   View the script: [setup_all.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_all.sh)
 
 !!! note "Automatic Authentication"
     
@@ -65,18 +72,18 @@ For the quickest setup, you can use the automated scripts:
     Three scripts create resources that should be **reused across multiple clusters** to avoid quota issues: setup_MIv3_kv.sh (service principals and Key Vault), setup_oidc_provider.sh (OIDC issuer), and setup_dataplane_identities.sh (data plane identities). Use the `--first-time` flag only for your first cluster setup. For subsequent clusters, run the script without this flag to skip the one-time setup and reuse existing resources.
 
 !!! tip
-    The `--first-time` flag automatically handles the one-time setup resources. If you need to run individual scripts for troubleshooting, you can execute them directly from the contrib/managed-azure folder. For manual Azure authentication, a `login.sh` script is also available.
+    The `--first-time` flag automatically handles the one-time setup resources. If you need to run individual scripts for troubleshooting, you can run them from your `dev/` directory as `../contrib/managed-azure/<script>.sh` after running `source ../contrib/managed-azure/vars.sh`. For manual Azure authentication, a `login.sh` script is also available.
 
 The automated setup runs these scripts in sequence:
 
-- [vars.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/vars.sh) - Sources variables from user-vars.sh and sets up a few more required env variables such as PERSISTENT_RG_NAME
-- [setup_MIv3_kv.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_MIv3_kv.sh) - Sets up control plane identities and Key Vault
-- [setup_aks_cluster.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_aks_cluster.sh) - Creates the AKS management cluster  
-- [setup_external_dns.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_external_dns.sh) - Configures DNS zones and external DNS
-- [setup_install_ho_on_aks.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_install_ho_on_aks.sh) - Installs the HyperShift operator
-- [setup_oidc_provider.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_oidc_provider.sh) - Sets up OIDC issuer for workload identity
-- [setup_dataplane_identities.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_dataplane_identities.sh) - Creates data plane managed identities
-- [create_basic_hosted_cluster.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/create_basic_hosted_cluster.sh) - Creates the hosted cluster
+- [vars.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/vars.sh) - Sources variables from user-vars.sh and sets up a few more required env variables such as PERSISTENT_RG_NAME
+- [setup_MIv3_kv.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_MIv3_kv.sh) - Sets up control plane identities and Key Vault
+- [setup_aks_cluster.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_aks_cluster.sh) - Creates the AKS management cluster  
+- [setup_external_dns.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_external_dns.sh) - Configures DNS zones and external DNS
+- [setup_install_ho_on_aks.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_install_ho_on_aks.sh) - Installs the HyperShift operator
+- [setup_oidc_provider.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_oidc_provider.sh) - Sets up OIDC issuer for workload identity
+- [setup_dataplane_identities.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_dataplane_identities.sh) - Creates data plane managed identities
+- [create_basic_hosted_cluster.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/create_basic_hosted_cluster.sh) - Creates the hosted cluster
 
 ## Manual Setup (Step-by-Step)
 
@@ -133,7 +140,7 @@ EOF
     
     Steps 3-5 create resources that should be **reused across multiple clusters** to avoid Azure quota limits: service principals and Key Vault (setup_MIv3_kv.sh), OIDC issuer (setup_oidc_provider.sh), and data plane identities (setup_dataplane_identities.sh). Only run these steps once per environment. For subsequent clusters, use `setup_all.sh` without the `--first-time` flag to skip these one-time setup steps.
 
-**Automated Script**: [setup_MIv3_kv.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_MIv3_kv.sh)
+**Automated Script**: [setup_MIv3_kv.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_MIv3_kv.sh)
 
 This script handles:
 
@@ -146,7 +153,7 @@ This script handles:
 ### 4. OIDC Provider Setup
 **Goal**: Create RSA keys and OIDC issuer for workload identity authentication.
 
-**Automated Script**: [setup_oidc_provider.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_oidc_provider.sh)
+**Automated Script**: [setup_oidc_provider.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_oidc_provider.sh)
 
 This script handles:
 
@@ -157,7 +164,7 @@ This script handles:
 ### 5. Data Plane Identity Configuration
 **Goal**: Create managed identities for data plane components and configure federated identity credentials for workload identity.
 
-**Automated Script**: [setup_dataplane_identities.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_dataplane_identities.sh)
+**Automated Script**: [setup_dataplane_identities.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_dataplane_identities.sh)
 
 This script handles:
 
@@ -168,7 +175,7 @@ This script handles:
 ### 6. AKS Management Cluster Creation
 **Goal**: Create and configure the AKS cluster that will host the HyperShift operator and manage hosted clusters.
 
-**Automated Script**: [setup_aks_cluster.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_aks_cluster.sh)
+**Automated Script**: [setup_aks_cluster.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_aks_cluster.sh)
 
 This script handles:
 
@@ -181,7 +188,7 @@ This script handles:
 ### 7. DNS Configuration Setup
 **Goal**: Create DNS zones and configure external DNS for cluster ingress and API access.
 
-**Automated Script**: [setup_external_dns.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_external_dns.sh)
+**Automated Script**: [setup_external_dns.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_external_dns.sh)
 
 This script handles:
 
@@ -193,7 +200,7 @@ This script handles:
 ### 8. HyperShift Operator Installation
 **Goal**: Install the HyperShift operator on the AKS management cluster with proper external DNS and Azure integration.
 
-**Automated Script**: [setup_install_ho_on_aks.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/setup_install_ho_on_aks.sh)
+**Automated Script**: [setup_install_ho_on_aks.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_install_ho_on_aks.sh)
 
 This script handles:
 
@@ -205,7 +212,7 @@ This script handles:
 ### 9. Hosted Cluster Creation
 **Goal**: Create the actual hosted OpenShift cluster using all the previously configured infrastructure.
 
-**Automated Script**: [create_basic_hosted_cluster.sh](https://github.com/openshift/hypershift/blob/main/contrib/managed-azure/create_basic_hosted_cluster.sh)
+**Automated Script**: [create_basic_hosted_cluster.sh](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/create_basic_hosted_cluster.sh)
 
 This script handles:
 
@@ -275,7 +282,7 @@ If you encounter issues with the automated scripts:
 1. **Check prerequisites**: Ensure all required tools are installed and configured
 2. **Verify permissions**: Confirm your service principal has the required permissions
 3. **Review logs**: The scripts use `set -x` for detailed logging
-4. **Partial execution**: Run individual scripts directly from the contrib/managed-azure folder if you need to resume from a specific point
+4. **Partial execution**: Run individual scripts from your `dev/` directory as `../contrib/managed-azure/<script>.sh`, after running `source ../contrib/managed-azure/vars.sh`, if you need to resume from a specific point
 5. **Manual verification**: Use the Azure portal to verify resources were created correctly
 
 For additional help, reach out to #project-hypershift on Red Hat Slack.
