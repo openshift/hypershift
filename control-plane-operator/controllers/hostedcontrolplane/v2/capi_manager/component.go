@@ -61,6 +61,10 @@ func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) compon
 			component.WithAdaptFunction(adaptWebhookTLSSecret),
 			component.ReconcileExisting(),
 		).
+		WithManifestAdapter(
+			"podmonitor.yaml",
+			component.WithAdaptFunction(adaptPodMonitor),
+		).
 		Build()
 }
 
