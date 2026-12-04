@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crd-compatibility-checker
+spec:
+  selector:
+    matchLabels:
+      app: crd-compatibility-checker
+  template:
+    metadata:
+      labels:
+        app: crd-compatibility-checker
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - name: crd-compatibility-checker
+        image: cluster-capi-operator
+        command:
+        - ./crd-compatibility-checker
+        args:
+        - --webhook-cert-dir=/etc/webhook-serving
+        - --diagnostics-address=0
+        env:
+        - name: CHECKER_MODE
+          value: hosted
+        - name: GUEST_KUBECONFIG
+          value: /etc/guest-kubeconfig/kubeconfig
+        - name: WEBHOOK_CA_BUNDLE_FILE
+          value: /etc/webhook-trust/ca-bundle.crt
+        ports:
+        - name: webhook
+          containerPort: 9443
+        - name: health
+          containerPort: 9440
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: health
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: health
+        resources:
+          requests:
+            cpu: 20m
+            memory: 80Mi
+        volumeMounts:
+        - name: serving-cert
+          mountPath: /etc/webhook-serving
+          readOnly: true
+        - name: webhook-trust
+          mountPath: /etc/webhook-trust
+          readOnly: true
+      volumes:
+      - name: serving-cert
+        secret:
+          secretName: crd-compatibility-checker-serving-cert
+          items:
+          - key: tls.crt
+            path: tls.crt
+          - key: tls.key
+            path: tls.key
+      - name: webhook-trust
+        configMap:
+          name: crd-compatibility-checker-trust

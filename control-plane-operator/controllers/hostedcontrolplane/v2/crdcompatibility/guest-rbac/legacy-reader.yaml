@@ -1,0 +1,33 @@
+# Reference RBAC for HyperShift to reconcile directly in the guest.
+# Keep the guest operand serving while the hosted checker takes over registration writes.
+# HyperShift can remove this grant once handoff is complete.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:openshift:compatibility-requirements-legacy-reader
+rules:
+- apiGroups: [apiextensions.k8s.io]
+  resources: [customresourcedefinitions]
+  verbs: [get, list, watch]
+- apiGroups: [apiextensions.openshift.io]
+  resources: [compatibilityrequirements]
+  verbs: [get, list, watch]
+- apiGroups: [admissionregistration.k8s.io]
+  resources: [validatingwebhookconfigurations, mutatingwebhookconfigurations]
+  verbs: [get, list, watch]
+- apiGroups: [config.openshift.io]
+  resources: [apiservers]
+  verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system:openshift:compatibility-requirements-legacy-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:compatibility-requirements-legacy-reader
+subjects:
+- kind: ServiceAccount
+  name: compatibility-requirements-controllers
+  namespace: openshift-compatibility-requirements-operator
