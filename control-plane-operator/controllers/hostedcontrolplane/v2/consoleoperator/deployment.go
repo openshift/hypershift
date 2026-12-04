@@ -40,6 +40,7 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 			c.Args = append(c.Args,
 				"--placement=control-plane",
 				"--serving-cert-secret="+consoleCfg.ServingCertSecretName,
+				"--downloads-serving-cert-secret="+consoleCfg.DownloadsCertSecretName,
 				"--console-url=https://"+consoleCfg.ConsoleHostname,
 				"--downloads-url=https://"+consoleCfg.DownloadsHostname,
 			)

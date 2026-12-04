@@ -141,9 +141,47 @@ func TestAdaptDeployment(t *testing.T) {
 		g.Expect(container).ToNot(BeNil())
 		g.Expect(container.Args).To(ContainElement("--placement=control-plane"))
 		g.Expect(container.Args).To(ContainElement("--serving-cert-secret=" + ConsoleServingCertSecretName))
+		g.Expect(container.Args).To(ContainElement("--downloads-serving-cert-secret=" + DownloadsServingCertSecretName))
 		g.Expect(container.Args).To(ContainElement("--console-url=https://console.example.com"))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--console-route-hostname")))
 		g.Expect(container.Args).To(ContainElement("--downloads-url=https://downloads.example.com"))
+	})
+
+	t.Run("When the console and downloads certs are user-provided, it should pass both resolved names", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := component.WorkloadContext{
+			Context: t.Context(),
+			Client:  newFakeClient(),
+			HCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters-example"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform:  hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+					IssuerURL: "https://example.com/oidc",
+					Console: hyperv1.ConsoleConfig{
+						Placement:               hyperv1.ConsolePlacementControlPlane,
+						Hostname:                "console.example.com",
+						ServingCertSecretName:   "user-console-cert",
+						DownloadsCertSecretName: "user-downloads-cert",
+					},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com", Port: 6443},
+				},
+			},
+			ReleaseImageProvider:     controlPlaneRelease,
+			UserReleaseImageProvider: userRelease,
+		}
+
+		deployment, err := assets.LoadDeploymentManifest(ComponentName)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(adaptDeployment(cpContext, deployment)).To(Succeed())
+
+		container := podspec.FindContainer(ComponentName, deployment.Spec.Template.Spec.Containers)
+		g.Expect(container).ToNot(BeNil())
+		g.Expect(container.Args).To(ContainElement("--serving-cert-secret=user-console-cert"))
+		g.Expect(container.Args).To(ContainElement("--downloads-serving-cert-secret=user-downloads-cert"))
 	})
 
 	t.Run("When the console hostname cannot be derived yet, it should not append the placement flags", func(t *testing.T) {
@@ -172,6 +210,7 @@ func TestAdaptDeployment(t *testing.T) {
 		g.Expect(container).ToNot(BeNil())
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--placement")))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--serving-cert-secret")))
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--downloads-serving-cert-secret")))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--console-url")))
 	})
 
@@ -255,6 +294,7 @@ func TestConsoleOperatorDeploymentAsset(t *testing.T) {
 		// none of them so the operator never starts half-configured.
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--placement")))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--serving-cert-secret")))
+		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--downloads-serving-cert-secret")))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--console-url")))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--console-route-hostname")))
 		g.Expect(container.Args).NotTo(ContainElement(ContainSubstring("--downloads-url")))

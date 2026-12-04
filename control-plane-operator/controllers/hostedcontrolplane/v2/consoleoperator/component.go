@@ -51,6 +51,14 @@ func NewComponent() component.ControlPlaneComponent {
 			component.DeleteOnlyIfApplied(),
 		).
 		WithManifestAdapter(
+			"cpo-downloads-serving-cert.yaml",
+			component.WithAdaptFunction(adaptDownloadsServingCertSecret),
+			component.WithPredicate(isDownloadsServingCertReconciled),
+			component.ReconcileExisting(),
+			// Same ownership-safe cleanup as the console fallback secret.
+			component.DeleteOnlyIfApplied(),
+		).
+		WithManifestAdapter(
 			"console-scheduling.yaml",
 			component.WithAdaptFunction(adaptConsoleSchedulingConfigMap),
 			component.WithPredicate(consoleSchedulingPredicate),

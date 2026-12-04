@@ -330,3 +330,108 @@ func TestConsoleServingCertSecretLifecycle(t *testing.T) {
 		g.Expect(deployment.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--serving-cert-secret=user-console-cert"))
 	})
 }
+
+//nolint:hypershiftlinter // testfuncstructure: one behavioral lifecycle test over the whole component (NewComponent), mirroring TestConsoleServingCertSecretLifecycle
+func TestDownloadsServingCertSecretLifecycle(t *testing.T) {
+	t.Run("When both fallbacks resolve, they should be distinct secrets", func(t *testing.T) {
+		g := NewWithT(t)
+
+		cpContext := newServingCertTestContext(t, hyperv1.ConsoleConfig{
+			Placement: hyperv1.ConsolePlacementControlPlane,
+			Hostname:  "console.example.com",
+		})
+
+		console := NewComponent()
+		g.Expect(console.Reconcile(cpContext)).To(Succeed())
+
+		// Both component-managed secrets exist...
+		consoleFallback := &corev1.Secret{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKey{Name: ConsoleServingCertSecretName, Namespace: "clusters-example"}, consoleFallback)).To(Succeed())
+		downloadsFallback := &corev1.Secret{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKey{Name: DownloadsServingCertSecretName, Namespace: "clusters-example"}, downloadsFallback)).To(Succeed())
+
+		// ...under distinct names: the two hostnames share the router LB IP,
+		// so a single certificate valid for both origins would let browsers
+		// coalesce the console and downloads HTTP/2 connections.
+		g.Expect(consoleFallback.Name).ToNot(Equal(downloadsFallback.Name))
+
+		// The operator receives both resolved names.
+		deployment := &appsv1.Deployment{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKey{Name: ComponentName, Namespace: "clusters-example"}, deployment)).To(Succeed())
+		g.Expect(deployment.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--serving-cert-secret=" + ConsoleServingCertSecretName))
+		g.Expect(deployment.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--downloads-serving-cert-secret=" + DownloadsServingCertSecretName))
+	})
+
+	t.Run("When a user secret is named exactly like the downloads fallback, it should not be deleted", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// The user resolves their own downloads certificate to a secret that
+		// happens to carry the fallback's name, with the HCP owner reference
+		// too: without the ownership check the predicate-false cleanup path
+		// would delete it on every reconcile.
+		userSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      DownloadsServingCertSecretName,
+				Namespace: "clusters-example",
+				OwnerReferences: []metav1.OwnerReference{
+					*config.OwnerRefFrom(&hyperv1.HostedControlPlane{
+						ObjectMeta: metav1.ObjectMeta{Name: "example", UID: "hcp-uid"},
+					}).Reference,
+				},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{corev1.TLSCertKey: []byte("user certificate")},
+		}
+
+		cpContext := newServingCertTestContext(t, hyperv1.ConsoleConfig{
+			Placement:               hyperv1.ConsolePlacementControlPlane,
+			Hostname:                "console.example.com",
+			DownloadsCertSecretName: DownloadsServingCertSecretName,
+		}, userSecret)
+
+		console := NewComponent()
+		g.Expect(console.Reconcile(cpContext)).To(Succeed())
+
+		// The user's secret must survive the reconcile untouched.
+		got := &corev1.Secret{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(userSecret), got)).To(Succeed())
+		g.Expect(got.Data[corev1.TLSCertKey]).To(Equal([]byte("user certificate")))
+
+		// The resolved name still propagates to the operator unchanged.
+		deployment := &appsv1.Deployment{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKey{Name: ComponentName, Namespace: "clusters-example"}, deployment)).To(Succeed())
+		g.Expect(deployment.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--downloads-serving-cert-secret=" + DownloadsServingCertSecretName))
+	})
+
+	t.Run("When the fallback is superseded by a user secret with a different name, it should be cleaned up", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// First reconcile with no user-provided secret: the component creates
+		// and owns the fallback secret.
+		cpContext := newServingCertTestContext(t, hyperv1.ConsoleConfig{
+			Placement: hyperv1.ConsolePlacementControlPlane,
+			Hostname:  "console.example.com",
+		})
+
+		console := NewComponent()
+		g.Expect(console.Reconcile(cpContext)).To(Succeed())
+
+		fallbackKey := client.ObjectKey{Name: DownloadsServingCertSecretName, Namespace: "clusters-example"}
+		fallback := &corev1.Secret{}
+		g.Expect(cpContext.Client.Get(cpContext, fallbackKey, fallback)).To(Succeed())
+		// The apply machinery must have stamped the secret it owns.
+		g.Expect(fallback.Annotations).To(HaveKey("hypershift.openshift.io/desired-state-hash"))
+
+		// The user then brings their own certificate under a different name.
+		cpContext.HCP.Spec.Console.DownloadsCertSecretName = "user-downloads-cert"
+		g.Expect(console.Reconcile(cpContext)).To(Succeed())
+
+		// The fallback is cleaned up, and the operator receives the user's name.
+		err := cpContext.Client.Get(cpContext, fallbackKey, fallback)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		deployment := &appsv1.Deployment{}
+		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKey{Name: ComponentName, Namespace: "clusters-example"}, deployment)).To(Succeed())
+		g.Expect(deployment.Spec.Template.Spec.Containers[0].Args).To(ContainElement("--downloads-serving-cert-secret=user-downloads-cert"))
+	})
+}

@@ -188,6 +188,68 @@ func TestResolveServingCertSecretName(t *testing.T) {
 	}
 }
 
+func TestResolveDownloadsCertSecretName(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name         string
+		console      hyperv1.ConsoleConfig
+		annotations  map[string]string
+		expectedName string
+		expectedErr  string
+	}{
+		{
+			name:         "When spec.console.downloadsCertSecretName is set, it should be used",
+			console:      hyperv1.ConsoleConfig{DownloadsCertSecretName: "my-downloads-cert"},
+			expectedName: "my-downloads-cert",
+		},
+		{
+			name:         "When spec.console.downloadsCertSecretName is not set, it should fall back to the component secret",
+			expectedName: "cpo-downloads-serving-cert",
+		},
+		{
+			name:         "When the console cert is user-provided but the downloads cert is not, the fallback should still be used",
+			console:      hyperv1.ConsoleConfig{ServingCertSecretName: "my-console-cert"},
+			expectedName: "cpo-downloads-serving-cert",
+		},
+		{
+			name:        "When PKI reconciliation is disabled, it should require a user-provided secret",
+			annotations: map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
+			expectedErr: "spec.console.downloadsCertSecretName must be set",
+		},
+		{
+			name:         "When PKI reconciliation is disabled and downloadsCertSecretName is set, it should be used",
+			console:      hyperv1.ConsoleConfig{DownloadsCertSecretName: "my-downloads-cert"},
+			annotations:  map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
+			expectedName: "my-downloads-cert",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hcp := testHCP(tc.console, "api.example.com")
+			hcp.Annotations = tc.annotations
+			cpContext := component.WorkloadContext{
+				Context: t.Context(),
+				Client:  newFakeClient(),
+				HCP:     hcp,
+			}
+
+			name, err := resolveDownloadsCertSecretName(cpContext)
+			if tc.expectedErr != "" {
+				g.Expect(err).To(HaveOccurred())
+				g.Expect(err.Error()).To(ContainSubstring(tc.expectedErr))
+				return
+			}
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(name).To(Equal(tc.expectedName))
+		})
+	}
+}
+
 func TestResolveConsoleConfig(t *testing.T) {
 	t.Parallel()
 
@@ -222,6 +284,27 @@ func TestResolveConsoleConfig(t *testing.T) {
 		g.Expect(cfg.ConsoleHostname).To(Equal("console.example.com"))
 		g.Expect(cfg.DownloadsHostname).To(Equal("downloads.example.com"))
 		g.Expect(cfg.ServingCertSecretName).To(Equal(ConsoleServingCertSecretName))
+		g.Expect(cfg.DownloadsCertSecretName).To(Equal(DownloadsServingCertSecretName))
+	})
+
+	t.Run("When the console and downloads certs are both user-provided, it should return both names", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := component.WorkloadContext{
+			Context: t.Context(),
+			Client:  newFakeClient(),
+			HCP: testHCP(hyperv1.ConsoleConfig{
+				ServingCertSecretName:   "user-console-cert",
+				DownloadsCertSecretName: "user-downloads-cert",
+			}, "api.example.com"),
+		}
+
+		cfg, err := resolveConsoleConfig(cpContext)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(cfg).ToNot(BeNil())
+		g.Expect(cfg.ServingCertSecretName).To(Equal("user-console-cert"))
+		g.Expect(cfg.DownloadsCertSecretName).To(Equal("user-downloads-cert"))
 	})
 
 	t.Run("When the API endpoint hostname cannot be mapped, it should return the error", func(t *testing.T) {
@@ -264,7 +347,7 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 		}
 	}
 
-	t.Run("When it is the resolved source, it should reconcile a certificate for the console and downloads hostnames", func(t *testing.T) {
+	t.Run("When it is the resolved source, it should reconcile a certificate for the console hostname only", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
@@ -284,7 +367,10 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 		g.Expect(block).ToNot(BeNil())
 		dnsNames, _, err := supportpki.GetSANsFromCertificate(block.Bytes)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(dnsNames).To(ConsistOf("console.example.com", "downloads.example.com"))
+		// The console certificate must never cover the downloads hostname:
+		// a shared SAN lets browsers coalesce the two origins behind the
+		// SNI-routed passthrough router (see adaptConsoleServingCertSecret).
+		g.Expect(dnsNames).To(ConsistOf("console.example.com"))
 	})
 
 	t.Run("When certificate signing is skipped, it should not touch the secret", func(t *testing.T) {
@@ -315,6 +401,112 @@ func TestAdaptConsoleServingCertSecret(t *testing.T) {
 
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: ConsoleServingCertSecretName, Namespace: "clusters-example"}}
 		err := adaptConsoleServingCertSecret(cpContext, secret)
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(err.Error()).To(ContainSubstring("failed to get the root CA secret"))
+	})
+}
+
+func TestAdaptDownloadsServingCertSecret(t *testing.T) {
+	t.Parallel()
+
+	rootCA := func(t *testing.T) *corev1.Secret {
+		var key *rsa.PrivateKey
+		var crt *x509.Certificate
+		key, crt, err := certs.GenerateSelfSignedCertificate(&certs.CertCfg{
+			Subject:   pkix.Name{CommonName: "root-ca", OrganizationalUnit: []string{"openshift"}},
+			IsCA:      true,
+			KeyUsages: x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			Validity:  certs.ValidityTenYears,
+		})
+		if err != nil {
+			t.Fatalf("failed to generate CA: %v", err)
+		}
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: "clusters-example"},
+			Data: map[string][]byte{
+				certs.CASignerCertMapKey: certs.CertToPem(crt),
+				certs.CASignerKeyMapKey:  certs.PrivateKeyToPem(key),
+			},
+		}
+	}
+
+	t.Run("When it is the resolved source, it should reconcile a certificate for the downloads hostname only", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := component.WorkloadContext{
+			Context: t.Context(),
+			Client:  newFakeClient(rootCA(t)),
+			HCP:     testHCP(hyperv1.ConsoleConfig{Hostname: "console.example.com"}, "api.example.com"),
+		}
+
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: DownloadsServingCertSecretName, Namespace: "clusters-example"}}
+		g.Expect(adaptDownloadsServingCertSecret(cpContext, secret)).To(Succeed())
+		g.Expect(secret.Type).To(Equal(corev1.SecretTypeTLS))
+		g.Expect(secret.Data).To(HaveKey(corev1.TLSCertKey))
+		g.Expect(secret.Data).To(HaveKey(corev1.TLSPrivateKeyKey))
+
+		block, _ := pem.Decode(secret.Data[corev1.TLSCertKey])
+		g.Expect(block).ToNot(BeNil())
+		dnsNames, _, err := supportpki.GetSANsFromCertificate(block.Bytes)
+		g.Expect(err).ToNot(HaveOccurred())
+		// The downloads certificate covers the downloads hostname ONLY —
+		// never the console hostname, so the two origins cannot share a
+		// certificate and HTTP/2 connection coalescing becomes impossible.
+		g.Expect(dnsNames).To(ConsistOf("downloads.example.com"))
+	})
+
+	t.Run("When a downloads hostname is set, it should honor it", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := component.WorkloadContext{
+			Context: t.Context(),
+			Client:  newFakeClient(rootCA(t)),
+			HCP: testHCP(hyperv1.ConsoleConfig{
+				Hostname:          "console.example.com",
+				DownloadsHostname: "cli.example.com",
+			}, "api.example.com"),
+		}
+
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: DownloadsServingCertSecretName, Namespace: "clusters-example"}}
+		g.Expect(adaptDownloadsServingCertSecret(cpContext, secret)).To(Succeed())
+
+		block, _ := pem.Decode(secret.Data[corev1.TLSCertKey])
+		g.Expect(block).ToNot(BeNil())
+		dnsNames, _, err := supportpki.GetSANsFromCertificate(block.Bytes)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(dnsNames).To(ConsistOf("cli.example.com"))
+	})
+
+	t.Run("When certificate signing is skipped, it should not touch the secret", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := component.WorkloadContext{
+			Context:                t.Context(),
+			Client:                 newFakeClient(rootCA(t)),
+			HCP:                    testHCP(hyperv1.ConsoleConfig{Hostname: "console.example.com"}, "api.example.com"),
+			SkipCertificateSigning: true,
+		}
+
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: DownloadsServingCertSecretName, Namespace: "clusters-example"}}
+		g.Expect(adaptDownloadsServingCertSecret(cpContext, secret)).To(Succeed())
+		g.Expect(secret.Data).To(BeEmpty())
+	})
+
+	t.Run("When the root CA secret is missing, it should return an error", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		cpContext := component.WorkloadContext{
+			Context: t.Context(),
+			Client:  newFakeClient(),
+			HCP:     testHCP(hyperv1.ConsoleConfig{Hostname: "console.example.com"}, "api.example.com"),
+		}
+
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: DownloadsServingCertSecretName, Namespace: "clusters-example"}}
+		err := adaptDownloadsServingCertSecret(cpContext, secret)
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(err.Error()).To(ContainSubstring("failed to get the root CA secret"))
 	})
@@ -370,6 +562,69 @@ func TestIsConsoleServingCertReconciled(t *testing.T) {
 			}
 
 			g.Expect(isConsoleServingCertReconciled(cpContext)).To(Equal(tc.expected))
+		})
+	}
+}
+
+func TestIsDownloadsServingCertReconciled(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		console  hyperv1.ConsoleConfig
+		apiHost  string
+		annotate bool
+		expected bool
+	}{
+		{
+			name:     "When it is the resolved source, it should be reconciled",
+			console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			apiHost:  "api.example.com",
+			expected: true,
+		},
+		{
+			name:    "When spec.console.downloadsCertSecretName is set, it should not be reconciled",
+			console: hyperv1.ConsoleConfig{Hostname: "console.example.com", DownloadsCertSecretName: "my-downloads-cert"},
+			apiHost: "api.example.com",
+		},
+		{
+			// The console and downloads certs resolve independently: a
+			// user-provided console certificate must not stop the downloads
+			// fallback from being reconciled.
+			name:     "When only spec.console.servingCertSecretName is set, it should still be reconciled",
+			console:  hyperv1.ConsoleConfig{Hostname: "console.example.com", ServingCertSecretName: "my-console-cert"},
+			apiHost:  "api.example.com",
+			expected: true,
+		},
+		{
+			name:     "When PKI reconciliation is disabled, it should not be reconciled",
+			console:  hyperv1.ConsoleConfig{Hostname: "console.example.com"},
+			apiHost:  "api.example.com",
+			annotate: true,
+		},
+		{
+			name:    "When the console hostname cannot be derived, it should not be reconciled",
+			console: hyperv1.ConsoleConfig{DownloadsCertSecretName: "unused"},
+			apiHost: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hcp := testHCP(tc.console, tc.apiHost)
+			if tc.annotate {
+				hcp.Annotations = map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"}
+			}
+			cpContext := component.WorkloadContext{
+				Context: t.Context(),
+				Client:  newFakeClient(),
+				HCP:     hcp,
+			}
+
+			g.Expect(isDownloadsServingCertReconciled(cpContext)).To(Equal(tc.expected))
 		})
 	}
 }

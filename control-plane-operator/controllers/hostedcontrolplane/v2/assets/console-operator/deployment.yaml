@@ -24,10 +24,10 @@ spec:
       # through the minted guest token) while the console operand workloads
       # land in the management cluster's HCP namespace via the
       # deployment-kubeconfig. The control-plane placement flags
-      # (--placement, --serving-cert-secret, --console-url,
-      # --downloads-url) are appended by adaptDeployment once the console
-      # configuration resolves; until then the component is gated off
-      # entirely.
+      # (--placement, --serving-cert-secret, --downloads-serving-cert-secret,
+      # --console-url, --downloads-url) are appended by adaptDeployment once
+      # the console configuration resolves; until then the component is
+      # gated off entirely.
       - command:
         - console
         - operator
