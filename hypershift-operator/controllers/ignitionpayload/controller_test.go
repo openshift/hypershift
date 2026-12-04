@@ -156,13 +156,13 @@ func updateCM(t *testing.T, c client.Client, name, cfg string) {
 // Scenario bodies live in this file plus retirement_test.go and finalfixes_test.go.
 func TestReconciler_Reconcile(t *testing.T) {
 	t.Run("RolloutThenRefresh", scenarioRolloutThenRefresh)
-	t.Run("AToBToCDeleteOnEvict", scenarioAToBToCDeleteOnEvict)
+	t.Run("AToBToCRetainsUntilWatermark", scenarioAToBToCRetainsUntilWatermark)
 	t.Run("RebaselineDoesNotRoll", scenarioRebaselineDoesNotRoll)
 	t.Run("InvalidConfigNoRollout", scenarioInvalidConfigNoRollout)
 	t.Run("AddsFinalizer", scenarioAddsFinalizer)
 	t.Run("DeletionFreesPayloadsAndRemovesFinalizer", scenarioDeletionFreesPayloadsAndRemovesFinalizer)
-	t.Run("RetirementClearsPrevious", scenarioRetirementClearsPrevious)
-	t.Run("RenderFailureKeepsPrevious", scenarioRenderFailureKeepsPrevious)
+	t.Run("WatermarkRaisesFloor", scenarioWatermarkRaisesFloor)
+	t.Run("RenderFailureKeepsRetained", scenarioRenderFailureKeepsRetained)
 	t.Run("PullSecretHashContract", scenarioPullSecretHashContract)
 	t.Run("TrustBundleRotationMovesIdentity", scenarioTrustBundleRotationMovesIdentity)
 	t.Run("MissingConfigMapRequeues", scenarioMissingConfigMapRequeues)
@@ -204,18 +204,20 @@ func scenarioRolloutThenRefresh(t *testing.T) {
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(1)))
 	g.Expect(fp.calls).To(Equal(2))
 
-	// Rollout-relevant change → generation 2, NEW userData Secret, previous = old one, reset.
+	// Rollout-relevant change → generation 2, NEW userData Secret, generation 1 still retained, reset.
 	updateCM(t, c, "user-a", mc("00-user-a-v2"))
 	reconcileCR(t, r)
 	cr = getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)))
 	g.Expect(cr.Status.Current.UserDataSecret.Name).To(Equal("np-1-2"))
 	g.Expect(cr.Status.Current.UserDataSecret.Name).ToNot(Equal(firstUserData))
-	g.Expect(cr.Status.Previous.UserDataSecret.Name).To(Equal(firstUserData))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 	g.Expect(apimeta.IsStatusConditionFalse(cr.Status.Conditions, "IgnitionReached")).To(BeTrue())
 }
 
-func scenarioAToBToCDeleteOnEvict(t *testing.T) {
+// scenarioAToBToCRetainsUntilWatermark: rollouts that overtake each other never free a generation the
+// consumer has not released, and raising the watermark frees exactly the released ones.
+func scenarioAToBToCRetainsUntilWatermark(t *testing.T) {
 	g := NewWithT(t)
 	r, c, _ := newTestReconciler(t,
 		testCR(), pullSecret("ps"),
@@ -230,18 +232,25 @@ func scenarioAToBToCDeleteOnEvict(t *testing.T) {
 	updateCM(t, c, "user-a", mc("00-user-a-v2"))
 	reconcileCR(t, r) // gen 2 (B)
 	updateCM(t, c, "user-a", mc("00-user-a-v3"))
-	reconcileCR(t, r) // gen 3 (C): previous = B; A is no longer advertised
+	reconcileCR(t, r) // gen 3 (C): the consumer has released nothing, so A and B stay retained
 	cr := getCR(t, c)
-
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(3)))
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(2)))
-	// Reclaim runs at the start of the next reconcile (in production, driven by the commit's own watch
-	// event): then at most two payloads live (current + previous) and A (gen 1) is gone.
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
+	g.Expect(apimeta.IsStatusConditionFalse(cr.Status.Conditions, hyperv1.IgnitionPayloadRetentionLimitExceededCondition)).To(BeTrue())
 	reconcileCR(t, r)
 	gens, err := r.Store.ListByOwner(ctx, owner)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(gens).To(ConsistOf(int64(2), int64(3)))
-	g.Expect(gens).ToNot(ContainElement(int64(1)))
+	g.Expect(gens).To(ConsistOf(int64(1), int64(2), int64(3)))
+
+	// The consumer releases A and B: the floor moves to C, and the next reconcile frees A and B.
+	cr.Spec.RetiredRolloutGeneration = 2
+	g.Expect(c.Update(ctx, cr)).To(Succeed())
+	reconcileCR(t, r)
+	g.Expect(getCR(t, c).Status.OldestRetainedRolloutGeneration).To(Equal(int64(3)))
+	reconcileCR(t, r)
+	gens, err = r.Store.ListByOwner(ctx, owner)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(gens).To(ConsistOf(int64(3)))
 }
 
 func scenarioRebaselineDoesNotRoll(t *testing.T) {

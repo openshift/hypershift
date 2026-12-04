@@ -12670,11 +12670,14 @@ int64
 </td>
 <td>
 <em>(Optional)</em>
-<p>retiredRolloutGeneration releases the previous payload early. At most two payloads
-are retained — current and previous — and a new rollout always evicts the old
-previous regardless of this field. Set it to the highest rolloutGeneration whose
-nodes have all been replaced to free previous before the next rollout; the current
-payload is always kept. It only ever increases. Minimum 1.</p>
+<p>retiredRolloutGeneration is the consumer&rsquo;s retention watermark: the consumer asserts that
+none of its machines (running, provisioning, or referenced by a machine template) uses any
+rolloutGeneration at or below this value. The generator retains every generation above it,
+up to a cap counted from status.current (currently 5 generations, current included, subject
+to change), and frees generations at or below it. The current generation is always retained,
+whatever this value. Consumers should set it: without it, retention falls back to the cap
+alone, and RetentionLimitExceeded reports True once more generations than the cap exist.
+Once set, it cannot be decreased or removed. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 </tbody>
@@ -12686,9 +12689,10 @@ payload is always kept. It only ever increases. Minimum 1.</p>
 </p>
 <p>
 <p>IgnitionPayloadStatus has two writers. The PayloadController owns current,
-previous, and the PayloadGenerated condition, and resets IgnitionReached to False
-when rolloutGeneration advances; the serving tier sets IgnitionReached to True
-(field-scoped patch) once a node fetches the current payload.</p>
+oldestRetainedRolloutGeneration, and the PayloadGenerated and RetentionLimitExceeded
+conditions, and resets IgnitionReached to False when rolloutGeneration advances; the
+serving tier sets IgnitionReached to True (field-scoped patch) once a node fetches the
+current payload.</p>
 </p>
 <table>
 <thead>
@@ -12710,11 +12714,14 @@ when rolloutGeneration advances; the serving tier sets IgnitionReached to True
 <td>
 <em>(Optional)</em>
 <p>conditions reports generation and rollout progress. Known condition types are
-PayloadGenerated and IgnitionReached. PayloadGenerated is True when the payload for
-the current spec has been generated; its observedGeneration is the metadata.generation
-last processed, so it shows whether current reflects the latest spec. IgnitionReached
-is False after each new rollout until a node has fetched the current payload, then
-True. At least 1 and at most 100 entries.</p>
+PayloadGenerated, IgnitionReached, and RetentionLimitExceeded. PayloadGenerated is True
+when the payload for the current spec has been generated; its observedGeneration is the
+metadata.generation last processed, so it shows whether current reflects the latest spec.
+IgnitionReached is False (reason NewGeneration) after each new rollout until a node has
+fetched the current payload, then True (reason Served).
+RetentionLimitExceeded is True when the retention cap has excluded a generation above
+spec.retiredRolloutGeneration from retention; that generation is no longer served, and its
+payload and userData Secret are freed by the generator. At least 1 and at most 100 entries.</p>
 </td>
 </tr>
 <tr>
@@ -12734,19 +12741,20 @@ absent until the first payload has been generated.</p>
 </tr>
 <tr>
 <td>
-<code>previous,omitzero</code></br>
+<code>oldestRetainedRolloutGeneration</code></br>
 <em>
-<a href="#hypershift.openshift.io/v1beta1.PayloadReference">
-PayloadReference
-</a>
+int64
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>previous describes the immediately prior payload, retained during a rollout so
-in-flight boots on the previous generation are served until they drain. It is absent when
-there is no prior payload (e.g. the first generation) or once the prior payload
-has fully drained.</p>
+<p>oldestRetainedRolloutGeneration is the lowest rolloutGeneration whose payload and userData
+Secret the generator still retains. Every generation from it through current.rolloutGeneration
+is retained and served, so machines still booting from an earlier rollout keep working until
+the consumer&rsquo;s retiredRolloutGeneration watermark passes them or the retention cap is
+exceeded. A generation below it is no longer served, and the generator frees it. It is
+absent until the first payload has been generated. It never decreases and never exceeds
+current.rolloutGeneration. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 <tr>
@@ -12762,7 +12770,7 @@ int64
 current.rolloutHash. It is absent until the first payload has been generated. When a
 newer formula is adopted, current.rolloutHash is recomputed and this field is updated
 without advancing rolloutGeneration, so a formula change does not trigger a node
-rollout. When present, it must be at least 1.</p>
+rollout. When present, it must be at least 1 and at most 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 </tbody>
@@ -17766,7 +17774,7 @@ not advance it); each advance mints a new token, while a refresh re-issues the t
 fresh expiry under the same rollout identity. It is also the serving/storage identity: the
 PayloadStore entry, the userDataSecret, and the node&rsquo;s rollout-generation header are all
 keyed on it, so a rolloutHash formula rebaseline — which rewrites rolloutHash without advancing
-this counter — never moves serving identity. Minimum 1.</p>
+this counter — never moves serving identity. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 </tbody>
