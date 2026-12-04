@@ -375,6 +375,7 @@ nav:
     - 'Control Plane Metrics Forwarding': recipes/common/control-plane-metrics-forwarding.md
   - 'KubeVirt':
     - 'Configure Custom Ingress for KubeVirt HCP': recipes/kubevirt/custom-ingress-with-metallb.md
+    - 'Deploy KubeVirt HCP on Azure SNO': recipes/kubevirt/kubevirt-hcp-on-azure-sno.md
 - 'Reference':
   - 'Architecture':
     - reference/architecture/index.md
