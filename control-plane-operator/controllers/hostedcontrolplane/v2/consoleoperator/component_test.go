@@ -53,7 +53,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
 				},
 			},
-			userVersion: "5.0.3",
+			userVersion: "5.1.0-ec.3",
 			expected:    false,
 		},
 		{
@@ -64,7 +64,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 				},
 			},
-			userVersion: "5.0.3",
+			userVersion: "5.1.0-ec.3",
 			expected:    false,
 		},
 		{
@@ -76,7 +76,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					Console:      hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
 				},
 			},
-			userVersion: "5.0.3",
+			userVersion: "5.1.0-ec.3",
 			expected:    false,
 		},
 		{
@@ -104,7 +104,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "k8s-123.elb.amazonaws.com"},
 				},
 			},
-			userVersion: "5.0.3",
+			userVersion: "5.1.0-ec.3",
 			expected:    false,
 		},
 		{
@@ -115,7 +115,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane},
 				},
 			},
-			userVersion: "5.0.3",
+			userVersion: "5.1.0-ec.3",
 			expected:    false,
 		},
 		{
@@ -129,7 +129,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com"},
 				},
 			},
-			userVersion: "5.0.3",
+			userVersion: "5.1.0-ec.3",
 			expected:    true,
 		},
 	}
@@ -212,7 +212,7 @@ func newServingCertTestContext(t *testing.T, console hyperv1.ConsoleConfig, obje
 		ApplyProvider:            upsert.NewApplyProvider(false),
 		HCP:                      hcp,
 		ReleaseImageProvider:     testutil.FakeImageProvider(),
-		UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("5.0.3")),
+		UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("5.1.0-ec.3")),
 		SkipCertificateSigning:   true,
 	}
 }

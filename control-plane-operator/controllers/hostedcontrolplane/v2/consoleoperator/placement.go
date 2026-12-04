@@ -8,11 +8,18 @@ import (
 )
 
 // MinUserReleaseWithConsolePlacement is the minimum user (data plane) OCP
-// release whose console-operator image ships control-plane placement mode.
+// release that can run the console control-plane-side. It requires a
+// console bridge with openshift/console#17185 (off-cluster k8s resource
+// proxy CA trust), which first shipped in 5.1.0-ec.3 and was NOT
+// backported to any 5.0.x payload — 5.0 consoles cannot reach the guest
+// API through the control-plane-side trust chain.
 //
-// 5.0.3 is the first OCP release targeted to ship console-operator
-// placement mode; earlier payloads must keep the guest-side operator.
-var MinUserReleaseWithConsolePlacement = semver.MustParse("5.0.3")
+// Note on semver: the floor is the ec.3 pre-release so the dev payload
+// passes; 5.1.0 GA and later satisfy it, while 5.1.0 nightlies sort
+// below "ec.3" and are rejected. Revisit at PR time: the real floor is
+// the first GA release shipping both the console bridge fix and the
+// console-operator placement PRs.
+var MinUserReleaseWithConsolePlacement = semver.MustParse("5.1.0-ec.3")
 
 // ConsolePlacement is the result of evaluating the shared console placement
 // gate. It is consumed by everything that must agree on whether the
