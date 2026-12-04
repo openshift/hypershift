@@ -228,6 +228,30 @@ This directory contains Claude Code skills that are automatically applied when w
 - Running e2e tests locally
 - Setting up git worktrees for development
 
+### OCP Branching
+
+**Location:** `.claude/skills/ocp-branching/`
+
+**Description:** Plans, tracks, and verifies the HyperShift [OCP branching tasks](../docs/content/contribute/branch-process.md) for any OCP `major.minor`. It wraps the canonical guide and does not duplicate it.
+
+**Usage:**
+
+```
+/ocp-branching <major.minor> [--resume]
+```
+
+**Use when:**
+
+- Doing, checking, or resuming the OCP branching tasks for a release
+- Bringing up a new HyperShift release branch
+
+**Covers:**
+
+- Validating the release and branch mapping, and a read-only inventory that classifies each task as verified, in progress, missing, blocked, or deferred
+- Finding or disambiguating a release tracker and verifying it live before any other write, linking approved Jira and CI artifacts and new PRs to it, and linking only the pre-existing PRs that the user selects with their exact title edits; a PR is linked through the verified tracker key in its title, which lets OpenShift CI's Jira integration associate it automatically where configured, with no manual tracker link, and the title result and the observed association are reported separately; apart from tracker establishment and approved gate-clearing writes, execution does not start or resume until every existing candidate PR is linked, as verified live, or explicitly discarded as invalid by the requester, with any reason given recorded
+- Stopping for explicit confirmation before any Jira, PR, push, merge, or CI action, and rechecking live state on resume
+- Treating release branch cutting as a coordination prerequisite, verifying each task from implementation and validation evidence, and reporting tracker linkage separately; the branching work is complete only when every task is verified, tracker linkage is complete, the candidate gate holds, the tracker's status section is reconciled with the evidence, and a final closeout has either verified on upstream `main` an approved canonical guide update for every acknowledged gap or recorded that a full comparison found no gaps
+
 ## How Skills Work
 
 Skills are automatically invoked by Claude based on context. You don't need to do anything special - just ask Claude to:
