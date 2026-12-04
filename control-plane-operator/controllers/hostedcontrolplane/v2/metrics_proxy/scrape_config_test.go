@@ -180,6 +180,8 @@ func TestAdaptScrapeConfig(t *testing.T) {
 			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
 		newServiceMonitor("catalog-operator", namespace, "catalog-operator", "metrics", "https", "catalog-operator-metrics",
 			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
+		newServiceMonitor("cluster-machine-approver", namespace, "machine-approver", "https", "https", "machine-approver."+namespace+".svc",
+			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
 	}
 
 	services := []runtime.Object{
@@ -193,9 +195,11 @@ func TestAdaptScrapeConfig(t *testing.T) {
 		newService("node-tuning-operator", namespace, "node-tuning-operator", "60000", 60000),
 		newService("olm-operator-metrics", namespace, "olm-operator", "metrics", 8443),
 		newService("catalog-operator-metrics", namespace, "catalog-operator", "metrics", 8443),
+		newServiceWithTargetPort("machine-approver", namespace, "machine-approver", "https", 9192, intstr.FromString("https")),
 	}
 
 	allObjects := append(serviceMonitors, services...)
+	allObjects = append(allObjects, newPod("machine-approver", namespace, "https", 9192))
 
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
@@ -227,10 +231,10 @@ func TestAdaptScrapeConfig(t *testing.T) {
 	var cfg metricsproxybin.FileConfig
 	g.Expect(yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &cfg)).To(Succeed())
 
-	t.Run("When all ServiceMonitors and services exist, it should include all 10 components", func(t *testing.T) {
+	t.Run("When all ServiceMonitors and services exist, it should include all 11 components", func(t *testing.T) {
 		g := NewGomegaWithT(t)
 		t.Parallel()
-		g.Expect(cfg.Components).To(HaveLen(10))
+		g.Expect(cfg.Components).To(HaveLen(11))
 	})
 
 	t.Run("When endpoint resolver config is generated, it should have correct URL and CA", func(t *testing.T) {
@@ -259,6 +263,19 @@ func TestAdaptScrapeConfig(t *testing.T) {
 		g.Expect(etcd.CAFile).To(Equal(certBasePath + "/etcd-ca/ca.crt"))
 		g.Expect(etcd.CertFile).To(Equal(certBasePath + "/etcd-metrics-client-tls/etcd-client.crt"))
 		g.Expect(etcd.KeyFile).To(Equal(certBasePath + "/etcd-metrics-client-tls/etcd-client.key"))
+	})
+
+	t.Run("When machine-approver is monitored, it should forward the HTTPS scrape with its client certificate", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+		t.Parallel()
+		approver, ok := findComponent(cfg.Components, "cluster-machine-approver")
+		g.Expect(ok).To(BeTrue())
+		g.Expect(approver.MetricsPort).To(Equal(int32(9192)))
+		g.Expect(approver.MetricsScheme).To(Equal("https"))
+		g.Expect(approver.TLSServerName).To(Equal("machine-approver." + namespace + ".svc"))
+		g.Expect(approver.CAFile).To(Equal(certBasePath + "/root-ca/ca.crt"))
+		g.Expect(approver.CertFile).To(Equal(certBasePath + "/metrics-client/tls.crt"))
+		g.Expect(approver.KeyFile).To(Equal(certBasePath + "/metrics-client/tls.key"))
 	})
 
 	t.Run("When CVO config is generated, it should have no client cert", func(t *testing.T) {
