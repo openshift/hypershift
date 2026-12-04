@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
@@ -1930,6 +1931,8 @@ func TestReconcileSelectorDropsStaleLabels(t *testing.T) {
 		// A plausible selector key left over from a previous resourcesName that the current
 		// template will not carry. It must differ from the current generateName output.
 		staleKey = "old-infra-id-test-cluster-deadbeef-test-nodepool"
+		// The current generateName output, spelled out so expectations do not depend on the code under test.
+		resourcesName = "infra-id-test-cluster-test-nodepool"
 	)
 
 	nodePool := &hyperv1.NodePool{
@@ -2032,7 +2035,118 @@ func TestReconcileSelectorDropsStaleLabels(t *testing.T) {
 
 		g.Expect(capi.reconcileMachineSet(t.Context(), ms, kvTemplate)).To(Succeed())
 		assertSubset(g, ms.Spec.Selector.MatchLabels, ms.Spec.Template.Labels)
+		g.Expect(ms.Spec.Selector.MatchLabels).To(Equal(map[string]string{
+			capiv1.ClusterNameLabel: capiClusterName,
+			resourcesName:           resourcesName,
+		}))
 	})
+}
+
+// TestCAPI_ReconcileMachineSet covers the selector of the MachineSet built for InPlace NodePools. The CAPI
+// MachineSet controller sets spec.selector.matchLabels[cluster.x-k8s.io/cluster-name] to spec.clusterName on
+// every reconcile, so the selector built here must already carry it or the two controllers keep rewriting it.
+func TestCAPI_ReconcileMachineSet(t *testing.T) {
+	t.Parallel()
+
+	const (
+		capiClusterName       = "infra-id"
+		controlPlaneNamespace = "test-namespace-test-cluster"
+		// generateName(capiClusterName, "test-cluster", "test-nodepool"), spelled out so the
+		// expectations do not depend on the code under test.
+		resourcesName = "infra-id-test-cluster-test-nodepool"
+	)
+	// The selector as persisted after the CAPI MachineSet controller has reconciled the MachineSet.
+	// Only deep copies are handed to the code under test, so this stays an independent snapshot.
+	capiPopulatedSelector := metav1.LabelSelector{MatchLabels: map[string]string{
+		capiv1.ClusterNameLabel: capiClusterName,
+		resourcesName:           resourcesName,
+	}}
+	invalidMaxUnavailable := intstr.FromString("not-a-percentage")
+
+	tests := []struct {
+		name             string
+		existingSelector metav1.LabelSelector
+		maxUnavailable   *intstr.IntOrString
+		expectErr        bool
+	}{
+		{
+			name:             "When the selector already has the cluster name label set by CAPI, it should leave the selector unchanged",
+			existingSelector: *capiPopulatedSelector.DeepCopy(),
+		},
+		{
+			name: "When the MachineSet has no selector yet, it should set the cluster name and resources name labels",
+		},
+		{
+			name:           "When the InPlace maxUnavailable is not a valid percentage, it should return an error",
+			maxUnavailable: &invalidMaxUnavailable,
+			expectErr:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			nodePool := &hyperv1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-nodepool", Namespace: "test-namespace"},
+				Spec: hyperv1.NodePoolSpec{
+					ClusterName: "test-cluster",
+					Replicas:    ptr.To[int32](3),
+					Management: hyperv1.NodePoolManagement{
+						UpgradeType: hyperv1.UpgradeTypeInPlace,
+						InPlace:     &hyperv1.InPlaceUpgrade{MaxUnavailable: tc.maxUnavailable},
+					},
+					Platform: hyperv1.NodePoolPlatform{Type: hyperv1.KubevirtPlatform},
+				},
+			}
+			hostedCluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "test-namespace"},
+				Spec:       hyperv1.HostedClusterSpec{Platform: hyperv1.PlatformSpec{Type: hyperv1.KubevirtPlatform}},
+			}
+			capi := &CAPI{
+				Token: &Token{
+					ConfigGenerator: &ConfigGenerator{
+						Client:                fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(nodePool, hostedCluster).Build(),
+						hostedCluster:         hostedCluster,
+						nodePool:              nodePool,
+						controlplaneNamespace: controlPlaneNamespace,
+						rolloutConfig: &rolloutConfig{
+							releaseImage: &releaseinfo.ReleaseImage{
+								ImageStream: &imageapi.ImageStream{ObjectMeta: metav1.ObjectMeta{Name: "target-version"}},
+							},
+						},
+					},
+					cpoCapabilities:        &CPOCapabilities{},
+					CreateOrUpdateProvider: upsert.New(false),
+				},
+				capiClusterName: capiClusterName,
+				ApplyProvider:   upsert.NewApplyProvider(false),
+			}
+			kvTemplate := &capikubevirt.KubevirtMachineTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-kv-template", Namespace: controlPlaneNamespace},
+			}
+			ms := &capiv1.MachineSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-nodepool", Namespace: controlPlaneNamespace},
+				Spec:       capiv1.MachineSetSpec{Selector: *tc.existingSelector.DeepCopy()},
+			}
+
+			err := capi.reconcileMachineSet(t.Context(), ms, kvTemplate)
+			if tc.expectErr {
+				g.Expect(err).To(HaveOccurred())
+				return
+			}
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(ms.Spec.Selector).To(Equal(capiPopulatedSelector))
+
+			// The selector must match the template labels, as the CAPI MachineSet webhook requires.
+			selector, err := metav1.LabelSelectorAsSelector(&ms.Spec.Selector)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(selector.Matches(labels.Set(ms.Spec.Template.Labels))).To(BeTrue())
+			// The CAPI MachineSet controller sets this label to spec.clusterName on every reconcile.
+			g.Expect(ms.Spec.Selector.MatchLabels).To(HaveKeyWithValue(capiv1.ClusterNameLabel, ms.Spec.ClusterName))
+		})
+	}
 }
 
 func TestPause(t *testing.T) {

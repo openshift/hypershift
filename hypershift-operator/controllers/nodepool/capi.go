@@ -851,8 +851,12 @@ func (c *CAPI) reconcileMachineSet(ctx context.Context,
 	// Rebuild the selector deterministically on every reconcile instead of mutating it in place,
 	// so a stale key can never linger if resourcesName changes (see reconcileMachineDeployment for
 	// the full rationale). The template labels below are always reassigned from scratch.
+	// The cluster name label must be part of the rebuilt selector: the CAPI MachineSet controller
+	// sets it to spec.clusterName on every reconcile, so dropping it here would make both
+	// controllers rewrite the MachineSet on every reconcile and it would never settle.
 	machineSet.Spec.Selector.MatchLabels = map[string]string{
-		resourcesName: resourcesName,
+		capiv1.ClusterNameLabel: capiClusterName,
+		resourcesName:           resourcesName,
 	}
 	machineSet.Spec.Template = capiv1.MachineTemplateSpec{
 		ObjectMeta: capiv1.ObjectMeta{
