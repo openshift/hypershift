@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 328477e97aba1a41e5e6b1eb716e775cb9607d89389833ec47a5b7c876052c0d
+    hypershift.openshift.io/desired-state-hash: b01fdfdc13a00cbb88dca32dae6db370056eab11f5a7fd5d91ade5a2404f1a82
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-version-operator
@@ -356,6 +356,22 @@ spec:
         - mountPath: /var/payload
           name: payload
       - args:
+        - prepare-cvo-bootstrap-manifests
+        - /var/payload
+        command:
+        - /usr/bin/control-plane-operator
+        image: controlplane-operator
+        imagePullPolicy: IfNotPresent
+        name: prepare-bootstrap-manifests
+        resources:
+          requests:
+            cpu: 10m
+            memory: 20Mi
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/payload
+          name: payload
+      - args:
         - -c
         - |
           #!/bin/bash
@@ -373,14 +389,14 @@ spec:
           # an unexpectedly missing CRD from failing on the unexpanded glob; the
           # clusterversion apply below surfaces a clear error instead.
           shopt -s nullglob
-          clusterversion_crds=(/var/payload/manifests/0000_00_cluster-version-operator_01_clusterversions*)
+          clusterversion_crds=(/var/payload/bootstrap-manifests/0000_00_cluster-version-operator_01_clusterversions*)
           if [[ ${#clusterversion_crds[@]} -gt 0 ]]; then
             oc apply -f "${clusterversion_crds[@]}"
           fi
           oc apply -f /tmp/clusterversion.json
           while true; do
             echo "Applying CVO bootstrap manifests..."
-            if oc apply -f /var/payload/manifests; then
+            if oc apply -f /var/payload/bootstrap-manifests; then
               echo "Bootstrap manifests applied successfully."
               break
             fi

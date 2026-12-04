@@ -84,6 +84,21 @@ spec:
         - mountPath: /var/payload
           name: payload
       - args:
+        - prepare-cvo-bootstrap-manifests
+        - /var/payload
+        command:
+        - /usr/bin/control-plane-operator
+        image: controlplane-operator
+        imagePullPolicy: IfNotPresent
+        name: prepare-bootstrap-manifests
+        resources:
+          requests:
+            cpu: 10m
+            memory: 20Mi
+        volumeMounts:
+        - mountPath: /var/payload
+          name: payload
+      - args:
         - -c
         - |
           #!/bin/bash
@@ -101,14 +116,14 @@ spec:
           # an unexpectedly missing CRD from failing on the unexpanded glob; the
           # clusterversion apply below surfaces a clear error instead.
           shopt -s nullglob
-          clusterversion_crds=(/var/payload/manifests/0000_00_cluster-version-operator_01_clusterversions*)
+          clusterversion_crds=(/var/payload/bootstrap-manifests/0000_00_cluster-version-operator_01_clusterversions*)
           if [[ ${#clusterversion_crds[@]} -gt 0 ]]; then
             oc apply -f "${clusterversion_crds[@]}"
           fi
           oc apply -f /tmp/clusterversion.json
           while true; do
             echo "Applying CVO bootstrap manifests..."
-            if oc apply -f /var/payload/manifests; then
+            if oc apply -f /var/payload/bootstrap-manifests; then
               echo "Bootstrap manifests applied successfully."
               break
             fi

@@ -209,12 +209,29 @@ func TestBootstrapScriptAppliesClusterVersionCRDBeforeClusterVersion(t *testing.
 	// /var/payload/manifests regardless of whether the payload ships them in
 	// /manifests (older payloads) or only in /release-manifests (payloads built
 	// after openshift/api#3155 and cluster-version-operator#1507).
-	g.Expect(script).To(ContainSubstring("clusterversion_crds=(/var/payload/manifests/0000_00_cluster-version-operator_01_clusterversions*)"))
+	g.Expect(script).To(ContainSubstring("clusterversion_crds=(/var/payload/bootstrap-manifests/0000_00_cluster-version-operator_01_clusterversions*)"))
 	crdApplyIdx := strings.Index(script, `oc apply -f "${clusterversion_crds[@]}"`)
 	clusterVersionApplyIdx := strings.Index(script, "oc apply -f /tmp/clusterversion.json")
 	g.Expect(crdApplyIdx).To(BeNumerically(">=", 0))
 	g.Expect(clusterVersionApplyIdx).To(BeNumerically(">=", 0))
 	g.Expect(crdApplyIdx).To(BeNumerically("<", clusterVersionApplyIdx))
+	bulkApplyIdx := strings.Index(script, "oc apply -f /var/payload/bootstrap-manifests")
+	g.Expect(bulkApplyIdx).To(BeNumerically(">", clusterVersionApplyIdx))
+
+	initContainers := deployment.Spec.Template.Spec.InitContainers
+	for i, container := range initContainers {
+		if container.Name != "prepare-bootstrap-manifests" {
+			continue
+		}
+		g.Expect(i).To(BeNumerically(">", 0))
+		g.Expect(initContainers[i-1].Name).To(Equal("prepare-payload"))
+		g.Expect(initContainers).To(HaveLen(i + 2))
+		g.Expect(initContainers[i+1].Name).To(Equal("bootstrap"))
+		g.Expect(container.Image).To(Equal(podspec.CPOImageName))
+		g.Expect(container.Args).To(Equal([]string{"prepare-cvo-bootstrap-manifests", "/var/payload"}))
+		return
+	}
+	t.Fatal("prepare-bootstrap-manifests init container is missing")
 
 	// An unexpectedly missing CRD must not crash the bootstrap container on an
 	// unexpanded glob (a crashlooping init container is a total control plane
