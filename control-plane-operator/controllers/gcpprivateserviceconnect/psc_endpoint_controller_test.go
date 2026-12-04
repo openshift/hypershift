@@ -1053,25 +1053,29 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 		}
 	}
 
-	consoleRoutes := func(withHosts bool) []client.Object {
-		var objs []client.Object
-		for _, name := range []string{"console", "downloads"} {
-			route := &routev1.Route{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "clusters-test"},
-			}
-			if withHosts {
-				route.Spec.Host = name + ".example.com"
-			}
-			objs = append(objs, route)
+	// consoleRoutes seeds the console and downloads Routes in the fake client.
+	// The resolution must not depend on them: the platform never publishes a
+	// custom hostname, so the seeded hosts are deliberately different from the
+	// platform hostnames in the custom-host cases below.
+	consoleRoutes := func(consoleHost, downloadsHost string) []client.Object {
+		return []client.Object{
+			routeHost("console", consoleHost),
+			routeHost("downloads", downloadsHost),
 		}
-		return objs
+	}
+
+	platformHostnames := func(consoleHostname string) map[string]string {
+		return map[string]string{
+			"console":   consoleHostname,
+			"downloads": "downloads" + strings.TrimPrefix(consoleHostname, "console"),
+		}
 	}
 
 	tests := []struct {
 		name     string
 		hcp      *hyperv1.HostedControlPlane
 		objects  []client.Object
-		expected map[string][]string
+		expected map[string]string
 	}{
 		{
 			name: "When no external hostnames are configured, it should return empty map",
@@ -1081,7 +1085,7 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 					Services: []hyperv1.ServicePublishingStrategyMapping{},
 				},
 			},
-			expected: map[string][]string{},
+			expected: map[string]string{},
 		},
 		{
 			name: "When API server has Route hostname, it should return api entry",
@@ -1099,8 +1103,8 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 					},
 				},
 			},
-			expected: map[string][]string{
-				"api": {"api.my-custom-domain.com"},
+			expected: map[string]string{
+				"api": "api.my-custom-domain.com",
 			},
 		},
 		{
@@ -1126,31 +1130,22 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 					},
 				},
 			},
-			expected: map[string][]string{
-				"api":   {"api.my-custom-domain.com"},
-				"oauth": {"oauth.my-custom-domain.com"},
+			expected: map[string]string{
+				"api":   "api.my-custom-domain.com",
+				"oauth": "oauth.my-custom-domain.com",
 			},
 		},
 		{
-			name:    "When console placement is enabled and the operand routes exist, it should return the platform hostnames",
-			hcp:     placedHCP(),
-			objects: consoleRoutes(true),
-			expected: map[string][]string{
-				"console":   {"console.example.com"},
-				"downloads": {"downloads.example.com"},
-			},
+			name:     "When console placement is enabled, it should return the platform hostnames",
+			hcp:      placedHCP(),
+			objects:  consoleRoutes("console.example.com", "downloads.example.com"),
+			expected: platformHostnames("console.example.com"),
 		},
 		{
-			name: "When a custom hostname is active on the console Route, it should keep the platform hostname first and add the custom host",
-			hcp:  placedHCP(),
-			objects: []client.Object{
-				routeHost("console", "custom.example.com"),
-				routeHost("downloads", "downloads.example.com"),
-			},
-			expected: map[string][]string{
-				"console":   {"console.example.com", "custom.example.com"},
-				"downloads": {"downloads.example.com"},
-			},
+			name:     "When a custom hostname is active on the console Route, it should return only the platform hostname",
+			hcp:      placedHCP(),
+			objects:  consoleRoutes("custom.example.com", "downloads.example.com"),
+			expected: platformHostnames("console.example.com"),
 		},
 		{
 			name: "When spec.console.hostname is set, it should be the platform hostname",
@@ -1159,19 +1154,13 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 				hcp.Spec.Console = hyperv1.ConsoleConfig{Hostname: "console.explicit.example.com"}
 				return hcp
 			}(),
-			objects: []client.Object{
-				routeHost("console", "console.explicit.example.com"),
-				routeHost("downloads", "downloads.explicit.example.com"),
-			},
-			expected: map[string][]string{
-				"console":   {"console.explicit.example.com"},
-				"downloads": {"downloads.explicit.example.com"},
-			},
+			objects:  consoleRoutes("console.explicit.example.com", "downloads.explicit.example.com"),
+			expected: platformHostnames("console.explicit.example.com"),
 		},
 		{
-			name:     "When console placement is enabled but the operand routes do not exist yet, it should return no console entries and no error",
+			name:     "When console placement is enabled but the operand routes do not exist yet, it should still return the platform hostnames",
 			hcp:      placedHCP(),
-			expected: map[string][]string{},
+			expected: platformHostnames("console.example.com"),
 		},
 		{
 			name: "When console placement is enabled but the platform hostname does not resolve, it should return no console entries and no error",
@@ -1181,16 +1170,8 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 					Conditions: placementCondition,
 				},
 			},
-			objects:  consoleRoutes(true),
-			expected: map[string][]string{},
-		},
-		{
-			name:    "When console placement is enabled but a route has no host, it should still publish the platform hostname",
-			hcp:     placedHCP(),
-			objects: []client.Object{routeHost("console", "")},
-			expected: map[string][]string{
-				"console": {"console.example.com"},
-			},
+			objects:  consoleRoutes("console.example.com", "downloads.example.com"),
+			expected: map[string]string{},
 		},
 		{
 			name: "When console placement is requested but the gate is not passing, it should not return the console entries",
@@ -1204,16 +1185,16 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 					}},
 				},
 			},
-			objects:  consoleRoutes(true),
-			expected: map[string][]string{},
+			objects:  consoleRoutes("console.example.com", "downloads.example.com"),
+			expected: map[string]string{},
 		},
 		{
 			name: "When console placement is requested with no condition yet, it should not return the console entries",
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
 			},
-			objects:  consoleRoutes(true),
-			expected: map[string][]string{},
+			objects:  consoleRoutes("console.example.com", "downloads.example.com"),
+			expected: map[string]string{},
 		},
 	}
 
@@ -1226,7 +1207,7 @@ func TestHCPExternalNamesGCP(t *testing.T) {
 				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build(),
 			}
 
-			result, err := r.hcpExternalNamesGCP(context.Background(), tt.hcp)
+			result, err := r.hcpExternalNamesGCP(tt.hcp)
 			require.NoError(t, err)
 			assert.Equal(t, tt.expected, result)
 		})
@@ -1243,31 +1224,31 @@ func TestReconcileExternalServiceGCP(t *testing.T) {
 
 	tests := []struct {
 		name                 string
-		hostNames            []string
+		hostName             string
 		targetIP             string
 		expectedExternalName string
 		expectedAnnotation   string
 	}{
 		{
 			name:                 "When configuring external service it should set correct ExternalName and annotation",
-			hostNames:            []string{"api.my-custom-domain.com"},
+			hostName:             "api.my-custom-domain.com",
 			targetIP:             "10.0.1.5",
 			expectedExternalName: "10.0.1.5",
 			expectedAnnotation:   "api.my-custom-domain.com",
 		},
 		{
+			name:                 "When configuring the console service it should publish only the platform hostname",
+			hostName:             "console.example.com",
+			targetIP:             "10.20.30.40",
+			expectedExternalName: "10.20.30.40",
+			expectedAnnotation:   "console.example.com",
+		},
+		{
 			name:                 "When configuring OAuth service it should handle different hostname",
-			hostNames:            []string{"oauth.my-enterprise.com"},
+			hostName:             "oauth.my-enterprise.com",
 			targetIP:             "192.168.1.100",
 			expectedExternalName: "192.168.1.100",
 			expectedAnnotation:   "oauth.my-enterprise.com",
-		},
-		{
-			name:                 "When a custom hostname supplements the platform hostname it should join them comma-separated",
-			hostNames:            []string{"console.example.com", "custom.example.com"},
-			targetIP:             "10.20.30.40",
-			expectedExternalName: "10.20.30.40",
-			expectedAnnotation:   "console.example.com,custom.example.com",
 		},
 	}
 
@@ -1281,7 +1262,7 @@ func TestReconcileExternalServiceGCP(t *testing.T) {
 				},
 			}
 
-			err := reconcileExternalServiceGCP(svc, hcp, tt.hostNames, tt.targetIP)
+			err := reconcileExternalServiceGCP(svc, hcp, tt.hostName, tt.targetIP)
 
 			assert.NoError(t, err)
 			assert.Equal(t, corev1.ServiceTypeExternalName, svc.Spec.Type)

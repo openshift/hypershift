@@ -586,23 +586,20 @@ func (r *GCPPrivateServiceConnectReconciler) cleanupDNS(ctx context.Context, gcp
 // reconcileExternalServices creates external-dns services for private clusters with external names
 // This enables external-dns to create DNS records for private PSC endpoints with custom hostnames
 //
-// The console and downloads services carry the platform hostnames (see
-// hcpExternalNamesGCP) so the platform records stay published and stable
-// regardless of any custom hostname on the console Routes: the platform
-// hostname is the CNAME target for customer names.
+// The console and downloads services carry the platform hostnames only (see
+// hcpExternalNamesGCP). The platform never publishes DNS for a custom
+// hostname: the customer owns the custom record and CNAMEs it to the platform
+// hostname, which the platform always publishes.
 func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect, hcp *hyperv1.HostedControlPlane, log logr.Logger) (ctrl.Result, error) { //nolint:unparam // result kept for interface/API consistency
-	externalNames, err := r.hcpExternalNamesGCP(ctx, hcp)
+	externalNames, err := r.hcpExternalNamesGCP(hcp)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to resolve external names: %w", err)
 	}
 	if isPublic := netutil.IsPublicHCP(hcp); !isPublic && len(externalNames) > 0 {
 		// Only if not public and external names are configured, create services of type ExternalName so external-dns
-		// can create records for them. Each service may carry several comma-separated
-		// hostnames (the platform hostname plus the Route host when a custom
-		// hostname is active); external-dns splits the annotation on commas and
-		// creates a record per hostname.
+		// can create records for them.
 		var errs []error
-		for svcType, hostNames := range externalNames {
+		for svcType, hostName := range externalNames {
 			var svc *corev1.Service
 			switch svcType {
 			case "api":
@@ -615,8 +612,8 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx conte
 				svc = cpomanifests.DownloadsExternalPrivateService(hcp.Namespace)
 			}
 			if _, err := r.CreateOrUpdate(ctx, r, svc, func() error {
-				log.Info("Reconciling external name service for GCP PSC", "service", svc.Name, "hostNames", hostNames)
-				return reconcileExternalServiceGCP(svc, hcp, hostNames, gcpPSC.Status.EndpointIP)
+				log.Info("Reconciling external name service for GCP PSC", "service", svc.Name, "hostName", hostName)
+				return reconcileExternalServiceGCP(svc, hcp, hostName, gcpPSC.Status.EndpointIP)
 			}); err != nil {
 				errs = append(errs, fmt.Errorf("failed to reconcile %s external service: %w", svcType, err))
 			}
@@ -668,30 +665,27 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx conte
 }
 
 // hcpExternalNamesGCP extracts external hostnames from HCP configuration for GCP.
-// It returns, per service type, the ordered list of hostnames the ExternalName
-// service must publish (platform hostname first, then the Route host when a
-// custom hostname is active).
+// It returns, per service type, the hostname the ExternalName service must
+// publish.
 //
-// The platform-hostname invariant: the platform default console and downloads
-// hostnames must remain published and stable regardless of custom hostnames,
-// because they are the CNAME target for customer names. The console and
-// downloads entries are therefore sourced from CPO's own hostname resolution
-// (spec.console.hostname or the api→console derivation), never from the
-// Route's spec.host: a custom hostname on the Route supplements the platform
-// record, it must never replace it. The Route host continues to serve the
-// effective (possibly custom) hostname for traffic, and is appended as an
-// additional record when it differs so both names resolve on the private
-// path.
-func (r *GCPPrivateServiceConnectReconciler) hcpExternalNamesGCP(ctx context.Context, hcp *hyperv1.HostedControlPlane) (map[string][]string, error) {
-	result := map[string][]string{}
+// The DNS invariant: the platform always publishes the platform hostname and
+// never publishes a custom hostname. The customer owns the custom record and
+// CNAMEs it to the platform hostname, which is therefore the one name that
+// must stay published and stable. The console and downloads entries are
+// sourced from CPO's own hostname resolution (spec.console.hostname or the
+// api→console derivation), never from the Route's spec.host: the Route may
+// carry a custom hostname for traffic, but that name's DNS record is the
+// customer's, not the platform's.
+func (r *GCPPrivateServiceConnectReconciler) hcpExternalNamesGCP(hcp *hyperv1.HostedControlPlane) (map[string]string, error) {
+	result := map[string]string{}
 	apiStrategy := netutil.ServicePublishingStrategyByTypeForHCP(hcp, hyperv1.APIServer)
 	if apiStrategy != nil && apiStrategy.Type == hyperv1.Route && apiStrategy.Route != nil && apiStrategy.Route.Hostname != "" {
-		result["api"] = []string{apiStrategy.Route.Hostname}
+		result["api"] = apiStrategy.Route.Hostname
 	}
 
 	oauthStrategy := netutil.ServicePublishingStrategyByTypeForHCP(hcp, hyperv1.OAuthServer)
 	if oauthStrategy != nil && oauthStrategy.Type == hyperv1.Route && oauthStrategy.Route != nil && oauthStrategy.Route.Hostname != "" {
-		result["oauth"] = []string{oauthStrategy.Route.Hostname}
+		result["oauth"] = oauthStrategy.Route.Hostname
 	}
 
 	// The console and downloads hostnames follow the shared console placement
@@ -699,54 +693,28 @@ func (r *GCPPrivateServiceConnectReconciler) hcpExternalNamesGCP(ctx context.Con
 	// condition (True only when the console-operator runs as a control-plane
 	// component). external-dns ignores the private-labeled Routes, so these
 	// ExternalName services are what produce the DNS records on private
-	// clusters. Routes the operator has not created yet produce no entries and
-	// no error; the periodic requeues pick them up.
+	// clusters. The platform hostnames come from CPO's own resolution. The gate
+	// being True implies they resolve, so an unresolvable hostname here is a
+	// transient inconsistency (the condition is recomputed on the next HCP
+	// reconcile); skip the entries rather than error.
 	if meta.IsStatusConditionTrue(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration)) {
-		// The platform hostnames come from CPO's own resolution. The gate
-		// being True implies they resolve, so an unresolvable hostname here is
-		// a transient inconsistency (the condition is recomputed on the next
-		// HCP reconcile); skip the entries rather than error.
 		consoleHostname, err := consoleoperator.ResolveConsoleHostname(hcp)
 		if err != nil || consoleHostname == "" {
 			return result, nil
 		}
-		platformHostnames := map[string]string{
-			manifests.ConsoleRouteName:   consoleHostname,
-			manifests.DownloadsRouteName: consoleoperator.ResolveDownloadsHostname(hcp, consoleHostname),
-		}
-		for _, name := range manifests.ConsoleOperandRouteNames() {
-			route := &routev1.Route{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: hcp.Namespace},
-			}
-			if err := r.Get(ctx, client.ObjectKeyFromObject(route), route); err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return nil, fmt.Errorf("failed to get the %s route: %w", name, err)
-			}
-			// The platform hostname is always published; the Route host is
-			// appended as a second record only when a custom hostname is
-			// active (non-empty and different from the platform name).
-			hosts := []string{platformHostnames[name]}
-			if routeHost := strings.TrimSuffix(route.Spec.Host, "."); routeHost != "" && !strings.EqualFold(routeHost, platformHostnames[name]) {
-				hosts = append(hosts, routeHost)
-			}
-			result[name] = hosts
-		}
+		result[manifests.ConsoleRouteName] = consoleHostname
+		result[manifests.DownloadsRouteName] = consoleoperator.ResolveDownloadsHostname(hcp, consoleHostname)
 	}
 	return result, nil
 }
 
 // reconcileExternalServiceGCP configures external service for GCP PSC endpoint integration.
 //
-// hostNames is the ordered list of hostnames the service must publish
-// (platform hostname first, then the Route host when a custom hostname is
-// active); they are joined into the external-dns hostname annotation, which
-// external-dns splits on commas to create one record per hostname. The
-// platform hostname must always be present and stable: it is the CNAME
-// target for customer names, so a custom hostname on the console Route may
-// only add a record, never replace the platform one.
-func reconcileExternalServiceGCP(svc *corev1.Service, hcp *hyperv1.HostedControlPlane, hostNames []string, targetIP string) error {
+// hostName is the platform hostname the service must publish; the annotation
+// makes external-dns create a record for it pointing at the PSC endpoint IP.
+// The platform never publishes a custom hostname: the customer owns the
+// custom record and CNAMEs it to the platform hostname.
+func reconcileExternalServiceGCP(svc *corev1.Service, hcp *hyperv1.HostedControlPlane, hostName, targetIP string) error {
 	ownerRef := config.OwnerRefFrom(hcp)
 	ownerRef.ApplyTo(svc)
 	if svc.Labels == nil {
@@ -756,9 +724,7 @@ func reconcileExternalServiceGCP(svc *corev1.Service, hcp *hyperv1.HostedControl
 		svc.Annotations = map[string]string{}
 	}
 	svc.Labels[externalPrivateServiceLabelGCP] = "true"
-	// external-dns splits the annotation value on commas and creates a record
-	// for each hostname, all pointing at the PSC endpoint IP.
-	svc.Annotations[hyperv1.ExternalDNSHostnameAnnotation] = strings.Join(hostNames, ",")
+	svc.Annotations[hyperv1.ExternalDNSHostnameAnnotation] = hostName
 
 	// For GCP PSC, we point external-dns to the PSC endpoint IP
 	// external-dns will create A records pointing to this IP
