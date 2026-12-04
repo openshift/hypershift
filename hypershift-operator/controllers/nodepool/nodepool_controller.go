@@ -1332,6 +1332,8 @@ func (r *NodePoolReconciler) detectCPOCapabilities(ctx context.Context, hostedCl
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve control plane release pull secret: %w", err)
 	}
+	// TODO(OCPSTRAT-3877): registry overrides are not applied to the CPO image here;
+	// metadata lookups may reach the original registry in mirrored environments.
 	controlPlaneOperatorImage, cpoImagePullSecret, err := imageregistry.ResolveControlPlaneOperatorImage(ctx, hostedCluster, r.ReleaseProvider, r.HypershiftOperatorImage, pullSecretBytes, cpPullSecretBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get controlPlaneOperatorImage: %w", err)
