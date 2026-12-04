@@ -2052,7 +2052,7 @@ func TestControlPlaneComponents(t *testing.T) {
 			tt.setup(t)
 		}
 
-		reconciler.registerComponents(hcp)
+		reconciler.registerComponents(hcp, nil)
 
 		cpContext := controlplanecomponent.ControlPlaneContext{
 			Context:                  t.Context(),
@@ -6712,7 +6712,7 @@ func TestRouterComponentComesAfterRouteCreatingComponents(t *testing.T) {
 		},
 	}
 
-	reconciler.registerComponents(hcp)
+	reconciler.registerComponents(hcp, nil)
 
 	// Build a map of component name -> position in the list.
 	positions := make(map[string]int, len(reconciler.components))
