@@ -81,6 +81,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/workqueue"
@@ -1557,6 +1558,109 @@ func TestReconcileFailsWhenCombinedPullSecretCreateFails(t *testing.T) {
 	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(hcp)})
 	g.Expect(err).To(HaveOccurred())
 	g.Expect(err.Error()).To(ContainSubstring("failed to reconcile combined pull secret"))
+}
+
+//nolint:hypershiftlinter // testfuncstructure: the legacy TestReconcilePublicZone cannot be folded in without unrelated changes
+func TestHostedControlPlaneReconciler_Reconcile(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name           string
+		listError      error
+		expectedReason string
+	}{
+		{
+			name:           "When an etcd volume resize is rejected, it should still succeed and persist the condition",
+			expectedReason: hyperv1.EtcdVolumeResizeFailedReason,
+		},
+		{
+			name:           "When etcd volumes cannot be listed, it should still succeed and replace an earlier True with Unknown",
+			listError:      fmt.Errorf("boom"),
+			expectedReason: hyperv1.StatusUnknownReason,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hcp := sampleHCP(t)
+			hcp.Status.Conditions = []metav1.Condition{{
+				Type:               string(hyperv1.EtcdVolumeSizeUpToDate),
+				Status:             metav1.ConditionTrue,
+				Reason:             hyperv1.AsExpectedReason,
+				LastTransitionTime: metav1.Now(),
+			}}
+			hcp.Spec.Etcd = hyperv1.EtcdSpec{
+				ManagementType: hyperv1.Managed,
+				Managed: &hyperv1.ManagedEtcdSpec{Storage: hyperv1.ManagedEtcdStorageSpec{
+					Type:             hyperv1.PersistentVolumeEtcdStorage,
+					PersistentVolume: &hyperv1.PersistentVolumeEtcdStorageSpec{Size: ptr.To(resource.MustParse("16Gi"))},
+				}},
+			}
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: "data-etcd-0"},
+				Spec: corev1.PersistentVolumeClaimSpec{Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("8Gi")},
+				}},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			}
+			c := fake.NewClientBuilder().
+				WithScheme(api.Scheme).
+				WithObjects(hcp, pvc, &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: "pull-secret"},
+					Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{}`)},
+				}).
+				WithStatusSubresource(&hyperv1.HostedControlPlane{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*corev1.PersistentVolumeClaimList); ok && tc.listError != nil {
+							return tc.listError
+						}
+						return c.List(ctx, list, opts...)
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+							return fmt.Errorf("storageclass does not allow volume expansion")
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
+
+			mockCtrl := gomock.NewController(t)
+			releaseProvider := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(mockCtrl)
+			releaseProvider.EXPECT().Lookup(gomock.Any(), gomock.Any(), gomock.Any()).Return(testutils.InitReleaseImageOrDie("4.15.0"), nil).AnyTimes()
+			releaseProvider.EXPECT().GetRegistryOverrides().Return(nil).AnyTimes()
+			mockEC2 := awsapi.NewMockEC2API(mockCtrl)
+			mockEC2.EXPECT().DescribeVpcEndpoints(gomock.Any(), gomock.Any()).Return(&ec2.DescribeVpcEndpointsOutput{}, fmt.Errorf("not ready")).AnyTimes()
+
+			r := &HostedControlPlaneReconciler{
+				Client:                        c,
+				ManagementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+				ReleaseProvider:               releaseProvider,
+				UserReleaseProvider:           &fakereleaseprovider.FakeReleaseProvider{},
+				ImageMetadataProvider:         &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProviderHCCO{},
+				// Infrastructure is not ready, so Reconcile returns right after the status patch.
+				reconcileInfrastructureStatus: func(context.Context, *hyperv1.HostedControlPlane) (infra.InfrastructureStatus, error) {
+					return infra.InfrastructureStatus{}, nil
+				},
+				ec2Client: mockEC2,
+			}
+			r.setup(controllerutil.CreateOrUpdate)
+
+			ctx := ctrl.LoggerInto(t.Context(), zapr.NewLogger(zaptest.NewLogger(t)))
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(hcp)})
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+
+			updated := &hyperv1.HostedControlPlane{}
+			g.Expect(c.Get(ctx, client.ObjectKeyFromObject(hcp), updated)).To(Succeed())
+			g.Expect(meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.EtcdAvailable))).ToNot(BeNil())
+			condition := meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.EtcdVolumeSizeUpToDate))
+			g.Expect(condition).ToNot(BeNil())
+			g.Expect(condition.Reason).To(Equal(tc.expectedReason))
+		})
+	}
 }
 
 type createTrackingClient struct {

@@ -367,7 +367,8 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		_, hcpErr := createOrUpdate(ctx, r.Client, hcp, func() error {
 			// Skip cert annotation resolution during pull secret recovery — it requires
 			// the pull secret to resolve the CPO image, which is unavailable here.
-			return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded,
+			// CPO image labels are unavailable here, so etcd volume expansion is held back.
+			return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, false,
 				func() (map[string]string, error) { return nil, nil })
 		})
 		if hcpErr != nil {
@@ -569,6 +570,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 			condition.ObservedGeneration = hcluster.Generation
 			meta.SetStatusCondition(&hcluster.Status.Conditions, *condition)
 		}
+		propagateEtcdVolumeSizeCondition(hcluster, hcp)
 	}
 
 	// Aggregate deprecated-configuration warnings from the HostedCluster and the HCP.
@@ -1125,6 +1127,21 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		}
 	}
 
+	_, cpoSupportsEtcdVolumeExpansion := controlPlaneOperatorImageLabels[controlPlaneOperatorSupportsEtcdVolumeExpansionLabel]
+	cpoRolledOut, waitingForCPORollout := false, false
+	if _, _, pending := pendingEtcdVolumeExpansion(hcluster, hcp); pending && cpoSupportsEtcdVolumeExpansion {
+		var rolloutErr error
+		cpoRolledOut, rolloutErr = r.controlPlaneOperatorRolledOut(ctx, controlPlaneNamespace.Name, controlPlaneOperatorImage)
+		if rolloutErr != nil {
+			log.Error(rolloutErr, "failed to check the control plane operator rollout")
+		}
+		waitingForCPORollout = !cpoRolledOut
+	}
+	// Informational only, so a failed write must not block the control plane.
+	if err := r.reconcilePendingEtcdVolumeExpansionCondition(ctx, hcluster, hcp, cpoSupportsEtcdVolumeExpansion, cpoRolledOut); err != nil {
+		log.Error(err, "failed to report pending etcd volume expansion")
+	}
+
 	// Reconcile the hosted cluster namespace
 	_, err = createOrUpdate(ctx, r.Client, controlPlaneNamespace, func() error {
 		if controlPlaneNamespace.Labels == nil {
@@ -1589,7 +1606,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	}
 	hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace.Name, hcluster.Name)
 	_, err = createOrUpdate(ctx, r.Client, hcp, func() error {
-		return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded,
+		return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, cpoSupportsEtcdVolumeExpansion && cpoRolledOut,
 			annotationsForCertRenewal(log,
 				hcp,
 				shouldCheckForStaleCerts(hcluster, defaultToControlPlaneV2),
@@ -1888,6 +1905,9 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 
 	log.Info("successfully reconciled")
 	result := ctrl.Result{}
+	if recheck := controlPlaneOperatorRolloutRecheck; waitingForCPORollout && (requeueAfter == nil || recheck < *requeueAfter) {
+		requeueAfter = &recheck
+	}
 	if requeueAfter != nil {
 		result.RequeueAfter = *requeueAfter
 	}

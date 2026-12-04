@@ -30,6 +30,10 @@ const (
 	// EtcdAvailable bubbles up the same condition from HCP. It signals if etcd is available.
 	// A failure here often means a software bug or a non-stable cluster.
 	EtcdAvailable ConditionType = "EtcdAvailable"
+	// EtcdVolumeSizeUpToDate bubbles up the same condition from HCP. It signals if every etcd
+	// volume has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
+	// A failure here often means the StorageClass does not allow volume expansion.
+	EtcdVolumeSizeUpToDate ConditionType = "EtcdVolumeSizeUpToDate"
 	// ValidHostedControlPlaneConfiguration bubbles up the same condition from HCP. It signals if the hostedControlPlane input is valid and
 	// supported by the underlying management cluster.
 	// A failure here is unlikely to resolve without the changing user input.
@@ -376,6 +380,10 @@ const (
 	// DeterministicLBIPSupported condition when the control plane operator image
 	// does not implement a feature the HostedCluster has configured.
 	UnsupportedControlPlaneOperatorReason = "UnsupportedControlPlaneOperator"
+	// EtcdVolumeResizingReason and EtcdVolumeResizeFailedReason are used with the
+	// EtcdVolumeSizeUpToDate condition.
+	EtcdVolumeResizingReason     = "Resizing"
+	EtcdVolumeResizeFailedReason = "ResizeFailed"
 
 	InfraStatusFailureReason           = "InfraStatusFailure"
 	WaitingOnInfrastructureReadyReason = "WaitingOnInfrastructureReady"

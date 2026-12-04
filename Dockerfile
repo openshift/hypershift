@@ -36,3 +36,4 @@ LABEL io.openshift.hypershift.hosted-cluster-config-operator-reports-node-count=
 LABEL io.openshift.hypershift.control-plane-operator.v2-isdefault=true
 LABEL io.openshift.hypershift.control-plane-operator-supports-deterministic-lb=true
 LABEL io.openshift.hypershift.control-plane-operator-supports-ignition-payload-system=true
+LABEL io.openshift.hypershift.control-plane-operator-supports-etcd-volume-expansion=true

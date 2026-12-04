@@ -6929,6 +6929,11 @@ recovery job was triggered.</p>
 </td>
 </tr><tr><td><p>&#34;EtcdSnapshotRestored&#34;</p></td>
 <td></td>
+</tr><tr><td><p>&#34;EtcdVolumeSizeUpToDate&#34;</p></td>
+<td><p>EtcdVolumeSizeUpToDate bubbles up the same condition from HCP. It signals if every etcd
+volume has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
+A failure here often means the StorageClass does not allow volume expansion.</p>
+</td>
 </tr><tr><td><p>&#34;ExternalDNSReachable&#34;</p></td>
 <td><p>ExternalDNSReachable bubbles up the same condition from HCP. It signals if the configured external DNS is reachable.
 A failure here requires external user intervention to resolve. E.g. changing the external DNS domain or making sure the domain is created
@@ -17822,7 +17827,9 @@ k8s.io/apimachinery/pkg/api/resource.Quantity
 <em>(Optional)</em>
 <p>size is the minimum size of the data volume for each etcd member.
 Default is 8Gi.
-This field is immutable</p>
+This field can be increased but cannot be decreased. Increasing it expands
+the existing etcd volumes, which requires a StorageClass that allows volume
+expansion. It does not change the etcd backend quota.</p>
 </td>
 </tr>
 </tbody>

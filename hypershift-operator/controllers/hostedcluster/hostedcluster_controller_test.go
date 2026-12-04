@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	karpenteroperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/karpenteroperator"
 	"github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/controllers/resources/manifests"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/hostedcluster/internal/platform/aws"
+	"github.com/openshift/hypershift/hypershift-operator/controllers/hostedcluster/internal/platform/none"
 	hcmetrics "github.com/openshift/hypershift/hypershift-operator/controllers/hostedcluster/metrics"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/controlplaneoperator"
 	kvinfra "github.com/openshift/hypershift/kubevirtexternalinfra"
@@ -62,6 +64,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	errors2 "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -535,7 +538,7 @@ func TestReconcileHostedControlPlaneAdditionalTrustBundle(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			updated := test.controlPlane.DeepCopy()
-			err := reconcileHostedControlPlane(updated, &test.cluster, true, true, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(updated, &test.cluster, true, true, false, func() (map[string]string, error) { return nil, nil })
 			if err != nil {
 				t.Error(err)
 			}
@@ -589,7 +592,7 @@ func TestReconcileHostedControlPlaneLabelSync(t *testing.T) {
 			hcp := &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Labels: test.hcpLabels},
 			}
-			err := reconcileHostedControlPlane(hcp, hc, false, false, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(hcp, hc, false, false, false, func() (map[string]string, error) { return nil, nil })
 			g.Expect(err).ToNot(HaveOccurred())
 
 			for key, val := range test.expectedLabels {
@@ -696,7 +699,7 @@ func TestReconcileHostedControlPlaneUpgrades(t *testing.T) {
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			updated := test.ControlPlane.DeepCopy()
-			err := reconcileHostedControlPlane(updated, &test.Cluster, true, true, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(updated, &test.Cluster, true, true, false, func() (map[string]string, error) { return nil, nil })
 			if err != nil {
 				t.Error(err)
 			}
@@ -836,7 +839,7 @@ func TestReconcileHostedControlPlaneAPINetwork(t *testing.T) {
 			hostedCluster := &hyperv1.HostedCluster{}
 			hostedCluster.Spec.Networking.APIServer = test.networking
 			hostedControlPlane := &hyperv1.HostedControlPlane{}
-			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, func() (map[string]string, error) { return nil, nil })
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -895,7 +898,7 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 			hostedControlPlane := &hyperv1.HostedControlPlane{}
 			g := NewGomegaWithT(t)
 
-			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, func() (map[string]string, error) { return nil, nil })
 			g.Expect(err).ToNot(HaveOccurred())
 
 			// DeepEqual to check that all ClusterConfiguration fields are deep copied to HostedControlPlane
@@ -1001,7 +1004,7 @@ func TestReconcileHostedControlPlaneMonitoring(t *testing.T) {
 			hostedCluster.Spec.Monitoring = test.monitoring
 			hostedControlPlane := &hyperv1.HostedControlPlane{}
 
-			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, func() (map[string]string, error) { return nil, nil })
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(hostedControlPlane.Spec.Monitoring).To(Equal(test.expectedMonitoring))
 			if test.expectAnnotationOnHCP {
@@ -12695,6 +12698,459 @@ func TestEffectiveGMPMonitoring(t *testing.T) {
 			} else {
 				g.Expect(logged).To(BeEmpty())
 			}
+		})
+	}
+}
+
+// managedEtcdWithSize returns a PersistentVolume managed etcd spec; an empty size omits persistentVolume.
+func managedEtcdWithSize(size string) *hyperv1.ManagedEtcdSpec {
+	managed := &hyperv1.ManagedEtcdSpec{Storage: hyperv1.ManagedEtcdStorageSpec{Type: hyperv1.PersistentVolumeEtcdStorage}}
+	if size != "" {
+		managed.Storage.PersistentVolume = &hyperv1.PersistentVolumeEtcdStorageSpec{Size: ptr.To(resource.MustParse(size))}
+	}
+	return managed
+}
+
+func etcdSizeHostedCluster(size string) *hyperv1.HostedCluster {
+	return &hyperv1.HostedCluster{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "example", Generation: 3},
+		Spec: hyperv1.HostedClusterSpec{
+			Platform: hyperv1.PlatformSpec{Type: hyperv1.NonePlatform},
+			Etcd:     hyperv1.EtcdSpec{ManagementType: hyperv1.Managed, Managed: managedEtcdWithSize(size)},
+		},
+	}
+}
+
+func etcdSizeHostedControlPlane(size string) *hyperv1.HostedControlPlane {
+	return &hyperv1.HostedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-example", Name: "example"},
+		Spec: hyperv1.HostedControlPlaneSpec{
+			Etcd: hyperv1.EtcdSpec{ManagementType: hyperv1.Managed, Managed: managedEtcdWithSize(size)},
+		},
+	}
+}
+
+func TestEtcdVolumeSize(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name     string
+		managed  *hyperv1.ManagedEtcdSpec
+		expected string
+	}{
+		{name: "When a size is set, it should return it", managed: managedEtcdWithSize("32Gi"), expected: "32Gi"},
+		{name: "When persistentVolume is omitted, it should return the default size", managed: managedEtcdWithSize(""), expected: "8Gi"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			size := etcdVolumeSize(tc.managed)
+			g.Expect(size.String()).To(Equal(tc.expected))
+		})
+	}
+}
+
+func TestPreserveEtcdVolumeSize(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name     string
+		existing *hyperv1.ManagedEtcdSpec
+		desired  string
+		supports bool
+		expected string
+	}{
+		{name: "When the HostedControlPlane is new, it should pass the requested size through", desired: "32Gi", expected: "32Gi"},
+		{name: "When the CPO does not support expansion, it should keep the existing size", existing: managedEtcdWithSize("8Gi"), desired: "32Gi", expected: "8Gi"},
+		{name: "When the CPO supports expansion, it should apply the larger size", existing: managedEtcdWithSize("8Gi"), desired: "32Gi", supports: true, expected: "32Gi"},
+		{name: "When the same size is written in another unit, it should keep the requested notation", existing: managedEtcdWithSize("8Gi"), desired: "8589934592", expected: "8589934592"},
+		{name: "When the requested size is smaller, it should never decrease", existing: managedEtcdWithSize("32Gi"), desired: "16Gi", supports: true, expected: "32Gi"},
+		{name: "When persistentVolume would be removed, it should keep it", existing: managedEtcdWithSize("32Gi"), desired: "", supports: true, expected: "32Gi"},
+		{name: "When persistentVolume is added later and expansion is unsupported, it should use the default size", existing: managedEtcdWithSize(""), desired: "32Gi", expected: "8Gi"},
+		{name: "When persistentVolume is added later below the default size, it should raise it to the default", existing: managedEtcdWithSize(""), desired: "4Gi", supports: true, expected: "8Gi"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			desired := managedEtcdWithSize(tc.desired)
+			preserveEtcdVolumeSize(tc.existing, desired, tc.supports)
+			g.Expect(desired.Storage.PersistentVolume).ToNot(BeNil())
+			g.Expect(desired.Storage.PersistentVolume.Size.String()).To(Equal(tc.expected))
+		})
+	}
+}
+
+func TestPendingEtcdVolumeExpansion(t *testing.T) {
+	t.Parallel()
+	unmanaged := etcdSizeHostedCluster("")
+	unmanaged.Spec.Etcd = hyperv1.EtcdSpec{ManagementType: hyperv1.Unmanaged}
+	testCases := []struct {
+		name    string
+		hc      *hyperv1.HostedCluster
+		hcp     *hyperv1.HostedControlPlane
+		pending bool
+	}{
+		{name: "When the HostedCluster requests more than the HostedControlPlane has, it should report pending", hc: etcdSizeHostedCluster("32Gi"), hcp: etcdSizeHostedControlPlane("8Gi"), pending: true},
+		{name: "When both sizes match, it should not report pending", hc: etcdSizeHostedCluster("32Gi"), hcp: etcdSizeHostedControlPlane("32Gi")},
+		{name: "When there is no HostedControlPlane, it should not report pending", hc: etcdSizeHostedCluster("32Gi")},
+		{name: "When equal sizes use different units, it should not report pending", hc: etcdSizeHostedCluster("34359738368"), hcp: etcdSizeHostedControlPlane("32Gi")},
+		{name: "When etcd is unmanaged, it should not report pending", hc: unmanaged, hcp: etcdSizeHostedControlPlane("8Gi")},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			_, _, pending := pendingEtcdVolumeExpansion(tc.hc, tc.hcp)
+			g.Expect(pending).To(Equal(tc.pending))
+		})
+	}
+}
+
+func TestPropagateEtcdVolumeSizeCondition(t *testing.T) {
+	t.Parallel()
+	condition := func(status metav1.ConditionStatus, reason string) metav1.Condition {
+		return metav1.Condition{Type: string(hyperv1.EtcdVolumeSizeUpToDate), Status: status, Reason: reason}
+	}
+	upToDate := condition(metav1.ConditionTrue, hyperv1.AsExpectedReason)
+	held := condition(metav1.ConditionFalse, hyperv1.UnsupportedControlPlaneOperatorReason)
+	withCondition := func(size string, c metav1.Condition) *hyperv1.HostedControlPlane {
+		hcp := etcdSizeHostedControlPlane(size)
+		hcp.Generation = 2
+		if c.ObservedGeneration == 0 {
+			c.ObservedGeneration = hcp.Generation
+		}
+		hcp.Status.Conditions = []metav1.Condition{c}
+		return hcp
+	}
+	stale := upToDate
+	stale.ObservedGeneration = 1
+	testCases := []struct {
+		name     string
+		hcp      *hyperv1.HostedControlPlane
+		expected *metav1.Condition
+	}{
+		{name: "When the HostedControlPlane condition predates its spec, it should leave the existing condition", hcp: withCondition("32Gi", stale), expected: &held},
+		{name: "When the HostedControlPlane reports the condition, it should copy it", hcp: withCondition("32Gi", upToDate), expected: &upToDate},
+		{name: "When the HostedControlPlane lacks the condition, it should remove it", hcp: etcdSizeHostedControlPlane("32Gi")},
+		{name: "When there is no HostedControlPlane, it should remove it"},
+		{name: "When an expansion is pending, it should leave the existing condition", hcp: withCondition("8Gi", upToDate), expected: &held},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			hc := etcdSizeHostedCluster("32Gi")
+			hc.Status.Conditions = []metav1.Condition{held}
+			propagateEtcdVolumeSizeCondition(hc, tc.hcp)
+			actual := meta.FindStatusCondition(hc.Status.Conditions, string(hyperv1.EtcdVolumeSizeUpToDate))
+			if tc.expected == nil {
+				g.Expect(actual).To(BeNil())
+				return
+			}
+			g.Expect(actual).ToNot(BeNil())
+			g.Expect(actual.Status).To(Equal(tc.expected.Status))
+			g.Expect(actual.Reason).To(Equal(tc.expected.Reason))
+			// A copied condition takes the HostedCluster generation; a retained one is untouched.
+			if tc.expected == &upToDate {
+				g.Expect(actual.ObservedGeneration).To(Equal(hc.Generation))
+			} else {
+				g.Expect(actual.ObservedGeneration).To(BeZero())
+			}
+		})
+	}
+}
+
+func rolledOutCPODeployment(namespace, image string) *appsv1.Deployment {
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "control-plane-operator", Generation: 2},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To[int32](1),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"name": "control-plane-operator"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"name": "control-plane-operator"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "control-plane-operator", Image: image}}},
+			},
+		},
+		Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1},
+	}
+}
+
+func TestHostedClusterReconciler_ControlPlaneOperatorRolledOut(t *testing.T) {
+	t.Parallel()
+	const (
+		namespace = "clusters-example"
+		image     = "quay.io/hypershift/control-plane-operator:4.21"
+	)
+	pod := func(name string, terminating bool) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Labels: map[string]string{"name": "control-plane-operator"}}}
+		if terminating {
+			p.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			p.Finalizers = []string{"test/keep"}
+		}
+		return p
+	}
+	testCases := []struct {
+		name      string
+		mutate    func(*appsv1.Deployment)
+		noDeploy  bool
+		pods      []crclient.Object
+		listError error
+		expected  bool
+		expectErr bool
+	}{
+		{name: "When only the wanted image is running, it should report rolled out", pods: []crclient.Object{pod("new", false)}, expected: true},
+		{name: "When the deployment does not exist, it should not report rolled out", noDeploy: true},
+		{name: "When the deployment still has the old image, it should not report rolled out", mutate: func(d *appsv1.Deployment) {
+			d.Spec.Template.Spec.Containers[0].Image = "quay.io/hypershift/control-plane-operator:4.20"
+		}},
+		{name: "When the new spec is not observed yet, it should not report rolled out", mutate: func(d *appsv1.Deployment) { d.Generation = 3 }},
+		{name: "When an old replica still exists, it should not report rolled out", mutate: func(d *appsv1.Deployment) { d.Status.Replicas = 2 }},
+		{name: "When no replica is updated, it should not report rolled out", mutate: func(d *appsv1.Deployment) { d.Status.UpdatedReplicas = 0 }},
+		{name: "When the new pod is not available, it should not report rolled out", mutate: func(d *appsv1.Deployment) { d.Status.AvailableReplicas = 0 }},
+		{name: "When the deployment is scaled to zero, it should not report rolled out", mutate: func(d *appsv1.Deployment) {
+			d.Spec.Replicas = ptr.To[int32](0)
+			d.Status = appsv1.DeploymentStatus{ObservedGeneration: 2}
+		}},
+		{name: "When an old pod is still terminating, it should not report rolled out", pods: []crclient.Object{pod("new", false), pod("old", true)}},
+		{name: "When pods cannot be listed, it should return the error", listError: fmt.Errorf("injected"), expectErr: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			objects := tc.pods
+			if !tc.noDeploy {
+				deployment := rolledOutCPODeployment(namespace, image)
+				if tc.mutate != nil {
+					tc.mutate(deployment)
+				}
+				objects = append(objects, deployment)
+			}
+			c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, c crclient.WithWatch, list crclient.ObjectList, opts ...crclient.ListOption) error {
+						if tc.listError != nil {
+							return tc.listError
+						}
+						return c.List(ctx, list, opts...)
+					},
+				}).Build()
+			r := &HostedClusterReconciler{Client: c, APIReader: c}
+			rolledOut, err := r.controlPlaneOperatorRolledOut(t.Context(), namespace, image)
+			if tc.expectErr {
+				g.Expect(err).To(HaveOccurred())
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+			}
+			g.Expect(rolledOut).To(Equal(tc.expected))
+		})
+	}
+}
+
+func TestHostedClusterReconciler_ReconcilePendingEtcdVolumeExpansionCondition(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name     string
+		hcpSize  string
+		supports bool
+		rollout  bool
+		reason   string
+		message  string
+	}{
+		{name: "When the CPO supports expansion but is still rolling out, it should report it is waiting", hcpSize: "8Gi", supports: true, reason: hyperv1.EtcdVolumeResizingReason, message: "waits for the control plane operator rollout"},
+		{name: "When the CPO cannot expand a pending size, it should report False with both sizes", hcpSize: "8Gi", reason: hyperv1.UnsupportedControlPlaneOperatorReason},
+		{name: "When the CPO supports a pending expansion, it should replace a True condition with Resizing", hcpSize: "8Gi", supports: true, rollout: true, reason: hyperv1.EtcdVolumeResizingReason, message: "not yet applied"},
+		{name: "When no expansion is pending, it should keep the existing condition", hcpSize: "32Gi", reason: hyperv1.AsExpectedReason},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			hc := etcdSizeHostedCluster("32Gi")
+			hc.Status.Conditions = []metav1.Condition{{Type: string(hyperv1.EtcdVolumeSizeUpToDate), Status: metav1.ConditionTrue, Reason: hyperv1.AsExpectedReason, ObservedGeneration: 2}}
+			c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hc.DeepCopy()).WithStatusSubresource(&hyperv1.HostedCluster{}).Build()
+			g.Expect(c.Get(t.Context(), crclient.ObjectKeyFromObject(hc), hc)).To(Succeed())
+			// An in-memory only mutation that the status patch must not discard.
+			hc.Spec.Channel = "stable-4.20"
+			r := &HostedClusterReconciler{Client: c}
+			g.Expect(r.reconcilePendingEtcdVolumeExpansionCondition(t.Context(), hc, etcdSizeHostedControlPlane(tc.hcpSize), tc.supports, tc.rollout)).To(Succeed())
+
+			persisted := &hyperv1.HostedCluster{}
+			g.Expect(c.Get(t.Context(), crclient.ObjectKeyFromObject(hc), persisted)).To(Succeed())
+			g.Expect(hc.Spec.Channel).To(Equal("stable-4.20"))
+			// Later status writes in the same reconcile must not conflict.
+			g.Expect(c.Status().Update(t.Context(), hc.DeepCopy())).To(Succeed())
+			for _, conditions := range [][]metav1.Condition{hc.Status.Conditions, persisted.Status.Conditions} {
+				condition := meta.FindStatusCondition(conditions, string(hyperv1.EtcdVolumeSizeUpToDate))
+				g.Expect(condition).ToNot(BeNil())
+				g.Expect(condition.Reason).To(Equal(tc.reason))
+				if tc.reason == hyperv1.AsExpectedReason {
+					g.Expect(condition.ObservedGeneration).To(Equal(int64(2)))
+					continue
+				}
+				g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(condition.ObservedGeneration).To(Equal(hc.Generation))
+				g.Expect(condition.Message).To(And(ContainSubstring("32Gi"), ContainSubstring("8Gi"), ContainSubstring(tc.message)))
+			}
+		})
+	}
+}
+
+func TestHostedClusterReconciler_ReconcileCoreHCPChain(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name     string
+		newHCP   bool
+		supports bool
+		expected string
+	}{
+		{name: "When the HostedControlPlane is new, it should persist the requested etcd size", newHCP: true, expected: "32Gi"},
+		{name: "When the CPO cannot expand volumes, it should persist the existing etcd size", expected: "8Gi"},
+		{name: "When the CPO can expand volumes, it should persist the requested etcd size", supports: true, expected: "32Gi"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			existing := etcdSizeHostedControlPlane("8Gi")
+			builder := fake.NewClientBuilder().WithScheme(api.Scheme)
+			if !tc.newHCP {
+				builder = builder.WithObjects(existing)
+			}
+			c := builder.Build()
+			r := &HostedClusterReconciler{Client: c}
+			hcp, err := r.reconcileCoreHCPChain(t.Context(), logr.Discard(), etcdSizeHostedCluster("32Gi"), nil,
+				upsert.New(false).CreateOrUpdate, existing.Namespace, true, tc.supports, none.None{})
+			g.Expect(err).ToNot(HaveOccurred())
+
+			persisted := &hyperv1.HostedControlPlane{}
+			g.Expect(c.Get(t.Context(), crclient.ObjectKeyFromObject(hcp), persisted)).To(Succeed())
+			g.Expect(persisted.Spec.Etcd.Managed.Storage.PersistentVolume.Size.String()).To(Equal(tc.expected))
+		})
+	}
+}
+
+func TestControlPlaneOperatorImageAdvertisesEtcdVolumeExpansion(t *testing.T) {
+	t.Parallel()
+	for _, file := range []string{"Containerfile.control-plane", "Containerfile.operator", "Dockerfile", "Dockerfile.control-plane", "Dockerfile.dev"} {
+		t.Run("When "+file+" builds an image, it should carry the etcd volume expansion label", func(t *testing.T) {
+			g := NewWithT(t)
+			content, err := os.ReadFile(filepath.Join("..", "..", "..", file))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(strings.Split(string(content), "\n")).To(ContainElement("LABEL " + controlPlaneOperatorSupportsEtcdVolumeExpansionLabel + "=true"))
+		})
+	}
+}
+
+//nolint:hypershiftlinter // testfuncstructure: drives the full Reconcile on both reconcile paths to prove the image label gates the HostedControlPlane etcd size and the HostedCluster condition
+func TestReconcileGatesEtcdVolumeExpansionOnImageLabel(t *testing.T) {
+	t.Parallel()
+	supported := controlPlaneOperatorSupportsEtcdVolumeExpansionLabel + "=true"
+	tests := []struct {
+		name           string
+		legacy         bool
+		labels         string
+		failCondition  bool
+		runningImage   string
+		expectedSize   string
+		expectedReason string
+	}{
+		{name: "When the image lacks the label, it should hold the size and report it", labels: "fake-label=true", expectedSize: "8Gi", expectedReason: hyperv1.UnsupportedControlPlaneOperatorReason},
+		{name: "When the image lacks the label on the legacy path, it should hold the size and report it", legacy: true, labels: "fake-label=true", expectedSize: "8Gi", expectedReason: hyperv1.UnsupportedControlPlaneOperatorReason},
+		{name: "When the image has the label, it should grow the size and report Resizing", labels: supported, expectedSize: "32Gi", expectedReason: hyperv1.EtcdVolumeResizingReason},
+		{name: "When the image has the label on the legacy path, it should grow the size and report Resizing", legacy: true, labels: supported, expectedSize: "32Gi", expectedReason: hyperv1.EtcdVolumeResizingReason},
+		{name: "When the old operator is still running, it should hold the size", labels: supported, runningImage: "quay.io/hypershift/control-plane-operator:old", expectedSize: "8Gi", expectedReason: hyperv1.EtcdVolumeResizingReason},
+		{name: "When the old operator is still running on the legacy path, it should hold the size", legacy: true, labels: supported, runningImage: "quay.io/hypershift/control-plane-operator:old", expectedSize: "8Gi", expectedReason: hyperv1.EtcdVolumeResizingReason},
+		{name: "When writing the condition fails, it should still update the HostedControlPlane", labels: supported, failCondition: true, expectedSize: "32Gi"},
+		{name: "When writing the condition fails on the legacy path, it should still update the HostedControlPlane", legacy: true, labels: supported, failCondition: true, expectedSize: "32Gi"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hcluster := etcdSizeHostedCluster("32Gi")
+			hcluster.Annotations = map[string]string{
+				hyperv1.ControlPlaneOperatorImageAnnotation:       "quay.io/hypershift/control-plane-operator:test",
+				hyperv1.ControlPlaneOperatorImageLabelsAnnotation: tc.labels,
+				hyperv1.SkipReleaseImageValidation:                "true",
+			}
+			hcluster.Spec.ClusterID = "12345678-1234-1234-1234-123456789abc"
+			hcluster.Spec.InfraID = "example-infra"
+			hcluster.Spec.PullSecret = corev1.LocalObjectReference{Name: "pull-secret"}
+			hcluster.Spec.Release = hyperv1.Release{Image: "quay.io/openshift-release-dev/ocp-release:4.21.10-x86_64"}
+			hcluster.Spec.Networking = hyperv1.ClusterNetworking{
+				ClusterNetwork: []hyperv1.ClusterNetworkEntry{{CIDR: *ipnet.MustParseCIDR("10.132.0.0/14")}},
+				ServiceNetwork: []hyperv1.ServiceNetworkEntry{{CIDR: *ipnet.MustParseCIDR("172.31.0.0/16")}},
+			}
+			hcluster.Spec.Services = []hyperv1.ServicePublishingStrategyMapping{
+				{Service: hyperv1.APIServer, ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{Type: hyperv1.Route, Route: &hyperv1.RoutePublishingStrategy{Hostname: "api.example.com"}}},
+				{Service: hyperv1.Ignition, ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{Type: hyperv1.Route}},
+				{Service: hyperv1.Konnectivity, ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{Type: hyperv1.Route}},
+				{Service: hyperv1.OAuthServer, ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{Type: hyperv1.Route}},
+			}
+			hcp := etcdSizeHostedControlPlane("8Gi")
+			runningImage := tc.runningImage
+			if runningImage == "" {
+				runningImage = "quay.io/hypershift/control-plane-operator:test"
+			}
+
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).
+				WithObjects(
+					hcluster,
+					hcp,
+					rolledOutCPODeployment(hcp.Namespace, runningImage),
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: hcluster.Namespace, Name: "pull-secret"}, Data: map[string][]byte{".dockerconfigjson": []byte(`{"auths":{}}`)}},
+					&configv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}, Spec: configv1.IngressSpec{Domain: "apps.example.com"}},
+					&configv1.Network{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}, Spec: configv1.NetworkSpec{NetworkType: "OVNKubernetes"}},
+				).
+				WithStatusSubresource(hcluster).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, c crclient.Client, subResource string, obj crclient.Object, patch crclient.Patch, opts ...crclient.SubResourcePatchOption) error {
+						data, err := patch.Data(obj)
+						if err != nil {
+							return err
+						}
+						if tc.failCondition && strings.Contains(string(data), string(hyperv1.EtcdVolumeSizeUpToDate)) {
+							return fmt.Errorf("injected condition write failure")
+						}
+						return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+					},
+				}).Build()
+
+			mockCtrl := gomock.NewController(t)
+			mockedProvider := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(mockCtrl)
+			mockedProvider.EXPECT().Lookup(gomock.Any(), gomock.Any(), gomock.Any()).Return(testutils.InitReleaseImageOrDie("4.21.10"), nil).AnyTimes()
+			mockedProvider.EXPECT().GetRegistryOverrides().Return(nil).AnyTimes()
+			mockedProvider.EXPECT().GetOpenShiftImageRegistryOverrides().Return(nil).AnyTimes()
+			mockedProvider.EXPECT().GetMirroredReleaseImage().Return("").AnyTimes()
+
+			r := &HostedClusterReconciler{
+				Client:                        fakeClient,
+				APIReader:                     fakeClient,
+				Clock:                         clock.RealClock{},
+				CertRotationScale:             24 * time.Hour,
+				HypershiftOperatorImage:       "quay.io/hypershift/hypershift-operator:test",
+				ReconcileLegacy:               tc.legacy,
+				createOrUpdate:                func(reconcile.Request) upsert.CreateOrUpdateFN { return upsert.New(false).CreateOrUpdate },
+				ManagementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+				RegistryProvider: fakeReleaseProvider{
+					releaseProvider: mockedProvider,
+					metadataProvider: fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{
+						Result: &dockerv1client.DockerImageConfig{Architecture: "amd64"},
+					},
+				},
+				now: metav1.Now,
+			}
+
+			// Later steps may fail or conflict in this minimal environment; only
+			// the HostedControlPlane size and the condition matter here.
+			_, reconcileErr := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: crclient.ObjectKeyFromObject(hcluster)})
+
+			g.Expect(fakeClient.Get(t.Context(), crclient.ObjectKeyFromObject(hcp), hcp)).To(Succeed())
+			g.Expect(hcp.Spec.Etcd.Managed.Storage.PersistentVolume.Size.String()).To(Equal(tc.expectedSize), "reconcile error: %v", reconcileErr)
+
+			g.Expect(fakeClient.Get(t.Context(), crclient.ObjectKeyFromObject(hcluster), hcluster)).To(Succeed())
+			condition := meta.FindStatusCondition(hcluster.Status.Conditions, string(hyperv1.EtcdVolumeSizeUpToDate))
+			if tc.failCondition {
+				return
+			}
+			g.Expect(condition).ToNot(BeNil(), "reconcile error: %v", reconcileErr)
+			g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(condition.Reason).To(Equal(tc.expectedReason))
 		})
 	}
 }
