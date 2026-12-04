@@ -85,6 +85,10 @@ const (
 	// IgnitionPayloadServedReason: IgnitionReached is True because a node has fetched the current
 	// generation.
 	IgnitionPayloadServedReason = "Served"
+	// IgnitionPayloadPausedReason: PayloadGenerated is False because spec.reconciliation is
+	// RolloutsPaused and the rollout inputs changed. The generator waits for the consumer to
+	// finish writing its inputs; this is a normal step of a consumer write pass, not a failure.
+	IgnitionPayloadPausedReason = "Paused"
 	// IgnitionPayloadInvalidConfigReason: PayloadGenerated is False because a referenced
 	// manifest failed validation. The consumer must correct its inputs.
 	IgnitionPayloadInvalidConfigReason = "InvalidConfig"
@@ -204,7 +208,34 @@ type IgnitionPayloadSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=9007199254740991
 	RetiredRolloutGeneration int64 `json:"retiredRolloutGeneration,omitempty"`
+
+	// reconciliation tells the generator which work to hold. Active, the default when omitted,
+	// reconciles normally: a change to the rollout inputs is validated, built into a new payload,
+	// and rolled out as a new rolloutGeneration. RolloutsPaused holds rollouts: the generator does
+	// not advance rolloutGeneration and does not build a payload from changed rollout inputs, and
+	// it reports PayloadGenerated=False with reason Paused until reconciliation is Active again.
+	// Everything else continues while rollouts are paused: input validation still runs, so an
+	// invalid input is reported as InvalidConfig; bootstrap tokens of the retained generations are
+	// still re-issued; and while the rollout inputs are unchanged, the current payload is still
+	// refreshed for management-side and credential changes. A consumer sets RolloutsPaused before
+	// writing this spec and the ConfigMaps it references, and back to Active once every write has
+	// landed, so the generator never derives a new rolloutGeneration from a partially written set
+	// of inputs. Valid values are Active and RolloutsPaused.
+	// +optional
+	Reconciliation IgnitionPayloadReconciliation `json:"reconciliation,omitempty"`
 }
+
+// IgnitionPayloadReconciliation tells the generator which reconciliation work to hold.
+// +kubebuilder:validation:Enum=Active;RolloutsPaused
+type IgnitionPayloadReconciliation string
+
+const (
+	// IgnitionPayloadReconciliationActive reconciles normally: changed rollout inputs are rolled out.
+	IgnitionPayloadReconciliationActive IgnitionPayloadReconciliation = "Active"
+	// IgnitionPayloadReconciliationRolloutsPaused holds rollouts while the consumer updates its
+	// inputs.
+	IgnitionPayloadReconciliationRolloutsPaused IgnitionPayloadReconciliation = "RolloutsPaused"
+)
 
 // ConfigMapReference references a ConfigMap by name.
 // The ConfigMap must exist in the same namespace as the referencing resource.
@@ -234,12 +265,15 @@ type ConfigMapReference struct {
 type IgnitionPayloadStatus struct {
 	// conditions reports generation and rollout progress. Known condition types are
 	// PayloadGenerated, IgnitionReached, and RetentionLimitExceeded. PayloadGenerated is True
-	// when the payload for the current spec has been generated, and False when the generator
-	// could not generate it (invalid config, unavailable inputs, or a failed render); in both cases
-	// its observedGeneration is the metadata.generation last processed, so it shows whether the
-	// generator has seen the latest spec. IgnitionReached is False (reason NewGeneration) after
-	// each new rollout until a node has fetched the current payload, then True (reason Served).
-	// RetentionLimitExceeded is True when the retention cap has excluded a generation above
+	// (reason AsExpected) when the payload for the current spec has been generated, and False
+	// when it has not: reason Paused while spec.reconciliation is RolloutsPaused and the rollout
+	// inputs changed (a normal step of a consumer write pass), or InvalidConfig, InputsUnavailable,
+	// RenderFailed, or UserDataUnavailable when generation failed. In every case its
+	// observedGeneration is the metadata.generation last processed, so it shows whether the
+	// generator has seen the latest
+	// spec. IgnitionReached is False (reason NewGeneration) after each new rollout until a node
+	// has fetched the current payload, then True (reason Served). RetentionLimitExceeded is True
+	// (reason RetentionCapExceeded) when the retention cap has excluded a generation above
 	// spec.retiredRolloutGeneration from retention; that generation is no longer served, and its
 	// payload and userData Secret are freed by the generator. At least 1 and at most 100 entries.
 	// +optional

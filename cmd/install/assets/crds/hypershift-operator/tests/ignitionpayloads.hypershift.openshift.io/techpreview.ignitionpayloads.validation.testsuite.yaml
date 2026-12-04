@@ -268,6 +268,46 @@ tests:
         retiredRolloutGeneration: 9007199254740992
     expectedError: "should be less than or equal to 9007199254740991"
 
+  - name: When reconciliation is RolloutsPaused it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-reconciliation-paused
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: RolloutsPaused
+
+  - name: When reconciliation is Active it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-reconciliation-active
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: Active
+
+  - name: When reconciliation is not Active or RolloutsPaused it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-reconciliation-invalid
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: Stopped
+    expectedError: 'Unsupported value: "Stopped"'
+
   onUpdate:
   # --- Status minimum validation ---
   - name: When status.current.rolloutGeneration is 0 it should fail
@@ -1019,3 +1059,38 @@ tests:
             name: "np-floor-removed-3"
           rolloutGeneration: 3
     expectedStatusError: "oldestRetainedRolloutGeneration cannot decrease or be removed"
+
+  - name: When reconciliation changes from RolloutsPaused to Active it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: RolloutsPaused
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: Active
+    expected: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: Active

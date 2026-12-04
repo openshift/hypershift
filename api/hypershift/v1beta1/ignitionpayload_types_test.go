@@ -23,6 +23,7 @@ func TestIgnitionPayloadRoundTripAndDeepCopy(t *testing.T) {
 			RolloutConfigMaps:        []ConfigMapReference{{Name: "user-cfg"}, {Name: "core-cfg"}},
 			ManagementConfigMaps:     []ConfigMapReference{{Name: "haproxy-cfg"}},
 			RetiredRolloutGeneration: 2,
+			Reconciliation:           IgnitionPayloadReconciliationRolloutsPaused,
 		},
 		Status: IgnitionPayloadStatus{
 			Conditions:         []metav1.Condition{{Type: IgnitionPayloadPayloadGeneratedCondition, Status: metav1.ConditionTrue, Reason: "AsExpected", LastTransitionTime: now}},

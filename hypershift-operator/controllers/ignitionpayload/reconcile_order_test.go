@@ -3,6 +3,7 @@ package ignitionpayload
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -41,6 +42,7 @@ func TestReconciler_OrderOfOperations(t *testing.T) {
 	t.Run("When the committed floor is above the computed one, it should not lower it", scenarioFloorNeverDecreases)
 	t.Run("When an input is missing, it should still re-issue the retained generations' tokens", scenarioTokensReissuedDespiteMissingInput)
 	t.Run("When one retained generation's Secret cannot be written, it should still renew the others and keep generating", scenarioTokenFailureDoesNotBlock)
+	t.Run("When the spec changed after the reconcile read it, it should abort the rollout commit and reuse the prepared generation", scenarioSpecChangedAtCommitAborts)
 	t.Run("When an interrupted rollout left the next generation uncommitted, it should keep it and reuse it without re-rendering", scenarioUncommittedNextGenerationReused)
 	t.Run("When a generation is below the floor, it should reclaim its payload and only CR-controlled generation Secrets", scenarioReclaimBelowCurrent)
 	t.Run("When the stored current payload diverges from status, it should re-render it", scenarioRefreshRepairsDivergedStore)
@@ -52,6 +54,37 @@ func TestReconciler_OrderOfOperations(t *testing.T) {
 	t.Run("When raising the floor keeps failing, it should still renew the generations the committed floor retains", scenarioFailedFloorCommitKeepsRenewing)
 	t.Run("When the floor commit re-reads a newer spec, it should acknowledge the spec it generates from", scenarioFloorCommitNewerSpecAcknowledged)
 	t.Run("When renewal re-issued the current token and the cache has not seen it, it should still acknowledge a refresh", scenarioRenewedCurrentSecretNotReensured)
+}
+
+func scenarioRenewedCurrentSecretNotReensured(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, _ := newTestReconciler(t, coreObjs()...)
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	reconcileCR(t, r) // gen 1
+
+	// The cache keeps serving generation 1's Secret as it was before this reconcile's renewal.
+	stale := &corev1.Secret{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "np-1-1"}, stale)).To(Succeed())
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, wc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if secret, ok := obj.(*corev1.Secret); ok && key.Name == "np-1-1" {
+				stale.DeepCopyInto(secret)
+				return nil
+			}
+			return wc.Get(ctx, key, obj, opts...)
+		},
+	})
+	now = now.Add(r.tokenTTL())                    // the current token is past its re-issue point
+	updateCM(t, c, "haproxy", mc("00-haproxy-v2")) // management-only: refresh path
+	reconcileCR(t, r)
+
+	cr := getCR(t, c)
+	g.Expect(apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)).To(BeTrue(), "the refresh is acknowledged")
+	renewed := &corev1.Secret{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "np-1-1"}, renewed)).To(Succeed())
+	g.Expect(renewed.Annotations[tokenIssuedAtAnnotation]).To(Equal(now.Format(time.RFC3339)), "the current token is renewed")
 }
 
 func scenarioFloorCommitNewerSpecAcknowledged(t *testing.T) {
@@ -91,37 +124,6 @@ func scenarioFloorCommitNewerSpecAcknowledged(t *testing.T) {
 	g.Expect(cond).ToNot(BeNil())
 	g.Expect(cond.Reason).To(Equal("InputsUnavailable"))
 	g.Expect(cond.ObservedGeneration).To(Equal(readGen+1), "the failure is acknowledged for the spec it was read from")
-}
-
-func scenarioRenewedCurrentSecretNotReensured(t *testing.T) {
-	g := NewWithT(t)
-	ctx := context.Background()
-	r, c, _ := newTestReconciler(t, coreObjs()...)
-	now := time.Now()
-	r.now = func() time.Time { return now }
-	reconcileCR(t, r) // gen 1
-
-	// The cache keeps serving generation 1's Secret as it was before this reconcile's renewal.
-	stale := &corev1.Secret{}
-	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "np-1-1"}, stale)).To(Succeed())
-	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
-		Get: func(ctx context.Context, wc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if secret, ok := obj.(*corev1.Secret); ok && key.Name == "np-1-1" {
-				stale.DeepCopyInto(secret)
-				return nil
-			}
-			return wc.Get(ctx, key, obj, opts...)
-		},
-	})
-	now = now.Add(r.tokenTTL())                    // the current token is past its re-issue point
-	updateCM(t, c, "haproxy", mc("00-haproxy-v2")) // management-only: refresh path
-	reconcileCR(t, r)
-
-	cr := getCR(t, c)
-	g.Expect(apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)).To(BeTrue(), "the refresh is acknowledged")
-	renewed := &corev1.Secret{}
-	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "np-1-1"}, renewed)).To(Succeed())
-	g.Expect(renewed.Annotations[tokenIssuedAtAnnotation]).To(Equal(now.Format(time.RFC3339)), "the current token is renewed")
 }
 
 func scenarioAdvancedAtFloorCommitSkipsGeneration(t *testing.T) {
@@ -516,24 +518,33 @@ func scenarioFloorNeverDecreases(t *testing.T) {
 }
 
 func scenarioTokensReissuedDespiteMissingInput(t *testing.T) {
-	g := NewWithT(t)
-	ctx := context.Background()
-	r, c, _ := newTestReconciler(t, coreObjs()...)
-	now := time.Now()
-	r.now = func() time.Time { return now }
-	reconcileCR(t, r) // gen 1
-	updateCM(t, c, "user-a", mc("00-user-a-v2"))
-	reconcileCR(t, r) // gen 2, gen 1 retained
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%t", paused), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := context.Background()
+			r, c, _ := newTestReconciler(t, coreObjs()...)
+			now := time.Now()
+			r.now = func() time.Time { return now }
+			reconcileCR(t, r) // gen 1
+			updateCM(t, c, "user-a", mc("00-user-a-v2"))
+			reconcileCR(t, r) // gen 2, gen 1 retained
 
-	// A referenced rollout ConfigMap disappears, and every token is past its re-issue point.
-	g.Expect(c.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "user-a"}})).To(Succeed())
-	now = now.Add(r.tokenTTL())
+			if paused {
+				cr := getCR(t, c)
+				cr.Spec.Reconciliation = hyperv1.IgnitionPayloadReconciliationRolloutsPaused
+				g.Expect(c.Update(ctx, cr)).To(Succeed())
+			}
+			// A referenced rollout ConfigMap disappears, and every token is past its re-issue point.
+			g.Expect(c.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "user-a"}})).To(Succeed())
+			now = now.Add(r.tokenTTL())
 
-	g.Expect(reconcileErr(r)).To(HaveOccurred(), "the missing input still fails the reconcile")
-	for _, name := range []string{"np-1-1", "np-1-2"} {
-		secret := &corev1.Secret{}
-		g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: name}, secret)).To(Succeed())
-		g.Expect(secret.Annotations[tokenIssuedAtAnnotation]).To(Equal(now.Format(time.RFC3339)), "token for %s re-issued despite the missing input", name)
+			g.Expect(reconcileErr(r)).To(HaveOccurred(), "the missing input still fails the reconcile")
+			for _, name := range []string{"np-1-1", "np-1-2"} {
+				secret := &corev1.Secret{}
+				g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: name}, secret)).To(Succeed())
+				g.Expect(secret.Annotations[tokenIssuedAtAnnotation]).To(Equal(now.Format(time.RFC3339)), "token for %s re-issued despite the missing input", name)
+			}
+		})
 	}
 }
 
@@ -568,6 +579,31 @@ func scenarioTokenFailureDoesNotBlock(t *testing.T) {
 		g.Expect(renewed.Annotations[tokenIssuedAtAnnotation]).To(Equal(now.Format(time.RFC3339)), "%s's token is renewed despite generation 2", name)
 	}
 	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(4)), "the rollout still happens")
+}
+
+func scenarioSpecChangedAtCommitAborts(t *testing.T) {
+	g := NewWithT(t)
+	r, c, fp := newTestReconciler(t, coreObjs()...)
+	reconcileCR(t, r) // gen 1
+
+	// The reconcile's authoritative read is at the CR's current generation; every commit-time re-read
+	// is one generation ahead and unpaused, as when a consumer pauses, writes its inputs, and unpauses
+	// while this reconcile renders.
+	commitTimeView(t, r, c, func(live *hyperv1.IgnitionPayload) *hyperv1.IgnitionPayload {
+		live.Generation++
+		return live
+	})
+	updateCM(t, c, "user-a", mc("00-user-a-v2"))
+	g.Expect(reconcileErr(r)).ToNot(HaveOccurred(), "the abort is not an error: the consumer's writes trigger the next reconcile")
+	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(1)), "commit aborted")
+	g.Expect(storedGens(t, r)).To(ContainElement(int64(2)), "the prepared generation is kept above current")
+	rendersAfterPrepare := fp.calls
+
+	// The next reconcile reads the current spec and commits, reusing the prepared payload.
+	r.APIReader = c
+	reconcileCR(t, r)
+	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(2)))
+	g.Expect(fp.calls).To(Equal(rendersAfterPrepare))
 }
 
 func scenarioUncommittedNextGenerationReused(t *testing.T) {
