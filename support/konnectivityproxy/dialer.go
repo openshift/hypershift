@@ -516,11 +516,21 @@ func (kh *konnectivityHealth) isHealthy() bool {
 // through the management cluster. This is needed to support management clusters with a proxy configuration,
 // as the components themselves already have proxy env vars pointing to the socks proxy (this binary). If we then
 // actually end up proxying or not depends on the env for this binary.
+// Cloud API traffic must not depend on the guest cluster: routing it through Konnectivity
+// makes it fail as soon as the guest agents are gone (NodePool deletion during cluster
+// teardown), which leaves cloud resources behind (see GCP-1532).
+// The list is intentionally not scoped to a platform: it only gates on
+// connectDirectlyToCloudAPIs, so every cloud API host below is dialed from the
+// management cluster regardless of the hosted cluster's platform, matching the
+// existing entries (e.g. microsoftonline.com is direct-dialed on AWS clusters too).
 // DNS domains. The API list can be found below:
 // AWS: https://docs.aws.amazon.com/general/latest/gr/rande.html#regional-endpoints
 // AWS ISO: https://docs.aws.amazon.com/general/latest/gr/aws-iso_region.html
 // AZURE: https://docs.microsoft.com/en-us/rest/api/azure/#how-to-call-azure-rest-apis-with-curl
 // IBMCLOUD: https://cloud.ibm.com/apidocs/iam-identity-token-api#endpoints
+// GCP: https://cloud.google.com/apis/docs/overview, e.g. compute/dns/storage/iamcredentials.googleapis.com.
+// (accounts.google.com is not listed: the control plane's workload identity
+// credential chain only uses sts.googleapis.com and iamcredentials.googleapis.com.)
 func (p *konnectivityProxy) IsCloudAPI(host string) bool {
 	log := p.log.WithName("konnectivityProxy.IsCloudAPI")
 	if !p.connectDirectlyToCloudAPIs {
@@ -542,7 +552,8 @@ func (p *konnectivityProxy) IsCloudAPI(host string) bool {
 		strings.HasSuffix(host, ".sc2s.sgov.gov") ||
 		strings.HasSuffix(host, ".microsoftonline.com") ||
 		strings.HasSuffix(host, ".azure.com") ||
-		strings.HasSuffix(host, ".cloud.ibm.com") {
+		strings.HasSuffix(host, ".cloud.ibm.com") ||
+		strings.HasSuffix(host, ".googleapis.com") {
 		log.V(1).Info("Host has one of the cloud API suffixes, returning true")
 		return true
 	}
