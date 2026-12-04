@@ -74,8 +74,8 @@ func rolloutInputs(additional, globalConfig string) string {
 }
 
 // Inputs carries the resolved inputs the Phase-5 live reconcile supplies to the consumer: the
-// gathered config ConfigMaps, the release-derived values, the endpoint-identity rollout input, and
-// what the pool's machines currently reference. Release-image resolution, HAProxy generation, the
+// gathered config ConfigMaps, the release-derived values, and the endpoint-identity rollout input.
+// Release-image resolution, HAProxy generation, the
 // endpoint derivation (endpointConfigString), and reading the HostedCluster's SSH key Secret are the
 // live-reconcile wiring deferred to Phase 5; here they are inputs so the orchestration is
 // unit-testable. Node-facing userData authoring and token minting are the generator's job.
@@ -95,33 +95,37 @@ type Inputs struct {
 	NTOConfigs     []corev1.ConfigMap
 	HAProxyRaw     string
 	MachineSetName string
-	// MachinesUserDataSecret is the userData Secret the pool's machines currently reference: for a
-	// Replace pool, the MachineDeployment template's bootstrap dataSecretName; for an InPlace pool,
-	// the Secret whose payload the in-place compat Secret was last written for. "" when none.
-	MachinesUserDataSecret string
 }
 
-// Reconcile drives one NodePool's IgnitionPayload under the consumer contract that keeps the pool at
-// most one generation behind and never lets the generator publish a partially written set of inputs:
+// Reconcile drives one NodePool's IgnitionPayload under the consumer contract: only the consumer's
+// own writes change the rollout inputs, at most one write pass is processed by the generator at a
+// time, and the generator never publishes a partially written set of inputs:
 //
 //  1. Management-only inputs (the HAProxy config) are written first and unconditionally: a change to
 //     them only refreshes the current payload in place, never rolls nodes, so it needs no gate.
 //  2. Write gate: new rollout inputs are written only once the generator has processed the latest
 //     spec (PayloadGenerated.observedGeneration == metadata.generation, whatever its status, so a
-//     failing spec can still be fixed) and, when it generated a payload for it, the pool's machines
-//     already point at status.current. Otherwise the consumer returns status.current's userData
-//     Secret for the caller to re-point at (or "" to wait). A paused CR — an interrupted write pass —
-//     is always completed first.
+//     failing spec can still be fixed). Until then the consumer waits and returns "". A paused CR —
+//     an interrupted write pass — is always completed first.
 //  3. Write pass: if any rollout input differs from what exists, set spec.reconciliation to RolloutsPaused, write every
 //     rollout ConfigMap, then write the spec and reconciliation=Active in one
 //     Update. The generator never commits a rollout while paused, so one pass yields at most one new
 //     generation however many ConfigMaps it changes.
+//  4. Otherwise the inputs are what status.current was generated from, and the consumer returns its
+//     userData Secret for the caller to point the machines at.
 //
-// It returns status.current's userData Secret name once the generator has generated status.current
-// from the latest spec (PayloadGenerated True with observedGeneration == metadata.generation);
-// otherwise "", and the caller keeps machines on the userdata they already use. For InPlace pools it
-// also writes the legacy compat Secret for status.current. NOT wired into the live reconcile in this
-// phase.
+// A pending change supersedes a generation the machines have not adopted yet: if the inputs changed
+// again (for example, a user corrects a mistaken edit) while the previous pass was being rendered,
+// the consumer writes the new inputs instead of first re-pointing the machines at the payload it no
+// longer wants, so the pool rolls once, straight to the corrected configuration. The skipped
+// generation is never referenced by a machine; it stays retained until the floor passes it, so the
+// pool can lag status.current by more than one generation, bounded by the generator's retention cap.
+//
+// It returns status.current's userData Secret name only when the generator has generated
+// status.current from the latest spec (PayloadGenerated True with observedGeneration ==
+// metadata.generation) and no newer input is pending; otherwise "", and the caller keeps machines on
+// the userdata they already use. For InPlace pools it also writes the legacy compat Secret for
+// status.current. NOT wired into the live reconcile in this phase.
 func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadStore,
 	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (string, error) {
 	hcpNamespace := pkgmanifests.HostedControlPlaneNamespace(hc.Namespace, hc.Name)
@@ -178,12 +182,9 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 	if !generatorObservedSpec(cr) {
 		return "", nil
 	}
-	generated := payloadGeneratedForSpec(cr)
-	if generated && cr.Status.Current.UserDataSecret.Name != "" && in.MachinesUserDataSecret != cr.Status.Current.UserDataSecret.Name {
-		// Re-point the machines at status.current before writing anything that could roll out again.
-		return currentUserData(ctx, c, store, nodePool, in, cr)
-	}
 
+	// A pending change is written before anything is re-pointed, so it supersedes a generation the
+	// machines have not adopted yet instead of rolling them through it.
 	upToDate, err := rolloutInputsUpToDate(ctx, c, hcpNamespace, cr, nodePool, spec, nil, p)
 	if err != nil {
 		return "", err
@@ -192,7 +193,7 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 		return "", writePass(ctx, c, hcpNamespace, cr, nodePool, spec, nil, p)
 	}
 
-	if !generated || cr.Status.Current.UserDataSecret.Name == "" {
+	if !payloadGeneratedForSpec(cr) || cr.Status.Current.UserDataSecret.Name == "" {
 		return "", nil
 	}
 	return currentUserData(ctx, c, store, nodePool, in, cr)
