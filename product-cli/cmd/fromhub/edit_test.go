@@ -7,9 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	goruntime "runtime"
-	"strconv"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -370,31 +369,33 @@ func TestSplitEditorArgs(t *testing.T) {
 	})
 }
 
-func TestResolveEditorExecutable(t *testing.T) {
+func TestLookupAllowedEditor(t *testing.T) {
 	t.Run("When the editor is on PATH, it should resolve to an absolute path", func(t *testing.T) {
-		path, args, err := resolveEditorExecutable([]string{"true", "--version"})
+		path, err := lookupAllowedEditor("true")
 		require.NoError(t, err)
 		require.FileExists(t, path)
-		require.Equal(t, []string{"--version"}, args)
 	})
 
-	t.Run("When the editor path is absolute, it should use that file", func(t *testing.T) {
-		script := filepath.Join(t.TempDir(), "edit.sh")
-		require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ntrue\n"), 0o755))
-		path, args, err := resolveEditorExecutable([]string{script, "--wait"})
-		require.NoError(t, err)
-		require.Equal(t, script, path)
-		require.Equal(t, []string{"--wait"}, args)
-	})
-
-	t.Run("When the editor embeds a path traversal relative name, it should return an error", func(t *testing.T) {
-		_, _, err := resolveEditorExecutable([]string{"../../../bin/sh"})
+	t.Run("When the editor is not allowlisted, it should return an error", func(t *testing.T) {
+		_, err := lookupAllowedEditor("editor.sh")
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "PATH")
+		require.Contains(t, err.Error(), "not allowed")
+	})
+}
+
+func TestValidateEditorExtraArgs(t *testing.T) {
+	t.Run("When the editor flags are allowlisted, it should return nil", func(t *testing.T) {
+		require.NoError(t, validateEditorExtraArgs([]string{"--wait"}))
+	})
+
+	t.Run("When the editor argv contains a path-like argument, it should return an error", func(t *testing.T) {
+		err := validateEditorExtraArgs([]string{"/tmp/evil"})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "not an allowed flag")
 	})
 
 	t.Run("When the editor argv contains a newline, it should return an error", func(t *testing.T) {
-		_, _, err := resolveEditorExecutable([]string{"vi\nid"})
+		err := validateEditorExtraArgs([]string{"--wait\n"})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "invalid characters")
 	})
@@ -596,10 +597,7 @@ func TestRunEdit(t *testing.T) {
 	})
 
 	t.Run("When the editor changes the HostedCluster, it should PUT the bundle", func(t *testing.T) {
-		script := filepath.Join(t.TempDir(), "editor.sh")
-		require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ncat > \"$1\" <<'EOF'\napiVersion: hypershift.openshift.io/v1beta1\nkind: HostedCluster\nmetadata:\n  name: example\n  namespace: clusters\nspec:\n  infraID: changed-infra\nEOF\n"), 0o755))
-		t.Setenv("VISUAL", "")
-		t.Setenv("EDITOR", strconv.Quote(script))
+		stubOpenInEditor(t, []byte(editedHostedClusterYAML), true)
 
 		var putBody ResourceBundle
 		var putDecodeErr error
@@ -694,10 +692,7 @@ func testRunEditVersionCheckDisabled(t *testing.T) {
 }
 
 func testRunEditProxyPUTRetry(t *testing.T) {
-	script := filepath.Join(t.TempDir(), "editor.sh")
-	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ncat > \"$1\" <<'EOF'\napiVersion: hypershift.openshift.io/v1beta1\nkind: HostedCluster\nmetadata:\n  name: example\n  namespace: clusters\nspec:\n  infraID: changed-infra\nEOF\n"), 0o755))
-	t.Setenv("VISUAL", "")
-	t.Setenv("EDITOR", strconv.Quote(script))
+	stubOpenInEditor(t, []byte(editedHostedClusterYAML), true)
 
 	putAttempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -752,12 +747,8 @@ func testRunEditNoEffectiveChanges(t *testing.T) {
 	}
 	fixtureYAML, err := marshalBundleForEdit(bundle, "local-cluster")
 	require.NoError(t, err)
-	fixturePath := filepath.Join(t.TempDir(), "fixture.yaml")
-	require.NoError(t, os.WriteFile(fixturePath, fixtureYAML, 0o600))
-	script := filepath.Join(t.TempDir(), "editor.sh")
-	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ncp \""+fixturePath+"\" \"$1\"\nprintf '\\n# Extra note during edit\\n' >> \"$1\"\n"), 0o755))
-	t.Setenv("VISUAL", "")
-	t.Setenv("EDITOR", strconv.Quote(script))
+	editedYAML := append(slices.Clone(fixtureYAML), '\n', '#', ' ', 'E', 'x', 't', 'r', 'a', '\n')
+	stubOpenInEditor(t, editedYAML, true)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isHostingVersionMetadataRequest(r) {
@@ -789,10 +780,7 @@ func testRunEditNoEffectiveChanges(t *testing.T) {
 }
 
 func testRunEditConflict(t *testing.T) {
-	script := filepath.Join(t.TempDir(), "editor.sh")
-	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ncat > \"$1\" <<'EOF'\napiVersion: hypershift.openshift.io/v1beta1\nkind: HostedCluster\nmetadata:\n  name: example\n  namespace: clusters\nspec:\n  infraID: changed-infra\nEOF\n"), 0o755))
-	t.Setenv("VISUAL", "")
-	t.Setenv("EDITOR", strconv.Quote(script))
+	stubOpenInEditor(t, []byte(editedHostedClusterYAML), true)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isHostingVersionMetadataRequest(r) {

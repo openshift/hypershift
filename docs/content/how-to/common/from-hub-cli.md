@@ -234,7 +234,10 @@ The editor is resolved in this order:
 2. `$EDITOR`
 3. `vi` (Linux / macOS) or `notepad` (Windows)
 
-Editors with arguments are supported (for example `VISUAL="code --wait"`).
+Only standard editors on `PATH` are supported (`vi`, `vim`, `nano`, `emacs`,
+`code`, and similar). The CLI resolves the program by basename, so a value like
+`/Applications/.../code --wait` uses `code` from `PATH`, not the absolute path.
+Editor flags must look like `-w` or `--wait` (no file paths in `$EDITOR`).
 
 ### Edit loop behavior
 

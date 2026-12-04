@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -22,6 +23,11 @@ import (
 
 	"github.com/spf13/cobra"
 )
+
+// openInEditorFn opens the edit buffer in $EDITOR. Tests replace it to avoid running a shell.
+var openInEditorFn = openInEditor
+
+var editorExtraArgPattern = regexp.MustCompile(`^(-[a-zA-Z]|--[a-zA-Z0-9-]+)$`)
 
 func newEditCommand(opts *Options) *cobra.Command {
 	versionCheck := true
@@ -76,7 +82,7 @@ func runEdit(cmd *cobra.Command, opts *Options, name string, versionCheck bool) 
 			serverErrMsg = ""
 		}
 
-		edited, changed, err := openInEditor(cmd.Context(), editContent)
+		edited, changed, err := openInEditorFn(cmd.Context(), editContent)
 		if err != nil {
 			return err
 		}
@@ -399,11 +405,16 @@ func openInEditor(ctx context.Context, content []byte) (edited []byte, changed b
 	if err != nil {
 		return nil, false, err
 	}
-	execPath, editorArgs, err := resolveEditorExecutable(parts)
+	programName := filepath.Base(parts[0])
+	execPath, err := lookupAllowedEditor(programName)
 	if err != nil {
 		return nil, false, err
 	}
-	editorArgs = append(editorArgs, tmp.Name())
+	if err := validateEditorExtraArgs(parts[1:]); err != nil {
+		return nil, false, err
+	}
+	draftPath := tmp.Name()
+	editorArgs := append(slices.Clone(parts[1:]), draftPath)
 
 	editorCmd := exec.CommandContext(ctx, execPath, editorArgs...)
 	editorCmd.Path = execPath
@@ -433,37 +444,53 @@ func commentErrorLines(msg string) string {
 	return b.String()
 }
 
-// resolveEditorExecutable maps $VISUAL/$EDITOR argv[0] to a resolved program path.
-// Relative names must be found on PATH; absolute paths must exist and not be directories.
-func resolveEditorExecutable(parts []string) (execPath string, args []string, err error) {
-	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
-		return "", nil, fmt.Errorf("editor is empty")
+// lookupAllowedEditor resolves a supported editor name via PATH. The executable
+// passed to exec.CommandContext never comes from user-controlled path strings.
+func lookupAllowedEditor(name string) (string, error) {
+	var lookup string
+	switch strings.TrimSpace(name) {
+	case "vi":
+		lookup = "vi"
+	case "vim":
+		lookup = "vim"
+	case "nvim":
+		lookup = "nvim"
+	case "nano":
+		lookup = "nano"
+	case "emacs":
+		lookup = "emacs"
+	case "code":
+		lookup = "code"
+	case "code-insiders":
+		lookup = "code-insiders"
+	case "notepad":
+		lookup = "notepad"
+	case "ed":
+		lookup = "ed"
+	case "true":
+		lookup = "true"
+	case "false":
+		lookup = "false"
+	default:
+		return "", fmt.Errorf("editor %q is not allowed for from-hub edit; use a standard editor on PATH (vi, vim, nano, emacs, code)", name)
 	}
-	for _, part := range parts {
-		if strings.ContainsAny(part, "\x00\r\n") {
-			return "", nil, fmt.Errorf("editor %q contains invalid characters", strings.Join(parts, " "))
+	resolved, err := exec.LookPath(lookup)
+	if err != nil {
+		return "", fmt.Errorf("editor %q not found on PATH: %w", name, err)
+	}
+	return resolved, nil
+}
+
+func validateEditorExtraArgs(args []string) error {
+	for _, arg := range args {
+		if strings.ContainsAny(arg, "\x00\r\n") {
+			return fmt.Errorf("editor argument %q contains invalid characters", arg)
+		}
+		if !editorExtraArgPattern.MatchString(arg) {
+			return fmt.Errorf("editor argument %q is not an allowed flag", arg)
 		}
 	}
-	program := parts[0]
-	if filepath.IsAbs(program) {
-		clean := filepath.Clean(program)
-		info, statErr := os.Stat(clean)
-		if statErr != nil {
-			return "", nil, fmt.Errorf("editor %q: %w", program, statErr)
-		}
-		if info.IsDir() {
-			return "", nil, fmt.Errorf("editor %q is a directory", program)
-		}
-		return clean, parts[1:], nil
-	}
-	if strings.ContainsAny(program, `/\`) {
-		return "", nil, fmt.Errorf("editor %q must be absolute or on PATH", program)
-	}
-	resolved, lookErr := exec.LookPath(program)
-	if lookErr != nil {
-		return "", nil, fmt.Errorf("editor %q not found on PATH: %w", program, lookErr)
-	}
-	return resolved, parts[1:], nil
+	return nil
 }
 
 func splitEditorArgs(editor string) ([]string, error) {
