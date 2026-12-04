@@ -802,26 +802,28 @@ func TestSplitYAMLDocs(t *testing.T) {
 	})
 }
 
-func TestYAMLDocCommentHelpers(t *testing.T) {
-	t.Run("When a document is comment-only, isCommentOnlyYAMLDoc should return true", func(t *testing.T) {
+func TestIsCommentOnlyYAMLDoc(t *testing.T) {
+	t.Run("When a document is comment-only, it should return true", func(t *testing.T) {
 		require.True(t, isCommentOnlyYAMLDoc([]byte("# header\n# more\n")))
 		require.False(t, isCommentOnlyYAMLDoc([]byte("# header\nkind: HostedCluster\n")))
 	})
+}
 
-	t.Run("When a document has leading comments, stripLeadingYAMLCommentLines should remove them", func(t *testing.T) {
+func TestStripLeadingYAMLCommentLines(t *testing.T) {
+	t.Run("When a document has leading comments, it should remove them", func(t *testing.T) {
 		got := stripLeadingYAMLCommentLines([]byte("# header\nkind: HostedCluster\n"))
 		require.Equal(t, "kind: HostedCluster\n", string(got))
 	})
+}
 
-	t.Run("When splitYAMLDocsForEdit sees comment-only docs, it should skip them", func(t *testing.T) {
+func TestSplitYAMLDocsForEdit(t *testing.T) {
+	t.Run("When comment-only docs are present, it should skip them", func(t *testing.T) {
 		docs, err := splitYAMLDocsForEdit([]byte("# Edit below.\n---\nkind: HostedCluster\n"))
 		require.NoError(t, err)
 		require.Len(t, docs, 1)
 		require.Contains(t, string(docs[0]), "HostedCluster")
 	})
-}
 
-func TestSplitYAMLDocsForEdit(t *testing.T) {
 	t.Run("When a document separator is invalid, it should return an error", func(t *testing.T) {
 		_, err := splitYAMLDocsForEdit([]byte(`apiVersion: hypershift.openshift.io/v1beta1
 kind: HostedCluster

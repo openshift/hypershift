@@ -5,9 +5,10 @@ import (
 
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 
-	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestDeepMergeJSONMaps(t *testing.T) {
@@ -38,9 +39,7 @@ func TestMergeObjectJSON(t *testing.T) {
 		require.Contains(t, string(merged), `"infraID":"new"`)
 		require.Contains(t, string(merged), `"status"`)
 	})
-}
 
-func TestMergeObjectJSONErrors(t *testing.T) {
 	t.Run("When the original JSON is invalid, it should return an error", func(t *testing.T) {
 		_, err := mergeObjectJSON([]byte(`{`), []byte(`{}`))
 		require.Error(t, err)

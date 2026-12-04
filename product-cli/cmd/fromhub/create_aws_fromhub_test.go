@@ -6,8 +6,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/stretchr/testify/require"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestFromHubAWSOIDCValidate(t *testing.T) {

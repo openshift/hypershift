@@ -326,12 +326,14 @@ func TestRequireEditNamespace(t *testing.T) {
 
 func int32Ptr(v int32) *int32 { return &v }
 
-func TestEditChangeSummary(t *testing.T) {
-	t.Run("When the summary is empty, Empty should return true", func(t *testing.T) {
+func TestEditChangeSummary_Empty(t *testing.T) {
+	t.Run("When the summary has no changes, it should return true", func(t *testing.T) {
 		require.True(t, editChangeSummary{}.Empty())
 	})
+}
 
-	t.Run("When node pools changed, Lines should name each pool", func(t *testing.T) {
+func TestEditChangeSummary_Lines(t *testing.T) {
+	t.Run("When node pools changed, it should name each pool", func(t *testing.T) {
 		lines := editChangeSummary{hostedCluster: true, nodePools: []string{"a", "b"}}.Lines()
 		require.Contains(t, lines, "hostedcluster edited")
 		require.Contains(t, lines, "nodepool/a edited")
