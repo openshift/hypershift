@@ -17,8 +17,8 @@ tokenMinterSidecar:
   audience: https://example.com/oidc
   image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   kubeconfigSecret: service-network-admin-kubeconfig
-  serviceAccountName: console-operator
-  serviceAccountNamespace: openshift-console-operator
+  serviceAccountName: console
+  serviceAccountNamespace: openshift-console
 tolerations:
 - effect: NoSchedule
   key: hypershift.openshift.io/control-plane

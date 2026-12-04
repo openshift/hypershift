@@ -173,11 +173,17 @@ func adaptConsoleSchedulingConfigMap(cpContext component.WorkloadContext, cm *co
 		},
 		TokenMinterSidecar: tokenMinterSidecarTemplate{
 			// The token-minter binary ships in the hypershift image, sourced
-			// from the control plane release like the CNO's sidecars.
+			// from the control plane release like the CNO's sidecars. The minted
+			// token belongs to the guest console ServiceAccount,
+			// openshift-console/console: the operator's own default and the
+			// documented shape (see TokenMinter in the console-operator checkout,
+			// pkg/console/placement/scheduling.go), NOT the operator's identity
+			// (openshift-console-operator/console-operator), whose token would
+			// give the bridge unintended guest privileges.
 			Image:                   cpContext.ReleaseImageProvider.GetImage("token-minter"),
 			Audience:                hcp.Spec.IssuerURL,
-			ServiceAccountNamespace: "openshift-console-operator",
-			ServiceAccountName:      "console-operator",
+			ServiceAccountNamespace: "openshift-console",
+			ServiceAccountName:      "console",
 			KubeconfigSecret:        kubeconfigSecret,
 		},
 	}
