@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/releaseinfo"
 	supportutil "github.com/openshift/hypershift/support/util"
@@ -2154,6 +2155,94 @@ func TestApplyAWSMachineOptions(t *testing.T) {
 			g.Expect(spec.Template.Spec.Tenancy).To(Equal(tc.expectedTenancy), "Tenancy mismatch")
 			g.Expect(spec.Template.Spec.CapacityReservationID).To(Equal(tc.expectedCapacityReservationID), "CapacityReservationID mismatch")
 			g.Expect(spec.Template.Spec.CapacityReservationPreference).To(Equal(tc.expectedCapReservationPreference), "CapacityReservationPreference mismatch")
+		})
+	}
+}
+
+func TestApplyAWSNetworkInterfaceType(t *testing.T) {
+	testCases := []struct {
+		name                         string
+		featureSet                   configv1.FeatureSet
+		nodePool                     *hyperv1.NodePool
+		expectedNetworkInterfaceType capiaws.NetworkInterfaceType
+	}{
+		{
+			name:       "When AWSEFA is enabled and networkInterfaceType is EFA, it should set efa network interface type",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						AWS: &hyperv1.AWSNodePoolPlatform{
+							NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+						},
+					},
+				},
+			},
+			expectedNetworkInterfaceType: capiaws.NetworkInterfaceTypeEFAWithENAInterface,
+		},
+		{
+			name:       "When AWSEFA is enabled and networkInterfaceType is ENA, it should set interface network interface type",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						AWS: &hyperv1.AWSNodePoolPlatform{
+							NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeENA,
+						},
+					},
+				},
+			},
+			expectedNetworkInterfaceType: capiaws.NetworkInterfaceTypeENI,
+		},
+		{
+			name:       "When AWSEFA is enabled and networkInterfaceType is omitted, it should leave networkInterfaceType empty",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						AWS: &hyperv1.AWSNodePoolPlatform{},
+					},
+				},
+			},
+			expectedNetworkInterfaceType: "",
+		},
+		{
+			name:       "When AWSEFA is disabled and networkInterfaceType is EFA, it should not modify spec",
+			featureSet: configv1.Default,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						AWS: &hyperv1.AWSNodePoolPlatform{
+							NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+						},
+					},
+				},
+			},
+			expectedNetworkInterfaceType: "",
+		},
+		{
+			name:       "When AWS platform is nil, it should not modify spec",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{},
+				},
+			},
+			expectedNetworkInterfaceType: "",
+		},
+	}
+
+	t.Cleanup(func() {
+		featuregate.ConfigureFeatureSet(string(configv1.Default))
+	})
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			featuregate.ConfigureFeatureSet(string(tc.featureSet))
+			spec := &capiaws.AWSMachineTemplateSpec{}
+			applyAWSNetworkInterfaceType(tc.nodePool, spec)
+			g.Expect(spec.Template.Spec.NetworkInterfaceType).To(Equal(tc.expectedNetworkInterfaceType))
 		})
 	}
 }
