@@ -289,8 +289,8 @@ func TestAdaptRole(t *testing.T) {
 		g := NewWithT(t)
 
 		cpContext := newServingCertTestContext(t, hyperv1.ConsoleConfig{
-			Placement:              hyperv1.ConsolePlacementControlPlane,
-			Hostname:               "console.example.com",
+			Placement:               hyperv1.ConsolePlacementControlPlane,
+			Hostname:                "console.example.com",
 			ServingCertSecretName:   "user-console-cert",
 			DownloadsCertSecretName: "user-downloads-cert",
 		})
@@ -302,6 +302,7 @@ func TestAdaptRole(t *testing.T) {
 	})
 }
 
+//nolint:hypershiftlinter // testfuncstructure: one behavioral lifecycle test over the whole component (NewComponent)
 func TestConsoleServingCertSecretLifecycle(t *testing.T) {
 	t.Run("When a user secret is named exactly like the fallback, it should not be deleted", func(t *testing.T) {
 		g := NewWithT(t)

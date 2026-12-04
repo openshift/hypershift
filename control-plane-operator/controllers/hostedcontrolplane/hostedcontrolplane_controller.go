@@ -1548,20 +1548,8 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		}
 	}
 
-	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider, featuregates.Gate().Enabled(featuregates.ConsolePlacement), r.ImageOverrides); err != nil {
-		return fmt.Errorf("failed to reconcile ValidConsoleConfiguration condition: %w", err)
-	}
-
-	// When console placement is off (spec.console cleared or placement set
-	// to guest, or the gate failing: feature gate, platform, capability,
-	// release floor, hostname), the console-operator component is disabled
-	// and its operand resources in the HCP namespace must be cleaned up:
-	// they carry no owner references, so they would otherwise keep running
-	// and keep the router and external-dns routing to them.
-	if placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version(), featuregates.Gate().Enabled(featuregates.ConsolePlacement), r.ImageOverrides); !placement.Enabled {
-		if err := r.cleanupConsoleOperatorOperands(ctx, hcp, r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute)); err != nil {
-			return fmt.Errorf("failed to clean up the console operator operands: %w", err)
-		}
+	if err := r.reconcileConsolePlacement(ctx, hcp, userReleaseImageProvider); err != nil {
+		return err
 	}
 
 	if err := r.cleanupClusterNetworkOperatorResources(ctx, hcp, r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute)); err != nil {
@@ -2538,6 +2526,30 @@ func (r *HostedControlPlaneReconciler) cleanupOldRedHatMarketplaceCatalogResourc
 		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, resource); err != nil {
 			return fmt.Errorf("failed to delete %T %s: %w", resource, resource.GetName(), err)
 		}
+	}
+	return nil
+}
+
+// reconcileConsolePlacement reconciles the console placement state of the
+// HCP: the ValidConsoleConfiguration condition reporting the shared
+// placement gate, and the cleanup of the console-operator's operand
+// resources when the gate is off (spec.console cleared or placement set to
+// guest, or the gate failing: feature gate, platform, capability, release
+// floor, hostname). The operand resources carry no owner references in
+// placement mode, so they would otherwise keep running and keep the router
+// and external-dns routing to them after an opt-out.
+func (r *HostedControlPlaneReconciler) reconcileConsolePlacement(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider) error {
+	gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
+	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider, gateEnabled, r.ImageOverrides); err != nil {
+		return fmt.Errorf("failed to reconcile ValidConsoleConfiguration condition: %w", err)
+	}
+
+	placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version(), gateEnabled, r.ImageOverrides)
+	if placement.Enabled {
+		return nil
+	}
+	if err := r.cleanupConsoleOperatorOperands(ctx, hcp, r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute)); err != nil {
+		return fmt.Errorf("failed to clean up the console operator operands: %w", err)
 	}
 	return nil
 }

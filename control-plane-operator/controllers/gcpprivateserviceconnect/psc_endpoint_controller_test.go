@@ -130,6 +130,7 @@ func TestEnqueueOnResourceLabelsChange(t *testing.T) {
 	require.Equal(t, []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "psc"}}}, queue.items)
 }
 
+//nolint:hypershiftlinter // testfuncstructure: behavioral subtests of the update-event handler, companion to TestEnqueueOnResourceLabelsChange
 func TestEnqueueOnConsolePlacementTransition(t *testing.T) {
 	const namespace = "clusters-example"
 
@@ -181,6 +182,7 @@ func TestEnqueueOnConsolePlacementTransition(t *testing.T) {
 	})
 }
 
+//nolint:hypershiftlinter // testfuncstructure: behavioral subtests of the console Route watch mapping
 func TestEnqueueOnConsoleRouteChange(t *testing.T) {
 	const namespace = "clusters-example"
 
