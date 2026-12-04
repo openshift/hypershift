@@ -32,27 +32,32 @@ var (
 	testUserConfigs = []corev1.ConfigMap{
 		{ObjectMeta: metav1.ObjectMeta{Name: "user-mc", Namespace: "clusters"}, Data: map[string]string{configDataKey: "user-data"}},
 	}
-	testCoreConfigs = []corev1.ConfigMap{
-		{ObjectMeta: metav1.ObjectMeta{Name: "core-cfg", Namespace: "hcp"}, Data: map[string]string{configDataKey: "core-data"}},
-	}
 	testNTOConfigs = []corev1.ConfigMap{
 		{ObjectMeta: metav1.ObjectMeta{Name: "nto-cfg", Namespace: "hcp"}, Data: map[string]string{configDataKey: "nto-data"}},
 	}
 )
 
-// TestClassifyConfigs pins the classification (RF#1) and that it is pure (no cluster
-// writes): user configs are classified rollout under their copy name; core and NTO under
-// their own names; HAProxy is mgmt.
-func TestClassifyConfigs(t *testing.T) {
+// testProjection builds the projection for np-1.
+func testProjection(userConfigs []corev1.ConfigMap) projection {
+	return buildProjection("np-1", userConfigs, "core-data", testNTOConfigs, "haproxy-raw")
+}
+
+// TestBuildProjection pins the classification and that it is pure (no cluster writes): user copies
+// and the rendered core MachineConfigs are CR-owned ConfigMaps the consumer writes, NTO output is
+// referenced in place, all classified rollout; the HAProxy config is management-only.
+func TestBuildProjection(t *testing.T) {
 	g := NewWithT(t)
+	p := testProjection(testUserConfigs)
 
 	userCopy := userConfigCopyName("np-1", "user-mc")
-	haproxyName := haproxyConfigMapName("np-1")
-
-	rolloutRefs, mgmtRefs := classifyConfigs("np-1", testUserConfigs, testCoreConfigs, testNTOConfigs)
-
-	g.Expect(refNames(rolloutRefs)).To(Equal([]string{"core-cfg", "nto-cfg", userCopy}))
-	g.Expect(refNames(mgmtRefs)).To(Equal([]string{haproxyName}))
+	core := coreConfigMapName("np-1")
+	g.Expect(refNames(p.rolloutRefs)).To(Equal([]string{core, "nto-cfg", userCopy}))
+	g.Expect(refNames(p.mgmtRefs)).To(Equal([]string{haproxyConfigMapName("np-1")}))
+	g.Expect(p.rolloutWrites).To(Equal(map[string]map[string]string{
+		userCopy: {configDataKey: "user-data"},
+		core:     {configDataKey: "core-data"},
+	}))
+	g.Expect(p.mgmtWrites).To(Equal(map[string]map[string]string{haproxyConfigMapName("np-1"): {configDataKey: "haproxy-raw"}}))
 }
 
 // TestUserConfigCopyName pins that copied user ConfigMaps live in their own naming domain, so a user
@@ -68,6 +73,7 @@ func TestUserConfigCopyName(t *testing.T) {
 	}{
 		{name: "When a user ConfigMap name fits, it should not be shortened", sourceName: "user-mc", expectedName: "user-user-mc-np-1"},
 		{name: "When a user ConfigMap is named apiserver-haproxy, it should not collide with the HAProxy ConfigMap", sourceName: "apiserver-haproxy"},
+		{name: "When a user ConfigMap is named core-machineconfig, it should not collide with the core ConfigMap", sourceName: "core-machineconfig"},
 		{
 			name:       "When a long dotted user ConfigMap name is shortened right after a dot, it should still be a valid name",
 			sourceName: strings.Repeat("a.", 117) + "bbbbbbbbbb",
@@ -84,19 +90,20 @@ func TestUserConfigCopyName(t *testing.T) {
 				g.Expect(copyName).To(Equal(tc.expectedName))
 			}
 			g.Expect(copyName).ToNot(Equal(haproxyConfigMapName("np-1")))
+			g.Expect(copyName).ToNot(Equal(coreConfigMapName("np-1")))
 
-			rolloutRefs, mgmtRefs := classifyConfigs("np-1", userConfigs, testCoreConfigs, testNTOConfigs)
-			for _, ref := range mgmtRefs {
-				g.Expect(refNames(rolloutRefs)).ToNot(ContainElement(ref.Name))
+			p := testProjection(userConfigs)
+			g.Expect(p.rolloutRefs).To(HaveLen(3), "every rollout ConfigMap name is distinct")
+			for _, ref := range p.mgmtRefs {
+				g.Expect(refNames(p.rolloutRefs)).ToNot(ContainElement(ref.Name))
 			}
 		})
 	}
 }
 
-// TestMaterializeConfigs pins the copy-vs-reference-in-place rule (RF#2): user configs
-// and HAProxy are created CR-owned in the HCP namespace; core and NTO are referenced in
-// place and must NOT be copied/owned.
-func TestMaterializeConfigs(t *testing.T) {
+// TestWriteConfigMaps pins that projected ConfigMaps are written CR-owned in the HCP namespace and
+// that configMapsUpToDate reports a pass with nothing to change.
+func TestWriteConfigMaps(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 	const hcpNS = "hcp"
@@ -105,27 +112,28 @@ func TestMaterializeConfigs(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "np-1", Namespace: hcpNS, UID: "uid-1"},
 	}
 	c := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+	p := testProjection(testUserConfigs)
 
-	g.Expect(materializeConfigs(ctx, c, hcpNS, owner, testUserConfigs, "haproxy-raw")).To(Succeed())
+	upToDate, err := configMapsUpToDate(ctx, c, hcpNS, owner, p.rolloutWrites)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(upToDate).To(BeFalse(), "missing ConfigMaps are not up to date")
 
-	assertOwnedCM := func(name, wantData string) {
+	g.Expect(writeConfigMaps(ctx, c, hcpNS, owner, p.rolloutWrites)).To(Succeed())
+	g.Expect(writeConfigMaps(ctx, c, hcpNS, owner, p.mgmtWrites)).To(Succeed())
+
+	for name, data := range p.rolloutWrites {
 		cm := &corev1.ConfigMap{}
 		g.Expect(c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: name}, cm)).To(Succeed())
-		g.Expect(cm.Data[configDataKey]).To(Equal(wantData))
-		g.Expect(cm.OwnerReferences).To(HaveLen(1))
-		g.Expect(cm.OwnerReferences[0].Name).To(Equal("np-1"))
-		g.Expect(cm.OwnerReferences[0].Controller).ToNot(BeNil())
-		g.Expect(*cm.OwnerReferences[0].Controller).To(BeTrue())
+		g.Expect(cm.Data).To(Equal(data))
+		g.Expect(metav1.IsControlledBy(cm, owner)).To(BeTrue())
 	}
+	upToDate, err = configMapsUpToDate(ctx, c, hcpNS, owner, p.rolloutWrites)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(upToDate).To(BeTrue())
 
-	assertOwnedCM(userConfigCopyName("np-1", "user-mc"), "user-data")
-	assertOwnedCM(haproxyConfigMapName("np-1"), "haproxy-raw")
-
-	// (RF#2) core and NTO are referenced in place: materializeConfigs must not create them.
-	notFound := func(name string) {
-		cm := &corev1.ConfigMap{}
-		g.Expect(c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: name}, cm)).To(HaveOccurred())
-	}
-	notFound("core-cfg")
-	notFound("nto-cfg")
+	// A content change is detected.
+	changed := testProjection([]corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: "user-mc", Namespace: "clusters"}, Data: map[string]string{configDataKey: "user-data-v2"}}})
+	upToDate, err = configMapsUpToDate(ctx, c, hcpNS, owner, changed.rolloutWrites)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(upToDate).To(BeFalse())
 }
