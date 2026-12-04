@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -90,11 +91,14 @@ type Inputs struct {
 	// SSHKey is the authorized key from the HostedCluster's SSH key Secret (its id_rsa.pub), or ""
 	// when the HostedCluster has none. It feeds the consumer-rendered core MachineConfigs.
 	SSHKey string
-	// NTOConfigs are the live NTO-generated MachineConfig ConfigMaps for this NodePool. They are
-	// referenced in place.
-	NTOConfigs     []corev1.ConfigMap
-	HAProxyRaw     string
-	MachineSetName string
+	// NTOConfigs are the live NTO-generated MachineConfig ConfigMaps for this NodePool. The consumer
+	// copies them when it adopts or tracks NTO output (see decideNTOCopies).
+	NTOConfigs []corev1.ConfigMap
+	// TuningInputHash identifies the NodePool's tuning inputs (its tuningConfig ConfigMaps). A change
+	// to it makes the consumer adopt the NTO output that follows.
+	TuningInputHash string
+	HAProxyRaw      string
+	MachineSetName  string
 }
 
 // Reconcile drives one NodePool's IgnitionPayload under the consumer contract: only the consumer's
@@ -108,7 +112,7 @@ type Inputs struct {
 //     failing spec can still be fixed). Until then the consumer waits and returns "". A paused CR —
 //     an interrupted write pass — is always completed first.
 //  3. Write pass: if any rollout input differs from what exists, set spec.reconciliation to RolloutsPaused, write every
-//     rollout ConfigMap, then write the spec and reconciliation=Active in one
+//     rollout ConfigMap, then write the spec, the NTO adoption state, and reconciliation=Active in one
 //     Update. The generator never commits a rollout while paused, so one pass yields at most one new
 //     generation however many ConfigMaps it changes.
 //  4. Otherwise the inputs are what status.current was generated from, and the consumer returns its
@@ -156,41 +160,56 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 	if err != nil {
 		return "", fmt.Errorf("failed to render core MachineConfigs: %w", err)
 	}
-	p := buildProjection(nodePool.GetName(), in.UserConfigs, coreConfig, in.NTOConfigs, in.HAProxyRaw)
-	spec := ignitionPayloadSpec(nodePool, hc, p.rolloutRefs, p.mgmtRefs, in.OSStream,
-		rolloutInputs(in.AdditionalRolloutInputs, globalConfigInput))
+	nto, err := decideNTOCopies(ctx, c, hcpNamespace, cr, hcp, nodePool.GetName(), in.TuningInputHash, in.NTOConfigs)
+	if err != nil {
+		return "", err
+	}
+	plan := func(nto ntoDecision) (projection, hyperv1.IgnitionPayloadSpec) {
+		p := buildProjection(nodePool.GetName(), in.UserConfigs, coreConfig, nto.set, in.HAProxyRaw)
+		return p, ignitionPayloadSpec(nodePool, hc, p.rolloutRefs, p.mgmtRefs, in.OSStream,
+			rolloutInputs(in.AdditionalRolloutInputs, globalConfigInput))
+	}
+	p, spec := plan(nto)
 
 	// First pass: create the CR paused (its ConfigMaps need it as owner), write every ConfigMap, then
 	// unpause with the full spec.
 	if cr == nil {
-		if cr, err = createIgnitionPayloadCR(ctx, c, hcpNamespace, nodePool, spec, nil); err != nil {
+		if cr, err = createIgnitionPayloadCR(ctx, c, hcpNamespace, nodePool, spec, nto.annotations); err != nil {
 			return "", err
 		}
-		return "", writePass(ctx, c, hcpNamespace, cr, nodePool, spec, nil, p)
+		if err := writeConfigMaps(ctx, c, hcpNamespace, cr, p.mgmtWrites, false); err != nil {
+			return "", err
+		}
+		return "", writePass(ctx, c, hcpNamespace, cr, nodePool, spec, nto.annotations, p)
 	}
 
-	if err := writeConfigMaps(ctx, c, hcpNamespace, cr, p.mgmtWrites); err != nil {
+	if err := writeConfigMaps(ctx, c, hcpNamespace, cr, p.mgmtWrites, false); err != nil {
 		return "", err
 	}
 
-	// An interrupted write pass left the CR paused: finish it before anything else. The generator
-	// does not report the paused spec as processed, so the gate below would wait forever.
-	if isPaused(cr) {
-		return "", writePass(ctx, c, hcpNamespace, cr, nodePool, spec, nil, p)
-	}
-
-	if !generatorObservedSpec(cr) {
+	// An interrupted write pass left the CR paused: it is finished below, before anything else. The
+	// generator does not report the paused spec as processed, so waiting for it would wait forever.
+	if !isPaused(cr) && !generatorObservedSpec(cr) {
 		return "", nil
 	}
 
 	// A pending change is written before anything is re-pointed, so it supersedes a generation the
 	// machines have not adopted yet instead of rolling them through it.
-	upToDate, err := rolloutInputsUpToDate(ctx, c, hcpNamespace, cr, nodePool, spec, nil, p)
+	changes, err := pendingChanges(ctx, c, hcpNamespace, cr, nodePool, spec, nto.annotations, p)
 	if err != nil {
 		return "", err
 	}
-	if !upToDate {
-		return "", writePass(ctx, c, hcpNamespace, cr, nodePool, spec, nil, p)
+	if changes.rollout && nto.deferred {
+		// The pool rolls for another reason anyway: take NTO's current output with it, rather than
+		// leaving a deferred control-plane-only re-render for a later rollout. The recorded release
+		// stays as it is (see adoptWithRollout). A change that does not roll the pool (a metadata
+		// repair, a management ConfigMap reference) keeps the deferral: adopting with it would roll
+		// the pool for a control-plane-only change.
+		nto = adoptWithRollout(nodePool.GetName(), in.NTOConfigs)
+		p, spec = plan(nto)
+	}
+	if isPaused(cr) || changes.rollout || changes.other {
+		return "", writePass(ctx, c, hcpNamespace, cr, nodePool, spec, nto.annotations, p)
 	}
 
 	if !payloadGeneratedForSpec(cr) || cr.Status.Current.UserDataSecret.Name == "" {
@@ -200,7 +219,8 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 }
 
 // writePass writes a full set of rollout inputs under a pause: spec.reconciliation=RolloutsPaused, every rollout
-// ConfigMap, then the spec, metadata, and reconciliation=Active in one Update.
+// ConfigMap, then the spec, metadata, and reconciliation=Active in one Update. The caller writes the
+// management ConfigMaps, outside the pause: they never feed the rollout hash.
 //
 // The pause Update is issued even when cr already shows paused (an interrupted pass): it carries
 // cr's resourceVersion, so a stale cached CR — one still showing an earlier pass's pause after the
@@ -212,23 +232,70 @@ func writePass(ctx context.Context, c client.Client, hcpNamespace string, cr *hy
 	if err := pauseIgnitionPayloadCR(ctx, c, cr); err != nil {
 		return err
 	}
-	if err := writeConfigMaps(ctx, c, hcpNamespace, cr, p.mgmtWrites); err != nil {
+	if err := writeConfigMaps(ctx, c, hcpNamespace, cr, p.rolloutWrites, false); err != nil {
 		return err
 	}
-	if err := writeConfigMaps(ctx, c, hcpNamespace, cr, p.rolloutWrites); err != nil {
+	if err := writeConfigMaps(ctx, c, hcpNamespace, cr, p.ntoWrites, true); err != nil {
 		return err
 	}
-	return completeIgnitionPayloadCR(ctx, c, cr, nodePool, spec, annotations)
+	if err := completeIgnitionPayloadCR(ctx, c, cr, nodePool, spec, annotations); err != nil {
+		return err
+	}
+	// Only now, with the spec no longer referencing them, can superseded NTO copies go. cr is the
+	// completing Update's response, so the keep-set is the spec just written — never a cached CR
+	// that lags it, which could name a copy the live spec no longer references and miss one it does.
+	pruneSupersededNTOCopies(ctx, c, hcpNamespace, cr)
+	return nil
 }
 
-// rolloutInputsUpToDate reports whether the CR's spec and metadata and every rollout ConfigMap already
-// match the projection, i.e. a write pass would change nothing.
-func rolloutInputsUpToDate(ctx context.Context, c client.Client, hcpNamespace string, cr *hyperv1.IgnitionPayload,
-	nodePool *hyperv1.NodePool, spec hyperv1.IgnitionPayloadSpec, annotations map[string]string, p projection) (bool, error) {
-	if !equality.Semantic.DeepEqual(desiredSpec(cr, spec), cr.Spec) || setCRMetadata(cr.DeepCopy(), nodePool, annotations) {
-		return false, nil
+// pruneSupersededNTOCopies deletes the NTO copies the CR no longer references, best effort: a
+// failure is logged, not returned, so cleanup never holds back handing a ready payload to the
+// machines. It runs only at the end of a write pass, against the spec that pass wrote; a copy a
+// failed or interrupted prune leaves behind is pruned by the next write pass, and the copies are
+// CR-owned, so even one that can never be deleted is collected with the CR.
+func pruneSupersededNTOCopies(ctx context.Context, c client.Client, hcpNamespace string, cr *hyperv1.IgnitionPayload) {
+	if err := pruneNTOCopies(ctx, c, hcpNamespace, cr); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "failed to prune superseded NTO copies; retrying on the next pass", "ignitionPayload", client.ObjectKeyFromObject(cr))
 	}
-	return configMapsUpToDate(ctx, c, hcpNamespace, cr, p.rolloutWrites)
+}
+
+// writeChanges classifies what a write pass would change.
+type writeChanges struct {
+	// rollout: an input that feeds the rollout hash would change (a rollout-relevant spec field, or
+	// the content of a rollout or NTO ConfigMap), so writing it rolls the pool.
+	rollout bool
+	// other: only what does not roll the pool would change (the CR's metadata, its
+	// managementConfigMaps references, or the controller reference of a ConfigMap whose content
+	// already matches).
+	other bool
+}
+
+// pendingChanges reports what a write pass would change in the CR's spec and metadata and in its
+// rollout and NTO ConfigMaps.
+func pendingChanges(ctx context.Context, c client.Client, hcpNamespace string, cr *hyperv1.IgnitionPayload,
+	nodePool *hyperv1.NodePool, spec hyperv1.IgnitionPayloadSpec, annotations map[string]string, p projection) (writeChanges, error) {
+	var changes writeChanges
+	desired, current := desiredSpec(cr, spec), cr.Spec
+	if !equality.Semantic.DeepEqual(desired.ManagementConfigMaps, current.ManagementConfigMaps) {
+		changes.other = true
+	}
+	// managementConfigMaps feed only the payload identity, never the rollout hash.
+	desired.ManagementConfigMaps, current.ManagementConfigMaps = nil, nil
+	if !equality.Semantic.DeepEqual(desired, current) {
+		changes.rollout = true
+	}
+	if setCRMetadata(cr.DeepCopy(), nodePool, annotations) {
+		changes.other = true
+	}
+	for _, writes := range []map[string]map[string]string{p.rolloutWrites, p.ntoWrites} {
+		state, err := configMapsState(ctx, c, hcpNamespace, cr, writes)
+		if err != nil {
+			return writeChanges{}, err
+		}
+		changes.rollout = changes.rollout || !state.contentMatches
+		changes.other = changes.other || !state.controlled
+	}
+	return changes, nil
 }
 
 // currentUserData returns status.current's userData Secret name for the caller to point machines at.
