@@ -1,0 +1,9 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: crd-compatibility-checker
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: crd-compatibility-checker

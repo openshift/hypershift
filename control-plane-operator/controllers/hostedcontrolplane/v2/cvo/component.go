@@ -17,8 +17,19 @@ const (
 
 var _ component.ComponentOptions = &clusterVersionOperator{}
 
+// WorkloadOptions customize CVO payload preparation and rollout.
+type WorkloadOptions struct {
+	// PayloadFilter is a shell script appended to payload preparation. A failure
+	// stops preparation before bootstrap can apply a partially filtered payload.
+	PayloadFilter string
+	// Recreate stops existing Pods before starting the replacement.
+	Recreate bool
+}
+
 type clusterVersionOperator struct {
 	enableCVOManagementClusterMetricsAccess bool
+
+	workloadOptions WorkloadOptions
 }
 
 // IsRequestServing implements controlplanecomponent.ComponentOptions.
@@ -36,9 +47,11 @@ func (k *clusterVersionOperator) NeedsManagementKASAccess() bool {
 	return false
 }
 
-func NewComponent(enableCVOManagementClusterMetricsAccess bool) component.ControlPlaneComponent {
+// NewComponent builds a CVO component with the requested workload options.
+func NewComponent(enableCVOManagementClusterMetricsAccess bool, options WorkloadOptions) component.ControlPlaneComponent {
 	cvo := &clusterVersionOperator{
 		enableCVOManagementClusterMetricsAccess: enableCVOManagementClusterMetricsAccess,
+		workloadOptions:                         options,
 	}
 
 	return component.NewDeploymentComponent(ComponentName, cvo).
