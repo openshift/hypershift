@@ -218,6 +218,12 @@ func TestBootstrapScriptAppliesClusterVersionCRDBeforeClusterVersion(t *testing.
 	bulkApplyIdx := strings.Index(script, "oc apply -f /var/payload/bootstrap-manifests")
 	g.Expect(bulkApplyIdx).To(BeNumerically(">", clusterVersionApplyIdx))
 
+	// An unexpectedly missing CRD must not crash the bootstrap container on an
+	// unexpanded glob (a crashlooping init container is a total control plane
+	// outage); the clusterversion apply below surfaces a clear error instead.
+	g.Expect(script).To(ContainSubstring("shopt -s nullglob"))
+	g.Expect(script).To(ContainSubstring("if [[ ${#clusterversion_crds[@]} -gt 0 ]]; then"))
+
 	initContainers := deployment.Spec.Template.Spec.InitContainers
 	for i, container := range initContainers {
 		if container.Name != "prepare-bootstrap-manifests" {
@@ -232,12 +238,6 @@ func TestBootstrapScriptAppliesClusterVersionCRDBeforeClusterVersion(t *testing.
 		return
 	}
 	t.Fatal("prepare-bootstrap-manifests init container is missing")
-
-	// An unexpectedly missing CRD must not crash the bootstrap container on an
-	// unexpanded glob (a crashlooping init container is a total control plane
-	// outage); the clusterversion apply below surfaces a clear error instead.
-	g.Expect(script).To(ContainSubstring("shopt -s nullglob"))
-	g.Expect(script).To(ContainSubstring("if [[ ${#clusterversion_crds[@]} -gt 0 ]]; then"))
 }
 
 func TestResourcesToRemove(t *testing.T) {
