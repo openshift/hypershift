@@ -136,4 +136,48 @@ metadata:
 	original, err := os.ReadFile(filepath.Join(inputDir, obsoleteName))
 	g.Expect(err).To(Succeed())
 	g.Expect(string(original)).To(Equal(deleteManifest))
+
+	t.Run("When the manifests directory is missing, it should return a not-exist error", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		cmd := NewPrepareBootstrapManifestsCommand()
+		cmd.SetArgs([]string{t.TempDir()})
+		g.Expect(cmd.Execute()).To(MatchError(os.ErrNotExist))
+	})
+
+	t.Run("When the manifests directory contains subdirectories, it should skip their contents", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		dir := t.TempDir()
+		inputDir := filepath.Join(dir, "manifests")
+		for _, name := range []string{"nested", "nested.yaml"} {
+			nestedDir := filepath.Join(inputDir, name)
+			g.Expect(os.MkdirAll(nestedDir, 0755)).To(Succeed())
+			g.Expect(os.WriteFile(filepath.Join(nestedDir, "ignored.yaml"), []byte(ordinaryManifest), 0644)).To(Succeed())
+		}
+		g.Expect(os.WriteFile(filepath.Join(inputDir, "ordinary.yaml"), []byte(ordinaryManifest), 0644)).To(Succeed())
+
+		cmd := NewPrepareBootstrapManifestsCommand()
+		cmd.SetArgs([]string{dir})
+		g.Expect(cmd.Execute()).To(Succeed())
+
+		files, err := os.ReadDir(filepath.Join(dir, "bootstrap-manifests"))
+		g.Expect(err).To(Succeed())
+		g.Expect(files).To(HaveLen(1))
+		g.Expect(files[0].Name()).To(Equal("ordinary.yaml"))
+	})
+
+	t.Run("When filtering a manifest fails, it should identify the source filename", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		dir := t.TempDir()
+		inputDir := filepath.Join(dir, "manifests")
+		const name = "malformed.yaml"
+		g.Expect(os.Mkdir(inputDir, 0755)).To(Succeed())
+		g.Expect(os.WriteFile(filepath.Join(inputDir, name), []byte("metadata: [\n"), 0644)).To(Succeed())
+
+		cmd := NewPrepareBootstrapManifestsCommand()
+		cmd.SetArgs([]string{dir})
+		g.Expect(cmd.Execute()).To(MatchError(ContainSubstring("filter bootstrap manifest " + name + ": document 1")))
+	})
 }
