@@ -5,7 +5,7 @@ Install an OCP cluster running on VMs within a management OCP cluster
 ## Prerequisites
 
 * Admin access to an OpenShift cluster (version 4.14+) specified by the `KUBECONFIG` environment variable.
-* The management OCP cluster must have wildcard dns routes enabled. `oc patch ingresscontroller -n openshift-ingress-operator default --type=json -p '[{ "op": "add", "path": "/spec/routeAdmission", "value": {wildcardPolicy: "WildcardsAllowed"}}]'`
+* The management OCP cluster must have wildcard DNS routes enabled. `oc patch ingresscontroller -n openshift-ingress-operator default --type=merge -p '{"spec":{"routeAdmission":{"wildcardPolicy":"WildcardsAllowed"}}}'`
 * The management OCP cluster must have Openshift Virtualization (4.14+) installed on it. [Instructions for installing Openshift Virtualization](https://docs.openshift.com/container-platform/4.12/virt/install/installing-virt-web.html)
 * The Management OCP cluster must be configured with OVNKubernetes as the default pod network CNI.
 * The Management OCP cluster must have LoadBalancer service support. [Instructions for installing MetalLB](https://docs.openshift.com/container-platform/4.12/networking/metallb/metallb-operator-install.html)
@@ -13,6 +13,25 @@ Install an OCP cluster running on VMs within a management OCP cluster
 * The OpenShift CLI (`oc`) or Kubernetes CLI (`kubectl`).
 * A valid [pull secret](https://console.redhat.com/openshift/install/platform-agnostic/user-provisioned) file for the `quay.io/openshift-release-dev` repository.
 * A network MTU of 9000 or larger on the OCP cluster hosting the KubeVirt VMs is recommended for optimal network performance. Smaller MTU settings will work, but network latency and throughput of the hosted pods will be impacted. Multiqueue should only be enabled on NodePools when the MTU is 9000 or larger.
+
+!!! tip
+
+    If you do not have bare-metal hardware available, you can follow the
+    [Deploy KubeVirt HCP on Azure SNO](../../recipes/kubevirt/kubevirt-hcp-on-azure-sno.md)
+    recipe to run a KubeVirt-based hosted control plane on a single-node OpenShift
+    cluster on Azure instead.
+
+!!! note "OpenShift Virtualization 5.0 (CNV 5.0) on smaller or SNO clusters"
+
+    OpenShift Virtualization 5.0 promotes the `HyperConverged` API from
+    `hco.kubevirt.io/v1beta1` to `hco.kubevirt.io/v1`. On single-node or
+    disk-constrained management clusters, disable automatic common boot image
+    imports so that parallel Containerized Data Importer (CDI) imports do not
+    saturate disk I/O:
+
+    * CNV 5.0 and later (`hco.kubevirt.io/v1`): set `spec.workloadSources.enableCommonBootImageImport: false`.
+    * CNV 4.19 and later (`hco.kubevirt.io/v1beta1`): set `spec.enableCommonBootImageImport: false`.
+    * CNV 4.14 to 4.18 (`hco.kubevirt.io/v1beta1`): set `spec.featureGates.enableCommonBootImageImport: false`.
 
 ## Installing HyperShift Operator and cli tooling
 
@@ -32,11 +51,13 @@ places the cli tool within the /usr/local/bin directory.
 
 !!! note
 
-    The command below is the same if you use docker.
+    The command below is the same if you use docker. The container image tag
+    matches the Go version required by the repository's `go.mod` at the time of
+    writing; replace `1.26.3` if the required version has changed.
 
 ```shell
 podman run --rm --privileged -it -v \
-$PWD:/output docker.io/library/golang:1.20 /bin/bash -c \
+$PWD:/output docker.io/library/golang:1.26.3 /bin/bash -c \
 'git clone https://github.com/openshift/hypershift.git && \
 cd hypershift/ && \
 make hypershift product-cli && \
@@ -49,13 +70,42 @@ rm $PWD/hypershift
 rm $PWD/hcp
 ```
 
+Alternatively, build directly from a local checkout of the repository:
+
+```shell
+git clone https://github.com/openshift/hypershift.git
+cd hypershift
+make hypershift product-cli
+
+sudo install -m 0755 -o root -g root bin/hypershift /usr/local/bin/hypershift
+sudo install -m 0755 -o root -g root bin/hcp /usr/local/bin/hcp
+```
+
 ## Deploy the HyperShift Operator
 
 Use the hypershift cli tool to install the HyperShift operator into the
 management cluster.
 
+!!! warning
+
+    KubeVirt does not pull a CAPI provider image from the OpenShift release
+    payload and has no fallback default, so a bare `hypershift install` leaves
+    the operator unable to resolve the image and KubeVirt HostedClusters fail
+    to reconcile. You must set `IMAGE_KUBEVIRT_CAPI_PROVIDER`, for example with
+    `--additional-operator-env-vars`, or the
+    `hypershift.openshift.io/capi-provider-kubevirt-image` annotation on an
+    individual HostedCluster. See
+    [CAPI Provider Image Overrides](../../reference/capi-image-overrides.md)
+    for the full resolution order.
+
+    `registry.redhat.io` requires a valid Red Hat pull secret that the
+    management cluster can use to pull the image.
+
 ```shell
-hypershift install
+export KUBEVIRT_CAPI_PROVIDER_IMAGE=registry.redhat.io/multicluster-engine/cluster-api-provider-kubevirt-rhel9:v5.0
+
+hypershift install \
+  --additional-operator-env-vars="IMAGE_KUBEVIRT_CAPI_PROVIDER=${KUBEVIRT_CAPI_PROVIDER_IMAGE}"
 ```
 
 You will see the operator running in the `hypershift` namespace:
