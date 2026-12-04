@@ -3,7 +3,9 @@ package ignitionpayload
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 
@@ -11,7 +13,9 @@ import (
 	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -21,19 +25,25 @@ import (
 
 // TestReconciler_OrderOfOperations covers the reconcile ordering contract:
 //   - status decisions are made on an authoritative (uncached) read of the CR;
-//   - reclaim (sweep + retirement) runs first, independent of the generation inputs;
-//   - the sweep keeps current, previous, and anything above current (uncommitted), and frees the rest;
+//   - reclaim (sweep + floor advance) runs first, independent of the generation inputs;
+//   - the sweep keeps every generation from the committed floor up, including anything above current
+//     (uncommitted), and frees the rest;
+//   - the committed floor never decreases, even when a commit re-reads a floor another leader raised;
 //   - every status commit is guarded against a re-read that is behind (stale cache: retried) or ahead
 //     (concurrent commit: aborted) of the generation the reconcile decided on;
 //   - the refresh path repairs a stored current payload that diverges from status.
 func TestReconciler_OrderOfOperations(t *testing.T) {
 	t.Run("When the rollout config reverts while the informer lags, it should not reclaim the committed current generation", scenarioStaleRevertKeepsCurrent)
 	t.Run("When the rollout config changes while the informer lags, it should not overwrite the committed current generation", scenarioStaleRolloutKeepsCurrent)
-	t.Run("When retirement is committed while the informer lags, it should still clear previous", scenarioStaleRetireStillCommits)
+	t.Run("When a floor advance is committed while the informer lags, it should still raise the floor", scenarioStaleRetireStillCommits)
 	t.Run("When status.current advanced concurrently, it should abort the commit without overwriting it", scenarioConcurrentAdvanceAborts)
-	t.Run("When the config inputs are unavailable, it should still retire previous and reclaim orphans", scenarioReclaimIndependentOfInputs)
+	t.Run("When the config inputs are unavailable, it should still raise the floor and reclaim below it", scenarioReclaimIndependentOfInputs)
+	t.Run("When the committed floor is above the computed one, it should not lower it", scenarioFloorNeverDecreases)
+	t.Run("When an input is missing, it should still re-issue the retained generations' tokens", scenarioTokensReissuedDespiteMissingInput)
+	t.Run("When one retained generation's Secret cannot be written, it should still renew the others and keep generating", scenarioTokenFailureDoesNotBlock)
+	t.Run("When the spec changed after the reconcile read it, it should abort the rollout commit and reuse the prepared generation", scenarioSpecChangedAtCommitAborts)
 	t.Run("When an interrupted rollout left the next generation uncommitted, it should keep it and reuse it without re-rendering", scenarioUncommittedNextGenerationReused)
-	t.Run("When a generation below current is unreferenced, it should reclaim its payload and only CR-controlled generation Secrets", scenarioReclaimBelowCurrent)
+	t.Run("When a generation is below the floor, it should reclaim its payload and only CR-controlled generation Secrets", scenarioReclaimBelowCurrent)
 	t.Run("When the stored current payload diverges from status, it should re-render it", scenarioRefreshRepairsDivergedStore)
 }
 
@@ -118,7 +128,7 @@ func scenarioStaleRevertKeepsCurrent(t *testing.T) {
 
 	cr := getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(4)))
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(3)))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 	g.Expect(storedGens(t, r)).To(ContainElements(int64(3), int64(4)))
 	g.Expect(userDataExists(t, c, "np-1-3")).To(BeTrue())
 	g.Expect(userDataExists(t, c, "np-1-4")).To(BeTrue())
@@ -139,7 +149,7 @@ func scenarioStaleRolloutKeepsCurrent(t *testing.T) {
 
 	cr := getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(4)))
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(3)))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 	_, hash, err := r.Store.Get(context.Background(), testOwner, 3)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(hash).To(Equal(gen3Hash), "committed generation 3 must not be overwritten")
@@ -152,20 +162,20 @@ func scenarioStaleRetireStillCommits(t *testing.T) {
 	reconcileCR(t, r) // gen 1
 	afterGen1 := getCR(t, c)
 	updateCM(t, c, "user-a", mc("00-user-a-v2"))
-	reconcileCR(t, r) // gen 2, previous = 1
+	reconcileCR(t, r) // gen 2, floor 1
 
 	cr := getCR(t, c)
 	cr.Spec.RetiredRolloutGeneration = 1
 	g.Expect(c.Update(ctx, cr)).To(Succeed())
 
-	// The cache still shows generation 1 (previous empty), so a blind retire mutation would be a no-op
-	// against it and silently skip the commit.
+	// The cache still shows generation 1, so an unguarded floor mutation would be applied to a stale
+	// object; the guard retries until the re-read catches up.
 	cachedView(t, r, c, staleFor(2, afterGen1))
 	reconcileCR(t, r)
 
 	cr = getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)))
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(0)), "retirement committed despite the lagging cache")
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(2)), "floor committed despite the lagging cache")
 }
 
 func scenarioConcurrentAdvanceAborts(t *testing.T) {
@@ -173,13 +183,12 @@ func scenarioConcurrentAdvanceAborts(t *testing.T) {
 	r, c, _ := newTestReconciler(t, coreObjs()...)
 	reconcileCR(t, r) // gen 1
 	updateCM(t, c, "user-a", mc("00-user-a-v2"))
-	reconcileCR(t, r) // gen 2, previous = 1
+	reconcileCR(t, r) // gen 2, floor 1
 
 	// Every commit-time re-read reports a status.current one generation past what this reconcile
 	// decided on — another writer (e.g. an overlapping leader) committed in between.
 	cachedView(t, r, c, func(_ int, live *hyperv1.IgnitionPayload) *hyperv1.IgnitionPayload {
 		ahead := live.DeepCopy()
-		ahead.Status.Previous = live.Status.Current
 		ahead.Status.Current.RolloutGeneration = live.Status.Current.RolloutGeneration + 1
 		return ahead
 	})
@@ -188,14 +197,14 @@ func scenarioConcurrentAdvanceAborts(t *testing.T) {
 
 	cr := getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)))
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(1)))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 }
 
 func scenarioReclaimIndependentOfInputs(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 	r, c, _ := newTestReconciler(t, coreObjs()...)
-	rollToThree(t, r, c) // current = 3, previous = 2; gen 1 is evicted
+	rollToThree(t, r, c) // current = 3, floor 1
 
 	cr := getCR(t, c)
 	cr.Spec.RetiredRolloutGeneration = 2
@@ -205,16 +214,127 @@ func scenarioReclaimIndependentOfInputs(t *testing.T) {
 
 	g.Expect(reconcileErr(r)).To(HaveOccurred(), "missing input still requeues")
 	cr = getCR(t, c)
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(0)), "retirement does not wait on generation inputs")
-	g.Expect(storedGens(t, r)).ToNot(ContainElement(int64(1)), "orphan reclaimed despite the broken input")
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(3)), "the floor advance does not wait on generation inputs")
+	cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(cond.Reason).To(Equal("InputsUnavailable"))
+	g.Expect(cond.ObservedGeneration).To(Equal(cr.Generation), "the failure is recorded for the spec it processed")
 
-	// The next reconcile (driven in production by the retire commit's own watch event) reclaims the
-	// retired generation, still with the input broken.
+	// The next reconcile (driven in production by the floor commit's own watch event) reclaims the
+	// released generations, still with the input broken.
 	g.Expect(reconcileErr(r)).To(HaveOccurred())
 	g.Expect(storedGens(t, r)).To(ConsistOf(int64(3)))
 	g.Expect(userDataExists(t, c, "np-1-1")).To(BeFalse())
 	g.Expect(userDataExists(t, c, "np-1-2")).To(BeFalse())
 	g.Expect(userDataExists(t, c, "np-1-3")).To(BeTrue())
+}
+
+func scenarioFloorNeverDecreases(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, _ := newTestReconciler(t, coreObjs()...)
+	reconcileCR(t, r) // gen 1
+	updateCM(t, c, "user-a", mc("00-user-a-v2"))
+	reconcileCR(t, r) // gen 2, floor 1
+
+	// The committed floor is already 2 (e.g. another leader committed it from a watermark this
+	// reconcile's computation does not reproduce). Recomputing from watermark 0 and cap K yields 1;
+	// the rollout commit must keep 2.
+	cr := getCR(t, c)
+	cr.Status.OldestRetainedRolloutGeneration = 2
+	g.Expect(c.Status().Update(ctx, cr)).To(Succeed())
+
+	updateCM(t, c, "user-a", mc("00-user-a-v3"))
+	reconcileCR(t, r)
+
+	cr = getCR(t, c)
+	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(3)))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(2)))
+}
+
+func scenarioTokensReissuedDespiteMissingInput(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%t", paused), func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := context.Background()
+			r, c, _ := newTestReconciler(t, coreObjs()...)
+			now := time.Now()
+			r.now = func() time.Time { return now }
+			reconcileCR(t, r) // gen 1
+			updateCM(t, c, "user-a", mc("00-user-a-v2"))
+			reconcileCR(t, r) // gen 2, gen 1 retained
+
+			if paused {
+				cr := getCR(t, c)
+				cr.Spec.Paused = ptr.To(true)
+				g.Expect(c.Update(ctx, cr)).To(Succeed())
+			}
+			// A referenced rollout ConfigMap disappears, and every token is past its re-issue point.
+			g.Expect(c.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "user-a"}})).To(Succeed())
+			now = now.Add(r.tokenTTL())
+
+			g.Expect(reconcileErr(r)).To(HaveOccurred(), "the missing input still fails the reconcile")
+			for _, name := range []string{"np-1-1", "np-1-2"} {
+				secret := &corev1.Secret{}
+				g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: name}, secret)).To(Succeed())
+				g.Expect(secret.Annotations[tokenIssuedAtAnnotation]).To(Equal(now.Format(time.RFC3339)), "token for %s re-issued despite the missing input", name)
+			}
+		})
+	}
+}
+
+func scenarioTokenFailureDoesNotBlock(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, _ := newTestReconciler(t, coreObjs()...)
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	reconcileCR(t, r) // gen 1
+	updateCM(t, c, "user-a", mc("00-user-a-v2"))
+	reconcileCR(t, r) // gen 2, gen 1 retained
+
+	// Generation 1's Secret is now controlled by someone else, so it can never be re-issued.
+	stuck := &corev1.Secret{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "np-1-1"}, stuck)).To(Succeed())
+	stuck.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid", Controller: ptr.To(true)}}
+	g.Expect(c.Update(ctx, stuck)).To(Succeed())
+
+	now = now.Add(r.tokenTTL()) // every token is past its re-issue point
+	updateCM(t, c, "user-a", mc("00-user-a-v3"))
+	err := reconcileErr(r)
+	g.Expect(err).To(MatchError(ContainSubstring("generation 1")), "the stuck Secret is reported, so the reconcile retries")
+
+	current := &corev1.Secret{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "np-1-2"}, current)).To(Succeed())
+	g.Expect(current.Annotations[tokenIssuedAtAnnotation]).To(Equal(now.Format(time.RFC3339)), "generation 2's token is renewed despite generation 1")
+	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(3)), "the rollout still happens")
+}
+
+func scenarioSpecChangedAtCommitAborts(t *testing.T) {
+	g := NewWithT(t)
+	r, c, fp := newTestReconciler(t, coreObjs()...)
+	reconcileCR(t, r) // gen 1
+
+	// The reconcile's authoritative read is at the CR's current generation; every commit-time re-read
+	// is one generation ahead and unpaused, as when a consumer pauses, writes its inputs, and unpauses
+	// while this reconcile renders.
+	cachedView(t, r, c, func(_ int, live *hyperv1.IgnitionPayload) *hyperv1.IgnitionPayload {
+		ahead := live.DeepCopy()
+		ahead.Generation = live.Generation + 1
+		return ahead
+	})
+	updateCM(t, c, "user-a", mc("00-user-a-v2"))
+	g.Expect(reconcileErr(r)).ToNot(HaveOccurred(), "the abort is not an error: the consumer's writes trigger the next reconcile")
+	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(1)), "commit aborted")
+	g.Expect(storedGens(t, r)).To(ContainElement(int64(2)), "the prepared generation is kept above current")
+	rendersAfterPrepare := fp.calls
+
+	// The next reconcile reads the current spec and commits, reusing the prepared payload.
+	r.Client = c
+	reconcileCR(t, r)
+	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(2)))
+	g.Expect(fp.calls).To(Equal(rendersAfterPrepare))
 }
 
 func scenarioUncommittedNextGenerationReused(t *testing.T) {
@@ -256,8 +376,13 @@ func scenarioReclaimBelowCurrent(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 	r, c, _ := newTestReconciler(t, coreObjs()...)
-	rollToThree(t, r, c) // current = 3, previous = 2
+	rollToThree(t, r, c) // current = 3, floor 1
 	cr := getCR(t, c)
+	cr.Spec.RetiredRolloutGeneration = 1
+	g.Expect(c.Update(ctx, cr)).To(Succeed())
+	reconcileCR(t, r) // commits floor 2
+	cr = getCR(t, c)
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(2)))
 
 	// A CR-controlled Secret whose name is not <name>-<generation> is not a generation Secret the
 	// generator authored; a Secret the CR does not control is never the generator's to delete.
@@ -269,8 +394,8 @@ func scenarioReclaimBelowCurrent(t *testing.T) {
 
 	reconcileCR(t, r)
 	g.Expect(storedGens(t, r)).To(ConsistOf(int64(2), int64(3)))
-	g.Expect(userDataExists(t, c, "np-1-1")).To(BeFalse(), "unreferenced generation below current reclaimed")
-	g.Expect(userDataExists(t, c, "np-1-2")).To(BeTrue(), "previous kept")
+	g.Expect(userDataExists(t, c, "np-1-1")).To(BeFalse(), "generation below the floor reclaimed")
+	g.Expect(userDataExists(t, c, "np-1-2")).To(BeTrue(), "retained generation kept")
 	g.Expect(userDataExists(t, c, "np-1-3")).To(BeTrue(), "current kept")
 	g.Expect(userDataExists(t, c, "np-1-extra")).To(BeTrue(), "non-generation Secret left alone")
 	g.Expect(userDataExists(t, c, "np-1-0")).To(BeTrue(), "Secret not controlled by the CR left alone")

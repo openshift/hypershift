@@ -59,13 +59,19 @@ type IgnitionPayloadList struct {
 const (
 	// IgnitionPayloadPayloadGeneratedCondition is set by the PayloadController to
 	// report whether the payload for the current spec has been generated. Its
-	// observedGeneration tracks the spec generation last processed, so consumers can
-	// tell whether status.current reflects the latest spec.
+	// observedGeneration tracks the spec generation last processed, whether generation
+	// succeeded or failed, so consumers can tell whether the generator has seen their latest
+	// spec and, when True, whether status.current reflects it.
 	IgnitionPayloadPayloadGeneratedCondition = "PayloadGenerated"
 	// IgnitionPayloadIgnitionReachedCondition is False after each new rollout until a
 	// node has fetched the current payload, then True: the PayloadController resets it to
 	// False when rolloutGeneration advances and the serving tier sets it True on fetch.
 	IgnitionPayloadIgnitionReachedCondition = "IgnitionReached"
+	// IgnitionPayloadRetentionLimitReachedCondition is set by the PayloadController. It is True
+	// when the generator has freed a generation above spec.retiredRolloutGeneration because more
+	// generations than the retention cap were unacknowledged, so the consumer may still reference
+	// a payload that no longer exists. It returns to False once the watermark catches up.
+	IgnitionPayloadRetentionLimitReachedCondition = "RetentionLimitReached"
 )
 
 // IgnitionPayloadSpec is written entirely by the consumer; the PayloadController
@@ -157,14 +163,26 @@ type IgnitionPayloadSpec struct {
 	// +kubebuilder:validation:MaxItems=100
 	ManagementConfigMaps []ConfigMapReference `json:"managementConfigMaps,omitempty"`
 
-	// retiredRolloutGeneration releases the previous payload early. At most two payloads
-	// are retained — current and previous — and a new rollout always evicts the old
-	// previous regardless of this field. Set it to the highest rolloutGeneration whose
-	// nodes have all been replaced to free previous before the next rollout; the current
-	// payload is always kept. It only ever increases. Minimum 1.
+	// retiredRolloutGeneration is the consumer's retention watermark: the consumer asserts that
+	// none of its machines (running, provisioning, or referenced by a machine template) uses any
+	// rolloutGeneration at or below this value. The generator retains every generation above it,
+	// up to a fixed cap counted from status.current, and frees generations at or below it. A
+	// consumer that never sets it relies on the cap alone. It only ever increases. Minimum 1.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	RetiredRolloutGeneration int64 `json:"retiredRolloutGeneration,omitempty"`
+
+	// paused stops the generator from advancing rolloutGeneration. While it is true, the generator
+	// does not roll out or re-render the current payload for changed rollout inputs; it keeps
+	// re-issuing bootstrap tokens for the retained generations and keeps refreshing the current
+	// payload for management-side and credential changes when the rollout inputs are unchanged.
+	// When omitted or false, the generator rolls out as soon as the rollout inputs change.
+	// A consumer uses it to update its inputs atomically: it sets paused to true before writing
+	// this spec and the ConfigMaps it references, and back to false once every write has landed,
+	// so the generator never derives a new rolloutGeneration from a partially written set of
+	// inputs.
+	// +optional
+	Paused *bool `json:"paused,omitempty"`
 }
 
 // ConfigMapReference references a ConfigMap by name.
@@ -182,21 +200,26 @@ type ConfigMapReference struct {
 }
 
 // IgnitionPayloadStatus has two writers. The PayloadController owns current,
-// previous, and the PayloadGenerated condition, and resets IgnitionReached to False
-// when rolloutGeneration advances; the serving tier sets IgnitionReached to True
-// (field-scoped patch) once a node fetches the current payload.
+// oldestRetainedRolloutGeneration, and the PayloadGenerated and RetentionLimitReached
+// conditions, and resets IgnitionReached to False when rolloutGeneration advances; the
+// serving tier sets IgnitionReached to True (field-scoped patch) once a node fetches the
+// current payload.
 //
 // +kubebuilder:validation:MinProperties=1
-// +kubebuilder:validation:XValidation:rule="!has(self.previous) || has(self.current)",message="previous requires current"
-// +kubebuilder:validation:XValidation:rule="!has(self.previous) || !has(self.current) || self.previous.rolloutGeneration < self.current.rolloutGeneration",message="previous.rolloutGeneration must be lower than current.rolloutGeneration"
+// +kubebuilder:validation:XValidation:rule="!has(self.oldestRetainedRolloutGeneration) || has(self.current)",message="oldestRetainedRolloutGeneration requires current"
+// +kubebuilder:validation:XValidation:rule="!has(self.oldestRetainedRolloutGeneration) || !has(self.current) || self.oldestRetainedRolloutGeneration <= self.current.rolloutGeneration",message="oldestRetainedRolloutGeneration must not exceed current.rolloutGeneration"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.oldestRetainedRolloutGeneration) || (has(self.oldestRetainedRolloutGeneration) && self.oldestRetainedRolloutGeneration >= oldSelf.oldestRetainedRolloutGeneration)",message="oldestRetainedRolloutGeneration cannot decrease or be removed"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.current) || (has(self.current) && self.current.rolloutGeneration >= oldSelf.current.rolloutGeneration)",message="current.rolloutGeneration cannot decrease and current cannot be removed"
 type IgnitionPayloadStatus struct {
 	// conditions reports generation and rollout progress. Known condition types are
-	// PayloadGenerated and IgnitionReached. PayloadGenerated is True when the payload for
-	// the current spec has been generated; its observedGeneration is the metadata.generation
-	// last processed, so it shows whether current reflects the latest spec. IgnitionReached
-	// is False after each new rollout until a node has fetched the current payload, then
-	// True. At least 1 and at most 100 entries.
+	// PayloadGenerated, IgnitionReached, and RetentionLimitReached. PayloadGenerated is True
+	// when the payload for the current spec has been generated, and False when the generator
+	// could not generate it (invalid config, unavailable inputs, a failed render, or paused with
+	// changed rollout inputs); in both cases its observedGeneration is the metadata.generation
+	// last processed, so it shows whether the generator has seen the latest spec. IgnitionReached
+	// is False after each new rollout until a node has fetched the current payload, then True.
+	// RetentionLimitReached is True when a generation above spec.retiredRolloutGeneration was
+	// freed because the retention cap was exceeded. At least 1 and at most 100 entries.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -209,12 +232,16 @@ type IgnitionPayloadStatus struct {
 	// +optional
 	Current PayloadReference `json:"current,omitzero"`
 
-	// previous describes the immediately prior payload, retained during a rollout so
-	// in-flight boots on the previous generation are served until they drain. It is absent when
-	// there is no prior payload (e.g. the first generation) or once the prior payload
-	// has fully drained.
+	// oldestRetainedRolloutGeneration is the lowest rolloutGeneration whose payload and userData
+	// Secret the generator still retains. Every generation from it through current.rolloutGeneration
+	// is retained and served, so machines still booting from an earlier rollout keep working until
+	// the consumer's retiredRolloutGeneration watermark passes them or the retention cap is
+	// exceeded. A generation below it has been freed and is never served again. It is absent until
+	// the first payload has been generated. It never decreases and never exceeds
+	// current.rolloutGeneration. Minimum 1.
 	// +optional
-	Previous PayloadReference `json:"previous,omitzero"`
+	// +kubebuilder:validation:Minimum=1
+	OldestRetainedRolloutGeneration int64 `json:"oldestRetainedRolloutGeneration,omitempty"`
 
 	// rolloutHashVersion identifies the version of the formula used to compute
 	// current.rolloutHash. It is absent until the first payload has been generated. When a

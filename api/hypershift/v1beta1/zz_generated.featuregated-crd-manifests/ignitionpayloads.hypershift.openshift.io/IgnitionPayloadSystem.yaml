@@ -156,6 +156,18 @@ spec:
                 required:
                 - name
                 type: object
+              paused:
+                description: |-
+                  paused stops the generator from advancing rolloutGeneration. While it is true, the generator
+                  does not roll out or re-render the current payload for changed rollout inputs; it keeps
+                  re-issuing bootstrap tokens for the retained generations and keeps refreshing the current
+                  payload for management-side and credential changes when the rollout inputs are unchanged.
+                  When omitted or false, the generator rolls out as soon as the rollout inputs change.
+                  A consumer uses it to update its inputs atomically: it sets paused to true before writing
+                  this spec and the ConfigMaps it references, and back to false once every write has landed,
+                  so the generator never derives a new rolloutGeneration from a partially written set of
+                  inputs.
+                type: boolean
               pullSecret:
                 description: |-
                   pullSecret references the pull-secret Secret in the IgnitionPayload's namespace
@@ -198,11 +210,11 @@ spec:
                   rule: self.matches('^(\\w+\\S+)$')
               retiredRolloutGeneration:
                 description: |-
-                  retiredRolloutGeneration releases the previous payload early. At most two payloads
-                  are retained — current and previous — and a new rollout always evicts the old
-                  previous regardless of this field. Set it to the highest rolloutGeneration whose
-                  nodes have all been replaced to free previous before the next rollout; the current
-                  payload is always kept. It only ever increases. Minimum 1.
+                  retiredRolloutGeneration is the consumer's retention watermark: the consumer asserts that
+                  none of its machines (running, provisioning, or referenced by a machine template) uses any
+                  rolloutGeneration at or below this value. The generator retains every generation above it,
+                  up to a fixed cap counted from status.current, and frees generations at or below it. A
+                  consumer that never sets it relies on the cap alone. It only ever increases. Minimum 1.
                 format: int64
                 minimum: 1
                 type: integer
@@ -264,11 +276,14 @@ spec:
               conditions:
                 description: |-
                   conditions reports generation and rollout progress. Known condition types are
-                  PayloadGenerated and IgnitionReached. PayloadGenerated is True when the payload for
-                  the current spec has been generated; its observedGeneration is the metadata.generation
-                  last processed, so it shows whether current reflects the latest spec. IgnitionReached
-                  is False after each new rollout until a node has fetched the current payload, then
-                  True. At least 1 and at most 100 entries.
+                  PayloadGenerated, IgnitionReached, and RetentionLimitReached. PayloadGenerated is True
+                  when the payload for the current spec has been generated, and False when the generator
+                  could not generate it (invalid config, unavailable inputs, a failed render, or paused with
+                  changed rollout inputs); in both cases its observedGeneration is the metadata.generation
+                  last processed, so it shows whether the generator has seen the latest spec. IgnitionReached
+                  is False after each new rollout until a node has fetched the current payload, then True.
+                  RetentionLimitReached is True when a generation above spec.retiredRolloutGeneration was
+                  freed because the retention cap was exceeded. At least 1 and at most 100 entries.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -400,79 +415,18 @@ spec:
                 - rolloutHash
                 - userDataSecret
                 type: object
-              previous:
+              oldestRetainedRolloutGeneration:
                 description: |-
-                  previous describes the immediately prior payload, retained during a rollout so
-                  in-flight boots on the previous generation are served until they drain. It is absent when
-                  there is no prior payload (e.g. the first generation) or once the prior payload
-                  has fully drained.
-                properties:
-                  configHash:
-                    description: |-
-                      configHash is the payload-identity hash over the whole validated config. It is an
-                      opaque hash string: consumers compare it for equality and must not parse it.
-                      It is required and consists of 1 to 64 lowercase hexadecimal characters (0-9, a-f).
-                    maxLength: 64
-                    minLength: 1
-                    type: string
-                    x-kubernetes-validations:
-                    - message: configHash must consist of lowercase hexadecimal characters
-                      rule: self.matches('^[0-9a-f]+$')
-                  rolloutGeneration:
-                    description: |-
-                      rolloutGeneration is a monotonically increasing counter the consumer watches to execute a
-                      rollout. It advances only when rolloutHash changes (so a management-only payload refresh does
-                      not advance it); each advance mints a new token, while a refresh re-issues the token with a
-                      fresh expiry under the same rollout identity. It is also the serving/storage identity: the
-                      PayloadStore entry, the userDataSecret, and the node's rollout-generation header are all
-                      keyed on it, so a rolloutHash formula rebaseline — which rewrites rolloutHash without advancing
-                      this counter — never moves serving identity. Minimum 1.
-                    format: int64
-                    minimum: 1
-                    type: integer
-                  rolloutHash:
-                    description: |-
-                      rolloutHash is the hash over the rollout-relevant inputs. It is an opaque hash
-                      string: consumers compare it for equality and must not parse it.
-                      It is required and consists of 1 to 64 lowercase hexadecimal characters (0-9, a-f).
-                    maxLength: 64
-                    minLength: 1
-                    type: string
-                    x-kubernetes-validations:
-                    - message: rolloutHash must consist of lowercase hexadecimal characters
-                      rule: self.matches('^[0-9a-f]+$')
-                  userDataSecret:
-                    description: |-
-                      userDataSecret references the generator-authored pointer-ignition Secret in the
-                      IgnitionPayload's namespace, named `<ignitionpayload-name>-<rolloutGeneration>`. The
-                      consumer points its machines' bootstrap dataSecretName at it; it is a non-secret reference.
-                      That Secret embeds the per-payload endpoint (`/ignition/<name>`), the CA, a static
-                      rollout-generation header, and the bearer token; the token authenticates the fetch, lives
-                      only inside that Secret (never in the PayloadStore, which holds only payload bytes keyed by
-                      rollout identity, and never in status).
-                    properties:
-                      name:
-                        description: |-
-                          name is the name of the Secret. It must be a valid DNS-1123 subdomain: at most
-                          253 characters, consisting of lowercase alphanumeric characters, hyphens, and periods.
-                          Each period-separated segment must start and end with an alphanumeric character.
-                        maxLength: 253
-                        minLength: 1
-                        type: string
-                        x-kubernetes-validations:
-                        - message: name must consist only of lowercase alphanumeric
-                            characters, hyphens, and periods. Each period-separated
-                            segment must start and end with an alphanumeric character.
-                          rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
-                    required:
-                    - name
-                    type: object
-                required:
-                - configHash
-                - rolloutGeneration
-                - rolloutHash
-                - userDataSecret
-                type: object
+                  oldestRetainedRolloutGeneration is the lowest rolloutGeneration whose payload and userData
+                  Secret the generator still retains. Every generation from it through current.rolloutGeneration
+                  is retained and served, so machines still booting from an earlier rollout keep working until
+                  the consumer's retiredRolloutGeneration watermark passes them or the retention cap is
+                  exceeded. A generation below it has been freed and is never served again. It is absent until
+                  the first payload has been generated. It never decreases and never exceeds
+                  current.rolloutGeneration. Minimum 1.
+                format: int64
+                minimum: 1
+                type: integer
               rolloutHashVersion:
                 description: |-
                   rolloutHashVersion identifies the version of the formula used to compute
@@ -485,11 +439,14 @@ spec:
                 type: integer
             type: object
             x-kubernetes-validations:
-            - message: previous requires current
-              rule: '!has(self.previous) || has(self.current)'
-            - message: previous.rolloutGeneration must be lower than current.rolloutGeneration
-              rule: '!has(self.previous) || !has(self.current) || self.previous.rolloutGeneration
-                < self.current.rolloutGeneration'
+            - message: oldestRetainedRolloutGeneration requires current
+              rule: '!has(self.oldestRetainedRolloutGeneration) || has(self.current)'
+            - message: oldestRetainedRolloutGeneration must not exceed current.rolloutGeneration
+              rule: '!has(self.oldestRetainedRolloutGeneration) || !has(self.current)
+                || self.oldestRetainedRolloutGeneration <= self.current.rolloutGeneration'
+            - message: oldestRetainedRolloutGeneration cannot decrease or be removed
+              rule: '!has(oldSelf.oldestRetainedRolloutGeneration) || (has(self.oldestRetainedRolloutGeneration)
+                && self.oldestRetainedRolloutGeneration >= oldSelf.oldestRetainedRolloutGeneration)'
             - message: current.rolloutGeneration cannot decrease and current cannot
                 be removed
               rule: '!has(oldSelf.current) || (has(self.current) && self.current.rolloutGeneration

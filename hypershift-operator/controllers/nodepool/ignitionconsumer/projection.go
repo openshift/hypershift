@@ -10,8 +10,11 @@ import (
 	"github.com/openshift/hypershift/support/netutil"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -25,9 +28,9 @@ const configDataKey = "config"
 // in the HCP namespace. It is namespaced by the CR name so copies for different
 // NodePools sharing one HCP namespace never collide, mirroring the NTO mirror
 // naming convention. User ConfigMap names are arbitrary, so copies carry the
-// userConfigCopyPrefix, which no generated (HAProxy) or in-place (core, NTO)
-// ConfigMap name starts with: a user ConfigMap named, e.g.,
-// "apiserver-haproxy" can never share a name with a generated one.
+// userConfigCopyPrefix, which no generated (core, NTO copy, HAProxy) ConfigMap
+// name starts with: a user ConfigMap named, e.g., "apiserver-haproxy" can never
+// share a name with a generated one.
 func userConfigCopyName(crName, sourceName string) string {
 	return netutil.ShortenName(userConfigCopyPrefix+sourceName, crName, validation.DNS1123SubdomainMaxLength)
 }
@@ -41,73 +44,111 @@ func haproxyConfigMapName(crName string) string {
 	return netutil.ShortenName("apiserver-haproxy", crName, validation.DNS1123SubdomainMaxLength)
 }
 
-// classifyConfigs computes the rollout/mgmt reference lists deterministically from the
-// source ConfigMaps, WITHOUT touching the cluster. Because the projected names are stable functions of the CR name and the source
-// names, the full CR spec can be authored in a single write before the ConfigMaps are
-// materialized — avoiding an intermediate empty-ref spec that would churn the CR (and,
-// once the PayloadController is wired, thrash fleet rollouts).
-//
-//   - user configs are copied, so they are classified rollout under their copy name;
-//   - core and NTO configs are referenced in place (by their own name), classified rollout;
-//   - the HAProxy config is classified mgmt, so a management-side bump does not churn the
-//     rollout hash.
-func classifyConfigs(crName string, userConfigs, coreConfigs, ntoConfigs []corev1.ConfigMap,
-) (rolloutRefs, mgmtRefs []hyperv1.ConfigMapReference) {
-	for i := range userConfigs {
-		rolloutRefs = append(rolloutRefs, hyperv1.ConfigMapReference{Name: userConfigCopyName(crName, userConfigs[i].GetName())})
-	}
-	for i := range coreConfigs {
-		rolloutRefs = append(rolloutRefs, hyperv1.ConfigMapReference{Name: coreConfigs[i].GetName()})
-	}
-	for i := range ntoConfigs {
-		rolloutRefs = append(rolloutRefs, hyperv1.ConfigMapReference{Name: ntoConfigs[i].GetName()})
-	}
-	mgmtRefs = append(mgmtRefs, hyperv1.ConfigMapReference{Name: haproxyConfigMapName(crName)})
-
-	// Deterministic ordering so the authored spec is stable across reconciles.
-	sortRefs(rolloutRefs)
-	sortRefs(mgmtRefs)
-	return rolloutRefs, mgmtRefs
+// projection is everything one consumer pass declares for a CR: the reference lists for the spec and
+// the CR-owned ConfigMaps to write. Every rollout input lives in a CR-owned ConfigMap the consumer
+// writes (user copies, the rendered core MachineConfigs, NTO copies), so only the consumer's own
+// writes change the rollout hash. The consumer never parses a ConfigMap's contents.
+type projection struct {
+	rolloutRefs []hyperv1.ConfigMapReference
+	mgmtRefs    []hyperv1.ConfigMapReference
+	// rolloutWrites are the rollout ConfigMaps to write, by name: the user copies and the core
+	// MachineConfigs.
+	rolloutWrites map[string]map[string]string
+	// ntoWrites are the NTO copies to create. Copies are content-addressed and immutable, so they are
+	// only ever created; a pass that keeps the referenced copies lists none.
+	ntoWrites map[string]map[string]string
+	// mgmtWrites are the management-only ConfigMaps to write (the HAProxy config). A change to them
+	// only refreshes the current payload, so they are written without the rollout gate or a pause.
+	mgmtWrites map[string]map[string]string
 }
 
-// materializeConfigs creates or updates the CR-owned projected ConfigMaps in hcpNamespace:
-// copied user configs and the materialized HAProxy config. Core and NTO configs are referenced in place (already in the HCP
-// namespace, owned elsewhere) and are not materialized here. owner is the IgnitionPayload
-// CR used as the controller owner of every ConfigMap so they cascade-delete with the CR.
-// Names match classifyConfigs exactly.
-func materializeConfigs(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload,
-	userConfigs []corev1.ConfigMap, haproxyRaw string) error {
-	crName := owner.GetName()
-
+// buildProjection computes the projection deterministically from the inputs, without touching the
+// cluster, so the full CR spec can be authored in the same pass that writes the ConfigMaps.
+func buildProjection(crName string, userConfigs []corev1.ConfigMap, coreConfig string, nto ntoCopySet, haproxyRaw string) projection {
+	p := projection{
+		rolloutWrites: map[string]map[string]string{},
+		ntoWrites:     map[string]map[string]string{},
+		mgmtWrites:    map[string]map[string]string{},
+	}
 	for i := range userConfigs {
-		src := &userConfigs[i]
-		if err := upsertOwnedConfigMap(ctx, c, hcpNamespace, userConfigCopyName(crName, src.GetName()), owner, src.Data); err != nil {
-			return err
-		}
+		name := userConfigCopyName(crName, userConfigs[i].GetName())
+		p.rolloutRefs = append(p.rolloutRefs, hyperv1.ConfigMapReference{Name: name})
+		p.rolloutWrites[name] = userConfigs[i].Data
 	}
-	// HAProxy is always classified mgmt (classifyConfigs always lists it), so materialize it
-	// unconditionally to keep the mgmt reference and its ConfigMap consistent.
-	if err := upsertOwnedConfigMap(ctx, c, hcpNamespace, haproxyConfigMapName(crName), owner,
-		map[string]string{configDataKey: haproxyRaw}); err != nil {
-		return err
+	core := coreConfigMapName(crName)
+	p.rolloutRefs = append(p.rolloutRefs, hyperv1.ConfigMapReference{Name: core})
+	p.rolloutWrites[core] = map[string]string{configDataKey: coreConfig}
+	p.rolloutRefs = append(p.rolloutRefs, nto.refs...)
+	for name, data := range nto.writes {
+		p.ntoWrites[name] = data
 	}
-	return nil
+	haproxy := haproxyConfigMapName(crName)
+	p.mgmtRefs = append(p.mgmtRefs, hyperv1.ConfigMapReference{Name: haproxy})
+	p.mgmtWrites[haproxy] = map[string]string{configDataKey: haproxyRaw}
+
+	// Deterministic ordering so the authored spec is stable across reconciles.
+	sortRefs(p.rolloutRefs)
+	sortRefs(p.mgmtRefs)
+	return p
 }
 
 func sortRefs(refs []hyperv1.ConfigMapReference) {
 	sort.Slice(refs, func(i, j int) bool { return refs[i].Name < refs[j].Name })
 }
 
-// upsertOwnedConfigMap creates or updates a ConfigMap in hcpNamespace with the given
-// data and sets owner as its controller reference.
+// writeConfigMaps creates or updates every ConfigMap in writes, owned by the CR, in name order. With
+// immutable set, the ConfigMaps are created immutable (content-addressed copies are never updated).
+func writeConfigMaps(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload, writes map[string]map[string]string, immutable bool) error {
+	names := make([]string, 0, len(writes))
+	for name := range writes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := upsertOwnedConfigMap(ctx, c, hcpNamespace, name, owner, writes[name], immutable); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// configMapsUpToDate reports whether every ConfigMap in writes already exists, is controlled by owner,
+// and carries exactly the desired data. It is the same comparison CreateOrUpdate makes, so a pass
+// whose inputs did not change performs no writes.
+func configMapsUpToDate(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload, writes map[string]map[string]string) (bool, error) {
+	for name, data := range writes {
+		cm := &corev1.ConfigMap{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: hcpNamespace, Name: name}, cm); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("failed to get ConfigMap %s/%s: %w", hcpNamespace, name, err)
+		}
+		if !metav1.IsControlledBy(cm, owner) || !equality.Semantic.DeepEqual(cm.Data, data) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// upsertOwnedConfigMap creates or updates a ConfigMap in hcpNamespace with the given data and sets
+// owner as its controller reference. An immutable ConfigMap is only ever created: its name identifies
+// its content, so an existing one already holds data.
 func upsertOwnedConfigMap(ctx context.Context, c client.Client, hcpNamespace, name string,
-	owner *hyperv1.IgnitionPayload, data map[string]string) error {
+	owner *hyperv1.IgnitionPayload, data map[string]string, immutable bool) error {
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: hcpNamespace},
 	}
 	if _, err := controllerutil.CreateOrUpdate(ctx, c, cm, func() error {
 		if err := controllerutil.SetControllerReference(owner, cm, api.Scheme); err != nil {
 			return err
+		}
+		if immutable {
+			if cm.CreationTimestamp.IsZero() {
+				cm.Data = data
+				cm.Immutable = ptr.To(true)
+			}
+			return nil
 		}
 		cm.Data = data
 		return nil

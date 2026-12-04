@@ -19,9 +19,11 @@ import (
 	supportutil "github.com/openshift/hypershift/support/util"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,7 +48,22 @@ const (
 	// the legacy ignition-server's rotation (11h TTL, rotated at half). An instance that misses the
 	// budget gets a terminal 401 and must be replaced (it cannot be re-issued bootstrap data).
 	defaultTokenTTL = 12 * time.Hour
+
+	// retentionCap is the most generations retained for one CR, current included. The generator
+	// keeps every generation above the consumer's spec.retiredRolloutGeneration watermark, but never
+	// more than this many: a consumer that stalls or never maintains the watermark has its oldest
+	// generations freed, and RetentionLimitReached reports it. A consumer that honors the
+	// PayloadGenerated gate lags by at most one generation, so in practice only current and the
+	// generation being drained are retained.
+	retentionCap int64 = 5
 )
+
+// errSpecChangedAtCommit aborts a rollout or rollout-hash rebaseline commit whose authoritative
+// re-read finds the CR paused, or at a different metadata.generation than the one this reconcile
+// processed: a consumer write pass started (or started and finished) after this reconcile read the
+// CR, so the inputs it hashed may mix old and new inputs. The consumer's writes are spec changes,
+// which trigger the reconcile that acts on the current inputs.
+var errSpecChangedAtCommit = errors.New("the spec was paused or changed before the rollout commit")
 
 // Reconciler generates ignition payloads for IgnitionPayload CRs: it reads the config the CR names,
 // validates it, computes the payload-identity and rollout hashes, renders+stores payloads keyed by
@@ -124,13 +141,17 @@ func NewReconciler(cfg ReconcilerConfig) *Reconciler {
 //
 //  1. Read the CR uncached (APIReader), so every decision below is made on committed status.
 //  2. Teardown / finalizer.
-//  3. Reclaim, independent of the generation inputs: sweep everything committed status no longer
-//     names (sweepOrphans), then commit retirement of a drained previous. Reclaim never waits on a
-//     healthy config, and a generation is freed only by a reconcile whose authoritative read no longer
-//     names it — so a just-uncommitted (evicted or retired) generation is freed by the next reconcile,
-//     which the commit's own watch event drives.
-//  4. Read inputs, validate, hash. A failure stops here.
-//  5. Rebaseline, rollout (prepare -> commit), or refresh (repair -> commit).
+//  3. Reclaim, independent of the generation inputs: sweep every generation below the committed
+//     retention floor (sweepOrphans), then commit a higher floor once the consumer's watermark has
+//     moved (advanceFloor). Reclaim never waits on a healthy config, and a generation is freed only by
+//     a reconcile whose authoritative read already has it below the floor — so a just-retired
+//     generation is freed by the next reconcile, which the commit's own watch event drives.
+//  4. Re-issue the tokens of every retained generation that are past half their TTL. This needs no
+//     inputs, so it runs even when a later step fails.
+//  5. Read inputs, validate, hash. A failure records PayloadGenerated=False with the spec generation
+//     it processed (so a consumer gated on observedGeneration can still write the fix) and stops.
+//  6. While spec.paused is true and the rollout inputs changed: stop (the tokens were already
+//     re-issued). Otherwise rebaseline, rollout (prepare -> commit), or refresh (repair -> commit).
 //
 // Every status commit goes through commitStatus, which guards PatchStatus's cached re-read against
 // the generation this reconcile decided on.
@@ -178,15 +199,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.sweepOrphans(ctx, owner, cr); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.retirePrevious(ctx, cr, committedGen); err != nil {
+	if err := r.advanceFloor(ctx, cr, committedGen); err != nil {
 		return ctrl.Result{}, err
 	}
+	// Keep every retained generation's token fresh before anything that can fail on an input (a
+	// missing ConfigMap, an invalid config, a paused CR): re-issuing needs none of the inputs, and a
+	// token must never expire because a later step keeps failing. A renewal failure does not stop the
+	// reconcile either: it is returned with the result, so the reconcile requeues, while generation
+	// keeps working.
+	tokenErr := r.reissueRetainedTokens(ctx, cr, owner)
+	result, err := r.generate(ctx, cr, owner, committedGen, observedGen)
+	return result, errors.Join(err, tokenErr)
+}
 
+// generate reads and validates the inputs the CR names and then rebaselines, rolls out, or refreshes
+// (steps 5 and 6 of Reconcile).
+func (r *Reconciler) generate(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, committedGen, observedGen int64) (ctrl.Result, error) {
 	// Read the credential/global-config inputs the CR names. Read failures are transient (the
 	// referenced object may not exist yet) and requeue.
 	inputs, err := r.readInputs(ctx, cr)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, "InputsUnavailable", err)
 	}
 
 	// Validation gate: a manifest that fails defaulting/validation sets PayloadGenerated=False and
@@ -204,7 +237,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 				ObservedGeneration: observedGen,
 			})
 		}
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, "InputsUnavailable", err)
 	}
 
 	// Resolve the release pullspec to its OCP version for the hashes, matching the deployed
@@ -212,7 +245,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// is transient and requeues; it is not a config-validation failure.
 	releaseImage, err := r.ReleaseProvider.Lookup(ctx, cr.Spec.ReleaseImage, inputs.pullSecret)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to resolve release image %q: %w", cr.Spec.ReleaseImage, err)
+		return r.generationFailed(ctx, cr, observedGen, "InputsUnavailable", fmt.Errorf("failed to resolve release image %q: %w", cr.Spec.ReleaseImage, err))
 	}
 
 	// The full cluster-configuration gate hash (what CPO writes into the machine-config-server
@@ -221,7 +254,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// missing HCP is transient.
 	hcp, err := r.getHostedControlPlane(ctx)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, "InputsUnavailable", err)
 	}
 	hcConfigHash, err := backwardcompat.GetBackwardCompatibleConfigHash(hcp.Spec.Configuration)
 	if err != nil {
@@ -229,7 +262,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	cloudConfigHash, err := r.cloudConfigHash(ctx, hcp)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, "InputsUnavailable", err)
 	}
 
 	in := hashInputs{
@@ -263,20 +296,37 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		cloudConfigHash:     cloudConfigHash,
 	}
 
+	paused := ptr.Deref(cr.Spec.Paused, false)
+
 	// Rebaseline: if the stored formula version is older than the binary's, rewrite the stored
 	// rollout hash to the new-formula value WITHOUT advancing rolloutGeneration. Serving identity
 	// (rolloutGeneration, the store entry, the userData Secret, the node header) is keyed on the
-	// generation, not the hash, so the rebaseline never orphans a live payload.
-	if cr.Status.Current.RolloutGeneration > 0 && cr.Status.RolloutHashVersion < rolloutHashFormulaVersion {
+	// generation, not the hash, so the rebaseline never orphans a live payload. It never runs while
+	// paused, and its commit re-checks the authoritative re-read like the rollout commit does: the
+	// inputs it hashed may be a consumer's partial or newer write, and recording their hash as the
+	// baseline would swallow the rollout that write needs.
+	if !paused && cr.Status.Current.RolloutGeneration > 0 && cr.Status.RolloutHashVersion < rolloutHashFormulaVersion {
 		err := r.commitStatus(ctx, cr, committedGen, func() error {
+			if ptr.Deref(cr.Spec.Paused, false) || cr.Generation != observedGen {
+				return errSpecChangedAtCommit
+			}
 			cr.Status.Current.RolloutHash = ro
 			cr.Status.RolloutHashVersion = rolloutHashFormulaVersion
 			return nil
 		})
+		if errors.Is(err, errSpecChangedAtCommit) {
+			// The consumer's writes are spec changes, which trigger the reconcile that rebaselines (or
+			// rolls out) from the current inputs.
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{RequeueAfter: r.tokenRefreshInterval()}, err
 	}
 
-	if cr.Status.Current.RolloutGeneration == 0 || ro != cr.Status.Current.RolloutHash {
+	if cr.Status.Current.RolloutGeneration == 0 || ro != cr.Status.Current.RolloutHash ||
+		cr.Status.RolloutHashVersion < rolloutHashFormulaVersion {
+		if paused {
+			return r.waitWhilePaused(ctx, cr, committedGen, observedGen)
+		}
 		return r.rollout(ctx, cr, owner, committedGen, observedGen, identity, ro, gen)
 	}
 	return r.refresh(ctx, cr, owner, committedGen, observedGen, identity, gen)
@@ -309,24 +359,23 @@ func (r *Reconciler) commitStatus(ctx context.Context, cr *hyperv1.IgnitionPaylo
 // status naming a generation whose payload or userData Secret is gone:
 //
 //   - prepare: generate+store the new generation and author its userData Secret. Both are idempotent
-//     and invisible until committed, so a render failure leaves current and previous untouched and
-//     still servable (nodes booting on previous keep being served, and the draining MachineSet's
+//     and invisible until committed, so a render failure leaves every retained generation untouched
+//     and servable (nodes booting on an older generation keep being served, and the draining MachineSet's
 //     userData Secret survives).
-//   - commit: a single guarded, optimistic-locked status patch moves current->previous, sets the new
-//     current, and resets IgnitionReached. The guard (commitStatus) ensures newGen is still
-//     committedGen+1, so a generation number is never bound to two rollout identities.
+//   - commit: a single guarded, optimistic-locked status patch sets the new current, raises the
+//     retention floor if the cap requires it, and resets IgnitionReached. The guard (commitStatus)
+//     ensures newGen is still committedGen+1, so a generation number is never bound to two rollout
+//     identities. The commit re-checks the authoritative re-read and aborts if the consumer paused,
+//     or changed the spec at all, after this reconcile read the CR: the optimistic lock turns any such
+//     write into a conflict, so the re-read always sees it.
 //
-// The evicted old previous is no longer advertised once committed (at most two generations are, even
-// when rollouts overtake each other); the next reconcile's sweepOrphans frees it.
+// Generations that fall below the committed floor are no longer advertised; the next reconcile's
+// sweepOrphans frees them.
 func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, committedGen, observedGen int64, identity, ro string, gen genInputs) (ctrl.Result, error) {
 	newGen := committedGen + 1
-	// prev is the generation this rollout supersedes; captured by value before the status patch
-	// re-fetches cr, so it survives an optimistic-lock retry (commitStatus guarantees the re-read
-	// still has it as current).
-	prev := cr.Status.Current
 
 	if _, err := r.Generator.ensurePayload(ctx, owner, newGen, identity, gen); err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, "RenderFailed", err)
 	}
 	userDataName, err := r.ensureUserDataSecret(ctx, cr, owner, newGen)
 	if err != nil {
@@ -339,9 +388,12 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 		RolloutGeneration: newGen,
 	}
 	if err := r.commitStatus(ctx, cr, committedGen, func() error {
-		cr.Status.Previous = prev
+		if ptr.Deref(cr.Spec.Paused, false) || cr.Generation != observedGen {
+			return errSpecChangedAtCommit
+		}
 		cr.Status.Current = current
 		cr.Status.RolloutHashVersion = rolloutHashFormulaVersion
+		setRetention(cr)
 		apimeta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
 			Type: hyperv1.IgnitionPayloadIgnitionReachedCondition, Status: metav1.ConditionFalse,
 			Reason: "NewGeneration", Message: "a new payload generation has not yet been reached by a node",
@@ -349,6 +401,11 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 		setPayloadGenerated(cr, observedGen)
 		return nil
 	}); err != nil {
+		if errors.Is(err, errSpecChangedAtCommit) {
+			// The prepared generation stays in the store above current and is reused (or replaced)
+			// by the rollout that follows the consumer's writes.
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: r.tokenRefreshInterval()}, nil
@@ -356,25 +413,15 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 
 // refresh is the Policy A path: the rollout hash is unchanged. It ensures the bytes behind the current
 // generation match the payload identity (re-rendering in place on a management-side or
-// credential-content change), keeps the current (and draining previous) userData tokens fresh, and
-// updates only configHash — never advancing rolloutGeneration.
+// credential-content change) and updates only configHash — never advancing rolloutGeneration. The
+// retained generations' tokens are kept fresh earlier in Reconcile, for every reconcile.
 //
 // ensurePayload compares against the store's recorded hash, not status.configHash, so it also repairs
 // a store entry that diverged from status (e.g. a late Put from an overlapping leader); when the store
 // already matches it costs one store read and no render.
 func (r *Reconciler) refresh(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, committedGen, observedGen int64, identity string, gen genInputs) (ctrl.Result, error) {
 	if _, err := r.Generator.ensurePayload(ctx, owner, committedGen, identity, gen); err != nil {
-		return ctrl.Result{}, err
-	}
-	// Re-issue tokens / keep userData Secrets fresh for the current (and draining previous)
-	// generations, so a future CAPI instance still boots with a valid token.
-	if _, err := r.ensureUserDataSecret(ctx, cr, owner, cr.Status.Current.RolloutGeneration); err != nil {
-		return ctrl.Result{}, err
-	}
-	if cr.Status.Previous.RolloutGeneration > 0 {
-		if _, err := r.ensureUserDataSecret(ctx, cr, owner, cr.Status.Previous.RolloutGeneration); err != nil {
-			return ctrl.Result{}, err
-		}
+		return r.generationFailed(ctx, cr, observedGen, "RenderFailed", err)
 	}
 	// Update only configHash (rolloutGeneration is unchanged); the field-scoped optimistic patch
 	// preserves a concurrent serving-tier IgnitionReached write.
@@ -408,23 +455,117 @@ func (r *Reconciler) readInputs(ctx context.Context, cr *hyperv1.IgnitionPayload
 	return reconcileInputs{pullSecret: pullSecret, trustBundle: trustBundle}, nil
 }
 
-// retirePrevious releases the previous generation once the consumer signals it has drained. It is
-// guarded by previous.rolloutGeneration <= retiredRolloutGeneration so an earlier generation's drain
-// signal does not clear a still-draining previous (A->B->C). Like rollout it is commit-first: it only
-// clears status.previous; the next reconcile's sweepOrphans frees the retired payload and userData
-// Secret, so status never names a generation that has already been deleted.
-func (r *Reconciler) retirePrevious(ctx context.Context, cr *hyperv1.IgnitionPayload, committedGen int64) error {
-	if cr.Status.Previous.RolloutGeneration == 0 || cr.Spec.RetiredRolloutGeneration == 0 ||
-		cr.Status.Previous.RolloutGeneration > cr.Spec.RetiredRolloutGeneration {
+// waitWhilePaused handles a reconcile whose rollout inputs changed while the consumer has the CR
+// paused. It neither rolls out nor refreshes: a refresh would re-render the current generation's bytes
+// from rollout inputs that differ from the ones it was committed with, and those inputs may be a
+// partial write. It reports PayloadGenerated=False (Paused) for the spec generation it saw. The
+// retained generations' tokens are kept fresh earlier in Reconcile, so a long or stuck pause never lets
+// a bootstrap token expire.
+func (r *Reconciler) waitWhilePaused(ctx context.Context, cr *hyperv1.IgnitionPayload, committedGen, observedGen int64) (ctrl.Result, error) {
+	if err := r.commitStatus(ctx, cr, committedGen, func() error {
+		apimeta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
+			Type: hyperv1.IgnitionPayloadPayloadGeneratedCondition, Status: metav1.ConditionFalse, Reason: "Paused",
+			Message:            "rollout inputs changed while spec.paused is true; waiting for the consumer to unpause",
+			ObservedGeneration: observedGen,
+		})
+		return nil
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: r.tokenRefreshInterval()}, nil
+}
+
+// reissueRetainedTokens keeps the userData Secret of every retained generation (oldest retained
+// through current) fresh, so a future CAPI instance created from any MachineSet still referencing one
+// of them boots with a valid token. A status without a floor keeps only current fresh. It starts with
+// current, which new machines use, and attempts every generation even when one fails (for example a
+// Secret of that name controlled by another owner), returning the failures together.
+func (r *Reconciler) reissueRetainedTokens(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef) error {
+	current := cr.Status.Current.RolloutGeneration
+	if current == 0 {
 		return nil
 	}
-	retiredGen := cr.Status.Previous.RolloutGeneration
-	return r.commitStatus(ctx, cr, committedGen, func() error {
-		// Clear only if previous is still the generation being retired (an intervening rollout may
-		// have moved a newer, still-draining generation into previous).
-		if cr.Status.Previous.RolloutGeneration == retiredGen {
-			cr.Status.Previous = hyperv1.PayloadReference{}
+	oldest := cr.Status.OldestRetainedRolloutGeneration
+	if oldest == 0 {
+		oldest = current
+	}
+	var errs []error
+	for g := current; g >= oldest; g-- {
+		if _, err := r.ensureUserDataSecret(ctx, cr, owner, g); err != nil {
+			errs = append(errs, fmt.Errorf("failed to re-issue the token for generation %d: %w", g, err))
 		}
+	}
+	return errors.Join(errs...)
+}
+
+// generationFailed records PayloadGenerated=False with reason for a failure to generate the payload
+// for the spec generation this reconcile processed, then returns err so the reconcile requeues. It
+// covers input failures (InputsUnavailable: a referenced object that does not exist yet, a release
+// lookup failure, a missing HostedControlPlane) and render failures (RenderFailed: the MCO rejects
+// content validation accepted). Recording the observed generation lets a consumer that gates its
+// writes on observedGeneration write the spec that fixes the failure (e.g. one that drops a reference
+// to a deleted ConfigMap, or corrects a config the render rejects); status.current is left untouched
+// and stays servable.
+func (r *Reconciler) generationFailed(ctx context.Context, cr *hyperv1.IgnitionPayload, observedGen int64, reason string, err error) (ctrl.Result, error) {
+	if patchErr := statuspatching.PatchStatusCondition(ctx, r.Client, cr, &cr.Status.Conditions, metav1.Condition{
+		Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            err.Error(),
+		ObservedGeneration: observedGen,
+	}); patchErr != nil {
+		return ctrl.Result{}, errors.Join(err, patchErr)
+	}
+	return ctrl.Result{}, err
+}
+
+// retainedFloor returns the lowest generation to retain for a CR whose current generation is
+// current: everything above the consumer's watermark, but at most retentionCap generations, and never
+// above current.
+func retainedFloor(retired, current int64) int64 {
+	floor := max(retired+1, current-retentionCap+1)
+	return min(max(floor, 1), current)
+}
+
+// setRetention raises status.oldestRetainedRolloutGeneration to the floor the watermark and cap
+// require for status.current, never lowering it (a stale watermark read by an overlapping leader
+// cannot move it back), and sets RetentionLimitReached: True while the cap holds the floor above the
+// watermark, i.e. generations the consumer has not released have been (or are about to be) freed.
+func setRetention(cr *hyperv1.IgnitionPayload) {
+	current := cr.Status.Current.RolloutGeneration
+	if current == 0 {
+		return
+	}
+	cr.Status.OldestRetainedRolloutGeneration = max(cr.Status.OldestRetainedRolloutGeneration,
+		retainedFloor(cr.Spec.RetiredRolloutGeneration, current))
+	cond := metav1.Condition{
+		Type: hyperv1.IgnitionPayloadRetentionLimitReachedCondition, Status: metav1.ConditionFalse,
+		Reason: "AsExpected", Message: "every generation above retiredRolloutGeneration is retained",
+	}
+	if cr.Status.OldestRetainedRolloutGeneration > cr.Spec.RetiredRolloutGeneration+1 {
+		cond.Status = metav1.ConditionTrue
+		cond.Reason = "RetentionCapExceeded"
+		cond.Message = fmt.Sprintf("more than %d generations are above retiredRolloutGeneration %d; generations below %d have been freed",
+			retentionCap, cr.Spec.RetiredRolloutGeneration, cr.Status.OldestRetainedRolloutGeneration)
+	}
+	apimeta.SetStatusCondition(&cr.Status.Conditions, cond)
+}
+
+// advanceFloor commits a higher retention floor once the consumer's watermark has moved (or records
+// the floor for a status that has none yet). Like rollout it is commit-first: it only raises the
+// floor; the next reconcile's sweepOrphans frees the released payloads and userData Secrets, so status
+// never names a generation that has already been deleted.
+func (r *Reconciler) advanceFloor(ctx context.Context, cr *hyperv1.IgnitionPayload, committedGen int64) error {
+	if committedGen == 0 {
+		return nil
+	}
+	desired := cr.DeepCopy()
+	setRetention(desired)
+	if equality.Semantic.DeepEqual(desired.Status, cr.Status) {
+		return nil
+	}
+	return r.commitStatus(ctx, cr, committedGen, func() error {
+		setRetention(cr)
 		return nil
 	})
 }
@@ -623,15 +764,15 @@ func (r *Reconciler) tokenFresh(secret *corev1.Secret) bool {
 	return r.clock().Sub(issued) < r.tokenRefreshInterval()
 }
 
-// reclaimable reports whether generation g may be freed given committed status. Current and previous
-// are advertised and kept. A generation above current is kept too: generations only increase and a
+// reclaimable reports whether generation g may be freed given committed status: only a generation
+// below status.oldestRetainedRolloutGeneration. Every generation from the floor through current is
+// advertised and kept. A generation above current is kept too: generations only increase and a
 // rollout always prepares current+1, so anything above current is an uncommitted prepare that the next
 // rollout reuses (skipping a re-render when its inputs match) or overwrites — at most one such
-// generation can exist, so keeping it is bounded. Everything else is below current and no longer
-// named by status: evicted, retired, or abandoned.
+// generation can exist, so keeping it is bounded. A status without a floor frees nothing; the same
+// reconcile's advanceFloor records one.
 func reclaimable(cr *hyperv1.IgnitionPayload, g int64) bool {
-	current, previous := cr.Status.Current.RolloutGeneration, cr.Status.Previous.RolloutGeneration
-	return g < current && g != previous
+	return g < cr.Status.OldestRetainedRolloutGeneration
 }
 
 // sweepOrphanedUserDataSecrets deletes the userData Secrets this CR controls whose generation is
