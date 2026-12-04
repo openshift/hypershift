@@ -248,7 +248,6 @@ func TestReconcile(t *testing.T) {
 			SSHKey:                  "ssh-ed25519 AAAA",
 			HAProxyRaw:              "haproxy-raw",
 			MachineSetName:          "np-1",
-			MachinesUserDataSecret:  "np-1-1",
 		}
 	}
 
@@ -343,7 +342,65 @@ func TestReconcile(t *testing.T) {
 		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 
-	t.Run("When the machines are not on status.current, it should return it for re-pointing before writing new rollout inputs", func(t *testing.T) {
+	// A user makes a mistaken edit, then corrects it a few seconds later while the generator is still
+	// rendering the mistake. The pool must roll once, straight to the correction: the generation with
+	// the mistake is never returned for re-pointing.
+	t.Run("When an edit is corrected before the machines adopt it, it should write the correction instead of re-pointing at the mistake", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+		nodePool := testNodePool("np-1")
+		in := baseInputs()
+		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2})
+		c := &writeRecorder{Client: seeded}
+		returned := []string{}
+		reconcile := func(in Inputs) {
+			t.Helper()
+			name, err := Reconcile(ctx, c, store, nodePool, hc, in)
+			g.Expect(err).ToNot(HaveOccurred())
+			if name != "" {
+				returned = append(returned, name)
+			}
+		}
+		// commit simulates the generator committing generation gen for the CR's latest spec.
+		commit := func(gen int64) {
+			t.Helper()
+			cr := getConsumerCR(ctx, g, c, hcpNS)
+			name := fmt.Sprintf("np-1-%d", gen)
+			cr.Status.Current = hyperv1.PayloadReference{ConfigHash: fmt.Sprintf("cfg%d", gen), RolloutHash: fmt.Sprintf("roll%d", gen), UserDataSecret: hyperv1.SecretReference{Name: name}, RolloutGeneration: gen}
+			cr.Status.Conditions[0].ObservedGeneration = cr.Generation
+			g.Expect(c.Status().Update(ctx, cr)).To(Succeed())
+			g.Expect(store.Put(ctx, payloadstore.OwnerRef{Namespace: hcpNS, Name: "np-1"}, gen, fmt.Sprintf("cfg%d", gen), []byte("PAYLOAD"))).To(Succeed())
+		}
+		userCopy := userConfigCopyName("np-1", "user-mc")
+
+		// Edit 1 (the mistake) is written under a pause.
+		mistake := baseInputs()
+		mistake.UserConfigs = userConfigs("u-mistake")
+		reconcile(mistake)
+		g.Expect(configMapData(ctx, g, c, hcpNS, userCopy)[configDataKey]).To(Equal("u-mistake"))
+
+		// Edit 2 (the correction) arrives while the generator is still rendering the mistake: the
+		// gate is closed, so it waits.
+		fixed := baseInputs()
+		fixed.UserConfigs = userConfigs("u-fixed")
+		reconcile(fixed)
+		g.Expect(configMapData(ctx, g, c, hcpNS, userCopy)[configDataKey]).To(Equal("u-mistake"))
+
+		// The generator commits generation 2 with the mistake. The correction supersedes it: it is
+		// written, and generation 2 is not returned for re-pointing.
+		commit(2)
+		reconcile(fixed)
+		g.Expect(configMapData(ctx, g, c, hcpNS, userCopy)[configDataKey]).To(Equal("u-fixed"))
+		g.Expect(getConsumerCR(ctx, g, c, hcpNS).Spec.Paused).To(BeNil())
+
+		// The generator commits generation 3 with the correction: that is the first and only
+		// generation the machines are pointed at.
+		commit(3)
+		reconcile(fixed)
+		g.Expect(returned).To(Equal([]string{"np-1-3"}), "the machines go straight from np-1-1 to the correction")
+	})
+
+	t.Run("When the inputs match status.current, it should return it for re-pointing", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := context.Background()
 		nodePool := testNodePool("np-1")
@@ -351,18 +408,10 @@ func TestReconcile(t *testing.T) {
 		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2})
 		c := &writeRecorder{Client: seeded}
 
-		in.MachinesUserDataSecret = "np-1-0"
-		in.UserConfigs = userConfigs("u-v2")
 		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(userDataName).To(Equal("np-1-1"))
-		g.Expect(c.writes).To(BeEmpty(), "no new rollout inputs while the machines lag status.current")
-
-		// Once re-pointed, the next pass writes the change.
-		in.MachinesUserDataSecret = "np-1-1"
-		_, err = Reconcile(ctx, c, store, nodePool, hc, in)
-		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(configMapData(ctx, g, c, hcpNS, userConfigCopyName("np-1", "user-mc"))[configDataKey]).To(Equal("u-v2"))
+		g.Expect(c.writes).To(BeEmpty())
 	})
 
 	t.Run("When the generator failed on the latest spec, it should still write the fix", func(t *testing.T) {
@@ -373,7 +422,6 @@ func TestReconcile(t *testing.T) {
 		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2, notGenerated: true})
 		c := &writeRecorder{Client: seeded}
 
-		in.MachinesUserDataSecret = "np-1-0" // not on current, but current was not generated for this spec
 		in.UserConfigs = userConfigs("u-fixed")
 		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
