@@ -14,7 +14,6 @@ func ExpectedHCConditions(hostedCluster *hyperv1.HostedCluster) map[hyperv1.Cond
 		hyperv1.HostedClusterAvailable:                metav1.ConditionTrue,
 		hyperv1.InfrastructureReady:                   metav1.ConditionTrue,
 		hyperv1.KubeAPIServerAvailable:                metav1.ConditionTrue,
-		hyperv1.IgnitionEndpointAvailable:             metav1.ConditionTrue,
 		hyperv1.EtcdAvailable:                         metav1.ConditionTrue,
 		hyperv1.ValidReleaseInfo:                      metav1.ConditionTrue,
 		hyperv1.ValidHostedClusterConfiguration:       metav1.ConditionTrue,
@@ -35,6 +34,8 @@ func ExpectedHCConditions(hostedCluster *hyperv1.HostedCluster) map[hyperv1.Cond
 		hyperv1.HostedClusterDegraded:     metav1.ConditionFalse,
 		hyperv1.ClusterVersionProgressing: metav1.ConditionFalse,
 	}
+
+	applyExpectedIgnitionConditions(hostedCluster, conditions)
 
 	switch hostedCluster.Spec.Platform.Type {
 	case hyperv1.AWSPlatform:
@@ -156,6 +157,17 @@ func ExpectedHCConditions(hostedCluster *hyperv1.HostedCluster) map[hyperv1.Cond
 	}
 
 	return conditions
+}
+
+// applyExpectedIgnitionConditions adds the IgnitionEndpointAvailable expectation
+// unless the ignition server has been disabled via the
+// DisableIgnitionServerAnnotation. When disabled, the control-plane-operator
+// never creates the ignition server deployment and the hosted cluster controller
+// does not set the IgnitionEndpointAvailable condition.
+func applyExpectedIgnitionConditions(hostedCluster *hyperv1.HostedCluster, conditions map[hyperv1.ConditionType]metav1.ConditionStatus) {
+	if _, disabled := hostedCluster.Annotations[hyperv1.DisableIgnitionServerAnnotation]; !disabled {
+		conditions[hyperv1.IgnitionEndpointAvailable] = metav1.ConditionTrue
+	}
 }
 
 func ExpectedNodePoolConditions(nodePool *hyperv1.NodePool) map[string]corev1.ConditionStatus {
