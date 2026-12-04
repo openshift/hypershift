@@ -12,12 +12,24 @@ differences:
   3. The CEL filter's pipeline-file guards (specific pathChanged() vs negated)
   4. spec.pipelineRef  (name-based vs git resolver)
 
+The manifest checks only apply where the paired manifests are active: their
+CEL expressions require target_branch == "main". When a base ref is supplied
+by CI (Prow's PULL_BASE_REF, GitHub Actions' GITHUB_BASE_REF) or by
+VERIFY_TEKTON_BASE_REF, the checks run only for main. For local runs there is
+no base ref: the checked-out branch is the PR's head, not its target, so the
+checks run when .tekton/ actually contains pairs (for example a feature
+branch destined for main) and are skipped when it does not (a backport or
+release branch, or the release-branch cleanup itself); main still fails when
+its pairs are missing. An unknown ref fails closed. The unit tests in
+verify-tekton-pipeline-pairs_test.py always run.
+
 This script exits 0 if all pairs are consistent, 1 otherwise.
 """
 import sys
 import os
 import re
 import copy
+import subprocess
 
 # Requires PyYAML – available in most CI images; stdlib fallback not attempted.
 try:
@@ -27,8 +39,14 @@ except ImportError:
     sys.exit(2)
 
 
-TEKTON_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                          ".tekton")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEKTON_DIR = os.path.join(REPO_ROOT, ".tekton")
+
+# The paired manifests are only active on the main branch, so the manifest
+# checks are gated on the branch the change targets.
+DEFAULT_BRANCH = "main"
+BASE_REF_OVERRIDE_ENV = "VERIFY_TEKTON_BASE_REF"
+CI_BASE_REF_ENVS = ("PULL_BASE_REF", "GITHUB_BASE_REF")
 
 # Annotation key constants to reduce typo risk.
 ANN_PIPELINE = "pipelinesascode.tekton.dev/pipeline"
@@ -308,8 +326,82 @@ def check_pair(orig_path, from_main_path):
     return errors
 
 
+def _normalise_ref(ref):
+    """Strip whitespace and a leading refs/heads/ from a branch reference."""
+    ref = (ref or "").strip()
+    prefix = "refs/heads/"
+    if ref.startswith(prefix):
+        ref = ref[len(prefix):]
+    return ref
+
+
+def resolve_base_ref():
+    """Return (base_ref, source) for the change, or (None, None) if unknown.
+
+    source is the environment variable that supplied an authoritative base
+    ref, or "local" when the ref comes from the checked-out branch. Locally
+    the checked-out branch is the PR's head, not its target, so callers must
+    not treat "local" like a CI-provided base ref.
+    """
+    for env_var in (BASE_REF_OVERRIDE_ENV,) + CI_BASE_REF_ENVS:
+        ref = _normalise_ref(os.environ.get(env_var))
+        if ref:
+            return ref, env_var
+
+    try:
+        completed = subprocess.run(
+            ["git", "-C", REPO_ROOT, "rev-parse", "--abbrev-ref", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None, None
+
+    # A detached HEAD (for example a CI merge checkout) resolves to "HEAD".
+    ref = _normalise_ref(completed.stdout)
+    if ref in ("", "HEAD"):
+        return None, None
+    return ref, "local"
+
+
+def should_run_manifest_checks(base_ref, source, pairs):
+    """Manifest checks apply only where the paired manifests are active.
+
+    An authoritative base ref (CI or VERIFY_TEKTON_BASE_REF) is the PR's
+    target, so run only for main. The local checked-out branch is the PR's
+    head: run when the tree has pairs and skip when it does not, while main
+    still fails if its pairs are missing. An unknown ref fails closed.
+    """
+    if base_ref is None:
+        return True
+    if source == "local":
+        return bool(pairs) or base_ref == DEFAULT_BRANCH
+    return base_ref == DEFAULT_BRANCH
+
+
 def main():
+    base_ref, source = resolve_base_ref()
     pairs = find_pairs()
+    if not should_run_manifest_checks(base_ref, source, pairs):
+        if source == "local":
+            reason = (f"the checked-out branch {base_ref!r} has no "
+                      f"-from-main pairs")
+        else:
+            reason = f"base ref {base_ref!r} is not {DEFAULT_BRANCH!r}"
+        print(
+            f"Skipping -from-main manifest checks: {reason}. The paired "
+            f'manifests require target_branch == "{DEFAULT_BRANCH}"; set '
+            f"{BASE_REF_OVERRIDE_ENV}={DEFAULT_BRANCH} to run them anyway."
+        )
+        sys.exit(0)
+    if base_ref is None:
+        print(
+            "WARNING: cannot determine the base ref; running the -from-main "
+            f"manifest checks. Set {BASE_REF_OVERRIDE_ENV} to override.",
+            file=sys.stderr,
+        )
+
     if not pairs:
         print("WARNING: no PipelineRun pairs found in .tekton/", file=sys.stderr)
         sys.exit(1)
