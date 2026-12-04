@@ -81,5 +81,5 @@ func NewComponent() component.ControlPlaneComponent {
 // instead of erroring the reconciliation.
 func isConsoleComponentEnabled(cpContext component.WorkloadContext) (bool, error) {
 	gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
-	return EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version(), gateEnabled).Enabled, nil
+	return EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version(), gateEnabled, cpContext.ImageOverrides).Enabled, nil
 }

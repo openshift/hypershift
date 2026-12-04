@@ -4,8 +4,14 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/capabilities"
 
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	"github.com/blang/semver"
 )
+
+// consoleComponent is the release payload component name of the console
+// operand the console-operator deploys.
+const consoleComponent = "console"
 
 // MinUserReleaseWithConsolePlacement is the minimum user (data plane) OCP
 // release that can run the console control-plane-side. It requires a
@@ -13,6 +19,11 @@ import (
 // proxy CA trust), which first shipped in 5.1.0-ec.3 and was NOT
 // backported to any 5.0.x payload — 5.0 consoles cannot reach the guest
 // API through the control-plane-side trust chain.
+//
+// The floor does not apply when the console operand image is overridden
+// via the HostedCluster's hypershift.openshift.io/image-overrides
+// annotation (a "console=" entry): such a deployment supplies its own
+// console, so the payload's console is irrelevant and must not block it.
 //
 // Note on semver: the floor is the ec.3 pre-release so the dev payload
 // passes; 5.1.0 GA and later satisfy it, while 5.1.0 nightlies sort
@@ -53,7 +64,10 @@ func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
 // EvaluateConsolePlacement evaluates the shared console placement gate.
 // The caller passes the state of the ConsolePlacement feature gate in this
 // operator process (the CPO learns it from HYPERSHIFT_FEATURESET, which the
-// HO propagates). Placement is enabled only when all of the following hold:
+// HO propagates) and the set of component names whose images this operator
+// overrides through --image-overrides (the HostedCluster's
+// hypershift.openshift.io/image-overrides annotation). Placement is enabled
+// only when all of the following hold:
 //   - the ConsolePlacement feature gate is enabled,
 //   - the hosted control plane runs on GCP, the only platform whose private
 //     router can serve the console for now,
@@ -61,7 +75,9 @@ func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
 //     capability helpers alone cannot gate this because they default to
 //     enabled),
 //   - the Console capability is not disabled,
-//   - the user release meets MinUserReleaseWithConsolePlacement, and
+//   - the user release meets MinUserReleaseWithConsolePlacement, unless the
+//     console operand image is overridden (the payload console is then not
+//     used), and
 //   - the console hostname resolves: spec.console.hostname when set, else
 //     derived from the API endpoint hostname.
 //
@@ -70,7 +86,7 @@ func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
 // instead of erroring, so a pre-existing cluster degrades to its in-guest
 // console rather than failing reconciliation. An explicitly set but invalid
 // hostname is rejected by CEL validation at admission instead.
-func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersion string, featureGateEnabled bool) ConsolePlacement {
+func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersion string, featureGateEnabled bool, imageOverrides sets.Set[string]) ConsolePlacement {
 	if !ConsolePlacementRequested(hcp) {
 		return ConsolePlacement{}
 	}
@@ -94,10 +110,15 @@ func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersio
 			"the Console capability is disabled, so console placement is disabled; enable the Console capability to run the console-operator as a control-plane component")
 	}
 
-	version, err := semver.ParseTolerant(userReleaseVersion)
-	if err != nil || version.LT(MinUserReleaseWithConsolePlacement) {
-		return consolePlacementDisabled("ConsoleReleaseUnsupported",
-			"console placement requires a user release of "+MinUserReleaseWithConsolePlacement.String()+" or newer, because older console-operator images do not support control-plane placement")
+	// The floor exists because consoles in older payloads lack
+	// openshift/console#17185. An overridden console operand image supplies
+	// its own console, so the floor must not block it.
+	if !imageOverrides.Has(consoleComponent) {
+		version, err := semver.ParseTolerant(userReleaseVersion)
+		if err != nil || version.LT(MinUserReleaseWithConsolePlacement) {
+			return consolePlacementDisabled("ConsoleReleaseUnsupported",
+				"console placement requires a user release of "+MinUserReleaseWithConsolePlacement.String()+" or newer, because older console-operator images do not support control-plane placement")
+		}
 	}
 
 	hostname, err := ResolveConsoleHostname(hcp)

@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -38,10 +39,11 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name        string
-		hcp         *hyperv1.HostedControlPlane
-		userVersion string
-		expected    bool
+		name           string
+		hcp            *hyperv1.HostedControlPlane
+		userVersion    string
+		imageOverrides sets.Set[string]
+		expected       bool
 	}{
 		{
 			name: "When console placement is not requested, it should return false",
@@ -89,6 +91,41 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 			},
 			userVersion: "4.21.0",
 			expected:    false,
+		},
+		{
+			name: "When the user release is a 5.0.x payload, it should return false",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+				},
+			},
+			userVersion: "5.0.3",
+			expected:    false,
+		},
+		{
+			name: "When the console image is overridden on a 5.0.x payload, it should return true",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+				},
+			},
+			userVersion:    "5.0.3",
+			imageOverrides: sets.New("console"),
+			expected:       true,
+		},
+		{
+			name: "When only a different image is overridden on a 5.0.x payload, it should return false",
+			hcp: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+					Console:  hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+				},
+			},
+			userVersion:    "5.0.3",
+			imageOverrides: sets.New("cli-artifacts"),
+			expected:       false,
 		},
 		{
 			name: "When the API endpoint hostname cannot be mapped, it should return false without an error",
@@ -145,6 +182,7 @@ func TestIsConsoleComponentEnabled(t *testing.T) {
 				Client:                   fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
 				HCP:                      tc.hcp,
 				UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)),
+				ImageOverrides:           tc.imageOverrides,
 			}
 
 			result, err := isConsoleComponentEnabled(cpContext)

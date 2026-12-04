@@ -73,7 +73,7 @@ func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadC
 	var consolePlacementEnabled bool
 	if consoleoperatorv2.ConsolePlacementRequested(cpContext.HCP) {
 		gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
-		consolePlacementEnabled = consoleoperatorv2.EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version(), gateEnabled).Enabled
+		consolePlacementEnabled = consoleoperatorv2.EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version(), gateEnabled, cpContext.ImageOverrides).Enabled
 	}
 
 	// The CVO prepare-payload script needs the ReleaseImage digest for disconnected environments.

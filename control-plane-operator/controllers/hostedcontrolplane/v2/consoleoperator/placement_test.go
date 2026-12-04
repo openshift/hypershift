@@ -6,6 +6,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func TestConsolePlacementRequested(t *testing.T) {
@@ -66,6 +68,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 		apiHost          string
 		userVersion      string
 		featureGateOn    bool
+		imageOverrides   sets.Set[string]
 		expectedEnabled  bool
 		expectedHostname string
 		expectedReason   string
@@ -111,6 +114,35 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 			platform:        hyperv1.GCPPlatform,
 			userVersion:     "5.1.0-ec.2",
 			featureGateOn:   true,
+			expectedEnabled: false,
+			expectedReason:  "ConsoleReleaseUnsupported",
+		},
+		{
+			name:            "When the user release is a 5.0.x payload, it should report the release reason",
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:        hyperv1.GCPPlatform,
+			userVersion:     "5.0.3",
+			featureGateOn:   true,
+			expectedEnabled: false,
+			expectedReason:  "ConsoleReleaseUnsupported",
+		},
+		{
+			name:             "When the console image is overridden, it should skip the release floor",
+			console:          hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:         hyperv1.GCPPlatform,
+			userVersion:      "5.0.3",
+			featureGateOn:    true,
+			imageOverrides:   sets.New("console"),
+			expectedEnabled:  true,
+			expectedHostname: "console.example.com",
+		},
+		{
+			name:            "When only a different image is overridden, it should still report the release reason",
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:        hyperv1.GCPPlatform,
+			userVersion:     "5.0.3",
+			featureGateOn:   true,
+			imageOverrides:  sets.New("cli-artifacts"),
 			expectedEnabled: false,
 			expectedReason:  "ConsoleReleaseUnsupported",
 		},
@@ -181,7 +213,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 				},
 			}
 
-			placement := EvaluateConsolePlacement(hcp, tc.userVersion, tc.featureGateOn)
+			placement := EvaluateConsolePlacement(hcp, tc.userVersion, tc.featureGateOn, tc.imageOverrides)
 			g.Expect(placement.Enabled).To(Equal(tc.expectedEnabled))
 			g.Expect(placement.ConsoleHostname).To(Equal(tc.expectedHostname))
 			g.Expect(placement.DisabledReason).To(Equal(tc.expectedReason))

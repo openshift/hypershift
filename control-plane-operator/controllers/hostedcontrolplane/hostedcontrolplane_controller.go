@@ -202,9 +202,13 @@ type HostedControlPlaneReconciler struct {
 	// CertRotationScale determines how quickly we rotate certificates - should only be set faster in testing
 	CertRotationScale time.Duration
 
-	Log                                     logr.Logger
-	ReleaseProvider                         releaseinfo.ProviderWithOpenShiftImageRegistryOverrides
-	UserReleaseProvider                     releaseinfo.Provider
+	Log                 logr.Logger
+	ReleaseProvider     releaseinfo.ProviderWithOpenShiftImageRegistryOverrides
+	UserReleaseProvider releaseinfo.Provider
+	// ImageOverrides contains the component names whose images this operator
+	// overrides through --image-overrides (the HostedCluster's
+	// hypershift.openshift.io/image-overrides annotation).
+	ImageOverrides                          sets.Set[string]
 	createOrUpdate                          func(hcp *hyperv1.HostedControlPlane) upsert.CreateOrUpdateFN
 	EnableCIDebugOutput                     bool
 	OperateOnReleaseImage                   string
@@ -1539,7 +1543,7 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		}
 	}
 
-	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider, featuregates.Gate().Enabled(featuregates.ConsolePlacement)); err != nil {
+	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider, featuregates.Gate().Enabled(featuregates.ConsolePlacement), r.ImageOverrides); err != nil {
 		return fmt.Errorf("failed to reconcile ValidConsoleConfiguration condition: %w", err)
 	}
 
@@ -1567,6 +1571,7 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		InfraStatus:                    infraStatus,
 		ReleaseImageProvider:           releaseImageProvider,
 		UserReleaseImageProvider:       userReleaseImageProvider,
+		ImageOverrides:                 r.ImageOverrides,
 		SetDefaultSecurityContext:      r.SetDefaultSecurityContext,
 		DefaultSecurityContextUID:      r.DefaultSecurityContextUID,
 		MetricsSet:                     r.MetricsSet,
@@ -2529,8 +2534,10 @@ func (r *HostedControlPlaneReconciler) cleanupOldRedHatMarketplaceCatalogResourc
 // spec.console.hostname. When placement is not requested, any stale
 // condition is removed so an opt-out does not keep reporting. The
 // ConsolePlacement feature gate state is passed in by the caller (read from
-// this operator's feature set).
-func (r *HostedControlPlaneReconciler) reconcileValidConsoleConfigurationCondition(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider, featureGateEnabled bool) error {
+// this operator's feature set), and imageOverrides carries this operator's
+// --image-overrides keys so the gate can skip the release floor for an
+// overridden console operand image.
+func (r *HostedControlPlaneReconciler) reconcileValidConsoleConfigurationCondition(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider, featureGateEnabled bool, imageOverrides sets.Set[string]) error {
 	if !consoleoperatorv2.ConsolePlacementRequested(hcp) {
 		return statuspatching.PatchStatus(ctx, r.Client, hcp, func() error {
 			meta.RemoveStatusCondition(&hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))
@@ -2538,7 +2545,7 @@ func (r *HostedControlPlaneReconciler) reconcileValidConsoleConfigurationConditi
 		})
 	}
 
-	placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version(), featureGateEnabled)
+	placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version(), featureGateEnabled, imageOverrides)
 	condition := metav1.Condition{
 		Type:               string(hyperv1.ValidConsoleConfiguration),
 		Status:             metav1.ConditionTrue,

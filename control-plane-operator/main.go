@@ -61,6 +61,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
 	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
@@ -241,7 +242,7 @@ func newOperatorImageLookup(mgr ctrl.Manager, namespace, deploymentName string) 
 	}
 }
 
-func buildComponentImages(hccoImage, socks5ProxyImage, availabilityProberImage, tokenMinterImage, cpoImage, imageOverridesStr string) map[string]string {
+func buildComponentImages(hccoImage, socks5ProxyImage, availabilityProberImage, tokenMinterImage, cpoImage, imageOverridesStr string) (map[string]string, sets.Set[string]) {
 	componentImages := map[string]string{
 		podspec.AvailabilityProberImageName: availabilityProberImage,
 		"hosted-cluster-config-operator":    hccoImage,
@@ -250,6 +251,10 @@ func buildComponentImages(hccoImage, socks5ProxyImage, availabilityProberImage, 
 		podspec.CPOImageName:                cpoImage,
 		podspec.CPPKIOImageName:             cpoImage,
 	}
+	// imageOverrideKeys holds only the component names the user overrode via
+	// --image-overrides (not the operator defaults above), so consumers can
+	// tell a payload operand was replaced.
+	imageOverrideKeys := sets.New[string]()
 	for _, pair := range strings.Split(imageOverridesStr, ",") {
 		if pair == "" {
 			continue
@@ -260,8 +265,9 @@ func buildComponentImages(hccoImage, socks5ProxyImage, availabilityProberImage, 
 			continue
 		}
 		componentImages[kv[0]] = kv[1]
+		imageOverrideKeys.Insert(kv[0])
 	}
-	return componentImages
+	return componentImages, imageOverrideKeys
 }
 
 func buildImageRegistryOverrides(registryOverrides map[string]string) map[string][]string {
@@ -514,7 +520,7 @@ func NewStartCommand() *cobra.Command {
 			os.Exit(1)
 		}
 
-		componentImages := buildComponentImages(hostedClusterConfigOperatorImage, socks5ProxyImage, availabilityProberImage, tokenMinterImage, cpoImage, imageOverridesStr)
+		componentImages, imageOverrideKeys := buildComponentImages(hostedClusterConfigOperatorImage, socks5ProxyImage, availabilityProberImage, tokenMinterImage, cpoImage, imageOverridesStr)
 		imageRegistryOverrides := buildImageRegistryOverrides(registryOverrides)
 
 		cpReleaseProvider, userReleaseProvider := buildReleaseProviders(componentImages, registryOverrides, imageRegistryOverrides)
@@ -546,6 +552,7 @@ func NewStartCommand() *cobra.Command {
 			ManagementClusterCapabilities:           mgmtClusterCaps,
 			ReleaseProvider:                         cpReleaseProvider,
 			UserReleaseProvider:                     userReleaseProvider,
+			ImageOverrides:                          imageOverrideKeys,
 			EnableCIDebugOutput:                     enableCIDebugOutput,
 			OperateOnReleaseImage:                   os.Getenv("OPERATE_ON_RELEASE_IMAGE"),
 			DefaultIngressDomain:                    defaultIngressDomain,

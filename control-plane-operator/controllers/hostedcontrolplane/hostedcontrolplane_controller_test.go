@@ -83,6 +83,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
@@ -606,6 +607,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 		apiHost        string
 		userVersion    string
 		featureGateOn  bool
+		imageOverrides sets.Set[string]
 		expectedStatus metav1.ConditionStatus
 		expectedReason string
 		expectMessage  string
@@ -661,6 +663,35 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 			expectedStatus: metav1.ConditionFalse,
 			expectedReason: "ConsoleReleaseUnsupported",
 		},
+		{
+			name:           "When the user release is a 5.0.x payload, it should report the unsupported release",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "5.0.3",
+			featureGateOn:  true,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleReleaseUnsupported",
+		},
+		{
+			name:           "When the console image is overridden, it should report a valid configuration",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "5.0.3",
+			featureGateOn:  true,
+			imageOverrides: sets.New("console"),
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: "ConsoleConfigurationValid",
+		},
+		{
+			name:           "When only a different image is overridden, it should report the unsupported release",
+			console:        hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "5.0.3",
+			featureGateOn:  true,
+			imageOverrides: sets.New("cli-artifacts"),
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: "ConsoleReleaseUnsupported",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -683,7 +714,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 				Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp).Build(),
 			}
 
-			err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)), tc.featureGateOn)
+			err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, testutil.FakeImageProvider(testutil.WithVersion(tc.userVersion)), tc.featureGateOn, tc.imageOverrides)
 			g.Expect(err).ToNot(HaveOccurred())
 
 			condition := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))
@@ -713,7 +744,7 @@ func TestReconcileValidConsoleConfigurationCondition(t *testing.T) {
 			Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp).Build(),
 		}
 
-		err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, nil, false)
+		err := r.reconcileValidConsoleConfigurationCondition(t.Context(), hcp, nil, false, nil)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidConsoleConfiguration))).To(BeNil())
 	})
