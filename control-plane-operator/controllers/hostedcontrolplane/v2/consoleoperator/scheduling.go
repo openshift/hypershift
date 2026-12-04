@@ -106,13 +106,23 @@ func consoleSchedulingPredicate(cpContext component.WorkloadContext) bool {
 // own deployments (DefaultReplicas, priorityClass, setControlPlaneIsolation,
 // setLabels), and the sidecars mirror the framework's konnectivity and
 // token-minter container injection.
+// consoleReplicas is the replica count rendered into the console-scheduling
+// template. It is pinned to 1 regardless of the control plane's
+// ControllerAvailabilityPolicy: the console bridge keeps its session store
+// in memory per pod (and its cookie is pod-scoped), so more than one
+// replica breaks sessions under normal load balancing. Unpin this once the
+// bridge has shared session state (openshift/console#17420) or the router
+// gains session affinity for the console.
+const consoleReplicas int32 = 1
+
+// adaptConsoleSchedulingConfigMap renders the console-scheduling ConfigMap
+// from the HCP: the operand is a request-serving control plane workload, so
+// the scheduling values mirror what the component framework applies to its
+// own deployments (DefaultReplicas, priorityClass, setControlPlaneIsolation,
+// setLabels), and the sidecars mirror the framework's konnectivity and
+// token-minter container injection.
 func adaptConsoleSchedulingConfigMap(cpContext component.WorkloadContext, cm *corev1.ConfigMap) error {
 	hcp := cpContext.HCP
-
-	replicas := int32(2)
-	if hcp.Spec.ControllerAvailabilityPolicy == hyperv1.SingleReplica {
-		replicas = 1
-	}
 
 	tolerations := []corev1.Toleration{
 		{
@@ -150,7 +160,7 @@ func adaptConsoleSchedulingConfigMap(cpContext component.WorkloadContext, cm *co
 	kubeconfigSecret := manifests.KASServiceKubeconfigSecret(hcp.Namespace).Name
 	template := consoleSchedulingTemplate{
 		KubeAPIServerEndpoint: kubeAPIServerEndpoint,
-		Replicas:              replicas,
+		Replicas:              consoleReplicas,
 		PriorityClassName:     config.DefaultPriorityClass,
 		NodeSelector:          hcp.Spec.NodeSelector,
 		Tolerations:           tolerations,

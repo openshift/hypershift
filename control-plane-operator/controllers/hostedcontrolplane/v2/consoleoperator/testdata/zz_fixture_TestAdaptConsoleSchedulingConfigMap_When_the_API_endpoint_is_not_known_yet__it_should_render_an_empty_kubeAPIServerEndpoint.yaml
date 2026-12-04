@@ -9,7 +9,7 @@ kubeAPIServerEndpoint: ""
 podLabels:
   hypershift.openshift.io/request-serving-component: "true"
 priorityClassName: hypershift-control-plane
-replicas: 2
+replicas: 1
 tokenMinterSidecar:
   audience: https://example.com/oidc
   image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

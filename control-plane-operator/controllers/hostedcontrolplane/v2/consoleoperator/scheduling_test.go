@@ -37,7 +37,7 @@ func TestAdaptConsoleSchedulingConfigMap(t *testing.T) {
 		mutate func(hcp *hyperv1.HostedControlPlane)
 	}{
 		{
-			name: "When the HCP is HighlyAvailable, it should render the full scheduling template",
+			name: "When the HCP is HighlyAvailable, it should still render a single replica",
 			mutate: func(hcp *hyperv1.HostedControlPlane) {
 				hcp.Spec.NodeSelector = map[string]string{"foo": "bar"}
 				hcp.Spec.Labels = map[string]string{"custom.label/example": "value"}
