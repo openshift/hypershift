@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -411,6 +412,44 @@ func TestResolveEditor(t *testing.T) {
 		t.Setenv("EDITOR", "nano")
 		require.Equal(t, "nano", resolveEditor())
 	})
+
+	t.Run("When VISUAL and EDITOR are unset, it should use the platform default", func(t *testing.T) {
+		t.Setenv("VISUAL", "")
+		t.Setenv("EDITOR", "")
+		if goruntime.GOOS == "windows" {
+			require.Equal(t, "notepad", resolveEditor())
+			return
+		}
+		require.Equal(t, "vi", resolveEditor())
+	})
+}
+
+func TestRoundTripHostedCluster(t *testing.T) {
+	t.Run("When the HostedCluster round-trips through YAML, it should preserve name", func(t *testing.T) {
+		hc := &hypershiftv1beta1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+			Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-1"},
+		}
+		got, err := roundTripHostedCluster(hc)
+		require.NoError(t, err)
+		require.Equal(t, "example", got.Name)
+		require.Equal(t, "infra-1", got.Spec.InfraID)
+	})
+}
+
+func TestRoundTripNodePool(t *testing.T) {
+	t.Run("When the NodePool round-trips through YAML, it should preserve replicas", func(t *testing.T) {
+		np := &hypershiftv1beta1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "workers", Namespace: "clusters"},
+			Spec: hypershiftv1beta1.NodePoolSpec{
+				ClusterName: "example",
+				Replicas:    int32Ptr(2),
+			},
+		}
+		got, err := roundTripNodePool(np)
+		require.NoError(t, err)
+		require.Equal(t, int32(2), *got.Spec.Replicas)
+	})
 }
 
 func TestMarshalBundleForEdit(t *testing.T) {
@@ -611,6 +650,9 @@ func TestRunEdit(t *testing.T) {
 	})
 
 	t.Run("When the proxy returns a conflict, it should save a draft", testRunEditConflict)
+	t.Run("When version-check is disabled, it should skip version metadata", testRunEditVersionCheckDisabled)
+	t.Run("When the proxy PUT fails once, it should retry after showing the error", testRunEditProxyPUTRetry)
+	t.Run("When the edited file has no effective changes, it should stop", testRunEditNoEffectiveChanges)
 }
 
 func readConflictDraftPath(t *testing.T, err error) string {
@@ -620,6 +662,130 @@ func readConflictDraftPath(t *testing.T, err error) string {
 	parts := strings.Split(err.Error(), "written to ")
 	require.Len(t, parts, 2)
 	return strings.TrimSpace(parts[1])
+}
+
+func testRunEditVersionCheckDisabled(t *testing.T) {
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "true")
+	versionCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHostingVersionMetadataRequest(r) {
+			versionCalls++
+			http.Error(w, "unexpected", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"hostedCluster": map[string]any{"metadata": map[string]any{"name": "example", "namespace": "clusters", "resourceVersion": "9"}},
+		})
+	}))
+	defer server.Close()
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	err := runEdit(cmd, &Options{
+		testProxyURL:   server.URL,
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, "example", false)
+	require.NoError(t, err)
+	require.Zero(t, versionCalls)
+	require.Contains(t, out.String(), "canceled")
+}
+
+func testRunEditProxyPUTRetry(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "editor.sh")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ncat > \"$1\" <<'EOF'\napiVersion: hypershift.openshift.io/v1beta1\nkind: HostedCluster\nmetadata:\n  name: example\n  namespace: clusters\nspec:\n  infraID: changed-infra\nEOF\n"), 0o755))
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", strconv.Quote(script))
+
+	putAttempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHostingVersionMetadataRequest(r) {
+			writeHostingVersionMetadataOK(w)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostedCluster": map[string]any{
+					"apiVersion": "hypershift.openshift.io/v1beta1",
+					"kind":       "HostedCluster",
+					"metadata":   map[string]any{"name": "example", "namespace": "clusters", "resourceVersion": "9"},
+					"spec":       map[string]any{"infraID": "infra-1"},
+				},
+			})
+		case http.MethodPut:
+			putAttempts++
+			if putAttempts == 1 {
+				http.Error(w, "temporary", http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetOut(&out)
+	err := runEdit(cmd, &Options{
+		testProxyURL:   server.URL,
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, "example", true)
+	require.NoError(t, err)
+	require.Equal(t, 2, putAttempts)
+	require.Contains(t, out.String(), "hostedcluster edited")
+}
+
+func testRunEditNoEffectiveChanges(t *testing.T) {
+	bundle := &ResourceBundle{
+		HostedCluster: &hypershiftv1beta1.HostedCluster{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "hypershift.openshift.io/v1beta1", Kind: "HostedCluster"},
+			ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters", ResourceVersion: "9"},
+			Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-1"},
+		},
+	}
+	fixtureYAML, err := marshalBundleForEdit(bundle, "local-cluster")
+	require.NoError(t, err)
+	fixturePath := filepath.Join(t.TempDir(), "fixture.yaml")
+	require.NoError(t, os.WriteFile(fixturePath, fixtureYAML, 0o600))
+	script := filepath.Join(t.TempDir(), "editor.sh")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ncp \""+fixturePath+"\" \"$1\"\nprintf '\\n# Extra note during edit\\n' >> \"$1\"\n"), 0o755))
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", strconv.Quote(script))
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHostingVersionMetadataRequest(r) {
+			writeHostingVersionMetadataOK(w)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"hostedCluster": map[string]any{
+				"apiVersion": "hypershift.openshift.io/v1beta1",
+				"kind":       "HostedCluster",
+				"metadata":   map[string]any{"name": "example", "namespace": "clusters", "resourceVersion": "9"},
+				"spec":       map[string]any{"infraID": "infra-1"},
+			},
+		})
+	}))
+	defer server.Close()
+
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetOut(&out)
+	err = runEdit(cmd, &Options{
+		testProxyURL:   server.URL,
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, "example", true)
+	require.NoError(t, err)
+	require.Contains(t, out.String(), "No effective changes")
 }
 
 func testRunEditConflict(t *testing.T) {

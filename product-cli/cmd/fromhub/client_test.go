@@ -163,6 +163,20 @@ func TestFetchHostingVersionMetadata(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "--hosting-cluster")
 	})
+
+	t.Run("When the proxy returns invalid JSON, it should return a decode error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`not-json`))
+		}))
+		defer server.Close()
+		_, err := fetchHostingVersionMetadata(context.Background(), &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "decode hosting version metadata")
+	})
 }
 
 func TestDecodeResourceBundle(t *testing.T) {

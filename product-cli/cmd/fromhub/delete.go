@@ -32,6 +32,9 @@ var finalizerWaitStatusInterval = 30 * time.Second
 // destroyAWSInfraFn destroys AWS infrastructure. Tests replace it.
 var destroyAWSInfraFn = destroyAWSInfra
 
+// runDeleteAWSFn implements delete aws. Tests replace it.
+var runDeleteAWSFn = runDeleteAWS
+
 var runDestroyInfra = func(ctx context.Context, o *awsinfra.DestroyInfraOptions) error {
 	return o.Run(ctx)
 }
@@ -117,7 +120,7 @@ from the live HostedCluster; they can be overridden with explicit flags.`,
 			destroyOpts.Name = args[0]
 			destroyOpts.Namespace = hubOpts.Namespace
 			destroyOpts.Log = log.Log
-			return runDeleteAWS(cmd.Context(), cmd, hubOpts, destroyOpts, args[0])
+			return runDeleteAWSFn(cmd.Context(), cmd, hubOpts, destroyOpts, args[0])
 		},
 	}
 

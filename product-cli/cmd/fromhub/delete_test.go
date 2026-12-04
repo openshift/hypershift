@@ -27,6 +27,23 @@ import (
 )
 
 func TestNewDeleteAWSCommand(t *testing.T) {
+	t.Run("When delete aws runs, it should invoke the delete handler", func(t *testing.T) {
+		orig := runDeleteAWSFn
+		t.Cleanup(func() { runDeleteAWSFn = orig })
+		called := false
+		runDeleteAWSFn = func(ctx context.Context, cmd *cobra.Command, hubOpts *Options, destroyOpts *core.DestroyOptions, name string) error {
+			called = true
+			require.Equal(t, "example", name)
+			require.Equal(t, "clusters", hubOpts.Namespace)
+			return nil
+		}
+		cmd := newDeleteAWSCommand(&Options{HostingCluster: "local-cluster", Namespace: "clusters"})
+		cmd.SetContext(context.Background())
+		cmd.SetArgs([]string{"example"})
+		require.NoError(t, cmd.Execute())
+		require.True(t, called)
+	})
+
 	t.Run("When the aws delete command is built, it should register AWS destroy flags", func(t *testing.T) {
 		cmd := newDeleteAWSCommand(&Options{Namespace: "clusters"})
 		region, err := cmd.Flags().GetString("region")
@@ -811,6 +828,24 @@ func TestValidateDeleteAWSCredentials(t *testing.T) {
 		})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "invalid sts-creds")
+	})
+}
+
+func TestDeleteHostedClusterForInfrastructureCleanup(t *testing.T) {
+	t.Run("When the HostedCluster platform does not match, it should return an error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hc := newAWSDeleteTestHC()
+			hc.Spec.Platform.Type = hypershiftv1beta1.KubevirtPlatform
+			writeHostedClusterJSON(w, hc)
+		}))
+		defer server.Close()
+		_, err := deleteHostedClusterForInfrastructureCleanup(context.Background(), &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, "example", time.Second, hypershiftv1beta1.AWSPlatform)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "delete kubevirt")
 	})
 }
 

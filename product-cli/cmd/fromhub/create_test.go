@@ -745,6 +745,22 @@ func TestPostToProxy(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "409")
 	})
+
+	t.Run("When the proxy is unreachable, it should include recovery guidance", func(t *testing.T) {
+		cmd := &cobra.Command{}
+		cmd.SetContext(context.Background())
+		err := postToProxy(cmd, &Options{
+			testProxyURL:   "http://127.0.0.1:1",
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, CreateRequest{HostedCluster: &hypershiftv1beta1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+			Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
+		}})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "infra-abc")
+		require.Contains(t, err.Error(), "destroy")
+	})
 }
 
 func TestEnsureHostedClusterAbsent(t *testing.T) {
