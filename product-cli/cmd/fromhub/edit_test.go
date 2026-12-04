@@ -367,6 +367,36 @@ func TestSplitEditorArgs(t *testing.T) {
 	})
 }
 
+func TestResolveEditorExecutable(t *testing.T) {
+	t.Run("When the editor is on PATH, it should resolve to an absolute path", func(t *testing.T) {
+		path, args, err := resolveEditorExecutable([]string{"true", "--version"})
+		require.NoError(t, err)
+		require.FileExists(t, path)
+		require.Equal(t, []string{"--version"}, args)
+	})
+
+	t.Run("When the editor path is absolute, it should use that file", func(t *testing.T) {
+		script := filepath.Join(t.TempDir(), "edit.sh")
+		require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\ntrue\n"), 0o755))
+		path, args, err := resolveEditorExecutable([]string{script, "--wait"})
+		require.NoError(t, err)
+		require.Equal(t, script, path)
+		require.Equal(t, []string{"--wait"}, args)
+	})
+
+	t.Run("When the editor embeds a path traversal relative name, it should return an error", func(t *testing.T) {
+		_, _, err := resolveEditorExecutable([]string{"../../../bin/sh"})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "PATH")
+	})
+
+	t.Run("When the editor argv contains a newline, it should return an error", func(t *testing.T) {
+		_, _, err := resolveEditorExecutable([]string{"vi\nid"})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "invalid characters")
+	})
+}
+
 func TestResolveEditor(t *testing.T) {
 	t.Run("When VISUAL is set, it should use VISUAL", func(t *testing.T) {
 		t.Setenv("VISUAL", "code --wait")

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -398,9 +399,14 @@ func openInEditor(ctx context.Context, content []byte) (edited []byte, changed b
 	if err != nil {
 		return nil, false, err
 	}
-	parts = append(parts, tmp.Name())
+	execPath, editorArgs, err := resolveEditorExecutable(parts)
+	if err != nil {
+		return nil, false, err
+	}
+	editorArgs = append(editorArgs, tmp.Name())
 
-	editorCmd := exec.CommandContext(ctx, parts[0], parts[1:]...) //nolint:gosec
+	editorCmd := exec.CommandContext(ctx, execPath, editorArgs...)
+	editorCmd.Path = execPath
 	editorCmd.Stdin = os.Stdin
 	editorCmd.Stdout = os.Stdout
 	editorCmd.Stderr = os.Stderr
@@ -425,6 +431,39 @@ func commentErrorLines(msg string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// resolveEditorExecutable maps $VISUAL/$EDITOR argv[0] to a resolved program path.
+// Relative names must be found on PATH; absolute paths must exist and not be directories.
+func resolveEditorExecutable(parts []string) (execPath string, args []string, err error) {
+	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+		return "", nil, fmt.Errorf("editor is empty")
+	}
+	for _, part := range parts {
+		if strings.ContainsAny(part, "\x00\r\n") {
+			return "", nil, fmt.Errorf("editor %q contains invalid characters", strings.Join(parts, " "))
+		}
+	}
+	program := parts[0]
+	if filepath.IsAbs(program) {
+		clean := filepath.Clean(program)
+		info, statErr := os.Stat(clean)
+		if statErr != nil {
+			return "", nil, fmt.Errorf("editor %q: %w", program, statErr)
+		}
+		if info.IsDir() {
+			return "", nil, fmt.Errorf("editor %q is a directory", program)
+		}
+		return clean, parts[1:], nil
+	}
+	if strings.ContainsAny(program, `/\`) {
+		return "", nil, fmt.Errorf("editor %q must be absolute or on PATH", program)
+	}
+	resolved, lookErr := exec.LookPath(program)
+	if lookErr != nil {
+		return "", nil, fmt.Errorf("editor %q not found on PATH: %w", program, lookErr)
+	}
+	return resolved, parts[1:], nil
 }
 
 func splitEditorArgs(editor string) ([]string, error) {
