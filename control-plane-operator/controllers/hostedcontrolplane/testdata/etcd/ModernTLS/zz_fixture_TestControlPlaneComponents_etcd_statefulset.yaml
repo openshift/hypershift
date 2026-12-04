@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 29fa89500a4977944a948c1d8233c8137836d5fcdd8949ced6fc1a821cd7c62d
+    hypershift.openshift.io/desired-state-hash: ad306fa882db62b944e4ca0140d9db2d7dd1d111ee6a64efa52732b81cbc707f
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: etcd
@@ -84,7 +84,15 @@ spec:
       - command:
         - /bin/sh
         - -c
-        - ETCD_INITIAL_CLUSTER_STATE=$(cat /etc/etcd/clusterstate/state) /usr/bin/etcd
+        - |
+          # Peers and remote clients connect to the management pod IP.
+          listen_host="${POD_IP}"
+          case "${POD_IP}" in
+            *:*) listen_host="[${POD_IP}]" ;;
+          esac
+          export ETCD_LISTEN_PEER_URLS="https://${listen_host}:2380"
+          export ETCD_LISTEN_CLIENT_URLS="https://${listen_host}:2379,https://localhost:2379"
+          ETCD_INITIAL_CLUSTER_STATE="$(cat /etc/etcd/clusterstate/state)" exec /usr/bin/etcd
         env:
         - name: POD_IP
           valueFrom:
@@ -106,14 +114,8 @@ spec:
           value: /var/lib/data
         - name: ETCD_INITIAL_ADVERTISE_PEER_URLS
           value: https://$(HOSTNAME).etcd-discovery.$(NAMESPACE).svc:2380
-        - name: ETCD_LISTEN_PEER_URLS
-          value: https://$(POD_IP):2380
-        - name: ETCD_LISTEN_CLIENT_URLS
-          value: https://$(POD_IP):2379,https://localhost:2379
         - name: ETCD_ADVERTISE_CLIENT_URLS
           value: https://$(HOSTNAME).etcd-discovery.$(NAMESPACE).svc:2379
-        - name: ETCD_LISTEN_METRICS_URLS
-          value: https://0.0.0.0:2382
         - name: ETCD_SNAPSHOT_COUNT
           value: "10000"
         - name: ETCD_PEER_CLIENT_CERT_AUTH
@@ -136,6 +138,8 @@ spec:
           value: "true"
         - name: ETCD_METRICS
           value: extensive
+        - name: ETCD_LISTEN_METRICS_URLS
+          value: https://0.0.0.0:2382
         - name: ETCD_INITIAL_CLUSTER
           value: etcd-0=https://etcd-0.etcd-discovery.hcp-namespace.svc:2380,etcd-1=https://etcd-1.etcd-discovery.hcp-namespace.svc:2380,etcd-2=https://etcd-2.etcd-discovery.hcp-namespace.svc:2380
         - name: ETCD_TLS_MIN_VERSION

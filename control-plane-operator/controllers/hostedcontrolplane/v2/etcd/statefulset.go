@@ -45,10 +45,8 @@ func adaptStatefulSet(cpContext component.WorkloadContext, sts *appsv1.StatefulS
 	managedEtcdSpec := hcp.Spec.Etcd.Managed
 	profile := cpContext.HCP.Spec.Configuration.GetTLSSecurityProfile()
 
-	ipv4, err := netutil.IsIPv4CIDR(hcp.Spec.Networking.ClusterNetwork[0].CIDR.String())
-	if err != nil {
-		return fmt.Errorf("error checking the ClusterNetworkCIDR: %w", err)
-	}
+	clusterNetwork := hcp.Spec.Networking.ClusterNetwork
+	containers := sts.Spec.Template.Spec.Containers
 
 	// assess what is the min tls version to be used and also the list of
 	// cipher suites. if the cipher list is empty then the go default's
@@ -96,7 +94,10 @@ func adaptStatefulSet(cpContext component.WorkloadContext, sts *appsv1.StatefulS
 	}
 	initialCluster := strings.Join(members, ",")
 
-	podspec.UpdateContainer(ComponentName, sts.Spec.Template.Spec.Containers, func(c *corev1.Container) {
+	if err := configureEtcdServerStartup(clusterNetwork, containers); err != nil {
+		return err
+	}
+	podspec.UpdateContainer(ComponentName, containers, func(c *corev1.Container) {
 		c.Env = append(c.Env,
 			corev1.EnvVar{
 				Name:  "ETCD_INITIAL_CLUSTER",
@@ -123,20 +124,6 @@ func adaptStatefulSet(cpContext component.WorkloadContext, sts *appsv1.StatefulS
 			})
 		}
 
-		if !ipv4 {
-			podspec.UpsertEnvVar(c, corev1.EnvVar{
-				Name:  "ETCD_LISTEN_PEER_URLS",
-				Value: "https://[$(POD_IP)]:2380",
-			})
-			podspec.UpsertEnvVar(c, corev1.EnvVar{
-				Name:  "ETCD_LISTEN_CLIENT_URLS",
-				Value: "https://[$(POD_IP)]:2379,https://localhost:2379",
-			})
-			podspec.UpsertEnvVar(c, corev1.EnvVar{
-				Name:  "ETCD_LISTEN_METRICS_URLS",
-				Value: "https://[::]:2382",
-			})
-		}
 		var etcdLogLevel hyperv1.LogLevel
 		if hcp.Spec.OperatorConfiguration != nil {
 			etcdLogLevel = hcp.Spec.OperatorConfiguration.Etcd.LogLevel
@@ -147,21 +134,11 @@ func adaptStatefulSet(cpContext component.WorkloadContext, sts *appsv1.StatefulS
 		})
 	})
 
-	podspec.UpdateContainer("etcd-metrics", sts.Spec.Template.Spec.Containers, func(c *corev1.Container) {
-		var loInterface, allInterfaces string
-		if ipv4 {
-			loInterface = "127.0.0.1"
-			allInterfaces = "0.0.0.0"
-		} else {
-			loInterface = "[::1]"
-			allInterfaces = "[::]"
-		}
-		c.Args = append(c.Args,
-			fmt.Sprintf("--listen-addr=%s:2383", loInterface),
-			fmt.Sprintf("--metrics-addr=https://%s:2381", allInterfaces),
-			"--advertise-client-url=",
-			fmt.Sprintf("--tls-min-version=%s", tlsMinVersion),
-		)
+	if err := configureEtcdMetricsProxyListeners(clusterNetwork, containers); err != nil {
+		return err
+	}
+	podspec.UpdateContainer("etcd-metrics", containers, func(c *corev1.Container) {
+		c.Args = append(c.Args, fmt.Sprintf("--tls-min-version=%s", tlsMinVersion))
 
 		if len(cipherSuites) > 0 {
 			c.Args = append(c.Args, fmt.Sprintf("--listen-cipher-suites=%s", strings.Join(cipherSuites, ",")))
@@ -220,6 +197,65 @@ func adaptStatefulSet(cpContext component.WorkloadContext, sts *appsv1.StatefulS
 		}
 	}
 
+	return nil
+}
+
+// isPrimaryGuestNetworkIPv4 uses the first CIDR because listener settings that
+// follow the guest network need a single address family for dual-stack guests.
+func isPrimaryGuestNetworkIPv4(clusterNetwork []hyperv1.ClusterNetworkEntry) (bool, error) {
+	if len(clusterNetwork) == 0 {
+		return false, fmt.Errorf("cannot configure etcd listeners without a guest cluster network")
+	}
+	ipv4, err := netutil.IsIPv4CIDR(clusterNetwork[0].CIDR.String())
+	if err != nil {
+		return false, fmt.Errorf("error checking the ClusterNetworkCIDR: %w", err)
+	}
+	return ipv4, nil
+}
+
+// configureEtcdServerStartup uses the management pod IP for peer and client
+// listeners. The guest network family selects the metrics bind address.
+func configureEtcdServerStartup(clusterNetwork []hyperv1.ClusterNetworkEntry, containers []corev1.Container) error {
+	ipv4, err := isPrimaryGuestNetworkIPv4(clusterNetwork)
+	if err != nil {
+		return err
+	}
+	metricsURL := "https://0.0.0.0:2382"
+	if !ipv4 {
+		metricsURL = "https://[::]:2382"
+	}
+	podspec.UpdateContainer(ComponentName, containers, func(c *corev1.Container) {
+		c.Command = []string{"/bin/sh", "-c", etcdStartupScript}
+		podspec.UpsertEnvVar(c, corev1.EnvVar{
+			Name:  "ETCD_LISTEN_METRICS_URLS",
+			Value: metricsURL,
+		})
+	})
+	return nil
+}
+
+//go:embed etcd-startup.sh
+var etcdStartupScript string
+
+// configureEtcdMetricsProxyListeners keeps the proxy's gRPC listener local to
+// the pod and binds the HTTPS scrape port to a wildcard so scrapers can reach
+// it over the pod network.
+func configureEtcdMetricsProxyListeners(clusterNetwork []hyperv1.ClusterNetworkEntry, containers []corev1.Container) error {
+	ipv4, err := isPrimaryGuestNetworkIPv4(clusterNetwork)
+	if err != nil {
+		return err
+	}
+	loopback, wildcard := "127.0.0.1", "0.0.0.0"
+	if !ipv4 {
+		loopback, wildcard = "[::1]", "[::]"
+	}
+	podspec.UpdateContainer("etcd-metrics", containers, func(c *corev1.Container) {
+		c.Args = append(c.Args,
+			fmt.Sprintf("--listen-addr=%s:2383", loopback),
+			fmt.Sprintf("--metrics-addr=https://%s:2381", wildcard),
+			"--advertise-client-url=",
+		)
+	})
 	return nil
 }
 

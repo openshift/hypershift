@@ -2,6 +2,9 @@ package etcd
 
 import (
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,8 +12,10 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/api/util/ipnet"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	hcpconfig "github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/testutil"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -1038,6 +1043,159 @@ func TestAdaptStatefulSet(t *testing.T) {
 			g.Expect(envVar.Value).To(Equal(tc.expectedValue))
 			g.Expect(metricsCurveFlag).To(Equal(tc.expectedValue), "expected --listen-curve-preferences to match on etcd-metrics")
 			g.Expect(healthzCurveFlag).To(Equal(tc.expectedValue), "expected --listen-curve-preferences to match on healthz")
+		})
+	}
+
+	t.Run("When the guest network is IPv6, it should configure runtime listeners and IPv6 metrics", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		sts, err := assets.LoadStatefulSetManifestTemplated(ComponentName, etcdTemplateData(ComponentName))
+		g.Expect(err).NotTo(HaveOccurred())
+		hcp := &hyperv1.HostedControlPlane{
+			Spec: hyperv1.HostedControlPlaneSpec{
+				Networking: hyperv1.ClusterNetworking{
+					ClusterNetwork: []hyperv1.ClusterNetworkEntry{{CIDR: mustParseCIDR("fd01::/48")}},
+				},
+			},
+		}
+		cpContext := component.WorkloadContext{
+			Context:              t.Context(),
+			ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.20.0")),
+			HCP:                  hcp,
+		}
+		g.Expect(adaptStatefulSet(cpContext, sts)).To(Succeed())
+		containers := sts.Spec.Template.Spec.Containers
+		container := podspec.FindContainer(ComponentName, containers)
+		g.Expect(container).To(HaveField("Command", []string{"/bin/sh", "-c", etcdStartupScript}))
+		g.Expect(podspec.FindEnvVar("ETCD_LISTEN_PEER_URLS", container.Env)).To(BeNil())
+		g.Expect(podspec.FindEnvVar("ETCD_LISTEN_CLIENT_URLS", container.Env)).To(BeNil())
+		g.Expect(podspec.FindEnvVar("ETCD_LISTEN_METRICS_URLS", container.Env)).To(HaveField("Value", "https://[::]:2382"))
+		metrics := podspec.FindContainer("etcd-metrics", containers)
+		g.Expect(metrics).To(HaveField("Args", ContainElements("--listen-addr=[::1]:2383", "--metrics-addr=https://[::]:2381")))
+	})
+}
+
+func TestConfigureEtcdServerStartup(t *testing.T) {
+	t.Parallel()
+	ipv4 := hyperv1.ClusterNetworkEntry{CIDR: mustParseCIDR("10.128.0.0/14")}
+	ipv6 := hyperv1.ClusterNetworkEntry{CIDR: mustParseCIDR("fd01::/48")}
+
+	for _, tc := range []struct {
+		name           string
+		clusterNetwork []hyperv1.ClusterNetworkEntry
+		metricsURL     string
+	}{
+		{
+			name:           "When IPv4 is the primary guest network, it should use the startup script and IPv4 metrics",
+			clusterNetwork: []hyperv1.ClusterNetworkEntry{ipv4, ipv6},
+			metricsURL:     "https://0.0.0.0:2382",
+		},
+		{
+			name:           "When IPv6 is the primary guest network, it should use the startup script and IPv6 metrics",
+			clusterNetwork: []hyperv1.ClusterNetworkEntry{ipv6, ipv4},
+			metricsURL:     "https://[::]:2382",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			sts, err := assets.LoadStatefulSetManifestTemplated(ComponentName, etcdTemplateData(ComponentName))
+			g.Expect(err).NotTo(HaveOccurred())
+			containers := sts.Spec.Template.Spec.Containers
+			g.Expect(configureEtcdServerStartup(tc.clusterNetwork, containers)).To(Succeed())
+			container := podspec.FindContainer(ComponentName, containers)
+			g.Expect(container).To(HaveField("Command", []string{"/bin/sh", "-c", etcdStartupScript}))
+			g.Expect(podspec.FindEnvVar("ETCD_LISTEN_PEER_URLS", container.Env)).To(BeNil())
+			g.Expect(podspec.FindEnvVar("ETCD_LISTEN_CLIENT_URLS", container.Env)).To(BeNil())
+			g.Expect(podspec.FindEnvVar("ETCD_LISTEN_METRICS_URLS", container.Env)).To(HaveField("Value", tc.metricsURL))
+		})
+	}
+}
+
+func TestConfigureEtcdMetricsProxyListeners(t *testing.T) {
+	t.Parallel()
+	ipv4 := hyperv1.ClusterNetworkEntry{CIDR: mustParseCIDR("10.128.0.0/14")}
+	ipv6 := hyperv1.ClusterNetworkEntry{CIDR: mustParseCIDR("fd01::/48")}
+	for _, tc := range []struct {
+		name           string
+		clusterNetwork []hyperv1.ClusterNetworkEntry
+		listenAddr     string
+		metricsAddr    string
+	}{
+		{
+			name:           "When IPv4 is the primary guest network, it should set IPv4 proxy addresses",
+			clusterNetwork: []hyperv1.ClusterNetworkEntry{ipv4, ipv6},
+			listenAddr:     "--listen-addr=127.0.0.1:2383",
+			metricsAddr:    "--metrics-addr=https://0.0.0.0:2381",
+		},
+		{
+			name:           "When IPv6 is the primary guest network, it should set IPv6 proxy addresses",
+			clusterNetwork: []hyperv1.ClusterNetworkEntry{ipv6, ipv4},
+			listenAddr:     "--listen-addr=[::1]:2383",
+			metricsAddr:    "--metrics-addr=https://[::]:2381",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			containers := []corev1.Container{{Name: "etcd-metrics"}}
+			g.Expect(configureEtcdMetricsProxyListeners(tc.clusterNetwork, containers)).To(Succeed())
+			g.Expect(containers[0].Args).To(Equal([]string{tc.listenAddr, tc.metricsAddr, "--advertise-client-url="}))
+		})
+	}
+}
+
+func TestIsPrimaryGuestNetworkIPv4(t *testing.T) {
+	t.Parallel()
+	t.Run("When the guest network is missing, it should return an error", func(t *testing.T) {
+		g := NewWithT(t)
+		_, err := isPrimaryGuestNetworkIPv4(nil)
+		g.Expect(err).To(MatchError(ContainSubstring("without a guest cluster network")))
+	})
+
+	t.Run("When the primary guest network CIDR is invalid, it should return an error", func(t *testing.T) {
+		g := NewWithT(t)
+		_, err := isPrimaryGuestNetworkIPv4([]hyperv1.ClusterNetworkEntry{{}})
+		g.Expect(err).To(MatchError(ContainSubstring("not a valid CIDR")))
+	})
+}
+
+func TestEtcdStartupScript(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+
+	dir := t.TempDir()
+	binaryPath := filepath.Join(dir, "etcd")
+	statePath := filepath.Join(dir, "state")
+	g.Expect(os.WriteFile(binaryPath, []byte(`#!/bin/sh
+printf '%s\n' "$ETCD_LISTEN_PEER_URLS" "$ETCD_LISTEN_CLIENT_URLS" "$ETCD_INITIAL_CLUSTER_STATE"
+`), 0o700)).To(Succeed())
+	script := strings.NewReplacer(
+		"/usr/bin/etcd", `"$ETCD_TEST_BINARY"`,
+		"/etc/etcd/clusterstate/state", `"$ETCD_TEST_STATE"`,
+	).Replace(etcdStartupScript)
+
+	for _, tc := range []struct {
+		name  string
+		ip    string
+		host  string
+		state string
+	}{
+		{name: "When the pod IP is IPv4, it should use an unbracketed host", ip: "10.244.2.7", host: "10.244.2.7", state: "new"},
+		{name: "When the pod IP is compressed IPv6, it should use a bracketed host", ip: "fd00::5", host: "[fd00::5]", state: "existing"},
+		{name: "When the pod IP is uncompressed IPv6, it should use a bracketed host", ip: "fd00:1:2:3:4:5:6:7", host: "[fd00:1:2:3:4:5:6:7]", state: "new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(os.WriteFile(statePath, []byte(tc.state+"\n"), 0o600)).To(Succeed())
+			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", script)
+			cmd.Env = []string{"PATH=/usr/bin:/bin", "POD_IP=" + tc.ip, "ETCD_TEST_BINARY=" + binaryPath, "ETCD_TEST_STATE=" + statePath}
+			output, err := cmd.CombinedOutput()
+			g.Expect(err).NotTo(HaveOccurred(), string(output))
+			g.Expect(string(output)).To(Equal(strings.Join([]string{
+				"https://" + tc.host + ":2380",
+				"https://" + tc.host + ":2379,https://localhost:2379",
+				tc.state,
+				"",
+			}, "\n")))
 		})
 	}
 }
