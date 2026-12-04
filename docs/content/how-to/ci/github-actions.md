@@ -63,7 +63,7 @@ flowchart TD
     GL --> GLr["Gitlint (Reusable)"]
     GL -- "workflow_run<br/>conclusion=failure<br/>actor=dependabot[bot]" --> DCF["Fix Dependabot<br/>Commit Messages"]
     DCF --> DCFr["Dependabot Commit Fix<br/>(Reusable)"]
-    DCFr -- "force-with-lease push of<br/>amended commit" --> PR
+    DCFr -- "force-with-lease push (GITHUB_TOKEN)<br/>→ runs await approval" --> PR
 
     %% ── docs ─────────────────────────────────────────
     PR -- "path: docs/** or<br/>.github/workflows/docs-build.yaml" --> DB["Docs Build"]
@@ -120,7 +120,7 @@ Pull request callers resolve their reusable workflows from `main`, while post-me
 | Caller | Reusable | Branches | Path filter | Purpose |
 |--------|----------|----------|-------------|---------|
 | `test.yaml` | `test-reusable.yaml` (local reference) | main, 4.22 | – | Sharded unit tests with race detection and Codecov upload; also runs on push to main/4.22 |
-| `test-linter.yaml` | `test-linter-reusable.yaml` | main, 4.22 | `hack/tools/**`, `Makefile`, own workflow files | Unit tests for the in-repo `hypershiftlinter` (`make test-linter`) |
+| `test-linter.yaml` | `test-linter-reusable.yaml` | main, 4.22 | `hack/tools/hypershiftlinter/**`, `hack/tools/go.mod`, `hack/tools/go.sum`, `hack/tools/vendor/**`, `Makefile`, own workflow files | Unit tests for the in-repo `hypershiftlinter` (`make test-linter`) |
 | `test-commit-layout.yaml` | `test-commit-layout-reusable.yaml` | main | `skills/restructure-commits/**`, `Makefile`, own workflow files | Tests for the `skills/restructure-commits` layout tool and ownership generator (`make test-commit-layout`) |
 | `envtest-ocp.yaml` | `envtest-ocp-reusable.yaml` | main, 4.22, 5.0 | – | CRD validation tests against OpenShift k8s versions; also runs on push |
 | `envtest-kube.yaml` | `envtest-kube-reusable.yaml` | main, 4.22, 5.0 | – | CRD validation tests against vanilla k8s versions; also runs on push |
@@ -200,9 +200,9 @@ sequenceDiagram
 2. **Gitlint** fails.
 3. **Fix Dependabot Commit Messages** fires on `workflow_run` (guarded by `conclusion == 'failure'` **and** `actor.login == 'dependabot[bot]'`).
 4. It amends the commit (rewriting `Updates <lib> from X to Y` lines into bullets) and force-pushes with `--force-with-lease`.
-5. The push re-runs the PR workflows on that branch whose event and path filters match the new commit — path-filtered ones such as **Docs Build** only re-run when their paths change — including Gitlint again.
+5. That push creates fresh runs for the PR workflows whose event and path filters match the new commit — path-filtered ones such as **Docs Build** only re-run when their paths change. Because the push is authenticated with `GITHUB_TOKEN` (the checkout token), the runs are attributed to `github-actions[bot]` and GitHub holds them in `action_required`: a maintainer must click **Approve workflows to run** on the PR (or `POST /repos/openshift/hypershift/actions/runs/<run_id>/approve`) before they start, including Gitlint.
 
-The loop terminates when Gitlint passes. Humans' PRs never hit this path — the actor guard requires `dependabot[bot]`.
+The loop completes when Gitlint passes on the approved re-run. Humans' PRs never hit this path — the actor guard requires `dependabot[bot]`.
 
 ### 3. Docs preview (pull requests)
 
