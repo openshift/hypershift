@@ -9,7 +9,7 @@ import (
 )
 
 // coreConfigMapBase is the base name of the per-CR core MachineConfig ConfigMap. No user copy
-// (userConfigCopyPrefix) or HAProxy ConfigMap name starts with it.
+// (userConfigCopyPrefix), NTO copy (ntoCopyPrefix), or HAProxy ConfigMap name starts with it.
 const coreConfigMapBase = "core-machineconfig"
 
 // coreConfigMapName is the per-CR name of the ConfigMap holding the pool's core MachineConfigs.

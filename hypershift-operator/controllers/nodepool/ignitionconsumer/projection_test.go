@@ -37,26 +37,28 @@ var (
 	}
 )
 
-// testProjection builds the projection for np-1.
+// testProjection builds the projection for np-1 with the live NTO output tracked.
 func testProjection(userConfigs []corev1.ConfigMap) projection {
-	return buildProjection("np-1", userConfigs, "core-data", testNTOConfigs, "haproxy-raw")
+	return buildProjection("np-1", userConfigs, "core-data", liveNTOCopies("np-1", testNTOConfigs), "haproxy-raw")
 }
 
-// TestBuildProjection pins the classification and that it is pure (no cluster writes): user copies
-// and the rendered core MachineConfigs are CR-owned ConfigMaps the consumer writes, NTO output is
-// referenced in place, all classified rollout; the HAProxy config is management-only.
+// TestBuildProjection pins the classification and that it is pure (no cluster writes): every rollout
+// input — user copies, the rendered core MachineConfigs, NTO copies — is a CR-owned ConfigMap the
+// consumer writes, classified rollout; the HAProxy config is management-only.
 func TestBuildProjection(t *testing.T) {
 	g := NewWithT(t)
 	p := testProjection(testUserConfigs)
 
 	userCopy := userConfigCopyName("np-1", "user-mc")
 	core := coreConfigMapName("np-1")
-	g.Expect(refNames(p.rolloutRefs)).To(Equal([]string{core, "nto-cfg", userCopy}))
+	ntoCopy := ntoCopyName("np-1", testNTOConfigs[0])
+	g.Expect(refNames(p.rolloutRefs)).To(Equal([]string{core, ntoCopy, userCopy}))
 	g.Expect(refNames(p.mgmtRefs)).To(Equal([]string{haproxyConfigMapName("np-1")}))
 	g.Expect(p.rolloutWrites).To(Equal(map[string]map[string]string{
 		userCopy: {configDataKey: "user-data"},
 		core:     {configDataKey: "core-data"},
 	}))
+	g.Expect(p.ntoWrites).To(Equal(map[string]map[string]string{ntoCopy: {configDataKey: "nto-data"}}))
 	g.Expect(p.mgmtWrites).To(Equal(map[string]map[string]string{haproxyConfigMapName("np-1"): {configDataKey: "haproxy-raw"}}))
 }
 
@@ -74,6 +76,7 @@ func TestUserConfigCopyName(t *testing.T) {
 		{name: "When a user ConfigMap name fits, it should not be shortened", sourceName: "user-mc", expectedName: "user-user-mc-np-1"},
 		{name: "When a user ConfigMap is named apiserver-haproxy, it should not collide with the HAProxy ConfigMap", sourceName: "apiserver-haproxy"},
 		{name: "When a user ConfigMap is named core-machineconfig, it should not collide with the core ConfigMap", sourceName: "core-machineconfig"},
+		{name: "When a user ConfigMap is named like an NTO copy, it should not collide with it", sourceName: "nto-copy-nto-cfg"},
 		{
 			name:       "When a long dotted user ConfigMap name is shortened right after a dot, it should still be a valid name",
 			sourceName: strings.Repeat("a.", 117) + "bbbbbbbbbb",
@@ -91,6 +94,7 @@ func TestUserConfigCopyName(t *testing.T) {
 			}
 			g.Expect(copyName).ToNot(Equal(haproxyConfigMapName("np-1")))
 			g.Expect(copyName).ToNot(Equal(coreConfigMapName("np-1")))
+			g.Expect(copyName).ToNot(Equal(ntoCopyName("np-1", testNTOConfigs[0])))
 
 			p := testProjection(userConfigs)
 			g.Expect(p.rolloutRefs).To(HaveLen(3), "every rollout ConfigMap name is distinct")
@@ -118,8 +122,18 @@ func TestWriteConfigMaps(t *testing.T) {
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(upToDate).To(BeFalse(), "missing ConfigMaps are not up to date")
 
-	g.Expect(writeConfigMaps(ctx, c, hcpNS, owner, p.rolloutWrites)).To(Succeed())
-	g.Expect(writeConfigMaps(ctx, c, hcpNS, owner, p.mgmtWrites)).To(Succeed())
+	g.Expect(writeConfigMaps(ctx, c, hcpNS, owner, p.rolloutWrites, false)).To(Succeed())
+	g.Expect(writeConfigMaps(ctx, c, hcpNS, owner, p.mgmtWrites, false)).To(Succeed())
+	g.Expect(writeConfigMaps(ctx, c, hcpNS, owner, p.ntoWrites, true)).To(Succeed())
+
+	// NTO copies are created immutable; the other projected ConfigMaps are not.
+	ntoCopy := &corev1.ConfigMap{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: ntoCopyName("np-1", testNTOConfigs[0])}, ntoCopy)).To(Succeed())
+	g.Expect(ntoCopy.Immutable).To(HaveValue(BeTrue()))
+	g.Expect(metav1.IsControlledBy(ntoCopy, owner)).To(BeTrue())
+	userCopy := &corev1.ConfigMap{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: userConfigCopyName("np-1", "user-mc")}, userCopy)).To(Succeed())
+	g.Expect(userCopy.Immutable).To(BeNil())
 
 	for name, data := range p.rolloutWrites {
 		cm := &corev1.ConfigMap{}
