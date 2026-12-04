@@ -1,7 +1,8 @@
 """Tests for verify-tekton-pipeline-pairs.py — covers normalise_cel(),
-check_pair(), find_pairs(), and orphan-detection functions."""
+check_pair(), find_pairs(), orphan-detection functions, and base-ref gating."""
 import importlib.util
 import os
+import subprocess
 import textwrap
 
 import pytest
@@ -17,6 +18,8 @@ check_pair = _mod.check_pair
 find_pairs = _mod.find_pairs
 find_orphaned_from_main = _mod.find_orphaned_from_main
 find_orphaned_pull_requests = _mod.find_orphaned_pull_requests
+resolve_base_ref = _mod.resolve_base_ref
+should_run_manifest_checks = _mod.should_run_manifest_checks
 
 
 # ---------------------------------------------------------------------------
@@ -543,3 +546,171 @@ class TestFindOrphanedPullRequests:
         assert len(orphans) == 2
         assert "alpha" in orphans[0]
         assert "beta" in orphans[1]
+
+
+# ---------------------------------------------------------------------------
+# Base-ref resolution and manifest-check gating
+#
+# The -from-main manifests require target_branch == "main". CI and the
+# override supply the real target; the local checked-out branch is the PR
+# head, so it must not be treated like a base ref. The unit tests above
+# always run.
+# ---------------------------------------------------------------------------
+
+_ALL_BASE_REF_ENVS = ("VERIFY_TEKTON_BASE_REF", "PULL_BASE_REF", "GITHUB_BASE_REF")
+
+
+def _fake_git(ref):
+    return subprocess.CompletedProcess([], 0, stdout=ref)
+
+
+class TestResolveBaseRef:
+    def test_override_env_wins(self, monkeypatch):
+        """VERIFY_TEKTON_BASE_REF takes precedence over CI-provided refs."""
+        monkeypatch.setenv("VERIFY_TEKTON_BASE_REF", "main")
+        monkeypatch.setenv("PULL_BASE_REF", "release-5.1")
+        monkeypatch.setenv("GITHUB_BASE_REF", "release-5.0")
+        assert resolve_base_ref() == ("main", "VERIFY_TEKTON_BASE_REF")
+
+    def test_prow_base_ref_used_in_ci(self, monkeypatch):
+        """Prow's PULL_BASE_REF is used when no override is set."""
+        monkeypatch.delenv("VERIFY_TEKTON_BASE_REF", raising=False)
+        monkeypatch.setenv("PULL_BASE_REF", "release-5.1")
+        monkeypatch.setenv("GITHUB_BASE_REF", "release-5.0")
+        assert resolve_base_ref() == ("release-5.1", "PULL_BASE_REF")
+
+    def test_github_base_ref_used_in_ci(self, monkeypatch):
+        """GitHub Actions' GITHUB_BASE_REF is used when Prow's is absent."""
+        monkeypatch.delenv("VERIFY_TEKTON_BASE_REF", raising=False)
+        monkeypatch.delenv("PULL_BASE_REF", raising=False)
+        monkeypatch.setenv("GITHUB_BASE_REF", "release-5.1")
+        assert resolve_base_ref() == ("release-5.1", "GITHUB_BASE_REF")
+
+    def test_refs_heads_prefix_stripped(self, monkeypatch):
+        monkeypatch.setenv("VERIFY_TEKTON_BASE_REF", "refs/heads/release-5.1")
+        assert resolve_base_ref() == (
+            "release-5.1", "VERIFY_TEKTON_BASE_REF")
+
+    def test_empty_env_values_are_ignored(self, monkeypatch):
+        monkeypatch.setenv("VERIFY_TEKTON_BASE_REF", "  ")
+        monkeypatch.setenv("PULL_BASE_REF", "")
+        monkeypatch.setenv("GITHUB_BASE_REF", "refs/heads/main")
+        assert resolve_base_ref() == ("main", "GITHUB_BASE_REF")
+
+    def test_falls_back_to_checked_out_branch(self, monkeypatch):
+        """Local runs report the checked-out branch as a local ref."""
+        for var in _ALL_BASE_REF_ENVS:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setattr(_mod.subprocess, "run",
+                            lambda *a, **k: _fake_git("my-feature\n"))
+        assert resolve_base_ref() == ("my-feature", "local")
+
+    def test_detached_head_is_unknown(self, monkeypatch):
+        """A detached HEAD must not be mistaken for a branch name."""
+        for var in _ALL_BASE_REF_ENVS:
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setattr(_mod.subprocess, "run",
+                            lambda *a, **k: _fake_git("HEAD\n"))
+        assert resolve_base_ref() == (None, None)
+
+    def test_git_failure_is_unknown(self, monkeypatch):
+        for var in _ALL_BASE_REF_ENVS:
+            monkeypatch.delenv(var, raising=False)
+
+        def _fail(*args, **kwargs):
+            raise subprocess.CalledProcessError(128, "git")
+
+        monkeypatch.setattr(_mod.subprocess, "run", _fail)
+        assert resolve_base_ref() == (None, None)
+
+
+class TestShouldRunManifestChecks:
+    def test_main_base_ref_runs(self):
+        assert should_run_manifest_checks("main", "PULL_BASE_REF", []) is True
+
+    def test_other_base_ref_skips(self):
+        assert should_run_manifest_checks(
+            "release-5.1", "PULL_BASE_REF", []) is False
+
+    def test_ci_release_branch_skips_even_with_pairs(self):
+        """A PR targeting a release branch skips, per the manifests' CEL."""
+        assert should_run_manifest_checks(
+            "release-5.0", "GITHUB_BASE_REF", ["pair"]) is False
+
+    def test_local_feature_branch_with_pairs_runs(self):
+        """A feature branch destined for main still gets checked locally."""
+        assert should_run_manifest_checks(
+            "my-feature", "local", ["pair"]) is True
+
+    def test_local_branch_without_pairs_skips(self):
+        """A local backport/release branch has no pairs to check."""
+        assert should_run_manifest_checks(
+            "my-feature", "local", []) is False
+
+    def test_local_main_without_pairs_runs(self):
+        """main must fail when its pairs are missing, even locally."""
+        assert should_run_manifest_checks("main", "local", []) is True
+
+    def test_unknown_ref_runs(self):
+        """An unknown ref fails closed: run the checks, do not skip them."""
+        assert should_run_manifest_checks(None, None, []) is True
+
+
+class TestMainGating:
+    def test_main_without_pairs_fails(self, tmp_path, monkeypatch, capsys):
+        """A PR targeting main still fails when there are no pairs."""
+        monkeypatch.setattr(_mod, "TEKTON_DIR", str(tmp_path))
+        monkeypatch.setattr(_mod, "resolve_base_ref",
+                            lambda: ("main", "PULL_BASE_REF"))
+        with pytest.raises(SystemExit) as exc:
+            _mod.main()
+        assert exc.value.code == 1
+        assert "no PipelineRun pairs" in capsys.readouterr().err
+
+    def test_release_branch_without_pairs_passes(
+            self, tmp_path, monkeypatch, capsys):
+        """A PR targeting a release branch runs Verify without pairs."""
+        monkeypatch.setattr(_mod, "TEKTON_DIR", str(tmp_path))
+        monkeypatch.setattr(_mod, "resolve_base_ref",
+                            lambda: ("release-5.1", "PULL_BASE_REF"))
+        with pytest.raises(SystemExit) as exc:
+            _mod.main()
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert "Skipping" in out
+        assert "release-5.1" in out
+
+    def test_local_branch_without_pairs_passes(
+            self, tmp_path, monkeypatch, capsys):
+        """A local backport/release branch is not a main failure."""
+        monkeypatch.setattr(_mod, "TEKTON_DIR", str(tmp_path))
+        monkeypatch.setattr(_mod, "resolve_base_ref",
+                            lambda: ("my-feature", "local"))
+        with pytest.raises(SystemExit) as exc:
+            _mod.main()
+        assert exc.value.code == 0
+        out = capsys.readouterr().out
+        assert "Skipping" in out
+        assert "my-feature" in out
+
+    def test_local_feature_branch_with_pairs_runs(
+            self, tmp_path, monkeypatch):
+        """A local feature branch carrying pairs runs the pair checks."""
+        _write_yaml(tmp_path, "comp-pull-request.yaml", _make_pr_doc("comp"))
+        _write_yaml(tmp_path, "comp-pull-request-from-main.yaml",
+                    _make_fm_doc("comp"))
+        monkeypatch.setattr(_mod, "TEKTON_DIR", str(tmp_path))
+        monkeypatch.setattr(_mod, "resolve_base_ref",
+                            lambda: ("my-feature", "local"))
+        with pytest.raises(SystemExit) as exc:
+            _mod.main()
+        assert exc.value.code == 0
+
+    def test_unknown_ref_without_pairs_fails(self, tmp_path, monkeypatch, capsys):
+        """An unknown ref runs the checks and fails instead of skipping."""
+        monkeypatch.setattr(_mod, "TEKTON_DIR", str(tmp_path))
+        monkeypatch.setattr(_mod, "resolve_base_ref", lambda: (None, None))
+        with pytest.raises(SystemExit) as exc:
+            _mod.main()
+        assert exc.value.code == 1
+        assert "cannot determine the base ref" in capsys.readouterr().err
