@@ -207,6 +207,7 @@ hostedclusters.hypershift.openshift.io:
   - AWSManagedDNS
   - ClusterUpdateAcceptRisks
   - ClusterVersionOperatorConfiguration
+  - ConsolePlacement
   - DeterministicLBIP
   - EtcdSharding
   - ExternalOIDC
@@ -289,6 +290,7 @@ hostedcontrolplanes.hypershift.openshift.io:
   - AWSManagedDNS
   - ClusterUpdateAcceptRisks
   - ClusterVersionOperatorConfiguration
+  - ConsolePlacement
   - DeterministicLBIP
   - EtcdSharding
   - ExternalOIDC

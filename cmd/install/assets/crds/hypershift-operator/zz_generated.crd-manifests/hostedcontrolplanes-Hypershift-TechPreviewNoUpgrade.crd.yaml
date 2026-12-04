@@ -3353,6 +3353,25 @@ spec:
                   propagated from the HostedCluster spec by the hypershift-operator.
                 minProperties: 1
                 properties:
+                  downloadsCertSecretName:
+                    description: |-
+                      downloadsCertSecretName is the name of a kubernetes.io/tls secret (with
+                      tls.crt/tls.key) in the hosted control plane namespace that provides the
+                      serving certificate for the CLI downloads hostname.
+                      When unset, the control plane operator provides a certificate for the
+                      downloads hostname signed by the control plane root CA, which is not
+                      trusted by browsers.
+                      The downloads certificate must be distinct from the console serving
+                      certificate (servingCertSecretName): serving both hostnames from one
+                      certificate lets browsers coalesce the console and downloads origins
+                      onto a single HTTP/2 connection behind an SNI-routed passthrough load
+                      balancer, which misroutes downloads requests to the console.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: downloadsCertSecretName must be a valid DNS1123 subdomain
+                      rule: self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
                   downloadsHostname:
                     description: |-
                       downloadsHostname is the externally visible hostname the CLI downloads
@@ -3410,11 +3429,19 @@ spec:
                       rule: self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
                 type: object
                 x-kubernetes-validations:
-                - message: hostname, servingCertSecretName and downloadsHostname require
-                    spec.console.placement to be control-plane
+                - message: hostname, servingCertSecretName, downloadsHostname and
+                    downloadsCertSecretName require spec.console.placement to be control-plane
                   rule: '(has(self.hostname) || has(self.servingCertSecretName) ||
-                    has(self.downloadsHostname)) ? (has(self.placement) && self.placement
-                    == ''control-plane'') : true'
+                    has(self.downloadsHostname) || has(self.downloadsCertSecretName))
+                    ? (has(self.placement) && self.placement == ''control-plane'')
+                    : true'
+                - message: 'servingCertSecretName and downloadsCertSecretName must
+                    not be equal: the console and downloads hostnames share the load
+                    balancer IP behind an SNI-routed passthrough router, and one certificate
+                    validating both origins lets browsers coalesce the two HTTP/2
+                    connections onto the console backend'
+                  rule: '!(has(self.servingCertSecretName) && has(self.downloadsCertSecretName)
+                    && self.servingCertSecretName == self.downloadsCertSecretName)'
               controlPlaneReleaseImage:
                 description: |-
                   controlPlaneReleaseImage specifies the desired OCP release payload for

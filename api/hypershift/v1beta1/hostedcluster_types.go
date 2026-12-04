@@ -1242,7 +1242,8 @@ type RoutePublishingStrategy struct {
 // ConsoleConfig specifies the externally visible console configuration for
 // the hosted cluster.
 // +kubebuilder:validation:MinProperties=1
-// +kubebuilder:validation:XValidation:rule=`(has(self.hostname) || has(self.servingCertSecretName) || has(self.downloadsHostname)) ? (has(self.placement) && self.placement == 'control-plane') : true`,message="hostname, servingCertSecretName and downloadsHostname require spec.console.placement to be control-plane"
+// +kubebuilder:validation:XValidation:rule=`(has(self.hostname) || has(self.servingCertSecretName) || has(self.downloadsHostname) || has(self.downloadsCertSecretName)) ? (has(self.placement) && self.placement == 'control-plane') : true`,message="hostname, servingCertSecretName, downloadsHostname and downloadsCertSecretName require spec.console.placement to be control-plane"
+// +kubebuilder:validation:XValidation:rule=`!(has(self.servingCertSecretName) && has(self.downloadsCertSecretName) && self.servingCertSecretName == self.downloadsCertSecretName)`,message="servingCertSecretName and downloadsCertSecretName must not be equal: the console and downloads hostnames share the load balancer IP behind an SNI-routed passthrough router, and one certificate validating both origins lets browsers coalesce the two HTTP/2 connections onto the console backend"
 type ConsoleConfig struct {
 	// placement determines where the console-operator runs: control-plane
 	// runs it as a hosted control-plane component serving the console
@@ -1279,6 +1280,23 @@ type ConsoleConfig struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
 	ServingCertSecretName string `json:"servingCertSecretName,omitempty"`
+
+	// downloadsCertSecretName is the name of a kubernetes.io/tls secret (with
+	// tls.crt/tls.key) in the hosted control plane namespace that provides the
+	// serving certificate for the CLI downloads hostname.
+	// When unset, the control plane operator provides a certificate for the
+	// downloads hostname signed by the control plane root CA, which is not
+	// trusted by browsers.
+	// The downloads certificate must be distinct from the console serving
+	// certificate (servingCertSecretName): serving both hostnames from one
+	// certificate lets browsers coalesce the console and downloads origins
+	// onto a single HTTP/2 connection behind an SNI-routed passthrough load
+	// balancer, which misroutes downloads requests to the console.
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')`,message="downloadsCertSecretName must be a valid DNS1123 subdomain"
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	DownloadsCertSecretName string `json:"downloadsCertSecretName,omitempty"`
 
 	// downloadsHostname is the externally visible hostname the CLI downloads
 	// are served on (e.g., downloads.example.com).

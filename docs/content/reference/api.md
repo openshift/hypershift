@@ -7358,6 +7358,28 @@ trusted by browsers.</p>
 </tr>
 <tr>
 <td>
+<code>downloadsCertSecretName</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>downloadsCertSecretName is the name of a kubernetes.io/tls secret (with
+tls.crt/tls.key) in the hosted control plane namespace that provides the
+serving certificate for the CLI downloads hostname.
+When unset, the control plane operator provides a certificate for the
+downloads hostname signed by the control plane root CA, which is not
+trusted by browsers.
+The downloads certificate must be distinct from the console serving
+certificate (servingCertSecretName): serving both hostnames from one
+certificate lets browsers coalesce the console and downloads origins
+onto a single HTTP/2 connection behind an SNI-routed passthrough load
+balancer, which misroutes downloads requests to the console.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>downloadsHostname</code></br>
 <em>
 string

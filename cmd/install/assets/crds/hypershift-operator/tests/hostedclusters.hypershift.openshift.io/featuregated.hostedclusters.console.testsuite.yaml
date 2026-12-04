@@ -120,7 +120,7 @@ tests:
           servicePublishingStrategy:
             type: Route
             route: {}
-    expectedError: "hostname, servingCertSecretName and downloadsHostname require spec.console.placement to be control-plane"
+    expectedError: "hostname, servingCertSecretName, downloadsHostname and downloadsCertSecretName require spec.console.placement to be control-plane"
 
   - name: When placement is guest with a hostname it should fail
     initial: |
@@ -160,7 +160,7 @@ tests:
           servicePublishingStrategy:
             type: Route
             route: {}
-    expectedError: "hostname, servingCertSecretName and downloadsHostname require spec.console.placement to be control-plane"
+    expectedError: "hostname, servingCertSecretName, downloadsHostname and downloadsCertSecretName require spec.console.placement to be control-plane"
 
   - name: When placement is not a valid value it should fail
     initial: |
@@ -211,6 +211,7 @@ tests:
           hostname: console.example.com
           downloadsHostname: downloads.example.com
           servingCertSecretName: my-console-cert
+          downloadsCertSecretName: my-downloads-cert
         dns:
           baseDomain: example.com
         platform:
@@ -444,3 +445,238 @@ tests:
             type: Route
             route: {}
     expectedError: "servingCertSecretName must be a valid DNS1123 subdomain"
+
+  # --- downloadsCertSecretName validation ---
+  - name: When downloadsCertSecretName is set without placement it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          downloadsCertSecretName: my-downloads-cert
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "hostname, servingCertSecretName, downloadsHostname and downloadsCertSecretName require spec.console.placement to be control-plane"
+  - name: When placement is guest with downloadsCertSecretName it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          placement: guest
+          downloadsCertSecretName: my-downloads-cert
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "hostname, servingCertSecretName, downloadsHostname and downloadsCertSecretName require spec.console.placement to be control-plane"
+  - name: When placement is control-plane with downloadsCertSecretName it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          placement: control-plane
+          downloadsCertSecretName: my-downloads-cert
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+  - name: When console.downloadsCertSecretName is not a valid DNS1123 subdomain it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          placement: control-plane
+          downloadsCertSecretName: Not_A_Valid.Name
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "downloadsCertSecretName must be a valid DNS1123 subdomain"
+  - name: When servingCertSecretName and downloadsCertSecretName are equal it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          placement: control-plane
+          servingCertSecretName: my-cert
+          downloadsCertSecretName: my-cert
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "servingCertSecretName and downloadsCertSecretName must not be equal"
+  - name: When servingCertSecretName and downloadsCertSecretName are distinct it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        console:
+          placement: control-plane
+          servingCertSecretName: my-console-cert
+          downloadsCertSecretName: my-downloads-cert
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
