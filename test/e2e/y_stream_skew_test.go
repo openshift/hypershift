@@ -180,16 +180,93 @@ func createNodePoolsInZones(t *testing.T, ctx context.Context, g Gomega, client 
 		// Set platform-specific configuration
 		switch hc.Spec.Platform.Type {
 		case hyperv1.AWSPlatform:
+			// Debug: Log what subnet information is available in the HostedCluster
+			t.Logf("DEBUG: HostedCluster AWS config inspection for zone %s:", zone)
+			if hc.Spec.Platform.AWS != nil {
+				if hc.Spec.Platform.AWS.CloudProviderConfig != nil {
+					if hc.Spec.Platform.AWS.CloudProviderConfig.Subnet != nil {
+						t.Logf("  CloudProviderConfig.Subnet.ID: %v", hc.Spec.Platform.AWS.CloudProviderConfig.Subnet.ID)
+						t.Logf("  CloudProviderConfig.Subnet.Filters: %v", hc.Spec.Platform.AWS.CloudProviderConfig.Subnet.Filters)
+					} else {
+						t.Logf("  CloudProviderConfig.Subnet: nil")
+					}
+					t.Logf("  CloudProviderConfig.Zone: %s", hc.Spec.Platform.AWS.CloudProviderConfig.Zone)
+					t.Logf("  CloudProviderConfig.VPC: %s", hc.Spec.Platform.AWS.CloudProviderConfig.VPC)
+				} else {
+					t.Logf("  CloudProviderConfig: nil")
+				}
+			}
+
+			// Try to use control plane subnet ID ONLY if it's in the same zone
+			var useExplicitSubnet bool
+			var controlPlaneSubnetID *string
+			var controlPlaneZone string
+
+			if hc.Spec.Platform.AWS != nil && hc.Spec.Platform.AWS.CloudProviderConfig != nil {
+				controlPlaneZone = hc.Spec.Platform.AWS.CloudProviderConfig.Zone
+				if hc.Spec.Platform.AWS.CloudProviderConfig.Subnet != nil &&
+					hc.Spec.Platform.AWS.CloudProviderConfig.Subnet.ID != nil {
+					controlPlaneSubnetID = hc.Spec.Platform.AWS.CloudProviderConfig.Subnet.ID
+					t.Logf("  Found control plane subnet ID: %s (zone: %s)", *controlPlaneSubnetID, controlPlaneZone)
+
+					// Only use this subnet if NodePool is in the same zone as control plane
+					if controlPlaneZone == zone {
+						useExplicitSubnet = true
+						t.Logf("  NodePool zone matches control plane zone - will use explicit subnet ID")
+					} else {
+						t.Logf("  NodePool zone (%s) differs from control plane zone (%s) - cannot reuse subnet", zone, controlPlaneZone)
+					}
+				}
+			}
+
 			np.Spec.Platform.AWS = &hyperv1.AWSNodePoolPlatform{
 				InstanceType: "m5.large",
 				RootVolume:   &hyperv1.Volume{Size: 64, Type: "gp3"},
 			}
-			// Don't set subnet - let the NodePool controller auto-select
-			// the appropriate subnet for each zone
+
+			if useExplicitSubnet && controlPlaneSubnetID != nil {
+				// Use explicit subnet ID (only when zones match)
+				np.Spec.Platform.AWS.Subnet = hyperv1.AWSResourceReference{
+					ID: controlPlaneSubnetID,
+				}
+				t.Logf("NodePool %s using explicit subnet ID: %s", np.Name, *controlPlaneSubnetID)
+			} else {
+				// Fallback: Use zone-only filter
+				np.Spec.Platform.AWS.Subnet = hyperv1.AWSResourceReference{
+					Filters: []hyperv1.Filter{
+						{
+							Name:   "availability-zone",
+							Values: []string{zone},
+						},
+					},
+				}
+				t.Logf("NodePool %s using zone-based subnet discovery for AZ: %s (no explicit ID available)", np.Name, zone)
+			}
 		}
 
 		g.Expect(client.Create(ctx, np)).To(Succeed())
 		t.Logf("Created NodePool %s with %d replicas (targeting zone %s)", np.Name, replicas, zone)
+
+		// Wait briefly for controller to reconcile and inspect status
+		time.Sleep(10 * time.Second)
+		created := &hyperv1.NodePool{}
+		if err := client.Get(ctx, crclient.ObjectKeyFromObject(np), created); err == nil {
+			t.Logf("NodePool %s status after creation:", np.Name)
+			if len(created.Status.Conditions) > 0 {
+				for _, cond := range created.Status.Conditions {
+					t.Logf("  Condition %s: %s (reason: %s, message: %s)",
+						cond.Type, cond.Status, cond.Reason, cond.Message)
+				}
+			} else {
+				t.Logf("  No status conditions yet")
+			}
+			if created.Status.Replicas > 0 {
+				t.Logf("  Replicas: %d", created.Status.Replicas)
+			}
+		} else {
+			t.Logf("Failed to get NodePool status: %v", err)
+		}
+
 		nodePools = append(nodePools, *np)
 	}
 
