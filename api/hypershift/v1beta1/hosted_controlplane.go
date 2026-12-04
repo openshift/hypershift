@@ -161,8 +161,9 @@ type HostedControlPlaneSpec struct {
 	// console specifies the externally visible console configuration for the
 	// hosted cluster: whether the console-operator runs in the control plane
 	// (placement), the hostnames the console and CLI downloads are served
-	// on, and the secret providing the console serving certificate. It is
-	// propagated from the HostedCluster spec by the hypershift-operator.
+	// on, and the secrets providing the console and CLI downloads serving
+	// certificates. It is propagated from the HostedCluster spec by the
+	// hypershift-operator.
 	// +optional
 	// +openshift:enable:FeatureGate=ConsolePlacement
 	Console ConsoleConfig `json:"console,omitzero"`

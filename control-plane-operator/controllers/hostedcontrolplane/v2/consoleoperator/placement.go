@@ -130,13 +130,15 @@ func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersio
 	}
 
 	// The floor exists because consoles in older payloads lack
-	// openshift/console#17185. An overridden console operand image supplies
-	// its own console, so the floor must not block it.
+	// openshift/console#17185, the console bridge's off-cluster CA trust: an
+	// older bridge cannot reach the guest API through the control-plane-side
+	// trust chain. An overridden console operand image supplies its own
+	// console, so the floor must not block it.
 	if !imageOverrides.Has(consoleComponent) {
 		version, err := semver.ParseTolerant(userReleaseVersion)
 		if err != nil || version.LT(MinUserReleaseWithConsolePlacement) {
 			return consolePlacementDisabled("ConsoleReleaseUnsupported",
-				"console placement requires a user release of "+MinUserReleaseWithConsolePlacement.String()+" or newer, because older console-operator images do not support control-plane placement")
+				"console placement requires a user release of "+MinUserReleaseWithConsolePlacement.String()+" or newer, because older console bridge images lack off-cluster CA trust (openshift/console#17185)")
 		}
 	}
 

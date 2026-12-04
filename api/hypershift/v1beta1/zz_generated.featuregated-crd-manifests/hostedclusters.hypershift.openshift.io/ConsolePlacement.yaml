@@ -2629,14 +2629,15 @@ spec:
                   console specifies the externally visible console configuration for the
                   hosted cluster: whether the console-operator runs in the control plane
                   (placement), the hostnames the console and CLI downloads are served
-                  on, and the secret providing the console serving certificate.
+                  on, and the secrets providing the console and CLI downloads serving
+                  certificates.
                   Setting placement to control-plane is the explicit opt-in for running
                   the console-operator as a control-plane component; the other fields
                   require it. When unset, the hostnames are derived from the hosted
                   cluster's API endpoint hostname by replacing the leading "api" label
                   with "console" (and "downloads" for CLI downloads), and the control
-                  plane operator provides a serving certificate for the derived console
-                  hostname.
+                  plane operator provides serving certificates for the derived console
+                  and downloads hostnames.
                 minProperties: 1
                 properties:
                   downloadsCertSecretName:

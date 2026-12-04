@@ -237,8 +237,10 @@ var (
 	// a hosted control-plane component instead. It is not part of
 	// manifestsToOmit because the omit is gated on the shared console
 	// placement gate: a cluster that has not opted into console placement
-	// keeps the in-guest console-operator. The omit is not skipped for IBM
-	// Cloud and PowerVS; the component runs on all platforms.
+	// keeps the in-guest console-operator. Console placement currently
+	// requires a GCP hosted control plane, but the omit itself is not
+	// restricted to GCP: should the gate later pass on other platforms, the
+	// in-guest operator must already be omitted there too.
 	consoleOperatorDeploymentManifest = "0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"
 )
 

@@ -97,7 +97,7 @@ const (
 	// the console-operator component on GCP hosted control planes. The value is
 	// propagated to the control plane operator via HYPERSHIFT_FEATURESET.
 	// owner: hcm-gcp-hcp@redhat.com
-	// alpha: v0.1.84
+	// alpha: v0.1.89
 	ConsolePlacement featuregate.Feature = "ConsolePlacement"
 )
 
