@@ -2879,7 +2879,7 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 		}
 	}
 
-	t.Run("When the operand routes exist on a PublicAndPrivate HCP, it should label them for the HCP router only and annotate the platform hostnames", func(t *testing.T) {
+	t.Run("When the operand routes exist on a PublicAndPrivate HCP, it should label them for the HCP router only", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
@@ -2900,20 +2900,46 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 
 		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
 
+		// No custom hostname is active: the Route host is the platform
+		// hostname, so the Route itself publishes the platform record and
+		// must stay visible to external-dns (no visibility label, no
+		// annotation, no platform DNS service).
 		route := manifests.ConsoleRoute(testNamespace)
 		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
 		g.Expect(route.Labels).To(HaveKeyWithValue(netutil.HCPRouteLabel, testNamespace))
 		g.Expect(route.Labels).ToNot(HaveKey(hyperv1.RouteVisibilityLabel))
 		g.Expect(route.Labels).ToNot(HaveKey(netutil.InternalRouteLabel))
-		g.Expect(route.Annotations).To(HaveKeyWithValue(hyperv1.ExternalDNSHostnameAnnotation, "console.example.com"))
+		g.Expect(route.Annotations).ToNot(HaveKey(hyperv1.ExternalDNSHostnameAnnotation))
+		for _, svc := range []*corev1.Service{
+			cpomanifests.ConsolePlatformExternalService(testNamespace),
+			cpomanifests.DownloadsPlatformExternalService(testNamespace),
+		} {
+			err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(svc), svc)
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}
 	})
 
-	t.Run("When a custom hostname is active on a public HCP, it should keep the platform hostname annotated on the Route", func(t *testing.T) {
+	// admittedRoute admits the Route at a router canonical hostname, the way
+	// the HCP router or the management cluster's router does.
+	admittedRoute := func(route *routev1.Route) *routev1.Route {
+		route.Status.Ingress = []routev1.RouteIngress{{
+			Host:                    route.Spec.Host,
+			RouterName:              "router",
+			RouterCanonicalHostname: "router-default.apps.example.com",
+			Conditions: []routev1.RouteIngressCondition{{
+				Type:   routev1.RouteAdmitted,
+				Status: corev1.ConditionTrue,
+			}},
+		}}
+		return route
+	}
+
+	t.Run("When a custom hostname is active on a public HCP, it should exclude the Route from external-dns and publish the platform record from a service", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
 		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate)
-		custom := operandRoute(manifests.ConsoleRouteName)
+		custom := admittedRoute(operandRoute(manifests.ConsoleRouteName))
 		custom.Spec.Host = "custom.example.com"
 		r := NewReconciler(fake.NewClientBuilder().
 			WithScheme(api.Scheme).
@@ -2922,14 +2948,106 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 
 		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
 
-		// The Route keeps serving the custom host for traffic while the
-		// external-dns annotation keeps the platform hostname published: the
-		// platform record survives the Route host switch because external-dns
-		// registers the annotation hostnames independently of spec.host.
+		// The Route keeps serving the custom host for traffic but is hidden
+		// from external-dns (the route-visibility label filter): the platform
+		// never publishes the customer's custom hostname. It carries no
+		// external-dns annotation either.
 		route := manifests.ConsoleRoute(testNamespace)
 		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
 		g.Expect(route.Spec.Host).To(Equal("custom.example.com"))
-		g.Expect(route.Annotations).To(HaveKeyWithValue(hyperv1.ExternalDNSHostnameAnnotation, "console.example.com"))
+		g.Expect(route.Labels).To(HaveKeyWithValue(hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate))
+		g.Expect(route.Annotations).ToNot(HaveKey(hyperv1.ExternalDNSHostnameAnnotation))
+
+		// The platform record comes from the platform DNS service instead:
+		// the platform hostname annotated, targeted at the admitting router's
+		// canonical hostname. The downloads Route serves its platform hostname
+		// and publishes it itself, so it needs no service.
+		svc := cpomanifests.ConsolePlatformExternalService(testNamespace)
+		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(svc), svc)).To(Succeed())
+		g.Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeExternalName))
+		g.Expect(svc.Spec.ExternalName).To(Equal("router-default.apps.example.com"))
+		g.Expect(svc.Annotations).To(HaveKeyWithValue(hyperv1.ExternalDNSHostnameAnnotation, "console.example.com"))
+		downloadsSvc := cpomanifests.DownloadsPlatformExternalService(testNamespace)
+		err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(downloadsSvc), downloadsSvc)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	t.Run("When a custom hostname is active but the Route is not admitted yet, it should exclude the Route and wait for admission", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate)
+		custom := operandRoute(manifests.ConsoleRouteName)
+		custom.Spec.Host = "custom.example.com"
+		r := NewReconciler(fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithObjects(custom).
+			Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
+
+		// The exclusion applies immediately; the platform DNS service waits
+		// for an admitted router canonical hostname to target (the next
+		// reconcile after admission converges).
+		route := manifests.ConsoleRoute(testNamespace)
+		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+		g.Expect(route.Labels).To(HaveKeyWithValue(hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate))
+		svc := cpomanifests.ConsolePlatformExternalService(testNamespace)
+		err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(svc), svc)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	t.Run("When the custom hostname is no longer active, it should unhide the Route and remove the platform DNS service", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate)
+		stale := operandRoute(manifests.ConsoleRouteName)
+		stale.Labels = map[string]string{hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate}
+		staleSvc := cpomanifests.ConsolePlatformExternalService(testNamespace)
+		staleSvc.Annotations = map[string]string{hyperv1.ExternalDNSHostnameAnnotation: "console.example.com"}
+		staleSvc.Spec.Type = corev1.ServiceTypeExternalName
+		staleSvc.Spec.ExternalName = "router-default.apps.example.com"
+		r := NewReconciler(fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithObjects(stale, staleSvc).
+			Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
+
+		// The Route host is the platform hostname again, so the Route
+		// publishes the platform record itself: no exclusion label and no
+		// service.
+		route := manifests.ConsoleRoute(testNamespace)
+		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+		g.Expect(route.Labels).ToNot(HaveKey(hyperv1.RouteVisibilityLabel))
+		svc := cpomanifests.ConsolePlatformExternalService(testNamespace)
+		err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(svc), svc)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	t.Run("When a private HCP carries a stale platform DNS service, it should remove it", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPrivate)
+		staleSvc := cpomanifests.ConsolePlatformExternalService(testNamespace)
+		staleSvc.Annotations = map[string]string{hyperv1.ExternalDNSHostnameAnnotation: "console.example.com"}
+		staleSvc.Spec.Type = corev1.ServiceTypeExternalName
+		staleSvc.Spec.ExternalName = "router-default.apps.example.com"
+		r := NewReconciler(fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithObjects(operandRoute(manifests.ConsoleRouteName), staleSvc).
+			Build(), testIngressDomain)
+
+		g.Expect(r.ReconcileConsoleRoutes(context.Background(), hcp, platformHostnames())).To(Succeed())
+
+		// On private HCPs external-dns ignores the Routes and the PSC
+		// ExternalName services provide the DNS, so a leftover public-path
+		// service must not keep publishing a record.
+		svc := cpomanifests.ConsolePlatformExternalService(testNamespace)
+		err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(svc), svc)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 
 	t.Run("When the platform hostname does not resolve on a public HCP, it should remove a stale annotation", func(t *testing.T) {

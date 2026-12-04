@@ -35,6 +35,7 @@ import (
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 type InfrastructureStatus struct {
@@ -221,20 +222,28 @@ func areLoadBalancersReady(hcp *hyperv1.HostedControlPlane, s InfrastructureStat
 }
 
 // ReconcileConsoleRoutes labels the console and downloads Routes the
-// console-operator creates in placement mode. The operator does not know the
-// HCP's visibility, so the CPO owns the labeling (see
-// netutil.LabelRouteForHCP): private-only clusters get the private and
-// internal labels, and the HCP router label is applied or removed per
-// LabelHCPRoutes. Routes the operator has not created yet are skipped
-// without an error; the periodic requeues pick them up. Call this before
-// route admission so the HCP router admits the Routes in the same pass.
+// console-operator creates in placement mode and enforces the platform DNS
+// invariant on them: the platform always publishes the platform hostname and
+// never publishes a custom hostname (the customer owns the custom record and
+// CNAMEs it to the platform hostname).
 //
-// It also publishes the platform hostnames on public HCPs through the
-// external-dns hostname annotation (see
-// reconcileConsoleRouteExternalDNSAnnotation); the caller passes the
-// platform hostname per console operand Route name, resolved with
-// consoleoperator.ResolveConsoleOperandHostnames.
+// The operator does not know the HCP's visibility, so the CPO owns the
+// labeling (see netutil.LabelRouteForHCP): private-only clusters get the
+// private and internal labels, and the HCP router label is applied or
+// removed per LabelHCPRoutes. Routes the operator has not created yet are
+// skipped without an error; the periodic requeues pick them up. Call this
+// before route admission so the HCP router admits the Routes in the same
+// pass.
+//
+// On public HCPs a Route serving a custom hostname is excluded from
+// external-dns entirely (the route-visibility label, the same filter that
+// hides private Routes), because external-dns's openshift-route source
+// registers the Route's host; the platform record is then published by the
+// platform DNS services instead (see reconcileConsolePlatformDNSServices).
+// The caller passes the platform hostname per console operand Route name,
+// resolved with consoleoperator.ResolveConsoleOperandHostnames.
 func (r *Reconciler) ReconcileConsoleRoutes(ctx context.Context, hcp *hyperv1.HostedControlPlane, platformHostnames map[string]string) error {
+	routes := map[string]*routev1.Route{}
 	for _, route := range []*routev1.Route{
 		manifests.ConsoleRoute(hcp.Namespace),
 		manifests.DownloadsRoute(hcp.Namespace),
@@ -247,10 +256,17 @@ func (r *Reconciler) ReconcileConsoleRoutes(ctx context.Context, hcp *hyperv1.Ho
 			}
 			return fmt.Errorf("failed to get the %s route: %w", route.Name, err)
 		}
+		routes[route.Name] = route
 
 		originalRoute := route.DeepCopy()
 		netutil.LabelRouteForHCP(hcp, route)
-		reconcileConsoleRouteExternalDNSAnnotation(hcp, route, platformHostnames[route.Name])
+		excludeConsoleRouteFromExternalDNS(hcp, route, platformHostnames[route.Name])
+		// The Route must not publish DNS annotations: platform records come
+		// from the Route's own host or the platform DNS services, never from
+		// an annotation external-dns would register on top of the host.
+		if route.Annotations != nil {
+			delete(route.Annotations, hyperv1.ExternalDNSHostnameAnnotation)
+		}
 		if !equality.Semantic.DeepEqual(originalRoute.Labels, route.Labels) ||
 			!equality.Semantic.DeepEqual(originalRoute.Annotations, route.Annotations) {
 			if err := r.Client.Patch(ctx, route, client.MergeFrom(originalRoute)); err != nil {
@@ -258,33 +274,110 @@ func (r *Reconciler) ReconcileConsoleRoutes(ctx context.Context, hcp *hyperv1.Ho
 			}
 		}
 	}
+	return r.reconcileConsolePlatformDNSServices(ctx, hcp, routes, platformHostnames)
+}
+
+// consoleRouteHasCustomHost reports whether the Route serves a hostname other
+// than the platform hostname: the custom-hostname mode, whose DNS record is
+// the customer's, not the platform's.
+func consoleRouteHasCustomHost(route *routev1.Route, platformHostname string) bool {
+	routeHost := strings.TrimSuffix(route.Spec.Host, ".")
+	return routeHost != "" && platformHostname != "" && !strings.EqualFold(routeHost, platformHostname)
+}
+
+// excludeConsoleRouteFromExternalDNS hides a custom-host console Route from
+// external-dns on public HCPs. external-dns runs with a label filter that
+// ignores Routes labeled route-visibility=private (the same mechanism that
+// hides the Routes of private-only HCPs); that is the only effect of the
+// label — route admission and serving are keyed on other labels. Run it
+// after netutil.LabelRouteForHCP, which clears the visibility label on
+// public HCPs.
+func excludeConsoleRouteFromExternalDNS(hcp *hyperv1.HostedControlPlane, route *routev1.Route, platformHostname string) {
+	if !netutil.IsPublicHCP(hcp) || !consoleRouteHasCustomHost(route, platformHostname) {
+		return
+	}
+	if route.Labels == nil {
+		route.Labels = map[string]string{}
+	}
+	route.Labels[hyperv1.RouteVisibilityLabel] = hyperv1.RouteVisibilityPrivate
+}
+
+// reconcileConsolePlatformDNSServices enforces the platform DNS invariant on
+// the public path: while a custom hostname is active on a console operand
+// Route, the Route is excluded from external-dns, so an ExternalName Service
+// (annotated with the platform hostname, pointing at the admitting router's
+// canonical hostname, mirroring the private-link controllers' services)
+// publishes the platform record instead — external-dns's service source
+// creates a CNAME for it. The custom hostname itself is never published: its
+// record is the customer's.
+//
+// When no custom hostname is active the Route publishes the platform
+// hostname itself, so the service is removed. A Route that is not admitted
+// yet has no router canonical hostname to target; the service is then left
+// untouched and the next reconcile (after admission) converges.
+func (r *Reconciler) reconcileConsolePlatformDNSServices(ctx context.Context, hcp *hyperv1.HostedControlPlane, routes map[string]*routev1.Route, platformHostnames map[string]string) error {
+	for _, name := range manifests.ConsoleOperandRouteNames() {
+		var svc *corev1.Service
+		switch name {
+		case manifests.ConsoleRouteName:
+			svc = cpomanifests.ConsolePlatformExternalService(hcp.Namespace)
+		case manifests.DownloadsRouteName:
+			svc = cpomanifests.DownloadsPlatformExternalService(hcp.Namespace)
+		}
+
+		route := routes[name]
+		if netutil.IsPublicHCP(hcp) && route != nil && consoleRouteHasCustomHost(route, platformHostnames[name]) {
+			if target := routerCanonicalHostname(route); target != "" {
+				if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
+					return reconcileConsolePlatformDNSService(svc, hcp, platformHostnames[name], target)
+				}); err != nil {
+					return fmt.Errorf("failed to reconcile the %s platform DNS service: %w", name, err)
+				}
+			}
+			continue
+		}
+
+		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, svc); err != nil {
+			return fmt.Errorf("failed to delete the %s platform DNS service: %w", name, err)
+		}
+	}
 	return nil
 }
 
-// reconcileConsoleRouteExternalDNSAnnotation enforces the platform-hostname
-// invariant on a console operand Route for the public DNS path: the platform
-// default console hostname must remain published and stable regardless of
-// custom hostnames, because it is the CNAME target for customer names.
-//
-// On public HCPs external-dns sources the DNS records from the Routes
-// themselves (--source=openshift-route): it registers the Route host AND
-// every hostname in the external-dns hostname annotation, all targeted at
-// the admitting router's canonical hostname. Annotating the Route with the
-// platform hostname therefore keeps the platform record independent of the
-// Route's spec.host: when the host switches to a custom hostname, the
-// platform record survives instead of being pruned. On private HCPs
-// external-dns ignores the Routes entirely (the route-visibility label
-// filter) and the PSC ExternalName services provide the DNS, so the
-// annotation is removed there.
-func reconcileConsoleRouteExternalDNSAnnotation(hcp *hyperv1.HostedControlPlane, route *routev1.Route, platformHostname string) {
-	if route.Annotations == nil {
-		route.Annotations = map[string]string{}
+// reconcileConsolePlatformDNSService configures the ExternalName Service that
+// publishes a console operand's platform hostname while a custom hostname is
+// active on its Route. The external-dns hostname annotation carries the
+// platform hostname only — the custom hostname never appears in a platform
+// DNS object — and spec.ExternalName targets the admitting router's canonical
+// hostname.
+func reconcileConsolePlatformDNSService(svc *corev1.Service, hcp *hyperv1.HostedControlPlane, hostName, target string) error {
+	ownerRef := config.OwnerRefFrom(hcp)
+	ownerRef.ApplyTo(svc)
+	if svc.Annotations == nil {
+		svc.Annotations = map[string]string{}
 	}
-	if netutil.IsPublicHCP(hcp) && platformHostname != "" {
-		route.Annotations[hyperv1.ExternalDNSHostnameAnnotation] = platformHostname
-	} else {
-		delete(route.Annotations, hyperv1.ExternalDNSHostnameAnnotation)
+	svc.Annotations[hyperv1.ExternalDNSHostnameAnnotation] = hostName
+	svc.Spec.Type = corev1.ServiceTypeExternalName
+	svc.Spec.ExternalName = target
+	return nil
+}
+
+// routerCanonicalHostname returns the canonical hostname of the first
+// admitted ingress of the Route: the DNS target external-dns would register
+// for the Route's own host, which is the target the platform record must
+// carry to reach the same router.
+func routerCanonicalHostname(route *routev1.Route) string {
+	for _, ing := range route.Status.Ingress {
+		if ing.RouterCanonicalHostname == "" {
+			continue
+		}
+		for _, condition := range ing.Conditions {
+			if condition.Type == routev1.RouteAdmitted && condition.Status == corev1.ConditionTrue {
+				return strings.TrimSuffix(ing.RouterCanonicalHostname, ".")
+			}
+		}
 	}
+	return ""
 }
 
 func (r *Reconciler) AdmitHCPManagedRoutes(ctx context.Context, hcp *hyperv1.HostedControlPlane, privateRouterHost, externalRouterHost string) error {

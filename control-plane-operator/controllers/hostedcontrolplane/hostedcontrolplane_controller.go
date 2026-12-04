@@ -1507,8 +1507,9 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 
 	// Label the console-operator-created console and downloads Routes per the
 	// HCP's visibility before route admission, so the HCP router picks them up
-	// in the same pass, and publish the platform hostnames on public HCPs so
-	// the platform DNS records survive a console Route host switch.
+	// in the same pass, and enforce the platform DNS invariant on them: the
+	// platform hostname stays published and a custom hostname is never
+	// published (the customer owns the custom record).
 	if err := infra.NewReconciler(r.Client, r.DefaultIngressDomain).
 		ReconcileConsoleRoutes(ctx, hcp, consoleoperatorv2.ResolveConsoleOperandHostnames(hcp)); err != nil {
 		return fmt.Errorf("failed to reconcile console routes: %w", err)

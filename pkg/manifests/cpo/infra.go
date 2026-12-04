@@ -99,6 +99,34 @@ func DownloadsExternalPrivateService(hostedClusterNamespace string) *corev1.Serv
 	}
 }
 
+// ConsolePlatformExternalService returns the ExternalName Service the infra
+// reconciler maintains for the platform console hostname on public HCPs while
+// a custom hostname is active on the console Route. The Route is excluded
+// from external-dns then (the route-visibility label), so this service
+// (annotated with the external-dns hostname and pointing at the admitting
+// router's canonical hostname) is what keeps the platform record published.
+func ConsolePlatformExternalService(hostedClusterNamespace string) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "console-platform-external",
+			Namespace: hostedClusterNamespace,
+		},
+	}
+}
+
+// DownloadsPlatformExternalService returns the ExternalName Service the infra
+// reconciler maintains for the platform CLI downloads hostname on public HCPs
+// while a custom hostname is active on the downloads Route, mirroring
+// ConsolePlatformExternalService.
+func DownloadsPlatformExternalService(hostedClusterNamespace string) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "downloads-platform-external",
+			Namespace: hostedClusterNamespace,
+		},
+	}
+}
+
 func RouterPublicService(ns string) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{

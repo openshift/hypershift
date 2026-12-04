@@ -49,9 +49,11 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 			// them from its --console-url/--downloads-url values, while the
 			// CPO labels and admits them and publishes the platform hostnames
 			// (the PSC ExternalName services on private clusters, the
-			// external-dns annotation on the Routes on public clusters). The
+			// platform DNS services on public clusters carrying a custom
+			// hostname). The platform never publishes a custom hostname; the
 			// flag stays untouched for deployers that want the operator to
-			// manage the Route host explicitly.
+			// manage the Route host explicitly, and the DNS record for such a
+			// host is the customer's.
 		}
 	})
 
