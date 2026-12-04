@@ -58,9 +58,16 @@ func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadC
 		featureSetForPayloadFilter = "Default"
 	}
 
-	releaseVersion, err := semver.Parse(cpContext.ReleaseImageProvider.Version())
+	// Bootstrap sets capabilities on the guest ClusterVersion. Use the guest
+	// version so we do not enable a capability missing from its payload when
+	// the control plane is on a newer release.
+	release := cpContext.UserReleaseImageProvider
+	if release == nil {
+		release = cpContext.ReleaseImageProvider
+	}
+	releaseVersion, err := semver.Parse(release.Version())
 	if err != nil {
-		return fmt.Errorf("failed to parse control plane release version: %w", err)
+		return fmt.Errorf("failed to parse guest release version: %w", err)
 	}
 
 	// The CVO prepare-payload script needs the ReleaseImage digest for disconnected environments.
@@ -74,10 +81,31 @@ func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadC
 		return fmt.Errorf("failed to discover CVO release image: %w", err)
 	}
 
+	script := preparePayloadScript(cpContext.HCP.Spec.Platform.Type, reconcilerpolicy.HCPOAuthEnabled(cpContext.HCP), featureSetForPayloadFilter)
+	if cvo.workloadOptions.PayloadFilter != "" {
+		// Filter the same local payload that bootstrap and CVO will consume.
+		// If a copy or filter command fails, do not start either consumer.
+		script = "set -e\n" + script + "\n" + cvo.workloadOptions.PayloadFilter
+	}
+	// Mark the Pod template so the annotation reaches the ReplicaSet and Pods.
+	// A marked Deployment alone does not prove the old Pods have stopped.
+	for key, value := range cvo.workloadOptions.PodTemplateAnnotations {
+		if deployment.Spec.Template.Annotations == nil {
+			deployment.Spec.Template.Annotations = map[string]string{}
+		}
+		deployment.Spec.Template.Annotations[key] = value
+	}
+	if cvo.workloadOptions.Recreate {
+		// Set the strategy in the same update as the new template. Changing the
+		// template first could start a rolling update and keep the old CVO alive
+		// while the replacement is blocked in bootstrap. Replace the whole
+		// strategy to clear the default RollingUpdate settings.
+		deployment.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
+	}
 	podspec.UpdateContainer("prepare-payload", deployment.Spec.Template.Spec.InitContainers, func(c *corev1.Container) {
 		c.Args = []string{
 			"-c",
-			preparePayloadScript(cpContext.HCP.Spec.Platform.Type, reconcilerpolicy.HCPOAuthEnabled(cpContext.HCP), featureSetForPayloadFilter),
+			script,
 		}
 		c.Image = dataPlaneReleaseImage
 	})
