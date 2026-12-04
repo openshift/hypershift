@@ -1,6 +1,8 @@
 package consoleoperator
 
 import (
+	"strings"
+
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/capabilities"
 
@@ -77,9 +79,13 @@ func ConsolePlacementRequested(hcp *hyperv1.HostedControlPlane) bool {
 //   - the Console capability is not disabled,
 //   - the user release meets MinUserReleaseWithConsolePlacement, unless the
 //     console operand image is overridden (the payload console is then not
-//     used), and
+//     used),
+//   - both serving certificate secrets are set when the
+//     DisablePKIReconciliation annotation is present (it disables the
+//     component's certificate fallbacks), and
 //   - the console hostname resolves: spec.console.hostname when set, else
-//     derived from the API endpoint hostname.
+//     derived from the API endpoint hostname, and distinct from the CLI
+//     downloads hostname.
 //
 // A hostname that cannot be derived (the API endpoint does not start with
 // the "api" label, e.g. a load balancer or IP host) disables placement
@@ -110,6 +116,19 @@ func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersio
 			"the Console capability is disabled, so console placement is disabled; enable the Console capability to run the console-operator as a control-plane component")
 	}
 
+	// The DisablePKIReconciliation annotation turns off the component's
+	// serving-certificate fallbacks, so both certificate secrets must be
+	// user-provided then. Check it here (not only in the component's config
+	// resolution) so every consumer of the gate agrees: the component is
+	// disabled, the CVO keeps the in-guest operator, and the condition says
+	// why, instead of the component erroring on every reconcile.
+	if _, disabled := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; disabled {
+		if hcp.Spec.Console.ServingCertSecretName == "" || hcp.Spec.Console.DownloadsCertSecretName == "" {
+			return consolePlacementDisabled("ConsoleCertificatesRequired",
+				"the "+hyperv1.DisablePKIReconciliationAnnotation+" annotation disables the control plane PKI reconciliation, so spec.console.servingCertSecretName and spec.console.downloadsCertSecretName must both be set when console placement is requested")
+		}
+	}
+
 	// The floor exists because consoles in older payloads lack
 	// openshift/console#17185. An overridden console operand image supplies
 	// its own console, so the floor must not block it.
@@ -130,6 +149,16 @@ func EvaluateConsolePlacement(hcp *hyperv1.HostedControlPlane, userReleaseVersio
 		// once it is. This is normal bootstrap progression, not a user error.
 		return consolePlacementDisabled("ConsoleHostnamePending",
 			"the console hostname will be derived from the API endpoint hostname once the API endpoint is known")
+	}
+
+	// The console and downloads hostnames must never collide: both resolve
+	// to the same router IP behind the SNI-routed passthrough, and sharing a
+	// host would put both Routes on one backend. An explicit collision is
+	// rejected by CEL at admission; this guards the derived case (a console
+	// hostname whose leading label is "downloads").
+	if downloadsHostname := resolveDownloadsHostname(hcp, hostname); strings.EqualFold(downloadsHostname, hostname) {
+		return consolePlacementDisabled("ConsoleHostnameCollision",
+			"the console hostname "+hostname+" and the CLI downloads hostname "+downloadsHostname+" must differ: both resolve to the same load balancer IP behind an SNI-routed passthrough router")
 	}
 
 	return ConsolePlacement{

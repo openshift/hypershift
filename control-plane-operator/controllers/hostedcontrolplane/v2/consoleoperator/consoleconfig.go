@@ -110,6 +110,15 @@ func ResolveConsoleHostname(hcp *hyperv1.HostedControlPlane) (string, error) {
 			apiHostname,
 		)
 	}
+	if len(labels) < 2 {
+		// A single-label "api" endpoint has no domain to derive from:
+		// replacing the label would yield the bare hostname "console", not
+		// an FQDN. The console hostname must be set explicitly then.
+		return "", fmt.Errorf(
+			"cannot derive the console hostname from the API endpoint hostname %s: it is a single-label hostname; set spec.console.hostname explicitly",
+			apiHostname,
+		)
+	}
 	labels[0] = "console"
 	return strings.Join(labels, "."), nil
 }

@@ -2598,7 +2598,7 @@ spec:
                     type: string
                     x-kubernetes-validations:
                     - message: downloadsCertSecretName must be a valid DNS1123 subdomain
-                      rule: self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                   downloadsHostname:
                     description: |-
                       downloadsHostname is the externally visible hostname the CLI downloads
@@ -2653,7 +2653,7 @@ spec:
                     type: string
                     x-kubernetes-validations:
                     - message: servingCertSecretName must be a valid DNS1123 subdomain
-                      rule: self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                 type: object
                 x-kubernetes-validations:
                 - message: hostname, servingCertSecretName, downloadsHostname and
@@ -2669,6 +2669,12 @@ spec:
                     connections onto the console backend'
                   rule: '!(has(self.servingCertSecretName) && has(self.downloadsCertSecretName)
                     && self.servingCertSecretName == self.downloadsCertSecretName)'
+                - message: 'hostname and downloadsHostname must not be equal: both
+                    hostnames resolve to the same load balancer IP behind an SNI-routed
+                    passthrough router, and sharing one host puts both Routes on a
+                    single backend'
+                  rule: '!(has(self.hostname) && has(self.downloadsHostname) && self.hostname
+                    == self.downloadsHostname)'
               controlPlaneReleaseImage:
                 description: |-
                   controlPlaneReleaseImage specifies the desired OCP release payload for

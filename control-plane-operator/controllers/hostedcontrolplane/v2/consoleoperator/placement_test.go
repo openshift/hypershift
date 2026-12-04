@@ -7,6 +7,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -69,6 +70,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 		userVersion      string
 		featureGateOn    bool
 		imageOverrides   sets.Set[string]
+		annotations      map[string]string
 		expectedEnabled  bool
 		expectedHostname string
 		expectedReason   string
@@ -194,6 +196,69 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 			expectedEnabled:  true,
 			expectedHostname: "console.example.com",
 		},
+		{
+			name:            "When the DisablePKIReconciliation annotation is set without certificate secrets, it should report the certificate reason",
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "console.example.com"},
+			platform:        hyperv1.GCPPlatform,
+			userVersion:     "5.1.0-ec.3",
+			featureGateOn:   true,
+			annotations:     map[string]string{hyperv1.DisablePKIReconciliationAnnotation: ""},
+			expectedReason:  "ConsoleCertificatesRequired",
+		},
+		{
+			name: "When the DisablePKIReconciliation annotation is set with only the console certificate secret, it should report the certificate reason",
+			console: hyperv1.ConsoleConfig{
+				Placement:             hyperv1.ConsolePlacementControlPlane,
+				Hostname:              "console.example.com",
+				ServingCertSecretName: "my-console-cert",
+			},
+			platform:       hyperv1.GCPPlatform,
+			userVersion:    "5.1.0-ec.3",
+			featureGateOn:  true,
+			annotations:    map[string]string{hyperv1.DisablePKIReconciliationAnnotation: ""},
+			expectedReason: "ConsoleCertificatesRequired",
+		},
+		{
+			name: "When the DisablePKIReconciliation annotation is set with both certificate secrets, it should enable",
+			console: hyperv1.ConsoleConfig{
+				Placement:              hyperv1.ConsolePlacementControlPlane,
+				Hostname:               "console.example.com",
+				ServingCertSecretName:   "my-console-cert",
+				DownloadsCertSecretName: "my-downloads-cert",
+			},
+			platform:         hyperv1.GCPPlatform,
+			userVersion:      "5.1.0-ec.3",
+			featureGateOn:    true,
+			annotations:      map[string]string{hyperv1.DisablePKIReconciliationAnnotation: ""},
+			expectedEnabled:  true,
+			expectedHostname: "console.example.com",
+		},
+		{
+			name:            "When the console hostname equals the downloads hostname, it should report the collision reason",
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, Hostname: "downloads.example.com"},
+			platform:        hyperv1.GCPPlatform,
+			userVersion:     "5.1.0-ec.3",
+			featureGateOn:   true,
+			expectedReason:  "ConsoleHostnameCollision",
+		},
+		{
+			name:            "When the console hostname derives to the downloads hostname, it should report the collision reason",
+			console:         hyperv1.ConsoleConfig{Placement: hyperv1.ConsolePlacementControlPlane, DownloadsHostname: "console.example.com"},
+			platform:        hyperv1.GCPPlatform,
+			apiHost:         "api.example.com",
+			userVersion:     "5.1.0-ec.3",
+			featureGateOn:   true,
+			expectedReason:  "ConsoleHostnameCollision",
+		},
+		{
+			name:           "When the API endpoint is a single-label hostname, it should report the derivation reason",
+			console:        requestConsole,
+			platform:       hyperv1.GCPPlatform,
+			apiHost:        "api",
+			userVersion:    "5.1.0-ec.3",
+			featureGateOn:  true,
+			expectedReason: "ConsoleHostnameNotDerivable",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -203,6 +268,7 @@ func TestEvaluateConsolePlacement(t *testing.T) {
 			g := NewWithT(t)
 
 			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Annotations: tc.annotations},
 				Spec: hyperv1.HostedControlPlaneSpec{
 					Platform:     hyperv1.PlatformSpec{Type: tc.platform},
 					Capabilities: tc.capabilities,

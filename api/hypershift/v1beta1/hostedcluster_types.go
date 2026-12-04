@@ -1244,6 +1244,7 @@ type RoutePublishingStrategy struct {
 // +kubebuilder:validation:MinProperties=1
 // +kubebuilder:validation:XValidation:rule=`(has(self.hostname) || has(self.servingCertSecretName) || has(self.downloadsHostname) || has(self.downloadsCertSecretName)) ? (has(self.placement) && self.placement == 'control-plane') : true`,message="hostname, servingCertSecretName, downloadsHostname and downloadsCertSecretName require spec.console.placement to be control-plane"
 // +kubebuilder:validation:XValidation:rule=`!(has(self.servingCertSecretName) && has(self.downloadsCertSecretName) && self.servingCertSecretName == self.downloadsCertSecretName)`,message="servingCertSecretName and downloadsCertSecretName must not be equal: the console and downloads hostnames share the load balancer IP behind an SNI-routed passthrough router, and one certificate validating both origins lets browsers coalesce the two HTTP/2 connections onto the console backend"
+// +kubebuilder:validation:XValidation:rule=`!(has(self.hostname) && has(self.downloadsHostname) && self.hostname == self.downloadsHostname)`,message="hostname and downloadsHostname must not be equal: both hostnames resolve to the same load balancer IP behind an SNI-routed passthrough router, and sharing one host puts both Routes on a single backend"
 type ConsoleConfig struct {
 	// placement determines where the console-operator runs: control-plane
 	// runs it as a hosted control-plane component serving the console
@@ -1275,7 +1276,7 @@ type ConsoleConfig struct {
 	// When unset, the control plane operator provides a certificate for the
 	// console hostname signed by the control plane root CA, which is not
 	// trusted by browsers.
-	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')`,message="servingCertSecretName must be a valid DNS1123 subdomain"
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="servingCertSecretName must be a valid DNS1123 subdomain"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
@@ -1292,7 +1293,7 @@ type ConsoleConfig struct {
 	// certificate lets browsers coalesce the console and downloads origins
 	// onto a single HTTP/2 connection behind an SNI-routed passthrough load
 	// balancer, which misroutes downloads requests to the console.
-	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')`,message="downloadsCertSecretName must be a valid DNS1123 subdomain"
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="downloadsCertSecretName must be a valid DNS1123 subdomain"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
