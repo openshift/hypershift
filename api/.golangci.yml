@@ -120,6 +120,13 @@ linters:
           - kubeapilinter
         path: hypershift/v1beta1/hosted_controlplane.go
         text: 'nobools: field HostedControlPlaneSpec.FIPS should not use a bool. Use a string type with meaningful constant values as an enum.'
+      # IgnitionPayloadSpec.paused deliberately mirrors Deployment and MachineDeployment spec.paused: a
+      # consumer sets it around a write pass to tell the generator its inputs are mid-update. Approved
+      # by a human reviewer (CNTRLPLANE-5117).
+      - linters:
+          - kubeapilinter
+        path: hypershift/v1beta1/ignitionpayload_types.go
+        text: 'nobools: field IgnitionPayloadSpec.Paused pointer should not use a bool. Use a string type with meaningful constant values as an enum.'
       - linters:
           - kubeapilinter
         path: hypershift/v1beta1/hosted_controlplane.go

@@ -23,6 +23,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -56,6 +57,13 @@ const (
 	// generation being drained are retained.
 	retentionCap int64 = 5
 )
+
+// errSpecChangedAtCommit aborts a rollout or rollout-hash rebaseline commit whose authoritative
+// re-read finds the CR paused, or at a different metadata.generation than the one this reconcile
+// processed: a consumer write pass started (or started and finished) after this reconcile read the
+// CR, so the inputs it hashed may mix old and new inputs. The consumer's writes are spec changes,
+// which trigger the reconcile that acts on the current inputs.
+var errSpecChangedAtCommit = errors.New("the spec was paused or changed before the rollout commit")
 
 // Reconciler generates ignition payloads for IgnitionPayload CRs: it reads the config the CR names,
 // validates it, computes the payload-identity and rollout hashes, renders+stores payloads keyed by
@@ -142,7 +150,8 @@ func NewReconciler(cfg ReconcilerConfig) *Reconciler {
 //     inputs, so it runs even when a later step fails.
 //  5. Read inputs, validate, hash. A failure records PayloadGenerated=False with the spec generation
 //     it processed (so a consumer gated on observedGeneration can still write the fix) and stops.
-//  6. Rebaseline, rollout (prepare -> commit), or refresh (repair -> commit).
+//  6. While spec.paused is true and the rollout inputs changed: stop (the tokens were already
+//     re-issued). Otherwise rebaseline, rollout (prepare -> commit), or refresh (repair -> commit).
 //
 // Every status commit goes through commitStatus, which guards PatchStatus's cached re-read against
 // the generation this reconcile decided on.
@@ -194,7 +203,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	// Keep every retained generation's token fresh before anything that can fail on an input (a
-	// missing ConfigMap, an invalid config): re-issuing needs none of the inputs, and a
+	// missing ConfigMap, an invalid config, a paused CR): re-issuing needs none of the inputs, and a
 	// token must never expire because a later step keeps failing. A renewal failure does not stop the
 	// reconcile either: it is returned with the result, so the reconcile requeues, while generation
 	// keeps working.
@@ -287,20 +296,37 @@ func (r *Reconciler) generate(ctx context.Context, cr *hyperv1.IgnitionPayload, 
 		cloudConfigHash:     cloudConfigHash,
 	}
 
+	paused := ptr.Deref(cr.Spec.Paused, false)
+
 	// Rebaseline: if the stored formula version is older than the binary's, rewrite the stored
 	// rollout hash to the new-formula value WITHOUT advancing rolloutGeneration. Serving identity
 	// (rolloutGeneration, the store entry, the userData Secret, the node header) is keyed on the
-	// generation, not the hash, so the rebaseline never orphans a live payload.
-	if cr.Status.Current.RolloutGeneration > 0 && cr.Status.RolloutHashVersion < rolloutHashFormulaVersion {
+	// generation, not the hash, so the rebaseline never orphans a live payload. It never runs while
+	// paused, and its commit re-checks the authoritative re-read like the rollout commit does: the
+	// inputs it hashed may be a consumer's partial or newer write, and recording their hash as the
+	// baseline would swallow the rollout that write needs.
+	if !paused && cr.Status.Current.RolloutGeneration > 0 && cr.Status.RolloutHashVersion < rolloutHashFormulaVersion {
 		err := r.commitStatus(ctx, cr, committedGen, func() error {
+			if ptr.Deref(cr.Spec.Paused, false) || cr.Generation != observedGen {
+				return errSpecChangedAtCommit
+			}
 			cr.Status.Current.RolloutHash = ro
 			cr.Status.RolloutHashVersion = rolloutHashFormulaVersion
 			return nil
 		})
+		if errors.Is(err, errSpecChangedAtCommit) {
+			// The consumer's writes are spec changes, which trigger the reconcile that rebaselines (or
+			// rolls out) from the current inputs.
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{RequeueAfter: r.tokenRefreshInterval()}, err
 	}
 
-	if cr.Status.Current.RolloutGeneration == 0 || ro != cr.Status.Current.RolloutHash {
+	if cr.Status.Current.RolloutGeneration == 0 || ro != cr.Status.Current.RolloutHash ||
+		cr.Status.RolloutHashVersion < rolloutHashFormulaVersion {
+		if paused {
+			return r.waitWhilePaused(ctx, cr, committedGen, observedGen)
+		}
 		return r.rollout(ctx, cr, owner, committedGen, observedGen, identity, ro, gen)
 	}
 	return r.refresh(ctx, cr, owner, committedGen, observedGen, identity, gen)
@@ -339,7 +365,9 @@ func (r *Reconciler) commitStatus(ctx context.Context, cr *hyperv1.IgnitionPaylo
 //   - commit: a single guarded, optimistic-locked status patch sets the new current, raises the
 //     retention floor if the cap requires it, and resets IgnitionReached. The guard (commitStatus)
 //     ensures newGen is still committedGen+1, so a generation number is never bound to two rollout
-//     identities.
+//     identities. The commit re-checks the authoritative re-read and aborts if the consumer paused,
+//     or changed the spec at all, after this reconcile read the CR: the optimistic lock turns any such
+//     write into a conflict, so the re-read always sees it.
 //
 // Generations that fall below the committed floor are no longer advertised; the next reconcile's
 // sweepOrphans frees them.
@@ -360,6 +388,9 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 		RolloutGeneration: newGen,
 	}
 	if err := r.commitStatus(ctx, cr, committedGen, func() error {
+		if ptr.Deref(cr.Spec.Paused, false) || cr.Generation != observedGen {
+			return errSpecChangedAtCommit
+		}
 		cr.Status.Current = current
 		cr.Status.RolloutHashVersion = rolloutHashFormulaVersion
 		setRetention(cr)
@@ -370,6 +401,11 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 		setPayloadGenerated(cr, observedGen)
 		return nil
 	}); err != nil {
+		if errors.Is(err, errSpecChangedAtCommit) {
+			// The prepared generation stays in the store above current and is reused (or replaced)
+			// by the rollout that follows the consumer's writes.
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: r.tokenRefreshInterval()}, nil
@@ -417,6 +453,26 @@ func (r *Reconciler) readInputs(ctx context.Context, cr *hyperv1.IgnitionPayload
 		return reconcileInputs{}, err
 	}
 	return reconcileInputs{pullSecret: pullSecret, trustBundle: trustBundle}, nil
+}
+
+// waitWhilePaused handles a reconcile whose rollout inputs changed while the consumer has the CR
+// paused. It neither rolls out nor refreshes: a refresh would re-render the current generation's bytes
+// from rollout inputs that differ from the ones it was committed with, and those inputs may be a
+// partial write. It reports PayloadGenerated=False (Paused) for the spec generation it saw. The
+// retained generations' tokens are kept fresh earlier in Reconcile, so a long or stuck pause never lets
+// a bootstrap token expire.
+func (r *Reconciler) waitWhilePaused(ctx context.Context, cr *hyperv1.IgnitionPayload, committedGen, observedGen int64) (ctrl.Result, error) {
+	if err := r.commitStatus(ctx, cr, committedGen, func() error {
+		apimeta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
+			Type: hyperv1.IgnitionPayloadPayloadGeneratedCondition, Status: metav1.ConditionFalse, Reason: "Paused",
+			Message:            "rollout inputs changed while spec.paused is true; waiting for the consumer to unpause",
+			ObservedGeneration: observedGen,
+		})
+		return nil
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: r.tokenRefreshInterval()}, nil
 }
 
 // reissueRetainedTokens keeps the userData Secret of every retained generation (oldest retained

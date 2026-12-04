@@ -7,6 +7,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 func TestIgnitionPayloadRoundTripAndDeepCopy(t *testing.T) {
@@ -23,6 +24,7 @@ func TestIgnitionPayloadRoundTripAndDeepCopy(t *testing.T) {
 			RolloutConfigMaps:        []ConfigMapReference{{Name: "user-cfg"}, {Name: "core-cfg"}},
 			ManagementConfigMaps:     []ConfigMapReference{{Name: "haproxy-cfg"}},
 			RetiredRolloutGeneration: 2,
+			Paused:                   ptr.To(true),
 		},
 		Status: IgnitionPayloadStatus{
 			Conditions:         []metav1.Condition{{Type: IgnitionPayloadPayloadGeneratedCondition, Status: metav1.ConditionTrue, Reason: "AsExpected", LastTransitionTime: now}},

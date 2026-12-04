@@ -28,6 +28,7 @@ type IgnitionPayloadSpecApplyConfiguration struct {
 	RolloutConfigMaps        []ConfigMapReferenceApplyConfiguration    `json:"rolloutConfigMaps,omitempty"`
 	ManagementConfigMaps     []ConfigMapReferenceApplyConfiguration    `json:"managementConfigMaps,omitempty"`
 	RetiredRolloutGeneration *int64                                    `json:"retiredRolloutGeneration,omitempty"`
+	Paused                   *bool                                     `json:"paused,omitempty"`
 }
 
 // IgnitionPayloadSpecApplyConfiguration constructs a declarative configuration of the IgnitionPayloadSpec type for use with
@@ -107,5 +108,13 @@ func (b *IgnitionPayloadSpecApplyConfiguration) WithManagementConfigMaps(values 
 // If called multiple times, the RetiredRolloutGeneration field is set to the value of the last call.
 func (b *IgnitionPayloadSpecApplyConfiguration) WithRetiredRolloutGeneration(value int64) *IgnitionPayloadSpecApplyConfiguration {
 	b.RetiredRolloutGeneration = &value
+	return b
+}
+
+// WithPaused sets the Paused field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Paused field is set to the value of the last call.
+func (b *IgnitionPayloadSpecApplyConfiguration) WithPaused(value bool) *IgnitionPayloadSpecApplyConfiguration {
+	b.Paused = &value
 	return b
 }

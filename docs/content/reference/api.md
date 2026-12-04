@@ -12677,6 +12677,26 @@ up to a fixed cap counted from status.current, and frees generations at or below
 consumer that never sets it relies on the cap alone. It only ever increases. Minimum 1.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>paused</code></br>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>paused stops the generator from advancing rolloutGeneration. While it is true, the generator
+does not roll out or re-render the current payload for changed rollout inputs; it keeps
+re-issuing bootstrap tokens for the retained generations and keeps refreshing the current
+payload for management-side and credential changes when the rollout inputs are unchanged.
+When omitted or false, the generator rolls out as soon as the rollout inputs change.
+A consumer uses it to update its inputs atomically: it sets paused to true before writing
+this spec and the ConfigMaps it references, and back to false once every write has landed,
+so the generator never derives a new rolloutGeneration from a partially written set of
+inputs.</p>
+</td>
+</tr>
 </tbody>
 </table>
 ###IgnitionPayloadStatus { #hypershift.openshift.io/v1beta1.IgnitionPayloadStatus }
@@ -12713,10 +12733,10 @@ current payload.</p>
 <p>conditions reports generation and rollout progress. Known condition types are
 PayloadGenerated, IgnitionReached, and RetentionLimitReached. PayloadGenerated is True
 when the payload for the current spec has been generated, and False when the generator
-could not generate it (invalid config, unavailable inputs, or a failed render); in both cases
-its observedGeneration is the metadata.generation last processed, so it shows whether the
-generator has seen the latest spec. IgnitionReached is False after each new rollout until a
-node has fetched the current payload, then True.
+could not generate it (invalid config, unavailable inputs, a failed render, or paused with
+changed rollout inputs); in both cases its observedGeneration is the metadata.generation
+last processed, so it shows whether the generator has seen the latest spec. IgnitionReached
+is False after each new rollout until a node has fetched the current payload, then True.
 RetentionLimitReached is True when a generation above spec.retiredRolloutGeneration was
 freed because the retention cap was exceeded. At least 1 and at most 100 entries.</p>
 </td>

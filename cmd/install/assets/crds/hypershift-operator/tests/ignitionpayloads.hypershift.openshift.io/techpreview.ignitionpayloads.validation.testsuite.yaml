@@ -241,6 +241,32 @@ tests:
           - name: "shared-cfg"
     expectedError: "a ConfigMap cannot be listed in both rolloutConfigMaps and managementConfigMaps"
 
+  - name: When paused is true it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-paused
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        paused: true
+
+  - name: When paused is false it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-not-paused
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        paused: false
+
   onUpdate:
   # --- Status minimum validation ---
   - name: When status.current.rolloutGeneration is 0 it should fail
@@ -992,3 +1018,38 @@ tests:
             name: "np-floor-removed-3"
           rolloutGeneration: 3
     expectedStatusError: "oldestRetainedRolloutGeneration cannot decrease or be removed"
+
+  - name: When paused changes from true to false it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        paused: true
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        paused: false
+    expected: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        paused: false
