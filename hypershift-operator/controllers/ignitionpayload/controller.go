@@ -140,7 +140,8 @@ func NewReconciler(cfg ReconcilerConfig) *Reconciler {
 //     generation is freed by the next reconcile, which the commit's own watch event drives.
 //  4. Re-issue the tokens of every retained generation that are past half their TTL. This needs no
 //     inputs, so it runs even when another step fails.
-//  5. Read inputs, validate, hash. A failure stops here.
+//  5. Read inputs, validate, hash. A failure records PayloadGenerated=False with the spec generation
+//     it processed (so a consumer gated on observedGeneration can still write the fix) and stops.
 //  6. Rebaseline, rollout (prepare -> commit), or refresh (repair -> commit).
 //
 // Steps 3, 4, and 5-6 each run whatever the others return; their errors are returned together. A
@@ -183,11 +184,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// committedGen is the status.current generation this reconcile decides on; commitStatus refuses to
 	// apply a mutation against any other.
 	committedGen := cr.Status.Current.RolloutGeneration
-	// observedGen is the spec generation this reconcile processes, recorded as PayloadGenerated's
-	// observedGeneration so consumers can tell whether status.current reflects their latest spec. It
-	// is captured here, not read from cr inside a status commit: PatchStatus re-reads cr, and the
-	// re-read may carry a newer spec this reconcile never rendered.
-	observedGen := cr.Generation
 
 	// Reclaim, token renewal, and generation are independent: each runs whatever the others return,
 	// and their errors are returned together so the reconcile requeues. Reclaim runs first, before
@@ -202,6 +198,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// missing ConfigMap, an invalid config): re-issuing needs none of the inputs, and a
 	// token must never expire because another step keeps failing.
 	currentUserDataReady, tokenErr := r.reissueRetainedTokens(ctx, cr, owner)
+	// observedGen is the spec generation that generate processes, recorded as PayloadGenerated's
+	// observedGeneration so consumers can tell whether status.current reflects their latest spec. It
+	// is captured after reclaim, whose floor commit can re-read a newer spec into cr, so it is the
+	// spec generate reads; it is not read from cr inside a later status commit, whose re-read may
+	// carry a newer spec this reconcile never rendered.
+	observedGen := cr.Generation
 	// Generation decides on committedGen. If the floor commit's re-read found status.current already
 	// past it (another writer committed in between), skip generation: a refresh would re-render
 	// committedGen — now a retained, non-current generation — from the newer inputs. The floor commit
@@ -230,7 +232,7 @@ func (r *Reconciler) generate(ctx context.Context, cr *hyperv1.IgnitionPayload, 
 	// referenced object may not exist yet) and requeue.
 	inputs, err := r.readInputs(ctx, cr)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 
 	// Validation gate: a manifest that fails defaulting/validation sets PayloadGenerated=False and
@@ -243,12 +245,12 @@ func (r *Reconciler) generate(ctx context.Context, cr *hyperv1.IgnitionPayload, 
 			return ctrl.Result{}, statuspatching.PatchStatusCondition(ctx, r.Client, cr, &cr.Status.Conditions, metav1.Condition{
 				Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,
 				Status:             metav1.ConditionFalse,
-				Reason:             "InvalidConfig",
-				Message:            err.Error(),
+				Reason:             hyperv1.IgnitionPayloadInvalidConfigReason,
+				Message:            conditionMessage(err),
 				ObservedGeneration: observedGen,
 			})
 		}
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 
 	// Resolve the release pullspec to its OCP version for the hashes, matching the deployed
@@ -256,7 +258,7 @@ func (r *Reconciler) generate(ctx context.Context, cr *hyperv1.IgnitionPayload, 
 	// is transient and requeues; it is not a config-validation failure.
 	releaseImage, err := r.ReleaseProvider.Lookup(ctx, cr.Spec.ReleaseImage, inputs.pullSecret)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to resolve release image %q: %w", cr.Spec.ReleaseImage, err)
+		return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadInputsUnavailableReason, fmt.Errorf("failed to resolve release image %q: %w", cr.Spec.ReleaseImage, err))
 	}
 
 	// The full cluster-configuration gate hash (what CPO writes into the machine-config-server
@@ -265,7 +267,7 @@ func (r *Reconciler) generate(ctx context.Context, cr *hyperv1.IgnitionPayload, 
 	// missing HCP is transient.
 	hcp, err := r.getHostedControlPlane(ctx)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 	hcConfigHash, err := backwardcompat.GetBackwardCompatibleConfigHash(hcp.Spec.Configuration)
 	if err != nil {
@@ -273,7 +275,7 @@ func (r *Reconciler) generate(ctx context.Context, cr *hyperv1.IgnitionPayload, 
 	}
 	cloudConfigHash, err := r.cloudConfigHash(ctx, hcp)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 
 	in := hashInputs{
@@ -381,11 +383,11 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 	newGen := committedGen + 1
 
 	if _, err := r.Generator.ensurePayload(ctx, owner, newGen, identity, gen); err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadRenderFailedReason, err)
 	}
 	userDataName, err := r.ensureUserDataSecret(ctx, cr, owner, newGen)
 	if err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadUserDataUnavailableReason, err)
 	}
 	current := hyperv1.PayloadReference{
 		ConfigHash:        identity,
@@ -419,7 +421,7 @@ func (r *Reconciler) rollout(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 // already matches it costs one store read and no render.
 func (r *Reconciler) refresh(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, committedGen, observedGen int64, identity string, gen genInputs, currentUserDataReady bool) (ctrl.Result, error) {
 	if _, err := r.Generator.ensurePayload(ctx, owner, committedGen, identity, gen); err != nil {
-		return ctrl.Result{}, err
+		return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadRenderFailedReason, err)
 	}
 	// The acknowledgment below points the consumer at the current generation's userData Secret, so it
 	// must exist. Renewal earlier in the reconcile already ensured it unless it failed (renewal keeps
@@ -427,7 +429,7 @@ func (r *Reconciler) refresh(ctx context.Context, cr *hyperv1.IgnitionPayload, o
 	// could read a cache that has not yet seen renewal's write and conflict.
 	if !currentUserDataReady {
 		if _, err := r.ensureUserDataSecret(ctx, cr, owner, committedGen); err != nil {
-			return ctrl.Result{}, err
+			return r.generationFailed(ctx, cr, observedGen, hyperv1.IgnitionPayloadUserDataUnavailableReason, err)
 		}
 	}
 	// Update only configHash (rolloutGeneration is unchanged); the field-scoped optimistic patch
@@ -496,6 +498,45 @@ func (r *Reconciler) reissueRetainedTokens(ctx context.Context, cr *hyperv1.Igni
 		}
 	}
 	return currentReady, errors.Join(errs...)
+}
+
+// generationFailed records PayloadGenerated=False with reason for a failure to generate the payload
+// for the spec generation this reconcile processed, then returns err so the reconcile requeues. It
+// covers input failures (InputsUnavailable: a referenced object that does not exist yet, a release
+// lookup failure, a missing HostedControlPlane), render failures (RenderFailed: the MCO rejects
+// content validation accepted), and a new generation's userData Secret that cannot be written
+// (UserDataUnavailable). Recording the observed generation lets a consumer that gates its
+// writes on observedGeneration write the spec that fixes the failure (e.g. one that drops a reference
+// to a deleted ConfigMap, or corrects a config the render rejects); status.current is left untouched
+// and stays servable.
+func (r *Reconciler) generationFailed(ctx context.Context, cr *hyperv1.IgnitionPayload, observedGen int64, reason string, err error) (ctrl.Result, error) {
+	if patchErr := statuspatching.PatchStatusCondition(ctx, r.Client, cr, &cr.Status.Conditions, metav1.Condition{
+		Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            conditionMessage(err),
+		ObservedGeneration: observedGen,
+	}); patchErr != nil {
+		return ctrl.Result{}, errors.Join(err, patchErr)
+	}
+	return ctrl.Result{}, err
+}
+
+// maxConditionMessageLength bounds a PayloadGenerated failure message, well below the API's 32768
+// character limit for a condition message: a render failure can carry a subprocess's full output,
+// and a message over the limit would make the API reject the patch, leaving the failure — and the
+// spec generation it was processed for — unacknowledged.
+const maxConditionMessageLength = 4096
+
+// conditionMessage returns err's text bounded to maxConditionMessageLength characters. The
+// reconcile still returns the full error, so the controller logs it in full.
+func conditionMessage(err error) string {
+	const suffix = "... (truncated; see the ignition-payload-controller logs for the full error)"
+	msg := []rune(err.Error())
+	if len(msg) <= maxConditionMessageLength {
+		return string(msg)
+	}
+	return string(msg[:maxConditionMessageLength-len([]rune(suffix))]) + suffix
 }
 
 // retainedFloor returns the lowest generation to retain for a CR whose current generation is

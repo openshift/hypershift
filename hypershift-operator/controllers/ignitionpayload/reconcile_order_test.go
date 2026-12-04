@@ -50,6 +50,78 @@ func TestReconciler_OrderOfOperations(t *testing.T) {
 	t.Run("When the config is invalid, it should still requeue for the next token renewal", scenarioInvalidConfigRequeuesForTokens)
 	t.Run("When the floor commit finds status.current advanced, it should not re-render the generation it decided on", scenarioAdvancedAtFloorCommitSkipsGeneration)
 	t.Run("When raising the floor keeps failing, it should still renew the generations the committed floor retains", scenarioFailedFloorCommitKeepsRenewing)
+	t.Run("When the floor commit re-reads a newer spec, it should acknowledge the spec it generates from", scenarioFloorCommitNewerSpecAcknowledged)
+	t.Run("When renewal re-issued the current token and the cache has not seen it, it should still acknowledge a refresh", scenarioRenewedCurrentSecretNotReensured)
+}
+
+func scenarioFloorCommitNewerSpecAcknowledged(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, _ := newTestReconciler(t, coreObjs()...)
+	reconcileCR(t, r) // gen 1
+	updateCM(t, c, "user-a", mc("00-user-a-v2"))
+	reconcileCR(t, r) // gen 2, floor 1
+
+	cr := getCR(t, c)
+	cr.Spec.RetiredRolloutGeneration = 1 // the floor is committed
+	g.Expect(c.Update(ctx, cr)).To(Succeed())
+	readGen := getCR(t, c).Generation
+
+	// Between the reconcile's read and the floor commit's re-read, the consumer writes a newer spec
+	// that references a missing ConfigMap.
+	reads := 0
+	r.APIReader = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, wc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*hyperv1.IgnitionPayload); ok {
+				if reads++; reads == 2 {
+					newer := &hyperv1.IgnitionPayload{}
+					g.Expect(wc.Get(ctx, key, newer)).To(Succeed())
+					newer.Generation = readGen + 1
+					newer.Spec.RolloutConfigMaps = append(newer.Spec.RolloutConfigMaps, hyperv1.ConfigMapReference{Name: "missing"})
+					g.Expect(wc.Update(ctx, newer)).To(Succeed())
+				}
+			}
+			return wc.Get(ctx, key, obj, opts...)
+		},
+	})
+	g.Expect(reconcileErr(r)).To(HaveOccurred(), "the missing ConfigMap requeues")
+
+	cr = getCR(t, c)
+	cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Reason).To(Equal("InputsUnavailable"))
+	g.Expect(cond.ObservedGeneration).To(Equal(readGen+1), "the failure is acknowledged for the spec it was read from")
+}
+
+func scenarioRenewedCurrentSecretNotReensured(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, _ := newTestReconciler(t, coreObjs()...)
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	reconcileCR(t, r) // gen 1
+
+	// The cache keeps serving generation 1's Secret as it was before this reconcile's renewal.
+	stale := &corev1.Secret{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "np-1-1"}, stale)).To(Succeed())
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, wc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if secret, ok := obj.(*corev1.Secret); ok && key.Name == "np-1-1" {
+				stale.DeepCopyInto(secret)
+				return nil
+			}
+			return wc.Get(ctx, key, obj, opts...)
+		},
+	})
+	now = now.Add(r.tokenTTL())                    // the current token is past its re-issue point
+	updateCM(t, c, "haproxy", mc("00-haproxy-v2")) // management-only: refresh path
+	reconcileCR(t, r)
+
+	cr := getCR(t, c)
+	g.Expect(apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)).To(BeTrue(), "the refresh is acknowledged")
+	renewed := &corev1.Secret{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: "np-1-1"}, renewed)).To(Succeed())
+	g.Expect(renewed.Annotations[tokenIssuedAtAnnotation]).To(Equal(now.Format(time.RFC3339)), "the current token is renewed")
 }
 
 func scenarioAdvancedAtFloorCommitSkipsGeneration(t *testing.T) {
@@ -405,6 +477,11 @@ func scenarioReclaimIndependentOfInputs(t *testing.T) {
 	g.Expect(reconcileErr(r)).To(HaveOccurred(), "missing input still requeues")
 	cr = getCR(t, c)
 	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(3)), "the floor advance does not wait on generation inputs")
+	cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(cond.Reason).To(Equal("InputsUnavailable"))
+	g.Expect(cond.ObservedGeneration).To(Equal(cr.Generation), "the failure is recorded for the spec it processed")
 
 	// The next reconcile (driven in production by the floor commit's own watch event) reclaims the
 	// released generations, still with the input broken.

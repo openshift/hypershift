@@ -59,8 +59,9 @@ type IgnitionPayloadList struct {
 const (
 	// IgnitionPayloadPayloadGeneratedCondition is set by the PayloadController to
 	// report whether the payload for the current spec has been generated. Its
-	// observedGeneration tracks the spec generation last processed, so consumers can
-	// tell whether status.current reflects the latest spec.
+	// observedGeneration tracks the spec generation last processed, whether generation
+	// succeeded or failed, so consumers can tell whether the generator has seen their latest
+	// spec and, when True, whether status.current reflects it.
 	IgnitionPayloadPayloadGeneratedCondition = "PayloadGenerated"
 	// IgnitionPayloadIgnitionReachedCondition is False after each new rollout until a
 	// node has fetched the current payload, then True: the PayloadController resets it to
@@ -84,6 +85,19 @@ const (
 	// IgnitionPayloadServedReason: IgnitionReached is True because a node has fetched the current
 	// generation.
 	IgnitionPayloadServedReason = "Served"
+	// IgnitionPayloadInvalidConfigReason: PayloadGenerated is False because a referenced
+	// manifest failed validation. The consumer must correct its inputs.
+	IgnitionPayloadInvalidConfigReason = "InvalidConfig"
+	// IgnitionPayloadInputsUnavailableReason: PayloadGenerated is False because an input could not
+	// be read (for example a referenced ConfigMap or Secret that does not exist yet, or a release
+	// image that cannot be resolved). The generator retries.
+	IgnitionPayloadInputsUnavailableReason = "InputsUnavailable"
+	// IgnitionPayloadRenderFailedReason: PayloadGenerated is False because rendering the payload
+	// failed. The generator retries.
+	IgnitionPayloadRenderFailedReason = "RenderFailed"
+	// IgnitionPayloadUserDataUnavailableReason: PayloadGenerated is False because the userData
+	// Secret for the generation could not be written. The generator retries.
+	IgnitionPayloadUserDataUnavailableReason = "UserDataUnavailable"
 	// IgnitionPayloadRetentionCapExceededReason: RetentionLimitExceeded is True because more
 	// generations than the retention cap are above spec.retiredRolloutGeneration.
 	IgnitionPayloadRetentionCapExceededReason = "RetentionCapExceeded"
@@ -220,10 +234,11 @@ type ConfigMapReference struct {
 type IgnitionPayloadStatus struct {
 	// conditions reports generation and rollout progress. Known condition types are
 	// PayloadGenerated, IgnitionReached, and RetentionLimitExceeded. PayloadGenerated is True
-	// when the payload for the current spec has been generated; its observedGeneration is the
-	// metadata.generation last processed, so it shows whether current reflects the latest spec.
-	// IgnitionReached is False (reason NewGeneration) after each new rollout until a node has
-	// fetched the current payload, then True (reason Served).
+	// when the payload for the current spec has been generated, and False when the generator
+	// could not generate it (invalid config, unavailable inputs, or a failed render); in both cases
+	// its observedGeneration is the metadata.generation last processed, so it shows whether the
+	// generator has seen the latest spec. IgnitionReached is False (reason NewGeneration) after
+	// each new rollout until a node has fetched the current payload, then True (reason Served).
 	// RetentionLimitExceeded is True when the retention cap has excluded a generation above
 	// spec.retiredRolloutGeneration from retention; that generation is no longer served, and its
 	// payload and userData Secret are freed by the generator. At least 1 and at most 100 entries.

@@ -272,10 +272,11 @@ spec:
                 description: |-
                   conditions reports generation and rollout progress. Known condition types are
                   PayloadGenerated, IgnitionReached, and RetentionLimitExceeded. PayloadGenerated is True
-                  when the payload for the current spec has been generated; its observedGeneration is the
-                  metadata.generation last processed, so it shows whether current reflects the latest spec.
-                  IgnitionReached is False (reason NewGeneration) after each new rollout until a node has
-                  fetched the current payload, then True (reason Served).
+                  when the payload for the current spec has been generated, and False when the generator
+                  could not generate it (invalid config, unavailable inputs, or a failed render); in both cases
+                  its observedGeneration is the metadata.generation last processed, so it shows whether the
+                  generator has seen the latest spec. IgnitionReached is False (reason NewGeneration) after
+                  each new rollout until a node has fetched the current payload, then True (reason Served).
                   RetentionLimitExceeded is True when the retention cap has excluded a generation above
                   spec.retiredRolloutGeneration from retention; that generation is no longer served, and its
                   payload and userData Secret are freed by the generator. At least 1 and at most 100 entries.
