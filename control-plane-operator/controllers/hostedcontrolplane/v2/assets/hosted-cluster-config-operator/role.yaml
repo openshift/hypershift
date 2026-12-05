@@ -55,6 +55,22 @@ rules:
 - apiGroups:
   - hypershift.openshift.io
   resources:
+  - upgradereadinesses
+  resourceNames:
+  - upgrade-readiness
+  verbs:
+  - get
+- apiGroups:
+  - hypershift.openshift.io
+  resources:
+  - upgradereadinesses/status
+  resourceNames:
+  - upgrade-readiness
+  verbs:
+  - patch
+- apiGroups:
+  - hypershift.openshift.io
+  resources:
   - hostedcontrolplanes/finalizers
   verbs:
   - get
@@ -81,6 +97,12 @@ rules:
   - watch
   - patch
   - update
+- apiGroups:
+  - cluster.x-k8s.io
+  resources:
+  - machinedrainrules
+  verbs:
+  - list
 - apiGroups:
   - cluster.x-k8s.io
   resources:
