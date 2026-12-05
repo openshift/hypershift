@@ -36,7 +36,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -82,7 +83,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -127,7 +129,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -173,7 +176,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -218,7 +222,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -264,7 +269,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -307,7 +313,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -353,7 +360,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -395,7 +403,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -439,7 +448,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -482,7 +492,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -528,7 +539,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -571,7 +583,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -624,7 +637,8 @@ tests:
         services:
         - service: APIServer
           servicePublishingStrategy:
-            route: {}
+            route:
+              hostname: api.example.com
             type: Route
         - service: OAuthServer
           servicePublishingStrategy:
@@ -667,7 +681,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -708,7 +723,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -759,7 +775,8 @@ tests:
         services:
         - service: APIServer
           servicePublishingStrategy:
-            route: {}
+            route:
+              hostname: api.example.com
             type: Route
         - service: OAuthServer
           servicePublishingStrategy:
