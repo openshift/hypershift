@@ -215,12 +215,20 @@ const (
 	NodePoolNameLabel = "hypershift.openshift.io/nodepool-name"
 
 	// RouteVisibilityLabel is a label that can be used by external-dns to filter routes
-	// it should not consider for name registration
+	// it should not consider for name registration. external-dns is deployed with a
+	// label filter that excludes the values private and custom.
 	RouteVisibilityLabel = "hypershift.openshift.io/route-visibility"
 
 	// RouteVisibilityPrivate is a value for RouteVisibilityLabel that will result
 	// in the labeled route being ignored by external-dns
 	RouteVisibilityPrivate = "private"
+
+	// RouteVisibilityCustom is a value for RouteVisibilityLabel that will result
+	// in the labeled route being ignored by external-dns. It marks the hostname on
+	// the labeled route as customer-owned: external-dns must not create or manage
+	// DNS records for it. It is set by the owning operand operator (the
+	// console-operator) whenever a custom hostname is active.
+	RouteVisibilityCustom = "custom"
 
 	// AllowUnsupportedKubeVirtRHCOSVariantsAnnotation allows a NodePool to use image sources
 	// other than the official rhcos kubevirt variant, such as the openstack variant. This
@@ -660,14 +668,15 @@ type HostedClusterSpec struct {
 	// console specifies the externally visible console configuration for the
 	// hosted cluster: whether the console-operator runs in the control plane
 	// (placement), the hostnames the console and CLI downloads are served
-	// on, and the secret providing the console serving certificate.
+	// on, and the secrets providing the console and CLI downloads serving
+	// certificates.
 	// Setting placement to control-plane is the explicit opt-in for running
 	// the console-operator as a control-plane component; the other fields
 	// require it. When unset, the hostnames are derived from the hosted
 	// cluster's API endpoint hostname by replacing the leading "api" label
 	// with "console" (and "downloads" for CLI downloads), and the control
-	// plane operator provides a serving certificate for the derived console
-	// hostname.
+	// plane operator provides serving certificates for the derived console
+	// and downloads hostnames.
 	// +optional
 	// +openshift:enable:FeatureGate=ConsolePlacement
 	Console ConsoleConfig `json:"console,omitzero"`
@@ -1244,6 +1253,7 @@ type RoutePublishingStrategy struct {
 // +kubebuilder:validation:MinProperties=1
 // +kubebuilder:validation:XValidation:rule=`(has(self.hostname) || has(self.servingCertSecretName) || has(self.downloadsHostname) || has(self.downloadsCertSecretName)) ? (has(self.placement) && self.placement == 'control-plane') : true`,message="hostname, servingCertSecretName, downloadsHostname and downloadsCertSecretName require spec.console.placement to be control-plane"
 // +kubebuilder:validation:XValidation:rule=`!(has(self.servingCertSecretName) && has(self.downloadsCertSecretName) && self.servingCertSecretName == self.downloadsCertSecretName)`,message="servingCertSecretName and downloadsCertSecretName must not be equal: the console and downloads hostnames share the load balancer IP behind an SNI-routed passthrough router, and one certificate validating both origins lets browsers coalesce the two HTTP/2 connections onto the console backend"
+// +kubebuilder:validation:XValidation:rule=`!(has(self.hostname) && has(self.downloadsHostname) && self.hostname == self.downloadsHostname)`,message="hostname and downloadsHostname must not be equal: both hostnames resolve to the same load balancer IP behind an SNI-routed passthrough router, and sharing one host puts both Routes on a single backend"
 type ConsoleConfig struct {
 	// placement determines where the console-operator runs: control-plane
 	// runs it as a hosted control-plane component serving the console
@@ -1275,7 +1285,7 @@ type ConsoleConfig struct {
 	// When unset, the control plane operator provides a certificate for the
 	// console hostname signed by the control plane root CA, which is not
 	// trusted by browsers.
-	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')`,message="servingCertSecretName must be a valid DNS1123 subdomain"
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="servingCertSecretName must be a valid DNS1123 subdomain"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional
@@ -1292,7 +1302,7 @@ type ConsoleConfig struct {
 	// certificate lets browsers coalesce the console and downloads origins
 	// onto a single HTTP/2 connection behind an SNI-routed passthrough load
 	// balancer, which misroutes downloads requests to the console.
-	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$')`,message="downloadsCertSecretName must be a valid DNS1123 subdomain"
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="downloadsCertSecretName must be a valid DNS1123 subdomain"
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +optional

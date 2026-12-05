@@ -215,12 +215,20 @@ const (
 	NodePoolNameLabel = "hypershift.openshift.io/nodepool-name"
 
 	// RouteVisibilityLabel is a label that can be used by external-dns to filter routes
-	// it should not consider for name registration
+	// it should not consider for name registration. external-dns is deployed with a
+	// label filter that excludes the values private and custom.
 	RouteVisibilityLabel = "hypershift.openshift.io/route-visibility"
 
 	// RouteVisibilityPrivate is a value for RouteVisibilityLabel that will result
 	// in the labeled route being ignored by external-dns
 	RouteVisibilityPrivate = "private"
+
+	// RouteVisibilityCustom is a value for RouteVisibilityLabel that will result
+	// in the labeled route being ignored by external-dns. It marks the hostname on
+	// the labeled route as customer-owned: external-dns must not create or manage
+	// DNS records for it. It is set by the owning operand operator (the
+	// console-operator) whenever a custom hostname is active.
+	RouteVisibilityCustom = "custom"
 
 	// AllowUnsupportedKubeVirtRHCOSVariantsAnnotation allows a NodePool to use image sources
 	// other than the official rhcos kubevirt variant, such as the openstack variant. This
