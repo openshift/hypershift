@@ -220,6 +220,11 @@ func NewVirtualNetworkLink(location string, vnetID string, registrationEnabled b
 
 const privateDNSZoneLinkConvergenceTimeout = 2 * time.Minute
 
+// kasPublicIPAddressCreationTimeout bounds the KAS public IP create/poll. Azure
+// PIP creation normally completes in seconds; this only caps a stuck poller when
+// the caller (for example the infra CLI) has no deadline.
+const kasPublicIPAddressCreationTimeout = 10 * time.Minute
+
 var (
 	// Match only the observed adjacent operation-group clause, plus the literal ellipsis
 	// used by the sanitized Jira evidence. The pipe-delimited fields are bounded path
@@ -814,6 +819,75 @@ func (n *NetworkManager) CreatePublicIPAddressForLB(ctx context.Context, resourc
 	if err != nil {
 		return nil, fmt.Errorf("failed to create public IP address: %w", err)
 	}
+	return result, nil
+}
+
+// CreatePublicIPAddressForKAS creates a dedicated Azure Public IP for the hosted
+// cluster's kube-apiserver LoadBalancer frontend. This allows the KAS Service to
+// use the standard port 6443 without colliding with the management cluster's KAS,
+// which also uses 6443 on the default LB frontend. The PIP name follows the
+// convention "{infraID}-kas-pip" to match the annotation set in ReconcileService.
+func (n *NetworkManager) CreatePublicIPAddressForKAS(ctx context.Context, resourceGroupName string, infraID string, location string) (*armnetwork.PublicIPAddress, error) {
+	log := ctrl.LoggerFrom(ctx)
+	cloudConfig, err := azureutil.GetAzureCloudConfiguration(n.cloud)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get Azure cloud configuration: %w", err)
+	}
+	publicIPAddressClient, err := armnetwork.NewPublicIPAddressesClient(n.subscriptionID, n.creds, &arm.ClientOptions{ClientOptions: azcore.ClientOptions{Cloud: cloudConfig}})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create public IP address client, %w", err)
+	}
+
+	// Use "{infraID}-kas-pip" naming convention, matching the annotation in ReconcileService.
+	pipName := infraID + "-kas-pip"
+	publicIPAddress := NewPublicIPAddress(pipName, location)
+
+	backoff := wait.Backoff{
+		Steps:    5,
+		Duration: 5 * time.Second,
+		Factor:   2.0,
+		Jitter:   0.1,
+	}
+
+	// Bound the create/poll so a caller without a deadline (for example the infra
+	// CLI) cannot wait indefinitely on a stuck Azure poller.
+	createCtx, cancel := context.WithTimeout(ctx, kasPublicIPAddressCreationTimeout)
+	defer cancel()
+
+	var result *armnetwork.PublicIPAddress
+	// BeginCreateOrUpdate is idempotent (CreateOrUpdate), so retries that re-submit
+	// the creation request after a transient conflict on PollUntilDone are safe.
+	err = cappedExponentialBackoffWithContext(createCtx, backoff, func(callCtx context.Context) (bool, error) {
+		pollerResp, err := publicIPAddressClient.BeginCreateOrUpdate(
+			callCtx,
+			resourceGroupName,
+			pipName,
+			publicIPAddress,
+			nil,
+		)
+		if err != nil {
+			if isAzureConflictError(err) {
+				log.Info("Transient error creating KAS public IP address, will retry", "error", err)
+				return false, nil
+			}
+			return false, err
+		}
+
+		resp, err := pollerResp.PollUntilDone(callCtx, nil)
+		if err != nil {
+			if isAzureConflictError(err) {
+				log.Info("Transient error waiting for KAS public IP address creation, will retry", "error", err)
+				return false, nil
+			}
+			return false, err
+		}
+		result = &resp.PublicIPAddress
+		return true, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create KAS public IP address: %w", err)
+	}
+	log.Info("Created dedicated KAS public IP", "name", pipName)
 	return result, nil
 }
 
