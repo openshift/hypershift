@@ -553,7 +553,7 @@ func AWSKMSKeyRotationTest(getTestCtx internal.TestContextGetter) {
 		It("should re-encrypt all etcd data after active key rotation", Label(internal.InformingLabel), func() {
 			tc := getTestCtx()
 			hc, err := tc.GetHostedCluster()
-			Expect(err).NotTo(HaveOccurred())
+			Expect(err).NotTo(HaveOccurred(), "failed to read HostedCluster for AWS KMS rotation test")
 
 			// The KMS provider IAM role is created at cluster provisioning time with an
 			// inline policy granting access only to the primary key. Before rotating to
