@@ -120,12 +120,22 @@ rules:
   - apps
   resources:
   - deployments
-  - replicasets
   verbs:
   - get
   - list
   - watch
   - create
+# the ReplicaSet informer reads (the placement route controller's
+# rollout gate); ReplicaSets are created by the Deployment controller,
+# never by the operator
+- apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
 # the console and downloads Deployments
 - apiGroups:
   - apps
