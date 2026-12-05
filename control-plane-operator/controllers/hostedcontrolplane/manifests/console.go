@@ -94,7 +94,40 @@ const (
 	sessionSecretName = "session-secret"
 	// consoleOAuthConfigSecretName is the operand's OAuth client secret.
 	consoleOAuthConfigSecretName = "console-oauth-config"
+	// consoleCustomServingCertSecretName is the effective custom serving
+	// certificate the console-operator carries for the console Route after
+	// validating the user-provided source (the staged name is where it
+	// validates first). These are the operator's fixed carry names (see the
+	// secrets rule in the rendered console-operator Role).
+	consoleCustomServingCertSecretName = "console-custom-serving-cert"
+	// consoleCustomServingCertStagedSecretName is the staged custom serving
+	// certificate the console-operator validates before promoting it to the
+	// effective carry name.
+	consoleCustomServingCertStagedSecretName = "console-custom-serving-cert-staged"
+	// downloadsCustomServingCertSecretName is the effective custom serving
+	// certificate the console-operator carries for the CLI downloads Route.
+	downloadsCustomServingCertSecretName = "downloads-custom-serving-cert"
+	// downloadsCustomServingCertStagedSecretName is the staged custom
+	// serving certificate for the CLI downloads Route.
+	downloadsCustomServingCertStagedSecretName = "downloads-custom-serving-cert-staged"
 )
+
+// ConsoleOperatorManagedCopyAnnotation is the ownership mark the
+// console-operator stamps on every copy it creates (the custom-certificate
+// carries and its fixed-name guest syncs). The constant must stay identical
+// to the console-operator's (see its copy sync guard); the CPO uses it to
+// delete a carry secret at opt-out only when the console-operator actually
+// wrote it, so a foreign object that merely shares a carry's name survives.
+const ConsoleOperatorManagedCopyAnnotation = "console.operator.openshift.io/managed-copy"
+
+// ConsoleOperandCustomCertCarrySecrets returns the custom-certificate carry
+// Secrets (staged and effective, console and downloads) the console-operator
+// writes in the HCP namespace from user-provided certificate sources after
+// validation. Unlike the operand's own fixed-name secrets, these are only
+// deleted at opt-out when they carry the console-operator's managed-copy
+// mark (ConsoleOperatorManagedCopyAnnotation): the operator's ownership
+// guard can refuse to claim a name a foreign object already occupies, and
+// that object must not be removed by the CPO.
 
 // ConsoleOperandDeployment returns the console Deployment the
 // console-operator creates in the HCP namespace.
@@ -167,13 +200,34 @@ func ConsoleOperandConfigMaps(namespace string) []*corev1.ConfigMap {
 }
 
 // ConsoleOperandSecrets returns the Secrets the console-operator operand
-// creates in the HCP namespace by fixed name. The serving certificate
-// secrets are deliberately absent: a user-provided
+// owns in the HCP namespace by fixed name and always recreates itself
+// (session and OAuth client): they can be removed by name at opt-out. The
+// serving certificate secrets are deliberately absent: a user-provided
 // spec.console.servingCertSecretName secret must never be deleted, and the
 // CPO-managed fallback secrets are cleaned up separately (see
-// cleanupConsoleOperatorOperands).
+// cleanupConsoleOperatorOperands). The custom-certificate carries are
+// separate too (see ConsoleOperandCustomCertCarrySecrets): their names can
+// be occupied by foreign objects, so they are only deleted when marked.
 func ConsoleOperandSecrets(namespace string) []*corev1.Secret {
 	names := []string{sessionSecretName, consoleOAuthConfigSecretName}
+	result := make([]*corev1.Secret, 0, len(names))
+	for _, name := range names {
+		result = append(result, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		})
+	}
+	return result
+}
+
+// ConsoleOperandCustomCertCarrySecrets returns the four custom-certificate
+// carry Secrets (see the constants above).
+func ConsoleOperandCustomCertCarrySecrets(namespace string) []*corev1.Secret {
+	names := []string{
+		consoleCustomServingCertSecretName,
+		consoleCustomServingCertStagedSecretName,
+		downloadsCustomServingCertSecretName,
+		downloadsCustomServingCertStagedSecretName,
+	}
 	result := make([]*corev1.Secret, 0, len(names))
 	for _, name := range names {
 		result = append(result, &corev1.Secret{

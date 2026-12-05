@@ -2647,15 +2647,20 @@ func (r *HostedControlPlaneReconciler) reconcileValidIDPConfigurationCondition(c
 // external-dns routing to stale pods.
 //
 // The CPO never creates these resources, it only removes them by the
-// operand's fixed names (see manifests.ConsoleOperand*). User-provided
-// secrets are not touched: a spec.console.servingCertSecretName secret is
-// never deleted, and the CPO-managed fallback secrets
-// (cpo-console-serving-cert, cpo-downloads-serving-cert) are only deleted
-// when this operator's apply machinery wrote them (the desired-state hash
-// annotation), so a secret that merely shares the name survives. ConfigMaps
-// the console-operator syncs from the guest under guest-chosen names are
-// not enumerable here; their cleanup rides on the console-operator's
-// fixed-name sync of those objects.
+// operand's fixed names (see manifests.ConsoleOperand*): the operand's
+// session and OAuth secrets, and the console-operator's custom-certificate
+// carries (staged and effective) it writes from user-provided certificate
+// sources after validation — the carries only when they carry the
+// console-operator's managed-copy mark (see
+// manifests.ConsoleOperatorManagedCopyAnnotation), so a foreign object that
+// merely shares a carry's name survives. User-provided secrets are not
+// touched: a spec.console.servingCertSecretName secret is never deleted, and
+// the CPO-managed fallback secrets (cpo-console-serving-cert,
+// cpo-downloads-serving-cert) are only deleted when this operator's apply
+// machinery wrote them (the desired-state hash annotation), so a secret that
+// merely shares the name survives. ConfigMaps the console-operator syncs
+// from the guest under guest-chosen names are not enumerable here; their
+// cleanup rides on the console-operator's fixed-name sync of those objects.
 func (r *HostedControlPlaneReconciler) cleanupConsoleOperatorOperands(ctx context.Context, hcp *hyperv1.HostedControlPlane, hasRouteCap bool) error {
 	objects := []client.Object{
 		manifests.ConsoleOperandDeployment(hcp.Namespace),
@@ -2677,6 +2682,18 @@ func (r *HostedControlPlaneReconciler) cleanupConsoleOperatorOperands(ctx contex
 	for _, resource := range objects {
 		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, resource); err != nil {
 			return fmt.Errorf("failed to delete %T %s: %w", resource, resource.GetName(), err)
+		}
+	}
+
+	// The custom-certificate carries: only delete what the console-operator
+	// actually wrote (its managed-copy mark). Its ownership guard can refuse
+	// to claim a carry name a foreign object already occupies, and that
+	// object must not be removed here.
+	for _, secret := range manifests.ConsoleOperandCustomCertCarrySecrets(hcp.Namespace) {
+		if _, err := k8sutil.DeleteIfNeededWithPredicate(ctx, r.Client, secret, func(s *corev1.Secret) bool {
+			return s.GetAnnotations()[manifests.ConsoleOperatorManagedCopyAnnotation] == "true"
+		}); err != nil {
+			return fmt.Errorf("failed to delete %T %s: %w", secret, secret.GetName(), err)
 		}
 	}
 

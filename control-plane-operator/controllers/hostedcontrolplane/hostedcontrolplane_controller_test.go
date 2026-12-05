@@ -780,6 +780,21 @@ func TestCleanupConsoleOperatorOperands(t *testing.T) {
 		operandResources = append(operandResources, newObject(secret))
 	}
 
+	// The custom-certificate carries: a marked copy the console-operator
+	// wrote is removed; a foreign object that merely shares a carry's name
+	// (the operator's ownership guard refused to claim it) survives.
+	markedCarrySecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: ns,
+		Name:      "console-custom-serving-cert",
+		Annotations: map[string]string{
+			manifests.ConsoleOperatorManagedCopyAnnotation: "true",
+		},
+	}}
+	foreignCarrySecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Namespace: ns,
+		Name:      "downloads-custom-serving-cert-staged",
+	}}
+
 	// A user-provided serving certificate secret (spec.console.
 	// servingCertSecretName) and a secret that merely shares a fallback's
 	// name without having been written by the apply machinery must survive;
@@ -799,7 +814,7 @@ func TestCleanupConsoleOperatorOperands(t *testing.T) {
 	// of the operand's fixed names.
 	cpoManagedCABundle := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "trusted-ca-bundle-managed"}}
 
-	objects := append(operandResources, userCertSecret, foreignFallbackSecret, cpoFallbackSecret, cpoManagedCABundle)
+	objects := append(operandResources, markedCarrySecret, foreignCarrySecret, userCertSecret, foreignFallbackSecret, cpoFallbackSecret, cpoManagedCABundle)
 	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).Build()
 	r := &HostedControlPlaneReconciler{Client: c}
 
@@ -813,10 +828,11 @@ func TestCleanupConsoleOperatorOperands(t *testing.T) {
 	for _, obj := range operandResources {
 		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))).To(HaveOccurred(), "expected %T %s to be deleted", obj, obj.GetName())
 	}
-	for _, obj := range []client.Object{userCertSecret, foreignFallbackSecret, cpoManagedCABundle} {
+	for _, obj := range []client.Object{userCertSecret, foreignCarrySecret, foreignFallbackSecret, cpoManagedCABundle} {
 		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object))).ToNot(HaveOccurred(), "expected %T %s to survive", obj, obj.GetName())
 	}
 	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(cpoFallbackSecret), &corev1.Secret{})).To(HaveOccurred(), "expected the CPO-written fallback secret to be deleted")
+	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(markedCarrySecret), &corev1.Secret{})).To(HaveOccurred(), "expected the marked custom-cert carry secret to be deleted")
 }
 
 type etcdTestOperations struct {
