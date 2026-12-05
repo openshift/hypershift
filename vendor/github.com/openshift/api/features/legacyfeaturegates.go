@@ -9,15 +9,11 @@ var legacyFeatureGates = sets.New(
 	// never add to this list, if you think you have an exception ask @deads2k
 	"AlibabaPlatform",
 	// never add to this list, if you think you have an exception ask @deads2k
-	"AutomatedEtcdBackup",
-	// never add to this list, if you think you have an exception ask @deads2k
 	"BootcNodeManagement",
 	// never add to this list, if you think you have an exception ask @deads2k
 	"BuildCSIVolumes",
 	// never add to this list, if you think you have an exception ask @deads2k
 	"ClusterAPIInstall",
-	// never add to this list, if you think you have an exception ask @deads2k
-	"ClusterAPIInstallIBMCloud",
 	// never add to this list, if you think you have an exception ask @deads2k
 	"ClusterMonitoringConfig",
 	// never add to this list, if you think you have an exception ask @deads2k
