@@ -658,9 +658,9 @@ func TestExternalDNSDeployment_Build(t *testing.T) {
 			modify: func(d *ExternalDNSDeployment) {},
 			assertArgs: func(g *GomegaWithT, args []string) {
 				// external-dns parses --label-filter with k8s label-selector
-			// syntax (labels.Parse) and applies it to routes in memory, so the
-			// set-based notin requirement is valid. private routes keep being
-			// excluded; custom marks a customer-owned hostname.
+				// syntax (labels.Parse) and applies it to routes in memory, so the
+				// set-based notin requirement is valid. private routes keep being
+				// excluded; custom marks a customer-owned hostname.
 				g.Expect(args).To(ContainElement(fmt.Sprintf("--label-filter=%s notin (%s,%s)", hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate, hyperv1.RouteVisibilityCustom)))
 			},
 		},
