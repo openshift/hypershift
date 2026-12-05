@@ -93,6 +93,9 @@ var podCrashTolerations = map[string]int32{
 	// See https://issues.redhat.com/browse/OCPBUGS-18569
 	"cluster-version-operator": 1,
 	"cluster-network-operator": 1,
+	// See https://redhat.atlassian.net/browse/OCPBUGS-149384
+	"openshift-controller-manager":       1,
+	"openshift-route-controller-manager": 1,
 }
 
 func defaultCrashTolerationForCluster(hostedCluster *hyperv1.HostedCluster) int32 {
