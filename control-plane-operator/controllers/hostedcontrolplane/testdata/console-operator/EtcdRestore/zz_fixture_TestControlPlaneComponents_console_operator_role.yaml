@@ -2,7 +2,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 1967481fe976b6451c10f4dacb8ec891c7a3908c6e413b6bdf33efa2c037dee8
+    hypershift.openshift.io/desired-state-hash: d794309fbcf080520570dcdf8ce29de11afb8dfdf982c26988bfb2520bf82cdc
   name: console-operator
   namespace: hcp-namespace
   ownerReferences:
@@ -90,6 +90,7 @@ rules:
   - apps
   resources:
   - deployments
+  - replicasets
   verbs:
   - get
   - list
@@ -126,6 +127,13 @@ rules:
   - update
   - patch
   - delete
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes/custom-host
+  verbs:
+  - create
+  - update
 - apiGroups:
   - policy
   resources:

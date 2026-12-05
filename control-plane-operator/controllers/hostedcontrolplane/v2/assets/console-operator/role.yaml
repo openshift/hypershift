@@ -120,6 +120,7 @@ rules:
   - apps
   resources:
   - deployments
+  - replicasets
   verbs:
   - get
   - list
@@ -158,6 +159,17 @@ rules:
   - update
   - patch
   - delete
+# native OpenShift management clusters enforce the routes/custom-host
+# subresource for explicit Route host creation and host changes (library-go
+# route hostassignment); the operator sets explicit hosts on the console and
+# downloads Routes, so its Route writes must also pass this subresource check
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes/custom-host
+  verbs:
+  - create
+  - update
 - apiGroups:
   - policy
   resources:
