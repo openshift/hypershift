@@ -469,7 +469,7 @@ func TestRemoveHCPRouteLabel(t *testing.T) {
 	}
 }
 
-func TestLabelRouteForHCP(t *testing.T) {
+func TestLabelConsoleRouteForHCP(t *testing.T) {
 	gcpHCP := func(endpointAccess hyperv1.GCPEndpointAccessType, services ...hyperv1.ServicePublishingStrategyMapping) *hyperv1.HostedControlPlane {
 		return &hyperv1.HostedControlPlane{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
@@ -525,7 +525,7 @@ func TestLabelRouteForHCP(t *testing.T) {
 			route := &routev1.Route{
 				ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "test-ns"},
 			}
-			LabelRouteForHCP(tc.hcp, route)
+			LabelConsoleRouteForHCP(tc.hcp, route)
 
 			if tc.expectHCPRouteLabel {
 				if got := route.Labels[HCPRouteLabel]; got != route.Namespace {
@@ -551,7 +551,7 @@ func TestLabelRouteForHCP(t *testing.T) {
 		})
 	}
 
-	t.Run("When the route carries stale labels, it should remove them", func(t *testing.T) {
+	t.Run("When the route carries stale labels on a public HCP, it should remove them but never touch the visibility label", func(t *testing.T) {
 		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.LoadBalancer))
 		route := &routev1.Route{
 			ObjectMeta: metav1.ObjectMeta{
@@ -559,16 +559,36 @@ func TestLabelRouteForHCP(t *testing.T) {
 				Namespace: "test-ns",
 				Labels: map[string]string{
 					HCPRouteLabel:                "test-ns",
-					hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate,
+					hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityCustom,
 					InternalRouteLabel:           "true",
 				},
 			},
 		}
-		LabelRouteForHCP(hcp, route)
-		for _, label := range []string{HCPRouteLabel, hyperv1.RouteVisibilityLabel, InternalRouteLabel} {
+		LabelConsoleRouteForHCP(hcp, route)
+		for _, label := range []string{HCPRouteLabel, InternalRouteLabel} {
 			if _, ok := route.Labels[label]; ok {
 				t.Errorf("expected the stale label %q to be removed", label)
 			}
+		}
+		// The visibility label is the console-operator's on public HCPs:
+		// the CPO must not remove it, whatever its value.
+		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityCustom {
+			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityCustom, got)
+		}
+	})
+
+	t.Run("When the route carries the custom label on a private HCP, it should win with private", func(t *testing.T) {
+		hcp := gcpHCP(hyperv1.GCPEndpointAccessPrivate)
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "console",
+				Namespace: "test-ns",
+				Labels:    map[string]string{hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityCustom},
+			},
+		}
+		LabelConsoleRouteForHCP(hcp, route)
+		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
+			t.Errorf("expected the private visibility label, got %q", got)
 		}
 	})
 }

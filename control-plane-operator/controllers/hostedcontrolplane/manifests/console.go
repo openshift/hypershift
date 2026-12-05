@@ -13,7 +13,7 @@ import (
 // operator creates a console and a downloads Route in the HCP namespace
 // targeting the operand's console and downloads Services. The CPO does not
 // create these Routes; it labels them for the router (see
-// netutil.LabelRouteForHCP) and serves them.
+// netutil.LabelConsoleRouteForHCP) and serves them.
 const (
 	// ConsoleRouteName is the name of the console Route the console-operator
 	// creates in the HCP namespace.

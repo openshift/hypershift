@@ -184,26 +184,35 @@ func AddInternalRouteLabel(target crclient.Object) {
 	target.SetLabels(labels)
 }
 
-// LabelRouteForHCP applies the router and visibility labels to a Route that
-// an operand created without knowledge of the HCP's visibility (the
-// console-operator's console and downloads Routes): the CPO owns the
-// labeling, the operand owns the Route. Private-only HCPs get the private
-// and internal labels so external-dns ignores the Route (DNS comes from the
-// PSC ExternalName services instead) and the private HCP router serves it;
-// the HCP router label is applied or removed per LabelHCPRoutes so the Route
-// is served by the HCP router or the management cluster's router
-// respectively. Unlike the ApplyManifest path this mutates the object
-// directly, so stale labels are deleted rather than marked for removal.
-func LabelRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Route) {
+// LabelConsoleRouteForHCP applies the router and visibility labels to a
+// console operand Route (the console-operator's console and downloads
+// Routes), created without knowledge of the HCP's visibility. It splits the
+// label ownership by visibility:
+//
+//   - Private-only HCPs: the CPO owns the labeling. The Route gets the
+//     private visibility label (external-dns ignores it; DNS comes from the
+//     PSC ExternalName services instead) and the internal label (the
+//     private HCP router serves it).
+//   - Public HCPs (Public and PublicAndPrivate): the console-operator owns
+//     the route-visibility label and writes it atomically with spec.host
+//     (custom while a custom hostname is active, absent otherwise); the CPO
+//     never sets or removes it. The CPO still manages the internal label
+//     and the HCP router label (per LabelHCPRoutes) so the Route is served
+//     by the HCP router or the management cluster's router.
+//
+// The two owners never contend: an HCP's visibility strategy is fixed. The
+// HCP router label is applied or removed per LabelHCPRoutes. Unlike the
+// ApplyManifest path this mutates the object directly, so stale labels are
+// deleted rather than marked for removal.
+func LabelConsoleRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Route) {
 	if route.Labels == nil {
 		route.Labels = map[string]string{}
 	}
 
 	if IsPublicHCP(hcp) {
-		// Public or PublicAndPrivate: no visibility labels; external-dns
-		// registers the Route host and the management cluster's router can
-		// serve it.
-		delete(route.Labels, hyperv1.RouteVisibilityLabel)
+		// Public or PublicAndPrivate: no internal label (the management
+		// cluster's router can serve the Route); the visibility label is
+		// the console-operator's, never touched here.
 		delete(route.Labels, InternalRouteLabel)
 	} else {
 		// Private-only: invisible to external-dns, served by the private HCP
