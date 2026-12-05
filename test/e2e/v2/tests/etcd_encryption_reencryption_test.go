@@ -26,8 +26,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/service/iam"
-	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -35,6 +33,9 @@ import (
 	awsutil "github.com/openshift/hypershift/cmd/infra/aws/util"
 	secretencryption "github.com/openshift/hypershift/support/secretencryption"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
+
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -579,7 +580,7 @@ func AWSKMSKeyRotationTest(getTestCtx internal.TestContextGetter) {
 			})
 			Expect(err).NotTo(HaveOccurred(), "failed to grant KMS provider role access to alternate key %s", alternateKeyARN)
 			DeferCleanup(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				ctx, cancel := context.WithTimeout(tc.Context, 2*time.Minute)
 				defer cancel()
 				_, err := iamClient.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{
 					RoleName:   ptr.To(roleName),
