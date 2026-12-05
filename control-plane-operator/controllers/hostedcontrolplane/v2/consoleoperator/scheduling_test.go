@@ -7,6 +7,8 @@ import (
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/testutil"
 
+	configv1 "github.com/openshift/api/config/v1"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -60,6 +62,36 @@ func TestAdaptConsoleSchedulingConfigMap(t *testing.T) {
 			mutate: func(hcp *hyperv1.HostedControlPlane) {
 				hcp.Status.ControlPlaneEndpoint = hyperv1.APIEndpoint{}
 				hcp.Spec.Console = hyperv1.ConsoleConfig{Hostname: "console.example.com"}
+			},
+		},
+		{
+			name: "When an OIDC provider is configured, it should render the OIDC issuer URL",
+			mutate: func(hcp *hyperv1.HostedControlPlane) {
+				hcp.Spec.Configuration = &hyperv1.ClusterConfiguration{
+					Authentication: &configv1.AuthenticationSpec{
+						Type: configv1.AuthenticationTypeOIDC,
+						OIDCProviders: []configv1.OIDCProvider{{
+							Name: "test-provider",
+							Issuer: configv1.TokenIssuer{
+								URL:       "https://accounts.example.com",
+								Audiences: []configv1.TokenAudience{"test-audience"},
+							},
+						}},
+					},
+				}
+			},
+		},
+		{
+			// The SA-token issuer (hcp.Spec.IssuerURL, set on the base HCP) must
+			// never leak into oidcIssuerURL: it is a different thing, and a
+			// user-auth provider is what the operator trusts for egress.
+			name: "When no OIDC provider is configured, it should omit the OIDC issuer URL",
+			mutate: func(hcp *hyperv1.HostedControlPlane) {
+				hcp.Spec.Configuration = &hyperv1.ClusterConfiguration{
+					Authentication: &configv1.AuthenticationSpec{
+						Type: configv1.AuthenticationTypeIntegratedOAuth,
+					},
+				}
 			},
 		},
 	}

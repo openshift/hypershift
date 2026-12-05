@@ -52,6 +52,21 @@ type consoleSchedulingTemplate struct {
 	// (host:port) the operand's off-cluster bridge dials. Empty until the
 	// endpoint is known; the operator applies its own default then (the
 	// in-namespace HCP kube-apiserver service).
+	// OIDCIssuerURL is the guest user-authentication OIDC issuer URL
+	// (spec.configuration.authentication.oidcProviders[0].issuer.issuerURL on
+	// the HostedCluster/HostedControlPlane) — the issuer HCCO mirrors into
+	// the guest's Authentication CR and the guest kube-apiserver accepts
+	// user tokens from. The console-operator takes only its host into the
+	// bridge's NO_PROXY so the issuer dial goes direct instead of through
+	// the konnectivity tunnel; absent or not parseable it fails closed (no
+	// NO_PROXY entry, the issuer rides the tunnel, login fails visibly).
+	// INVARIANT: this field is the platform-trust anchor for the operator's
+	// issuer egress decision. It must be rendered from the HCP spec only —
+	// NEVER from the guest's Authentication CR, which the guest admin can
+	// tamper with to reroute the operator's egress. Render it only when an
+	// OIDC provider is actually configured: omitted when none is.
+	OIDCIssuerURL string `json:"oidcIssuerURL,omitempty"`
+
 	KubeAPIServerEndpoint string              `json:"kubeAPIServerEndpoint"`
 	Replicas              int32               `json:"replicas"`
 	PriorityClassName     string              `json:"priorityClassName"`
@@ -157,8 +172,18 @@ func adaptConsoleSchedulingConfigMap(cpContext component.WorkloadContext, cm *co
 		kubeAPIServerEndpoint = fmt.Sprintf("%s:%d", endpoint.Host, endpoint.Port)
 	}
 
+	// The OIDC issuer for the operator's issuer egress decision comes from
+	// the HCP-configured guest user-auth providers, not hcp.Spec.IssuerURL
+	// (which is the service-account-token issuer the token-minter audience
+	// binds to — a different thing). Omitted unless a provider is configured.
+	var oidcIssuerURL string
+	if configuration := hcp.Spec.Configuration; configuration != nil && configuration.Authentication != nil && len(configuration.Authentication.OIDCProviders) > 0 {
+		oidcIssuerURL = configuration.Authentication.OIDCProviders[0].Issuer.URL
+	}
+
 	kubeconfigSecret := manifests.KASServiceKubeconfigSecret(hcp.Namespace).Name
 	template := consoleSchedulingTemplate{
+		OIDCIssuerURL:         oidcIssuerURL,
 		KubeAPIServerEndpoint: kubeAPIServerEndpoint,
 		Replicas:              consoleReplicas,
 		PriorityClassName:     config.DefaultPriorityClass,

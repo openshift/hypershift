@@ -1,0 +1,28 @@
+konnectivitySidecar:
+  command: /usr/bin/control-plane-operator konnectivity-socks5-proxy --konnectivity-hostname=konnectivity-server-local
+    --konnectivity-port=8090 --serving-port=8090
+  image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  kubeconfigSecret: service-network-admin-kubeconfig
+  proxyCAConfigMap: konnectivity-ca-bundle
+  proxyCertSecret: konnectivity-client
+kubeAPIServerEndpoint: api.example.com:6443
+oidcIssuerURL: https://accounts.example.com
+podLabels:
+  hypershift.openshift.io/request-serving-component: "true"
+priorityClassName: hypershift-control-plane
+replicas: 1
+tokenMinterSidecar:
+  audience: https://example.com/oidc
+  image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  kubeconfigSecret: service-network-admin-kubeconfig
+  serviceAccountName: console
+  serviceAccountNamespace: openshift-console
+tolerations:
+- effect: NoSchedule
+  key: hypershift.openshift.io/control-plane
+  operator: Equal
+  value: "true"
+- effect: NoSchedule
+  key: hypershift.openshift.io/cluster
+  operator: Equal
+  value: clusters-example

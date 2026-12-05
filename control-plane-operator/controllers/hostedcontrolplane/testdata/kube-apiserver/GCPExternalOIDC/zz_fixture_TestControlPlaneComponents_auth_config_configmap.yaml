@@ -1,0 +1,17 @@
+apiVersion: v1
+data:
+  auth.json: '{"kind":"AuthenticationConfiguration","apiVersion":"apiserver.config.k8s.io/v1alpha1","jwt":[{"issuer":{"url":"https://accounts.example.com","audiences":["test-audience"],"audienceMatchPolicy":"MatchAny"},"claimMappings":{"username":{"claim":"email","prefix":""},"groups":{"prefix":""},"uid":{"claim":"sub"}}}]}'
+kind: ConfigMap
+metadata:
+  annotations:
+    hypershift.openshift.io/desired-state-hash: 803f676e62bb5c4710a8cd5251be9adc8d59e86e570c5c405a58551bc3c50ac3
+  name: auth-config
+  namespace: hcp-namespace
+  ownerReferences:
+  - apiVersion: hypershift.openshift.io/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: HostedControlPlane
+    name: hcp
+    uid: ""
+  resourceVersion: "1"

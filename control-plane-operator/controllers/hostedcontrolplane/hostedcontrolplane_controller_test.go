@@ -2106,6 +2106,41 @@ func TestControlPlaneComponents(t *testing.T) {
 			platformType: ptr.To(hyperv1.GCPPlatform),
 		},
 		{
+			// Covers the console-scheduling ConfigMap rendering through the full
+			// component pipeline: the console hostname makes the scheduling
+			// manifest's predicate pass, and the configured OIDC provider makes
+			// the template carry oidcIssuerURL (the platform-trust anchor the
+			// console-operator reads to send the issuer dial direct instead of
+			// through the konnectivity tunnel). Without an OIDC provider the
+			// field is omitted (covered by the consoleoperator package tests).
+			name:         "When using GCP with an external OIDC provider it should render the console scheduling template with the OIDC issuer",
+			featureSet:   configv1.TechPreviewNoUpgrade,
+			platformType: ptr.To(hyperv1.GCPPlatform),
+			mutateHCP: func(hcp *hyperv1.HostedControlPlane) {
+				hcp.Spec.Console = hyperv1.ConsoleConfig{
+					Placement: hyperv1.ConsolePlacementControlPlane,
+					Hostname:  "console.example.com",
+				}
+				hcp.Spec.Configuration.Authentication = &configv1.AuthenticationSpec{
+					Type: configv1.AuthenticationTypeOIDC,
+					OIDCProviders: []configv1.OIDCProvider{{
+						Name: "test-provider",
+						Issuer: configv1.TokenIssuer{
+							URL:       "https://accounts.example.com",
+							Audiences: []configv1.TokenAudience{"test-audience"},
+						},
+						ClaimMappings: configv1.TokenClaimMappings{
+							Username: configv1.UsernameClaimMapping{
+								Claim:        "email",
+								PrefixPolicy: configv1.NoPrefix,
+							},
+						},
+					}},
+				}
+			},
+			subDirSuffix: "GCPExternalOIDC",
+		},
+		{
 			name:         "When using Azure platform with ARO Swift, it should reconcile components",
 			featureSet:   configv1.Default,
 			platformType: ptr.To(hyperv1.AzurePlatform),
