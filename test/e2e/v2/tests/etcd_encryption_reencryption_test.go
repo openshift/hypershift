@@ -18,6 +18,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,8 +30,12 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	awsutil "github.com/openshift/hypershift/cmd/infra/aws/util"
 	secretencryption "github.com/openshift/hypershift/support/secretencryption"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
+
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -546,7 +551,48 @@ func AWSKMSKeyRotationTest(getTestCtx internal.TestContextGetter) {
 			}
 		})
 		It("should re-encrypt all etcd data after active key rotation", Label(internal.InformingLabel), func() {
-			runRotationTest(Default, getTestCtx(), rc)
+			tc := getTestCtx()
+			hc, err := tc.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "failed to read HostedCluster for AWS KMS rotation test")
+
+			// The KMS provider IAM role is created at cluster provisioning time with an
+			// inline policy granting access only to the primary key. Before rotating to
+			// the alternate key, grant the role access to that key too so both KAS KMS
+			// sidecars can authenticate. DeferCleanup removes the extra policy after the
+			// rotation revert restores the original key (LIFO order ensures the role is
+			// cleaned up after the rotation revert completes).
+			alternateKeyARN := internal.GetEnvVarValue("E2E_AWS_KMS_KEY_ARN_ALTERNATE")
+			awsCredsFile := internal.GetEnvVarValue("AWS_GUEST_INFRA_CREDENTIALS_FILE")
+			Expect(awsCredsFile).NotTo(BeEmpty(), "AWS_GUEST_INFRA_CREDENTIALS_FILE must be set for AWS KMS rotation test")
+			kmsProviderRoleARN := hc.Spec.SecretEncryption.KMS.AWS.Auth.AWSKMSRoleARN
+			Expect(kmsProviderRoleARN).NotTo(BeEmpty(), "HostedCluster should have KMS provider role ARN set")
+
+			awsCfg := awsutil.NewSession(tc.Context, "e2e-kms-rotation", awsCredsFile, "", "", hc.Spec.SecretEncryption.KMS.AWS.Region)
+			awsRetry := awsutil.NewConfig()
+			iamClient := iam.NewFromConfig(*awsCfg, func(o *iam.Options) { o.Retryer = awsRetry() })
+			roleName := kmsProviderRoleARN[strings.LastIndex(kmsProviderRoleARN, "/")+1:]
+			const alternatePolicyName = "kms-rotation-alternate-key"
+			alternateKeyPolicy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:Encrypt","kms:Decrypt","kms:ReEncrypt*","kms:GenerateDataKey*","kms:DescribeKey"],"Resource":%q}]}`, alternateKeyARN)
+			_, err = iamClient.PutRolePolicy(tc.Context, &iam.PutRolePolicyInput{
+				RoleName:       ptr.To(roleName),
+				PolicyName:     ptr.To(alternatePolicyName),
+				PolicyDocument: ptr.To(alternateKeyPolicy),
+			})
+			Expect(err).NotTo(HaveOccurred(), "failed to grant KMS provider role access to alternate key %s", alternateKeyARN)
+			DeferCleanup(func() {
+				ctx, cancel := context.WithTimeout(tc.Context, 2*time.Minute)
+				defer cancel()
+				_, err := iamClient.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{
+					RoleName:   ptr.To(roleName),
+					PolicyName: ptr.To(alternatePolicyName),
+				})
+				var nse *iamtypes.NoSuchEntityException
+				if !errors.As(err, &nse) {
+					Expect(err).NotTo(HaveOccurred(), "failed to remove alternate key IAM policy from KMS provider role")
+				}
+			})
+
+			runRotationTest(Default, tc, rc)
 		})
 	})
 }
