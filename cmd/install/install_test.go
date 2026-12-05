@@ -422,6 +422,7 @@ func TestOptions_Validate(t *testing.T) {
 				AWSPrivateRegion:      "us-east-1",
 				ScaleFromZeroProvider: "aws",
 				ScaleFromZeroCreds:    "/dev/null", // Use /dev/null as it always exists
+				ScaleFromZeroRegion:   "us-east-1",
 			},
 			expectError: false,
 		},
@@ -433,8 +434,19 @@ func TestOptions_Validate(t *testing.T) {
 				ScaleFromZeroProvider:             "aws",
 				ScaleFromZeroCredentialsSecret:    "my-secret",
 				ScaleFromZeroCredentialsSecretKey: "credentials",
+				ScaleFromZeroRegion:               "us-east-1",
 			},
 			expectError: false,
+		},
+		"When scale-from-zero provider is AWS without a region, it should return an error": {
+			inputOptions: Options{
+				PrivatePlatform:       string(hyperv1.AWSPlatform),
+				AWSPrivateCreds:       "/dev/null",
+				AWSPrivateRegion:      "us-east-1",
+				ScaleFromZeroProvider: "aws",
+				ScaleFromZeroCreds:    "/dev/null",
+			},
+			expectError: true,
 		},
 		"When install-scope is all, it should not error": {
 			inputOptions: Options{
