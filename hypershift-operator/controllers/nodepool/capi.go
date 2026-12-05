@@ -395,6 +395,30 @@ func deleteMachineSet(ctx context.Context, c client.Client, ms *capiv1.MachineSe
 }
 
 func (c *CAPI) Pause(ctx context.Context) error {
+	// Pause MachineHealthCheck(s) first to narrow the remediation window while the
+	// NodePool is paused. Pausing the MHCs before the MachineSet/MachineDeployment
+	// ensures the MHC controller does not evaluate targets after the workload is
+	// frozen. This narrows rather than closes the race because the three Update()
+	// calls are sequential and non-atomic, and any remediation already in flight
+	// (e.g. a Machine already marked OwnerRemediated=False or a deletion already
+	// issued) is not undone. For Machines owned by the MachineSet the MHC controller
+	// does not delete directly — it sets OwnerRemediated and the MachineSet controller
+	// performs the deletion, which is already blocked once MS/MD carry the paused
+	// annotation. The remaining remediation that would still escape without pausing
+	// the MHC is external remediation via remediationTemplate, Machines without a
+	// MachineSet owner, and MHC's own mutations to Machine conditions and its
+	// RemediationAllowed status that bubbles to NodePoolReady via
+	// findMHCRemediationAllowedCondition.
+	if err := c.pauseMachineHealthCheck(ctx, c.machineHealthCheck()); err != nil {
+		return fmt.Errorf("error pausing MachineHealthCheck: %w", err)
+	}
+	if err := c.pauseMachineHealthCheck(ctx, c.spotMachineHealthCheck()); err != nil {
+		return fmt.Errorf("error pausing spot MachineHealthCheck: %w", err)
+	}
+
+	// TODO: For pause to be complete, also remove autoscaler labels/annotations
+	// from the MachineDeployment / MachineSet while the NodePool is paused.
+
 	// Pause MachineSet
 	if err := c.pauseMachineSet(ctx); err != nil {
 		return fmt.Errorf("error pausing MachineSet: %w", err)
@@ -422,10 +446,26 @@ func (c *CAPI) pauseMachineSet(ctx context.Context) error {
 	}
 	// FIXME: In future we may want to use the spec field instead
 	// https://github.com/kubernetes-sigs/cluster-api/issues/6966
-	// TODO: Also for paused to be complete we will need to pause all MHC if autorepair
-	// is enabled and remove the autoscaling labels from the MachineDeployment / Machineset
 	ms.Annotations[capiv1.PausedAnnotation] = "true"
 	return c.Update(ctx, ms)
+}
+
+func (c *CAPI) pauseMachineHealthCheck(ctx context.Context, mhc *capiv1.MachineHealthCheck) error {
+	err := c.Get(ctx, client.ObjectKeyFromObject(mhc), mhc)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("error getting MachineHealthCheck: %w", err)
+	}
+	if mhc.Annotations[capiv1.PausedAnnotation] == "true" {
+		return nil
+	}
+	if mhc.Annotations == nil {
+		mhc.Annotations = make(map[string]string)
+	}
+	mhc.Annotations[capiv1.PausedAnnotation] = "true"
+	return c.Update(ctx, mhc)
 }
 
 func deleteMachineHealthCheck(ctx context.Context, c client.Client, mhc *capiv1.MachineHealthCheck) error {
@@ -962,6 +1002,8 @@ func (c *CAPI) reconcileMachineHealthCheck(ctx context.Context,
 		mhc.Annotations = map[string]string{}
 	}
 	mhc.Annotations[nodePoolAnnotation] = client.ObjectKeyFromObject(nodePool).String()
+	// Remove any paused annotation so the MHC resumes when the NodePool is unpaused.
+	delete(mhc.Annotations, capiv1.PausedAnnotation)
 
 	resourcesName := generateName(capiClusterName, nodePool.Spec.ClusterName, nodePool.GetName())
 	timeoutSec := supportutil.ClampToInt32(timeOut.Seconds())
@@ -1411,6 +1453,8 @@ func (c *CAPI) reconcileSpotMachineHealthCheck(_ context.Context, mhc *capiv1.Ma
 		mhc.Annotations = map[string]string{}
 	}
 	mhc.Annotations[nodePoolAnnotation] = client.ObjectKeyFromObject(nodePool).String()
+	// Remove any paused annotation so the MHC resumes when the NodePool is unpaused.
+	delete(mhc.Annotations, capiv1.PausedAnnotation)
 
 	// Spot instances need shorter timeouts for faster response to interruption
 	maxUnhealthy := intstr.FromString("100%")
