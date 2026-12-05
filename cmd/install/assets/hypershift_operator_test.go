@@ -654,6 +654,16 @@ func TestExternalDNSDeployment_Build(t *testing.T) {
 				g.Expect(args).To(ContainElement("--interval=" + DefaultExternalDNSInterval))
 			},
 		},
+		"It should exclude both visibility-excluded routes from registration": {
+			modify: func(d *ExternalDNSDeployment) {},
+			assertArgs: func(g *GomegaWithT, args []string) {
+				// external-dns parses --label-filter with k8s label-selector
+			// syntax (labels.Parse) and applies it to routes in memory, so the
+			// set-based notin requirement is valid. private routes keep being
+			// excluded; custom marks a customer-owned hostname.
+				g.Expect(args).To(ContainElement(fmt.Sprintf("--label-filter=%s notin (%s,%s)", hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate, hyperv1.RouteVisibilityCustom)))
+			},
+		},
 		"When a custom interval is specified it should use the custom interval": {
 			modify: func(d *ExternalDNSDeployment) {
 				d.Interval = "5m"
