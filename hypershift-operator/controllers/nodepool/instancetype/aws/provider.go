@@ -26,18 +26,27 @@ func NewProvider(ec2Client awsapi.EC2API) *Provider {
 	}
 }
 
-// GetInstanceTypeInfo queries EC2 API for instance type specifications.
+// GetInstanceTypeInfo queries EC2 API for instance type specifications in the given
+// region. The region is the region of the HostedCluster the instance will actually be
+// created in, overridden per-call so a single operator-wide EC2 client can correctly
+// serve HostedClusters in different regions.
 // This information is used to populate cluster autoscaler capacity annotations
 // for scaling from zero replicas.
-func (p *Provider) GetInstanceTypeInfo(ctx context.Context, instanceType string) (*instancetype.InstanceTypeInfo, error) {
+func (p *Provider) GetInstanceTypeInfo(ctx context.Context, instanceType string, region string) (*instancetype.InstanceTypeInfo, error) {
+	if region == "" {
+		return nil, fmt.Errorf("region is required to query EC2 instance type information for %q", instanceType)
+	}
+
 	// Query EC2 for the specific instance type
 	input := &ec2.DescribeInstanceTypesInput{
 		InstanceTypes: []ec2types.InstanceType{ec2types.InstanceType(instanceType)},
 	}
 
-	rawInstanceTypes, err := p.ec2Client.DescribeInstanceTypes(ctx, input)
+	rawInstanceTypes, err := p.ec2Client.DescribeInstanceTypes(ctx, input, func(o *ec2.Options) {
+		o.Region = region
+	})
 	if err != nil {
-		return nil, fmt.Errorf("describeInstanceTypes request failed for %q: %w", instanceType, err)
+		return nil, fmt.Errorf("describeInstanceTypes request failed for %q in region %q: %w", instanceType, region, err)
 	}
 
 	if len(rawInstanceTypes.InstanceTypes) == 0 {

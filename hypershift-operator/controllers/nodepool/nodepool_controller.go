@@ -535,7 +535,7 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 
 	// Labels and taints are required even when native capacity replaces the
 	// optional instance-type provider's resource-capacity workarounds.
-	if err = r.reconcileScaleFromZeroAnnotations(ctx, nodePool, capi); err != nil {
+	if err = r.reconcileScaleFromZeroAnnotations(ctx, nodePool, hcluster, capi); err != nil {
 		// Distinguish permanent errors (VM size doesn't exist in this region)
 		// from transient errors (API failure, cache load error) to avoid
 		// retrying indefinitely for non-existent VM sizes.
@@ -1624,9 +1624,24 @@ func deleteConfigByLabel(ctx context.Context, c client.Client, lbl map[string]st
 
 // reconcileScaleFromZeroAnnotations sets scale-from-zero annotations on MachineDeployment/MachineSet.
 // It supports multiple platforms by switching on the NodePool's platform type.
-func (r *NodePoolReconciler) reconcileScaleFromZeroAnnotations(ctx context.Context, nodePool *hyperv1.NodePool, capi *CAPI) error {
+func (r *NodePoolReconciler) reconcileScaleFromZeroAnnotations(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster, capi *CAPI) error {
 	if !isAutoscalingEnabled(nodePool) {
 		return nil
+	}
+	// Resolve the region/location this NodePool's instances are actually created in from
+	// the owning HostedCluster, rather than relying on a single operator-wide region. This
+	// lets one hypershift-operator instance correctly serve HostedClusters in different
+	// regions.
+	var region string
+	switch nodePool.Spec.Platform.Type {
+	case hyperv1.AWSPlatform:
+		if hcluster.Spec.Platform.AWS != nil {
+			region = hcluster.Spec.Platform.AWS.Region
+		}
+	case hyperv1.AzurePlatform:
+		if hcluster.Spec.Platform.Azure != nil {
+			region = hcluster.Spec.Platform.Azure.Location
+		}
 	}
 	// Get the platform-specific machine template
 	var machineTemplate interface{}
@@ -1691,7 +1706,7 @@ func (r *NodePoolReconciler) reconcileScaleFromZeroAnnotations(ctx context.Conte
 	}
 
 	// Set scale-from-zero annotations on the object
-	if err := setScaleFromZeroAnnotationsOnObject(ctx, provider, nodePool, obj, machineTemplate); err != nil {
+	if err := setScaleFromZeroAnnotationsOnObject(ctx, provider, nodePool, obj, machineTemplate, region); err != nil {
 		return fmt.Errorf("failed to set scale-from-zero annotations: %w", err)
 	}
 	if maps.Equal(originalAnnotations, obj.GetAnnotations()) {

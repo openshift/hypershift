@@ -62,7 +62,9 @@ func NewProvider(skuClient ResourceSKUsAPI, location string) *Provider {
 // Results are cached with a TTL; a cache miss after a successful load is
 // treated as a permanent error (the VM size does not exist in this region)
 // rather than retried.
-func (p *Provider) GetInstanceTypeInfo(ctx context.Context, instanceType string) (*instancetype.InstanceTypeInfo, error) {
+// The region parameter is ignored: this provider is already scoped to a single
+// location at construction time (see NewProvider).
+func (p *Provider) GetInstanceTypeInfo(ctx context.Context, instanceType string, _ string) (*instancetype.InstanceTypeInfo, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
