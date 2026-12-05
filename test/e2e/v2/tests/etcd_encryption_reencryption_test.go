@@ -26,7 +26,6 @@ import (
 	"strings"
 	"time"
 
-	awsv2 "github.com/aws/aws-sdk-go-v2"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	. "github.com/onsi/ginkgo/v2"
@@ -574,17 +573,17 @@ func AWSKMSKeyRotationTest(getTestCtx internal.TestContextGetter) {
 			const alternatePolicyName = "kms-rotation-alternate-key"
 			alternateKeyPolicy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kms:Encrypt","kms:Decrypt","kms:ReEncrypt*","kms:GenerateDataKey*","kms:DescribeKey"],"Resource":%q}]}`, alternateKeyARN)
 			_, err = iamClient.PutRolePolicy(tc.Context, &iam.PutRolePolicyInput{
-				RoleName:       awsv2.String(roleName),
-				PolicyName:     awsv2.String(alternatePolicyName),
-				PolicyDocument: awsv2.String(alternateKeyPolicy),
+				RoleName:       ptr.To(roleName),
+				PolicyName:     ptr.To(alternatePolicyName),
+				PolicyDocument: ptr.To(alternateKeyPolicy),
 			})
 			Expect(err).NotTo(HaveOccurred(), "failed to grant KMS provider role access to alternate key %s", alternateKeyARN)
 			DeferCleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
 				_, err := iamClient.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{
-					RoleName:   awsv2.String(roleName),
-					PolicyName: awsv2.String(alternatePolicyName),
+					RoleName:   ptr.To(roleName),
+					PolicyName: ptr.To(alternatePolicyName),
 				})
 				var nse *iamtypes.NoSuchEntityException
 				if !errors.As(err, &nse) {
