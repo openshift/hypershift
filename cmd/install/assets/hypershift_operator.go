@@ -581,6 +581,7 @@ type HyperShiftOperatorDeployment struct {
 	ScaleFromZeroSecret                     *corev1.Secret
 	ScaleFromZeroSecretKey                  string
 	ScaleFromZeroProvider                   string
+	ScaleFromZeroRegion                     string
 	CAPIStorageVersion                      string
 	HCPEgressBlockCIDRs                     []string
 }
@@ -975,6 +976,9 @@ func (o HyperShiftOperatorDeployment) addScaleFromZeroResources(args *[]string, 
 		"--scale-from-zero-provider="+o.ScaleFromZeroProvider,
 		"--scale-from-zero-creds=/etc/scale-from-zero-creds/"+o.ScaleFromZeroSecretKey,
 	)
+	if len(o.ScaleFromZeroRegion) > 0 {
+		*args = append(*args, "--scale-from-zero-region="+o.ScaleFromZeroRegion)
+	}
 	*volumeMounts = append(*volumeMounts, corev1.VolumeMount{
 		Name:      "scale-from-zero-creds",
 		MountPath: "/etc/scale-from-zero-creds",
