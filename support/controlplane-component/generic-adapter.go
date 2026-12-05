@@ -69,6 +69,31 @@ func DeleteOnlyIfApplied() option {
 	}
 }
 
+// deleteOwnedObject is the component-wide delete counterpart of the
+// DeleteOnlyIfApplied option: the component's own delete path (its predicate
+// turning false, which tears down every manifest in the asset dir) must not
+// delete by name an object the apply machinery never wrote. Only the
+// desired-state hash annotation is checked (not the HCP owner reference):
+// it is stamped on every apply, including under OmitOwnerReference, and only
+// the apply machinery stamps it.
+func (ga *genericAdapter) deleteOwnedObject(cpContext ControlPlaneContext, obj client.Object) error {
+	existing := obj.DeepCopyObject().(client.Object)
+	err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(obj), existing)
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil
+		}
+		return err
+	}
+	if existing.GetAnnotations()[upsert.DesiredStateHashAnnotation] == "" {
+		// Never written by the apply machinery: it merely shares the
+		// manifest's name, so leave it alone.
+		return nil
+	}
+	_, err = k8sutil.DeleteIfNeeded(cpContext, cpContext.Client, obj)
+	return err
+}
+
 // ReconcileExisting can be used as an option when the existing resource should be fetched
 // and passed to the adapt function. This is necessary for resources such as certificates that
 // can result in a change every time we reconcile if we don't load the existing one first.

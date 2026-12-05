@@ -435,6 +435,76 @@ func TestDeleteOnlyIfApplied(t *testing.T) {
 	g.Expect(ga.deleteOnlyIfApplied).To(BeTrue())
 }
 
+func TestDeleteOwnedObject(t *testing.T) {
+	// The component-wide delete counterpart of the DeleteOnlyIfApplied
+	// predicate-false cleanup: only an object the apply machinery wrote (the
+	// desired-state hash annotation) is deleted; an object that merely
+	// shares the manifest's name (e.g. a user-provided certificate secret)
+	// survives.
+	t.Run("When the object was not written by the apply machinery it should not delete it", func(t *testing.T) {
+		g := NewWithT(t)
+
+		cpCtx := testCPContext(t, nil, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cpo-console-serving-cert",
+				Namespace: "test-ns",
+			},
+		})
+
+		ga := &genericAdapter{deleteOnlyIfApplied: true}
+
+		obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cpo-console-serving-cert", Namespace: "test-ns"}}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
+
+		err := ga.deleteOwnedObject(cpCtx, obj)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		got := &corev1.Secret{}
+		err = cpCtx.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), got)
+		g.Expect(err).ToNot(HaveOccurred())
+	})
+
+	t.Run("When the object was written by the apply machinery it should delete it", func(t *testing.T) {
+		g := NewWithT(t)
+
+		cpCtx := testCPContext(t, nil, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cpo-console-serving-cert",
+				Namespace: "test-ns",
+				Annotations: map[string]string{
+					upsert.DesiredStateHashAnnotation: "deadbeef",
+				},
+			},
+		})
+
+		ga := &genericAdapter{deleteOnlyIfApplied: true}
+
+		obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cpo-console-serving-cert", Namespace: "test-ns"}}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
+
+		err := ga.deleteOwnedObject(cpCtx, obj)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		got := &corev1.Secret{}
+		err = cpCtx.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	t.Run("When the object does not exist it should not error", func(t *testing.T) {
+		g := NewWithT(t)
+
+		cpCtx := testCPContext(t, nil)
+
+		ga := &genericAdapter{deleteOnlyIfApplied: true}
+
+		obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cpo-console-serving-cert", Namespace: "test-ns"}}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
+
+		err := ga.deleteOwnedObject(cpCtx, obj)
+		g.Expect(err).ToNot(HaveOccurred())
+	})
+}
+
 func TestNewGenericControllerConfigAdapter(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)

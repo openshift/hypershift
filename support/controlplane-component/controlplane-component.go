@@ -303,6 +303,15 @@ func (c *controlPlaneWorkload[T]) delete(cpContext ControlPlaneContext) error {
 			}
 		}
 
+		if adapter, exist := c.manifestsAdapters[manifestName]; exist && adapter.deleteOnlyIfApplied {
+			// A DeleteOnlyIfApplied manifest (e.g. a fallback-name serving
+			// certificate secret a user can legitimately own under): the
+			// component-wide delete path must honor the same ownership
+			// discipline as the manifest's own predicate-false cleanup, so an
+			// object that merely shares the manifest's name survives.
+			return adapter.deleteOwnedObject(cpContext, obj)
+		}
+
 		_, err = k8sutil.DeleteIfNeeded(cpContext, cpContext.Client, obj)
 		return err
 	}); err != nil {
