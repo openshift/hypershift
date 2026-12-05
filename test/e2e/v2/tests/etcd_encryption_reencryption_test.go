@@ -18,6 +18,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,6 +28,7 @@ import (
 
 	awsv2 "github.com/aws/aws-sdk-go-v2"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -584,7 +586,10 @@ func AWSKMSKeyRotationTest(getTestCtx internal.TestContextGetter) {
 					RoleName:   awsv2.String(roleName),
 					PolicyName: awsv2.String(alternatePolicyName),
 				})
-				Expect(err).NotTo(HaveOccurred(), "failed to remove alternate key IAM policy from KMS provider role")
+				var nse *iamtypes.NoSuchEntityException
+				if !errors.As(err, &nse) {
+					Expect(err).NotTo(HaveOccurred(), "failed to remove alternate key IAM policy from KMS provider role")
+				}
 			})
 
 			runRotationTest(Default, tc, rc)
