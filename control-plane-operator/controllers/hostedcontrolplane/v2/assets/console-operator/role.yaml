@@ -65,7 +65,9 @@ rules:
   - list
   - watch
   - create
-# the operand OAuth client secret and the session secret
+# the operand OAuth client secret, the session secret, and the staged and
+# effective custom-certificate carries the operator writes after validation
+# (deleted when the guest clears the reference or removes the source)
 - apiGroups:
   - ""
   resources:
@@ -73,6 +75,10 @@ rules:
   resourceNames:
   - console-oauth-config
   - session-secret
+  - console-custom-serving-cert
+  - console-custom-serving-cert-staged
+  - downloads-custom-serving-cert
+  - downloads-custom-serving-cert-staged
   verbs:
   - update
   - patch
