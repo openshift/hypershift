@@ -263,4 +263,12 @@ func TestExpectedHCConditions(t *testing.T) {
 		got := ExpectedHCConditions(newKubeVirtHC(string(hyperv1.AWSPlatform), hyperv1.OVNKubernetes, nil))
 		g.Expect(hasCondition(got, hyperv1.ValidKubeVirtInfraNetworkPolicyRBAC)).To(BeFalse())
 	})
+	t.Run("When expected conditions are evaluated, it should exclude ValidUserLabels", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// ValidUserLabels is reported by the operator that performs label filtering.
+		// The shared expectations gate upgrades and are evaluated before the new
+		// operator is installed, so the previous operator can never report it.
+		g.Expect(ExpectedHCConditions(&hyperv1.HostedCluster{})).NotTo(HaveKey(hyperv1.ValidUserLabels))
+	})
 }
