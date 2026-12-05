@@ -127,21 +127,22 @@ func run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("unable to create image file cache: %w", err)
 	}
 
-	imageMetadataProvider := &imageregistry.RegistryClientImageMetadataProvider{
-		OpenShiftImageRegistryOverrides: imageregistry.ConvertImageRegistryOverrideStringToMap(os.Getenv("OPENSHIFT_IMG_OVERRIDES")),
+	imageMetadataProvider := &imageregistry.RegistryClientImageMetadataProvider{}
+	imageMetadataProvider.SetOpenShiftImageRegistryOverrides(imageregistry.ConvertImageRegistryOverrideStringToMap(os.Getenv("OPENSHIFT_IMG_OVERRIDES")))
+
+	releaseProvider := &releaseinfo.ProviderWithOpenShiftImageRegistryOverridesDecorator{
+		Delegate: &releaseinfo.RegistryMirrorProviderDecorator{
+			Delegate: &releaseinfo.CachedProvider{
+				Inner: &releaseinfo.RegistryClientProvider{},
+				Cache: map[string]*releaseinfo.ReleaseImage{},
+			},
+			RegistryOverrides: opts.RegistryOverrides,
+		},
 	}
+	releaseProvider.SetOpenShiftImageRegistryOverrides(imageregistry.ConvertImageRegistryOverrideStringToMap(os.Getenv("OPENSHIFT_IMG_OVERRIDES")))
 
 	provider := &ignserver.LocalIgnitionProvider{
-		ReleaseProvider: &releaseinfo.ProviderWithOpenShiftImageRegistryOverridesDecorator{
-			Delegate: &releaseinfo.RegistryMirrorProviderDecorator{
-				Delegate: &releaseinfo.CachedProvider{
-					Inner: &releaseinfo.RegistryClientProvider{},
-					Cache: map[string]*releaseinfo.ReleaseImage{},
-				},
-				RegistryOverrides: opts.RegistryOverrides,
-			},
-			OpenShiftImageRegistryOverrides: imageregistry.ConvertImageRegistryOverrideStringToMap(os.Getenv("OPENSHIFT_IMG_OVERRIDES")),
-		},
+		ReleaseProvider:       releaseProvider,
 		Client:                mgr.GetClient(),
 		Namespace:             namespace,
 		CloudProvider:         hyperv1.PlatformType(opts.Platform),

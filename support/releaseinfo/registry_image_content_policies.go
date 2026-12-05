@@ -4,7 +4,9 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/openshift/hypershift/support/registryoverrides"
 	"github.com/openshift/hypershift/support/releaseinfo/registryclient"
 	"github.com/openshift/hypershift/support/thirdparty/library-go/pkg/image/reference"
 
@@ -16,15 +18,26 @@ import (
 var _ ProviderWithOpenShiftImageRegistryOverrides = (*ProviderWithOpenShiftImageRegistryOverridesDecorator)(nil)
 
 type ProviderWithOpenShiftImageRegistryOverridesDecorator struct {
-	Delegate                        ProviderWithRegistryOverrides
-	OpenShiftImageRegistryOverrides map[string][]string
-	mirroredReleaseImage            string
+	Delegate             ProviderWithRegistryOverrides
+	overrides            registryoverrides.Store
+	mirroredReleaseImage atomic.Pointer[string]
 
 	// repoSetupFn is an injectable function for verifying mirror availability.
 	// When nil, defaults to registryclient.GetRepoSetup.
 	repoSetupFn func(ctx context.Context, imageRef string, pullSecret []byte) (distribution.Repository, *reference.DockerImageReference, error)
 
 	lock sync.Mutex
+}
+
+// SetOpenShiftImageRegistryOverrides publishes the current image registry mirror snapshot
+// independently of p.lock because Lookup holds it across ~15s of registry I/O.
+func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) SetOpenShiftImageRegistryOverrides(overrides map[string][]string) {
+	p.overrides.Set(overrides)
+}
+
+// loadOverrides returns an immutable snapshot; callers must not modify it.
+func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) loadOverrides() map[string][]string {
+	return p.overrides.Load()
 }
 
 func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) Lookup(ctx context.Context, image string, pullSecret []byte) (*ReleaseImage, error) {
@@ -36,9 +49,11 @@ func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) Lookup(ctx contex
 		repoSetup = registryclient.GetRepoSetup
 	}
 
+	overrides := p.loadOverrides()
+
 	logger := ctrl.LoggerFrom(ctx)
 
-	for registrySource, registryDest := range p.OpenShiftImageRegistryOverrides {
+	for registrySource, registryDest := range overrides {
 		if strings.Contains(image, registrySource) {
 			for _, registryReplacement := range registryDest {
 				replacedImage := strings.Replace(image, registrySource, registryReplacement, 1)
@@ -48,7 +63,7 @@ func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) Lookup(ctx contex
 				if releaseImage != nil {
 					// Verify mirror image availability.
 					if _, _, err = repoSetup(ctx, replacedImage, pullSecret); err == nil {
-						p.mirroredReleaseImage = replacedImage
+						p.mirroredReleaseImage.Store(&replacedImage)
 						return releaseImage, nil
 					}
 					logger.Info("WARNING: The current mirrors image is unavailable, continue Scanning multiple mirrors", "error", err.Error(), "mirror image", image)
@@ -61,7 +76,7 @@ func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) Lookup(ctx contex
 	}
 
 	// Reset mirrored release image when falling back to original
-	p.mirroredReleaseImage = ""
+	p.mirroredReleaseImage.Store(nil)
 	return p.Delegate.Lookup(ctx, image, pullSecret)
 }
 
@@ -70,9 +85,18 @@ func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) GetRegistryOverri
 }
 
 func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) GetOpenShiftImageRegistryOverrides() map[string][]string {
-	return p.OpenShiftImageRegistryOverrides
+	return p.overrides.Get()
 }
 
 func (p *ProviderWithOpenShiftImageRegistryOverridesDecorator) GetMirroredReleaseImage() string {
-	return p.mirroredReleaseImage
+	if image := p.mirroredReleaseImage.Load(); image != nil {
+		return *image
+	}
+	return ""
+}
+
+// CopyOpenShiftImageRegistryOverrides copies the map and its mirror slices, preserving nil values.
+// It is retained for backward compatibility; new code should use registryoverrides.Copy.
+func CopyOpenShiftImageRegistryOverrides(overrides map[string][]string) map[string][]string {
+	return registryoverrides.Copy(overrides)
 }
