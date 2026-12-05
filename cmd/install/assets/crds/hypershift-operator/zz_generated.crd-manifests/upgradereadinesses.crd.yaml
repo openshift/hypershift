@@ -1,0 +1,155 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    api.openshift.io/merged-by-featuregates: "true"
+    include.release.openshift.io/ibm-cloud-managed: "true"
+    include.release.openshift.io/self-managed-high-availability: "true"
+  name: upgradereadinesses.hypershift.openshift.io
+spec:
+  group: hypershift.openshift.io
+  names:
+    kind: UpgradeReadiness
+    listKind: UpgradeReadinessList
+    plural: upgradereadinesses
+    singular: upgradereadiness
+  scope: Namespaced
+  versions:
+  - name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          UpgradeReadiness configures and reports read-only checks for a hosted control plane.
+          The report named upgrade-readiness is used in the hosted control plane namespace.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec controls observation for the hosted control plane.
+            minProperties: 1
+            properties:
+              observationPolicy:
+                default: Disabled
+                description: |-
+                  observationPolicy controls whether the operator collects upgrade readiness observations.
+                  The default is Disabled.
+                enum:
+                - Disabled
+                - Enabled
+                type: string
+            type: object
+          status:
+            description: status records the latest observations.
+            minProperties: 1
+            properties:
+              checks:
+                description: checks contains the observations for each check.
+                items:
+                  description: UpgradeReadinessCheck describes one observation of
+                    the named check.
+                  properties:
+                    checkedAt:
+                      description: checkedAt is the time at which observation began.
+                      format: date-time
+                      type: string
+                    coverage:
+                      description: coverage describes whether the observation examined
+                        the full intended scope.
+                      enum:
+                      - Complete
+                      - Partial
+                      - Unavailable
+                      type: string
+                    expiresAt:
+                      description: expiresAt is the time after which the observation
+                        should no longer be used.
+                      format: date-time
+                      type: string
+                    findings:
+                      description: |-
+                        findings contains confirmed blockers. A complete observation with no findings
+                        means there were no blockers within the check's scope.
+                      items:
+                        description: UpgradeReadinessFinding identifies an observed
+                          PodDisruptionBudget that blocks worker drain.
+                        properties:
+                          name:
+                            description: name is the name of the PodDisruptionBudget
+                              in that namespace.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                          namespace:
+                            description: namespace is the namespace of the PodDisruptionBudget
+                              in the hosted cluster.
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - namespace
+                        type: object
+                      maxItems: 50
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - namespace
+                      - name
+                      x-kubernetes-list-type: map
+                    name:
+                      description: name identifies the check.
+                      enum:
+                      - StructuralPodDisruptionBudgetDrain
+                      type: string
+                  required:
+                  - checkedAt
+                  - coverage
+                  - expiresAt
+                  - name
+                  type: object
+                maxItems: 1
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              feedbackSnapshot:
+                description: |-
+                  feedbackSnapshot is a versioned JSON string containing the same observation
+                  without workload identifiers. It is suitable for delivery as scalar feedback.
+                maxLength: 4096
+                minLength: 1
+                type: string
+              hostedControlPlaneUID:
+                description: hostedControlPlaneUID identifies the observed HostedControlPlane
+                  instance.
+                maxLength: 128
+                minLength: 1
+                type: string
+              observedGeneration:
+                description: observedGeneration is the report generation used for
+                  the observation.
+                format: int64
+                minimum: 1
+                type: integer
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

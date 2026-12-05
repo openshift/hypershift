@@ -59,6 +59,10 @@ func (c *FakeHypershiftV1beta1) NodePools(namespace string) v1beta1.NodePoolInte
 	return newFakeNodePools(c, namespace)
 }
 
+func (c *FakeHypershiftV1beta1) UpgradeReadinesses(namespace string) v1beta1.UpgradeReadinessInterface {
+	return newFakeUpgradeReadinesses(c, namespace)
+}
+
 // RESTClient returns a RESTClient that is used to communicate
 // with API server by this client implementation.
 func (c *FakeHypershiftV1beta1) RESTClient() rest.Interface {

@@ -82,6 +82,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Hypershift().V1beta1().IgnitionPayloads().Informer()}, nil
 	case v1beta1.SchemeGroupVersion.WithResource("nodepools"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Hypershift().V1beta1().NodePools().Informer()}, nil
+	case v1beta1.SchemeGroupVersion.WithResource("upgradereadinesses"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Hypershift().V1beta1().UpgradeReadinesses().Informer()}, nil
 
 		// Group=karpenter.hypershift.openshift.io, Version=v1
 	case v1.SchemeGroupVersion.WithResource("openshiftec2nodeclasses"):

@@ -80,3 +80,11 @@ type NodePoolListerExpansion interface{}
 // NodePoolNamespaceListerExpansion allows custom methods to be added to
 // NodePoolNamespaceLister.
 type NodePoolNamespaceListerExpansion interface{}
+
+// UpgradeReadinessListerExpansion allows custom methods to be added to
+// UpgradeReadinessLister.
+type UpgradeReadinessListerExpansion interface{}
+
+// UpgradeReadinessNamespaceListerExpansion allows custom methods to be added to
+// UpgradeReadinessNamespaceLister.
+type UpgradeReadinessNamespaceListerExpansion interface{}
