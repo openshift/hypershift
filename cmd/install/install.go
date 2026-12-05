@@ -167,6 +167,7 @@ type Options struct {
 	ScaleFromZeroCreds                        string
 	ScaleFromZeroCredentialsSecret            string
 	ScaleFromZeroCredentialsSecretKey         string
+	ScaleFromZeroRegion                       string
 	AWSRoleCredentialSource                   string
 	AWSOperatorRolesFile                      string
 	RenderSensitive                           bool
@@ -372,6 +373,9 @@ func (o *Options) validateScaleFromZeroConfig() []error {
 	} else if !supportedProviders.Has(o.ScaleFromZeroProvider) {
 		errs = append(errs, fmt.Errorf("invalid --scale-from-zero-provider: %s (must be one of: %v)", o.ScaleFromZeroProvider, supportedProviders.UnsortedList()))
 	}
+	if o.ScaleFromZeroProvider == "aws" && len(o.ScaleFromZeroRegion) == 0 {
+		errs = append(errs, fmt.Errorf("--scale-from-zero-region is required when --scale-from-zero-provider is aws; without it, EC2 instance type lookups fail with a missing-region error and scale-from-zero NodePools never receive scheduling labels/taints"))
+	}
 	if len(o.ScaleFromZeroCreds) > 0 {
 		if _, err := os.Stat(o.ScaleFromZeroCreds); err != nil {
 			if os.IsNotExist(err) {
@@ -541,6 +545,7 @@ func NewCommand(clientProviders ...*util.ClientProvider) *cobra.Command {
 	cmd.PersistentFlags().StringVar(&opts.ScaleFromZeroCredentialsSecret, "scale-from-zero-secret", opts.ScaleFromZeroCredentialsSecret, "Name of existing secret containing scale-from-zero credentials (alternative to --scale-from-zero-creds)")
 	cmd.PersistentFlags().StringVar(&opts.ScaleFromZeroCredentialsSecretKey, "scale-from-zero-secret-key", opts.ScaleFromZeroCredentialsSecretKey, "Key within the scale-from-zero credentials secret (default: credentials)")
 	cmd.PersistentFlags().StringVar(&opts.ControlPlaneReleasePullSecretName, "control-plane-release-pull-secret-name", opts.ControlPlaneReleasePullSecretName, fmt.Sprintf("Name of a Secret of type kubernetes.io/dockerconfigjson, in the HyperShift operator namespace, holding additional credentials for resolving a private control plane release image (HostedCluster spec.controlPlaneRelease). Use it when the Secret is created by another system and its name cannot be chosen. The Secret is watched, so a change to its content is picked up without restarting the operator. (default: %s)", pullsecret.ControlPlaneReleaseSecretName))
+	cmd.PersistentFlags().StringVar(&opts.ScaleFromZeroRegion, "scale-from-zero-region", opts.ScaleFromZeroRegion, "AWS region to use for scale-from-zero EC2 instance type queries. Required for the aws provider when the credentials do not themselves specify a region")
 	cmd.PersistentFlags().StringArrayVar(&opts.HCPEgressBlockCIDRs, "hcp-egress-block-cidrs", nil, "Static CIDRs to block in HCP namespace egress NetworkPolicies instead of dynamically-discovered hosting cluster KAS endpoint IPs. When specified, eliminates NetworkPolicy churn during hosting cluster KAS rolling restarts and avoids OVN port-group reconciliation races that can drop traffic to HCP routers. May be specified multiple times.")
 	cmd.PersistentFlags().StringVar(&opts.AWSRoleCredentialSource, "aws-role-credential-source", aws.CredentialSourceWebIdentity, "Credential source for AWS role ARN flags: 'web-identity' (uses projected SA token) or 'ec2-instance-metadata' (uses EC2 instance metadata)")
 	cmd.PersistentFlags().StringVar(&opts.AWSOperatorRolesFile, "aws-operator-roles-file", "", "Path to JSON output file from 'hypershift create operator-roles aws' (sets all three role ARN flags at once)")
@@ -1448,6 +1453,7 @@ func setupOperatorResources(opts Options, userCABundleCM *corev1.ConfigMap, trus
 		ScaleFromZeroSecret:                     scaleFromZeroSecret,
 		ScaleFromZeroSecretKey:                  opts.ScaleFromZeroCredentialsSecretKey,
 		ScaleFromZeroProvider:                   opts.ScaleFromZeroProvider,
+		ScaleFromZeroRegion:                     opts.ScaleFromZeroRegion,
 		CAPIStorageVersion:                      capiStorageVersionForOpts(opts),
 		HCPEgressBlockCIDRs:                     opts.HCPEgressBlockCIDRs,
 	}.Build()

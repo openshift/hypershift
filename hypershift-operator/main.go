@@ -174,6 +174,7 @@ type StartOptions struct {
 	EnableDedicatedRequestServingIsolation bool
 	ScaleFromZeroProvider                  string
 	ScaleFromZeroCreds                     string
+	ScaleFromZeroRegion                    string
 	EtcdBackupMaxCount                     int
 	HCPEgressBlockCIDRs                    []string
 	OTELEndpoint                           string
@@ -220,6 +221,7 @@ func NewStartCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.EnableDedicatedRequestServingIsolation, "enable-dedicated-request-serving-isolation", true, "If true, enables scheduling of request serving components to dedicated nodes")
 	cmd.Flags().StringVar(&opts.ScaleFromZeroProvider, "scale-from-zero-provider", opts.ScaleFromZeroProvider, "Platform type for scale-from-zero autoscaling (aws)")
 	cmd.Flags().StringVar(&opts.ScaleFromZeroCreds, "scale-from-zero-creds", opts.ScaleFromZeroCreds, "Path to credentials file for scale-from-zero instance type queries")
+	cmd.Flags().StringVar(&opts.ScaleFromZeroRegion, "scale-from-zero-region", opts.ScaleFromZeroRegion, "AWS region to use for scale-from-zero EC2 instance type queries. Required when the scale-from-zero credentials file does not itself specify a region")
 	cmd.Flags().IntVar(&opts.EtcdBackupMaxCount, "etcd-backup-max-count", 5, "Maximum number of completed HCPEtcdBackup CRs to retain per HostedControlPlane")
 	cmd.Flags().StringArrayVar(&opts.HCPEgressBlockCIDRs, "hcp-egress-block-cidrs", nil, "Static CIDRs to block in HCP namespace egress NetworkPolicies instead of dynamically-discovered hosting cluster KAS endpoint IPs. When specified, eliminates NetworkPolicy churn during hosting cluster KAS rolling restarts and avoids OVN port-group reconciliation races that can drop traffic to HCP routers. May be specified multiple times (e.g. --hcp-egress-block-cidrs=10.0.0.0/16 --hcp-egress-block-cidrs=10.1.0.0/16).")
 	cmd.Flags().StringVar(&opts.OTELEndpoint, "otel-endpoint", os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), "OpenTelemetry collector endpoint (OTLP/gRPC). Empty disables tracing.")
@@ -434,7 +436,10 @@ func validateStartOptions(opts *StartOptions, log logr.Logger) error {
 			}
 			return fmt.Errorf("--scale-from-zero-creds file is not accessible: %w", err)
 		}
-		log.Info("Scale-from-zero enabled", "provider", opts.ScaleFromZeroProvider, "credentialsFile", opts.ScaleFromZeroCreds)
+		if strings.ToLower(opts.ScaleFromZeroProvider) == "aws" && opts.ScaleFromZeroRegion == "" {
+			log.Info("WARNING: --scale-from-zero-provider=aws is set without --scale-from-zero-region; EC2 instance type queries will fail unless the scale-from-zero credentials file or environment specifies a region")
+		}
+		log.Info("Scale-from-zero enabled", "provider", opts.ScaleFromZeroProvider, "credentialsFile", opts.ScaleFromZeroCreds, "region", opts.ScaleFromZeroRegion)
 	} else if opts.ScaleFromZeroProvider != "" {
 		log.Info("WARNING: --scale-from-zero-provider is set but --scale-from-zero-creds is empty; scale-from-zero will be disabled", "provider", opts.ScaleFromZeroProvider)
 	}
@@ -772,7 +777,7 @@ func setupNodePoolController(ctx context.Context, mgr ctrl.Manager, opts *StartO
 	if opts.ScaleFromZeroCreds != "" && opts.ScaleFromZeroProvider != "" {
 		switch strings.ToLower(opts.ScaleFromZeroProvider) {
 		case "aws":
-			awsSession := awsutil.NewSession(ctx, "hypershift-operator-scale-from-zero", opts.ScaleFromZeroCreds, "", "", "")
+			awsSession := awsutil.NewSession(ctx, "hypershift-operator-scale-from-zero", opts.ScaleFromZeroCreds, "", "", opts.ScaleFromZeroRegion)
 			awsConfig := awsutil.NewConfig()
 			scaleFromZeroEC2Client := ec2.NewFromConfig(*awsSession, func(o *ec2.Options) {
 				o.Retryer = awsConfig()
