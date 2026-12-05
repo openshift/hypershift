@@ -121,8 +121,15 @@ func ReconcileRouteStatus(route *routev1.Route, externalHostname, internalHostna
 		return
 	}
 
-	// Skip reconciliation if ingress status.ingress has already been populated and canonical hostname is the same
-	if len(route.Status.Ingress) > 0 && route.Status.Ingress[0].RouterCanonicalHostname == canonicalHostName {
+	// Skip reconciliation if ingress status.ingress has already been admitted for
+	// the current canonical hostname and the current spec.host. When spec.host
+	// changes (e.g. a console hostname revert) while the canonical hostname is
+	// unchanged, the admitted host must be rewritten to the new spec.host:
+	// external-dns publishes the admitted status host, so a stale host would
+	// keep publishing the old (possibly customer-owned) hostname indefinitely.
+	if len(route.Status.Ingress) > 0 &&
+		route.Status.Ingress[0].RouterCanonicalHostname == canonicalHostName &&
+		route.Status.Ingress[0].Host == route.Spec.Host {
 		return
 	}
 
