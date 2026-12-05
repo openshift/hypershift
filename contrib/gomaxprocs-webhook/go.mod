@@ -1,6 +1,6 @@
 module github.com/openshift/hypershift/contrib/gomaxprocs-webhook
 
-go 1.26.0
+go 1.27
 
 require (
 	github.com/go-logr/logr v1.4.2
