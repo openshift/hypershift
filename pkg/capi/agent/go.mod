@@ -3,8 +3,8 @@ module github.com/openshift/cluster-api-provider-agent/api
 go 1.26.0
 
 require (
-	k8s.io/api v0.35.1
-	k8s.io/apimachinery v0.35.1
+	k8s.io/api v0.37.3
+	k8s.io/apimachinery v0.37.3
 	sigs.k8s.io/controller-runtime v0.22.4
 )
 
