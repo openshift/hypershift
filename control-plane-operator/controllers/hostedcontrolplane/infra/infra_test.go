@@ -2598,6 +2598,159 @@ func TestCheckRouteAdmission(t *testing.T) {
 	}
 }
 
+// The route status write must be versioned: when a status computed from an
+// older version of a Route (e.g. one still carrying the console-operator's
+// custom hostname and route-visibility=custom label) is written after the
+// Route changed concurrently, it must conflict or re-read rather than
+// silently landing the stale host on the newer object (external-dns
+// publishes the admitted status host, so a stale customer hostname would
+// otherwise be published until the next reconcile).
+func TestAdmitHCPManagedRoutes_WhenTheRouteChangedConcurrently_ItShouldNeverWriteTheStaleHost(t *testing.T) {
+	t.Parallel()
+
+	const (
+		externalRouterHost = "router-default.apps.example.com"
+		customHost         = "custom.customer.example.com"
+		platformHost       = "console.apps.example.com"
+	)
+
+	// consoleRoute builds the console Route as the console-operator shapes it:
+	// at a custom hostname while route-visibility=custom is set, at the
+	// platform hostname once the custom hostname is reverted.
+	consoleRoute := func(host string, customLabel bool) *routev1.Route {
+		labels := map[string]string{netutil.HCPRouteLabel: testNamespace}
+		if customLabel {
+			labels[hyperv1.RouteVisibilityLabel] = hyperv1.RouteVisibilityCustom
+		}
+		return &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      manifests.ConsoleRouteName,
+				Namespace: testNamespace,
+				Labels:    labels,
+			},
+			Spec: routev1.RouteSpec{Host: host},
+		}
+	}
+
+	newFakeClient := func(funcs interceptor.Funcs, objs ...client.Object) client.WithWatch {
+		return fake.NewClientBuilder().
+			WithScheme(api.Scheme).
+			WithStatusSubresource(&routev1.Route{}).
+			WithInterceptorFuncs(funcs).
+			WithObjects(objs...).
+			Build()
+	}
+
+	t.Run("when the listed Route is stale it should re-read and admit the current host", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+
+		// The reconciler's List serves a stale snapshot, as a lagging informer
+		// cache would; the Get inside the versioned status write is live.
+		var (
+			staleList  *routev1.RouteList
+			serveStale bool
+		)
+		c := newFakeClient(interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if serveStale {
+					list.(*routev1.RouteList).Items = staleList.Items
+					return nil
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		}, consoleRoute(customHost, true))
+
+		// Capture the stale state (with its resourceVersion) as the cache serves it.
+		staleList = &routev1.RouteList{}
+		g.Expect(c.List(t.Context(), staleList)).To(Succeed())
+
+		// Concurrently, the console-operator reverts spec.host to the platform
+		// hostname and clears the route-visibility=custom label.
+		current := staleList.Items[0].DeepCopy()
+		current.Spec.Host = platformHost
+		delete(current.Labels, hyperv1.RouteVisibilityLabel)
+		g.Expect(c.Update(t.Context(), current)).To(Succeed())
+
+		// From here on, the reconciler's view of the Route is stale.
+		serveStale = true
+
+		r := NewReconciler(c, testIngressDomain)
+		g.Expect(r.AdmitHCPManagedRoutes(t.Context(), baseAWSHCP(), "", externalRouterHost)).To(Succeed())
+
+		// The admitted status must carry the current (platform) host, never
+		// the stale custom one.
+		admitted := &routev1.Route{}
+		g.Expect(c.Get(t.Context(), client.ObjectKey{Namespace: testNamespace, Name: manifests.ConsoleRouteName}, admitted)).To(Succeed())
+		g.Expect(admitted.Status.Ingress).To(HaveLen(1))
+		g.Expect(admitted.Status.Ingress[0].Host).To(Equal(platformHost))
+		g.Expect(admitted.Status.Ingress[0].RouterCanonicalHostname).To(Equal(externalRouterHost))
+		g.Expect(admitted.Status.Ingress[0].Conditions).To(HaveLen(1))
+		g.Expect(admitted.Status.Ingress[0].Conditions[0].Status).To(Equal(corev1.ConditionTrue))
+		g.Expect(admitted.Labels).ToNot(HaveKey(hyperv1.RouteVisibilityLabel))
+	})
+
+	t.Run("when the Route keeps changing it should conflict instead of writing the stale host", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+
+		// Both the reconciler's List and the status writer's Get serve the
+		// stale snapshot, as a fully lagging cache would, so the status is
+		// computed from an older version of the Route.
+		var (
+			staleRoute *routev1.Route
+			serveStale bool
+		)
+		c := newFakeClient(interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if serveStale {
+					list.(*routev1.RouteList).Items = []routev1.Route{*staleRoute.DeepCopy()}
+					return nil
+				}
+				return cl.List(ctx, list, opts...)
+			},
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if serveStale {
+					if route, ok := obj.(*routev1.Route); ok {
+						*route = *staleRoute.DeepCopy()
+						return nil
+					}
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}, consoleRoute(customHost, true))
+
+		// Capture the stale state (with its resourceVersion) as the cache serves it.
+		staleRoute = &routev1.Route{}
+		g.Expect(c.Get(t.Context(), client.ObjectKey{Namespace: testNamespace, Name: manifests.ConsoleRouteName}, staleRoute)).To(Succeed())
+
+		// Concurrently, the console-operator reverts spec.host to the platform
+		// hostname and clears the route-visibility=custom label.
+		current := staleRoute.DeepCopy()
+		current.Spec.Host = platformHost
+		delete(current.Labels, hyperv1.RouteVisibilityLabel)
+		g.Expect(c.Update(t.Context(), current)).To(Succeed())
+
+		// From here on, the reconciler's view of the Route is stale.
+		serveStale = true
+
+		r := NewReconciler(c, testIngressDomain)
+		err := r.AdmitHCPManagedRoutes(t.Context(), baseAWSHCP(), "", externalRouterHost)
+
+		// The write computed from the older version must conflict, not
+		// silently succeed.
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+
+		// And the stale host must never land on the newer object.
+		stored := &routev1.Route{}
+		g.Expect(c.Get(t.Context(), client.ObjectKey{Namespace: testNamespace, Name: manifests.ConsoleRouteName}, stored)).To(Succeed())
+		for _, ing := range stored.Status.Ingress {
+			g.Expect(ing.Host).ToNot(Equal(customHost))
+		}
+	})
+}
+
 func TestReconcileInfrastructureStatus(t *testing.T) {
 	t.Parallel()
 

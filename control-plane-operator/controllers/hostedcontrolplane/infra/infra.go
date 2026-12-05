@@ -21,6 +21,7 @@ import (
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
+	"github.com/openshift/hypershift/support/statuspatching"
 	"github.com/openshift/hypershift/support/upsert"
 
 	routev1 "github.com/openshift/api/route/v1"
@@ -387,12 +388,18 @@ func (r *Reconciler) AdmitHCPManagedRoutes(ctx context.Context, hcp *hyperv1.Hos
 			// then it means the route should be fulfilled by the management cluster's router.
 			continue
 		}
-		originalRoute := route.DeepCopy()
-		ingress.ReconcileRouteStatus(route, externalRouterHost, privateRouterHost)
-		if !equality.Semantic.DeepEqual(originalRoute.Status, route.Status) {
-			if err := r.Client.Status().Patch(ctx, route, client.MergeFrom(originalRoute)); err != nil {
-				return fmt.Errorf("failed to update route %s status: %w", route.Name, err)
-			}
+		// The status write must be versioned: it carries the resourceVersion of
+		// the object the status was computed from, so a concurrent change to the
+		// Route (e.g. the console-operator reverting spec.host and clearing the
+		// route-visibility label) conflicts instead of silently overwriting the
+		// admitted status with a stale host. PatchStatus re-reads the Route and
+		// retries on conflict, so the status is always computed from the
+		// current object.
+		if err := statuspatching.PatchStatus(ctx, r.Client, route, func() error {
+			ingress.ReconcileRouteStatus(route, externalRouterHost, privateRouterHost)
+			return nil
+		}); err != nil {
+			return fmt.Errorf("failed to update route %s status: %w", route.Name, err)
 		}
 		if route.Annotations[netutil.RouteStatusWriterAnnotation] != "hcp-router" {
 			routeBeforeAnnotation := route.DeepCopy()
