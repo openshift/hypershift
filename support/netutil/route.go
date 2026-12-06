@@ -184,35 +184,37 @@ func AddInternalRouteLabel(target crclient.Object) {
 	target.SetLabels(labels)
 }
 
-// LabelConsoleRouteForHCP applies the router and visibility labels to a
-// console operand Route (the console-operator's console and downloads
-// Routes), created without knowledge of the HCP's visibility. It splits the
-// label ownership by visibility:
+// LabelConsoleRouteForHCP applies the mode labels to a console operand
+// Route the CPO owns: the default console and downloads Routes it
+// reconciles while console placement is enabled. The CPO owns these labels
+// entirely and sets AND clears them as the HCP's mode changes:
 //
-//   - Private-only HCPs: the CPO owns the labeling. The Route gets the
-//     private visibility label (external-dns ignores it; DNS comes from the
-//     PSC ExternalName services instead) and the internal label (the
-//     private HCP router serves it).
-//   - Public HCPs (Public and PublicAndPrivate): the console-operator owns
-//     the route-visibility label and writes it atomically with spec.host
-//     (custom while a custom hostname is active, absent otherwise); the CPO
-//     never sets or removes it. The CPO still manages the internal label
-//     and the HCP router label (per LabelHCPRoutes) so the Route is served
-//     by the HCP router or the management cluster's router.
+//   - Private-only HCPs: the Route gets the private visibility label
+//     (external-dns ignores it; DNS comes from the PSC ExternalName services
+//     instead) and the internal label (the private HCP router serves it).
+//   - Public HCPs (Public and PublicAndPrivate): no visibility label (the
+//     Route publishes the platform record itself, through external-dns's
+//     openshift-route source) and no internal label (the management
+//     cluster's router can serve the Route). A stale private visibility
+//     label from a previous private-only period is cleared: the CPO owns
+//     the label on its own Routes, and leaving it would keep external-dns
+//     ignoring the platform record after a Private to PublicAndPrivate
+//     transition.
 //
-// The two owners never contend: an HCP's visibility strategy is fixed. The
-// HCP router label is applied or removed per LabelHCPRoutes. Unlike the
-// ApplyManifest path this mutates the object directly, so stale labels are
-// deleted rather than marked for removal.
+// The HCP router label is applied or removed per LabelHCPRoutes. Unlike
+// the ApplyManifest path this mutates the object directly, so stale labels
+// are deleted rather than marked for removal. The visibility label of the
+// console-operator's custom Routes is a different contract the CPO never
+// touches (see LabelConsoleCustomRouteForHCP).
 func LabelConsoleRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Route) {
 	if route.Labels == nil {
 		route.Labels = map[string]string{}
 	}
 
 	if IsPublicHCP(hcp) {
-		// Public or PublicAndPrivate: no internal label (the management
-		// cluster's router can serve the Route); the visibility label is
-		// the console-operator's, never touched here.
+		// Public or PublicAndPrivate: the Route publishes the platform
+		// record itself and the management cluster's router can serve it.
+		delete(route.Labels, hyperv1.RouteVisibilityLabel)
 		delete(route.Labels, InternalRouteLabel)
 	} else {
 		// Private-only: invisible to external-dns, served by the private HCP
@@ -226,4 +228,57 @@ func LabelConsoleRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Rou
 	} else {
 		delete(route.Labels, HCPRouteLabel)
 	}
+}
+
+// LabelConsoleCustomRouteForHCP applies the admission-side labels to a
+// custom Route the console-operator created for a user-chosen hostname
+// (console-custom, downloads-custom): the HCP router label (per
+// LabelHCPRoutes) and, on private-only HCPs, the internal label (the
+// private HCP router serves it; on public HCPs a stale internal label from
+// a previous private-only period is cleared the same way). It never
+// touches the route-visibility label: the operator owns it on its custom
+// Routes and writes route-visibility=custom at creation. Admission
+// labeling and visibility are different keys, so the two owners never
+// contend.
+func LabelConsoleCustomRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Route) {
+	if route.Labels == nil {
+		route.Labels = map[string]string{}
+	}
+
+	if IsPublicHCP(hcp) {
+		delete(route.Labels, InternalRouteLabel)
+	} else {
+		route.Labels[InternalRouteLabel] = "true"
+	}
+
+	if LabelHCPRoutes(hcp) {
+		route.Labels[HCPRouteLabel] = route.Namespace
+	} else {
+		delete(route.Labels, HCPRouteLabel)
+	}
+}
+
+// ReconcileConsoleRoute reconciles a default console operand Route the CPO
+// owns (console, downloads) while console placement is enabled: the
+// platform hostname (the same value rendered into the console config) as
+// the host, the console-operator's operand Service as the target
+// (operator-owned, the upstream placement behavior), TLS passthrough (the
+// operand serves its own TLS and the SNI-routed HCP router dials it
+// through), and the mode labels per LabelConsoleRouteForHCP. The Route
+// must not carry the external-dns hostname annotation: the platform record
+// comes from the Route's own host, never from an annotation external-dns
+// would register on top of it.
+func ReconcileConsoleRoute(route *routev1.Route, hcp *hyperv1.HostedControlPlane, hostname, serviceName string) error {
+	LabelConsoleRouteForHCP(hcp, route)
+	route.Spec.Host = hostname
+	route.Spec.To = routev1.RouteTargetReference{
+		Kind: "Service",
+		Name: serviceName,
+	}
+	route.Spec.TLS = &routev1.TLSConfig{
+		Termination:                   routev1.TLSTerminationPassthrough,
+		InsecureEdgeTerminationPolicy: routev1.InsecureEdgeTerminationPolicyNone,
+	}
+	delete(route.Annotations, hyperv1.ExternalDNSHostnameAnnotation)
+	return nil
 }

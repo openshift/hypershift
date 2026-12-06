@@ -109,7 +109,8 @@ func (r byRouteName) Swap(i, j int)      { r[i], r[j] = r[j], r[i] }
 func (r byRouteName) Less(i, j int) bool { return r[i].Name < r[j].Name }
 
 // generateRouterConfig renders the HAProxy config from the HCP namespace's
-// Routes. Console and downloads backends are always emitted after every
+// Routes. Console and downloads backends (the CPO-owned defaults and the
+// console-operator's custom Routes) are always emitted after every
 // control-plane backend and are skipped when their Route host collides with
 // an SNI hostname owned by a control-plane route (see the loop body): the
 // console Route host is guest-influenced, and HAProxy's ordered use_backend
@@ -188,11 +189,12 @@ func generateRouterConfig(log logr.Logger, routeList *routev1.RouteList, svcsNam
 		if !manifests.IsConsoleOperandRoute(route.Name) {
 			continue
 		}
-		// The console and downloads Routes are created by the console-operator
-		// when console placement is enabled, and their backends are added only
-		// when the operand's Services have a ClusterIP (skipped in adaptConfig
-		// otherwise); the periodic requeue plus the config-hash rollout pick
-		// them up once the Services are ready.
+		// The console operand Routes are the CPO-owned defaults (created when
+		// console placement is enabled) and the console-operator's custom
+		// Routes; their backends are added only when the operand's Services
+		// have a ClusterIP (skipped in adaptConfig otherwise); the periodic
+		// requeue plus the config-hash rollout pick them up once the Services
+		// are ready.
 		ip := svcsNameToIP[route.Spec.To.Name]
 		if ip == "" {
 			continue

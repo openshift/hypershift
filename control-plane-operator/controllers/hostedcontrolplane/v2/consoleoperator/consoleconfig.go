@@ -146,15 +146,14 @@ func ResolveDownloadsHostname(hcp *hyperv1.HostedControlPlane, consoleHostname s
 // console operand Routes, keyed by Route name (console, downloads). It is
 // the DNS-side counterpart of the operator's --console-url/--downloads-url
 // flags: everything that must publish the platform console or downloads
-// hostname (the GCP PSC ExternalName services on private HCPs, the platform
-// DNS services on public HCPs with an active custom hostname) resolves it
-// through here. The platform never publishes a custom hostname — the
-// customer owns the custom record and CNAMEs it to the platform hostname —
-// so these are the only console hostnames the platform publishes. It
-// returns nil when the console hostname does not resolve: the
-// console-operator then cannot be running in placement mode (the placement
-// gate requires a resolvable hostname), so no console Routes exist to
-// publish hostnames for.
+// hostname (the GCP PSC ExternalName services on private HCPs, the CPO-owned
+// default Routes in every mode) resolves it through here. The platform
+// never publishes a custom hostname — the customer owns the custom record
+// and CNAMEs it to the platform hostname — so these are the only console
+// hostnames the platform publishes. It returns nil when the console
+// hostname does not resolve: the console-operator then cannot be running in
+// placement mode (the placement gate requires a resolvable hostname), so no
+// console Routes exist to publish hostnames for.
 func ResolveConsoleOperandHostnames(hcp *hyperv1.HostedControlPlane) map[string]string {
 	consoleHostname, err := ResolveConsoleHostname(hcp)
 	if err != nil || consoleHostname == "" {

@@ -625,16 +625,12 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileExternalServices(ctx conte
 		// console placement can be turned off day 2: remove the console and
 		// downloads external services when the placement gate no longer
 		// reports them.
-		for _, name := range manifests.ConsoleOperandRouteNames() {
+		for name, staleSvc := range map[string]*corev1.Service{
+			manifests.ConsoleRouteName:   cpomanifests.ConsoleExternalPrivateService(hcp.Namespace),
+			manifests.DownloadsRouteName: cpomanifests.DownloadsExternalPrivateService(hcp.Namespace),
+		} {
 			if _, ok := externalNames[name]; ok {
 				continue
-			}
-			var staleSvc *corev1.Service
-			switch name {
-			case manifests.ConsoleRouteName:
-				staleSvc = cpomanifests.ConsoleExternalPrivateService(hcp.Namespace)
-			case manifests.DownloadsRouteName:
-				staleSvc = cpomanifests.DownloadsExternalPrivateService(hcp.Namespace)
 			}
 			if _, err := k8sutil.DeleteIfNeeded(ctx, r, staleSvc); err != nil {
 				return ctrl.Result{}, fmt.Errorf("failed to delete %s external service: %w", name, err)

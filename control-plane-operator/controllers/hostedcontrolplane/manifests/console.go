@@ -9,18 +9,30 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// The console-operator's operand route contract, in placement mode: the
-// operator creates a console and a downloads Route in the HCP namespace
-// targeting the operand's console and downloads Services. The CPO does not
-// create these Routes; it labels them for the router (see
-// netutil.LabelConsoleRouteForHCP) and serves them.
+// The console operand route contract, in placement mode. The CPO owns the
+// default console and downloads Routes in the HCP namespace while console
+// placement is enabled (see the infra reconciler's ReconcileConsoleRoutes):
+// they carry the platform hostnames and target the operand's console and
+// downloads Services. The console-operator owns the custom Routes it
+// creates for user-chosen hostnames (console-custom, downloads-custom);
+// the CPO applies only admission-side labels to those (see
+// netutil.LabelConsoleCustomRouteForHCP) and never touches their
+// route-visibility label, which the operator sets to custom at creation.
 const (
-	// ConsoleRouteName is the name of the console Route the console-operator
-	// creates in the HCP namespace.
+	// ConsoleRouteName is the name of the default console Route the CPO owns
+	// in the HCP namespace while console placement is enabled.
 	ConsoleRouteName = "console"
-	// DownloadsRouteName is the name of the CLI downloads Route the
-	// console-operator creates in the HCP namespace.
+	// DownloadsRouteName is the name of the default CLI downloads Route the
+	// CPO owns in the HCP namespace while console placement is enabled.
 	DownloadsRouteName = "downloads"
+	// ConsoleCustomRouteName is the name of the custom console Route the
+	// console-operator creates in the HCP namespace while a user-chosen
+	// console hostname is active.
+	ConsoleCustomRouteName = "console-custom"
+	// DownloadsCustomRouteName is the name of the custom CLI downloads Route
+	// the console-operator creates in the HCP namespace while a user-chosen
+	// downloads hostname is active.
+	DownloadsCustomRouteName = "downloads-custom"
 	// ConsoleServiceName is the name of the ClusterIP Service the
 	// console-operator creates for the console operand in the HCP namespace.
 	ConsoleServiceName = "console"
@@ -35,8 +47,8 @@ const (
 	ConsoleOperandServicePort = int32(8443)
 )
 
-// ConsoleRoute returns the console Route the console-operator creates in the
-// HCP namespace.
+// ConsoleRoute returns the default console Route the CPO owns in the HCP
+// namespace while console placement is enabled.
 func ConsoleRoute(namespace string) *routev1.Route {
 	return &routev1.Route{
 		ObjectMeta: metav1.ObjectMeta{
@@ -46,8 +58,8 @@ func ConsoleRoute(namespace string) *routev1.Route {
 	}
 }
 
-// DownloadsRoute returns the CLI downloads Route the console-operator
-// creates in the HCP namespace.
+// DownloadsRoute returns the default CLI downloads Route the CPO owns in
+// the HCP namespace while console placement is enabled.
 func DownloadsRoute(namespace string) *routev1.Route {
 	return &routev1.Route{
 		ObjectMeta: metav1.ObjectMeta{
@@ -57,16 +69,45 @@ func DownloadsRoute(namespace string) *routev1.Route {
 	}
 }
 
-// ConsoleOperandRouteNames returns the names of the Routes the
-// console-operator creates for its operand.
-func ConsoleOperandRouteNames() []string {
-	return []string{ConsoleRouteName, DownloadsRouteName}
+// ConsoleCustomRoute returns the custom console Route the console-operator
+// creates in the HCP namespace while a user-chosen console hostname is
+// active.
+func ConsoleCustomRoute(namespace string) *routev1.Route {
+	return &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      ConsoleCustomRouteName,
+			Namespace: namespace,
+		},
+	}
 }
 
-// IsConsoleOperandRoute reports whether the name is one of the Routes the
-// console-operator creates for its operand.
+// DownloadsCustomRoute returns the custom CLI downloads Route the
+// console-operator creates in the HCP namespace while a user-chosen
+// downloads hostname is active.
+func DownloadsCustomRoute(namespace string) *routev1.Route {
+	return &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      DownloadsCustomRouteName,
+			Namespace: namespace,
+		},
+	}
+}
+
+// ConsoleOperandRouteNames returns the names of the console operand Routes:
+// the CPO-owned defaults and the console-operator's custom Routes. The list
+// drives everything that must recognize a console operand Route by name:
+// the SNI router's backend emission and two-pass guard, the admission
+// labeling of the operator-owned custom Routes, and the Route event watches.
+func ConsoleOperandRouteNames() []string {
+	return []string{ConsoleRouteName, DownloadsRouteName, ConsoleCustomRouteName, DownloadsCustomRouteName}
+}
+
+// IsConsoleOperandRoute reports whether the name is one of the console
+// operand Routes: the CPO-owned defaults (console, downloads) or the
+// console-operator's custom Routes (console-custom, downloads-custom).
 func IsConsoleOperandRoute(name string) bool {
-	return name == ConsoleRouteName || name == DownloadsRouteName
+	return name == ConsoleRouteName || name == DownloadsRouteName ||
+		name == ConsoleCustomRouteName || name == DownloadsCustomRouteName
 }
 
 // The names of the remaining operand resources the console-operator creates

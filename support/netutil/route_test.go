@@ -551,7 +551,7 @@ func TestLabelConsoleRouteForHCP(t *testing.T) {
 		})
 	}
 
-	t.Run("When the route carries stale labels on a public HCP, it should remove them but never touch the visibility label", func(t *testing.T) {
+	t.Run("When the route carries stale labels on a public HCP, it should clear them all", func(t *testing.T) {
 		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.LoadBalancer))
 		route := &routev1.Route{
 			ObjectMeta: metav1.ObjectMeta{
@@ -559,21 +559,16 @@ func TestLabelConsoleRouteForHCP(t *testing.T) {
 				Namespace: "test-ns",
 				Labels: map[string]string{
 					HCPRouteLabel:                "test-ns",
-					hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityCustom,
+					hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate,
 					InternalRouteLabel:           "true",
 				},
 			},
 		}
 		LabelConsoleRouteForHCP(hcp, route)
-		for _, label := range []string{HCPRouteLabel, InternalRouteLabel} {
+		for _, label := range []string{HCPRouteLabel, InternalRouteLabel, hyperv1.RouteVisibilityLabel} {
 			if _, ok := route.Labels[label]; ok {
 				t.Errorf("expected the stale label %q to be removed", label)
 			}
-		}
-		// The visibility label is the console-operator's on public HCPs:
-		// the CPO must not remove it, whatever its value.
-		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityCustom {
-			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityCustom, got)
 		}
 	})
 
@@ -591,4 +586,129 @@ func TestLabelConsoleRouteForHCP(t *testing.T) {
 			t.Errorf("expected the private visibility label, got %q", got)
 		}
 	})
+}
+
+func TestLabelConsoleCustomRouteForHCP(t *testing.T) {
+	gcpHCP := func(endpointAccess hyperv1.GCPEndpointAccessType, services ...hyperv1.ServicePublishingStrategyMapping) *hyperv1.HostedControlPlane {
+		return &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.GCPPlatform,
+					GCP:  &hyperv1.GCPPlatformSpec{EndpointAccess: endpointAccess},
+				},
+				Services: services,
+			},
+		}
+	}
+
+	routeWithKAS := func(strategyType hyperv1.PublishingStrategyType) hyperv1.ServicePublishingStrategyMapping {
+		return hyperv1.ServicePublishingStrategyMapping{
+			Service: hyperv1.APIServer,
+			ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
+				Type:  strategyType,
+				Route: &hyperv1.RoutePublishingStrategy{Hostname: "api.example.com"},
+			},
+		}
+	}
+
+	// customRoute builds a custom Route the console-operator created: it
+	// carries the operator's route-visibility=custom label from creation.
+	customRoute := func() *routev1.Route {
+		return &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "console-custom",
+				Namespace: "test-ns",
+				Labels:    map[string]string{hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityCustom},
+			},
+		}
+	}
+
+	t.Run("When the HCP is private, it should label the custom route internal and HCP-router", func(t *testing.T) {
+		route := customRoute()
+		LabelConsoleCustomRouteForHCP(gcpHCP(hyperv1.GCPEndpointAccessPrivate), route)
+		if got := route.Labels[HCPRouteLabel]; got != route.Namespace {
+			t.Errorf("expected the HCP route label %q, got %q", route.Namespace, got)
+		}
+		if got := route.Labels[InternalRouteLabel]; got != "true" {
+			t.Errorf("expected the internal route label, got %q", got)
+		}
+		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityCustom {
+			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityCustom, got)
+		}
+	})
+
+	t.Run("When the HCP is public, it should clear a stale internal label but never touch the visibility label", func(t *testing.T) {
+		route := customRoute()
+		route.Labels[InternalRouteLabel] = "true"
+		LabelConsoleCustomRouteForHCP(gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.Route)), route)
+		if got := route.Labels[HCPRouteLabel]; got != route.Namespace {
+			t.Errorf("expected the HCP route label %q, got %q", route.Namespace, got)
+		}
+		if _, ok := route.Labels[InternalRouteLabel]; ok {
+			t.Error("expected the stale internal route label to be removed")
+		}
+		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityCustom {
+			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityCustom, got)
+		}
+	})
+
+	t.Run("When the HCP uses the management cluster router, it should remove the HCP route label", func(t *testing.T) {
+		route := customRoute()
+		route.Labels[HCPRouteLabel] = "test-ns"
+		LabelConsoleCustomRouteForHCP(gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.LoadBalancer)), route)
+		if _, ok := route.Labels[HCPRouteLabel]; ok {
+			t.Error("expected the HCP route label to be removed")
+		}
+		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityCustom {
+			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityCustom, got)
+		}
+	})
+}
+
+func TestReconcileConsoleRoute(t *testing.T) {
+	hcp := &hyperv1.HostedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
+		Spec: hyperv1.HostedControlPlaneSpec{
+			Platform: hyperv1.PlatformSpec{
+				Type: hyperv1.GCPPlatform,
+				GCP:  &hyperv1.GCPPlatformSpec{EndpointAccess: hyperv1.GCPEndpointAccessPublicAndPrivate},
+			},
+		},
+	}
+
+	route := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "console",
+			Namespace:   "test-ns",
+			Annotations: map[string]string{hyperv1.ExternalDNSHostnameAnnotation: "stale.example.com"},
+		},
+		Spec: routev1.RouteSpec{
+			Host: "custom.example.com",
+			To:   routev1.RouteTargetReference{Kind: "Service", Name: "wrong"},
+			TLS:  &routev1.TLSConfig{Termination: routev1.TLSTerminationEdge},
+		},
+	}
+
+	if err := ReconcileConsoleRoute(route, hcp, "console.example.com", "console"); err != nil {
+		t.Fatalf("ReconcileConsoleRoute() error = %v", err)
+	}
+
+	if route.Spec.Host != "console.example.com" {
+		t.Errorf("Host: got %q, want the platform hostname %q", route.Spec.Host, "console.example.com")
+	}
+	if route.Spec.To.Name != "console" || route.Spec.To.Kind != "Service" {
+		t.Errorf("To: got %+v, want the operand Service console", route.Spec.To)
+	}
+	if route.Spec.TLS == nil ||
+		route.Spec.TLS.Termination != routev1.TLSTerminationPassthrough ||
+		route.Spec.TLS.InsecureEdgeTerminationPolicy != routev1.InsecureEdgeTerminationPolicyNone {
+		t.Errorf("TLS: got %+v, want passthrough with no insecure policy", route.Spec.TLS)
+	}
+	if _, ok := route.Annotations[hyperv1.ExternalDNSHostnameAnnotation]; ok {
+		t.Error("expected the external-dns hostname annotation to be removed")
+	}
+	if _, ok := route.Labels[hyperv1.RouteVisibilityLabel]; ok {
+		t.Error("expected no visibility label on a public HCP")
+	}
 }

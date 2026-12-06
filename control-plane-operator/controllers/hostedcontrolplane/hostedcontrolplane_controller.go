@@ -1505,14 +1505,13 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		return fmt.Errorf("failed to reconcile metrics config: %w", err)
 	}
 
-	// Label the console-operator-created console and downloads Routes per the
-	// HCP's visibility before route admission, so the HCP router picks them up
-	// in the same pass, and enforce the platform DNS invariant on them: the
-	// platform hostname stays published and a custom hostname is never
-	// published (the customer owns the custom record).
-	if err := infra.NewReconciler(r.Client, r.DefaultIngressDomain).
-		ReconcileConsoleRoutes(ctx, hcp, consoleoperatorv2.ResolveConsoleOperandHostnames(hcp)); err != nil {
-		return fmt.Errorf("failed to reconcile console routes: %w", err)
+	// Reconcile the console operand Routes before route admission so the HCP
+	// router admits them in the same pass; when the placement gate does not
+	// pass, reconcileConsolePlacement below cleans the operands up and owns
+	// removing the Routes.
+	consolePlacement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version(), featuregates.Gate().Enabled(featuregates.ConsolePlacement), r.ImageOverrides)
+	if err := r.reconcileConsoleOperandRoutes(ctx, hcp, consolePlacement, createOrUpdate); err != nil {
+		return err
 	}
 
 	if routerutil.UseHCPRouter(hcp) {
@@ -1551,7 +1550,7 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		}
 	}
 
-	if err := r.reconcileConsolePlacement(ctx, hcp, userReleaseImageProvider); err != nil {
+	if err := r.reconcileConsolePlacement(ctx, hcp, userReleaseImageProvider, consolePlacement); err != nil {
 		return err
 	}
 
@@ -2538,16 +2537,34 @@ func (r *HostedControlPlaneReconciler) cleanupOldRedHatMarketplaceCatalogResourc
 // placement gate, and the cleanup of the console-operator's operand
 // resources when the gate is off (spec.console cleared or placement set to
 // guest, or the gate failing: feature gate, platform, capability, release
-// floor, hostname). The operand resources carry no owner references in
+// floor, hostname). The placement evaluation is passed in by the caller
+// (reconcileCPOV2), which also consumes it for the console Routes it owns
+// while the gate passes. The operand resources carry no owner references in
 // placement mode, so they would otherwise keep running and keep the router
 // and external-dns routing to them after an opt-out.
-func (r *HostedControlPlaneReconciler) reconcileConsolePlacement(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider) error {
+// reconcileConsoleOperandRoutes reconciles the console operand Routes
+// while the console placement gate passes: the CPO owns the default console
+// and downloads Routes (the platform hostnames, targeting the operator's
+// Services) and applies the admission labels to the operator's custom
+// Routes (console-custom, downloads-custom) by name. It runs before route
+// admission so the HCP router admits the Routes in the same pass.
+func (r *HostedControlPlaneReconciler) reconcileConsoleOperandRoutes(ctx context.Context, hcp *hyperv1.HostedControlPlane, placement consoleoperatorv2.ConsolePlacement, createOrUpdate upsert.CreateOrUpdateFN) error {
+	if !placement.Enabled {
+		return nil
+	}
+	if err := infra.NewReconciler(r.Client, r.DefaultIngressDomain).
+		ReconcileConsoleRoutes(ctx, hcp, consoleoperatorv2.ResolveConsoleOperandHostnames(hcp), createOrUpdate); err != nil {
+		return fmt.Errorf("failed to reconcile console routes: %w", err)
+	}
+	return nil
+}
+
+func (r *HostedControlPlaneReconciler) reconcileConsolePlacement(ctx context.Context, hcp *hyperv1.HostedControlPlane, userReleaseImageProvider imageprovider.ReleaseImageProvider, placement consoleoperatorv2.ConsolePlacement) error {
 	gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
 	if err := r.reconcileValidConsoleConfigurationCondition(ctx, hcp, userReleaseImageProvider, gateEnabled, r.ImageOverrides); err != nil {
 		return fmt.Errorf("failed to reconcile ValidConsoleConfiguration condition: %w", err)
 	}
 
-	placement := consoleoperatorv2.EvaluateConsolePlacement(hcp, userReleaseImageProvider.Version(), gateEnabled, r.ImageOverrides)
 	if placement.Enabled {
 		return nil
 	}
@@ -2644,14 +2661,17 @@ func (r *HostedControlPlaneReconciler) reconcileValidIDPConfigurationCondition(c
 // guest), so nothing else garbage-collects them: without this cleanup an
 // opt-out leaks Deployments, Services, Routes, PDBs, ConfigMaps and Secrets
 // in the HCP namespace, and the orphaned Routes keep the HCP router and
-// external-dns routing to stale pods.
+// external-dns routing to stale pods. The console operand Routes are
+// removed by name with the rest: the CPO-owned defaults (they carry the HCP
+// owner reference, but the name delete also covers the pre-ownership
+// operator-created ones) and the operator-owned custom Routes (console-custom
+// and downloads-custom, which carry no owner reference at all).
 //
-// The CPO never creates these resources, it only removes them by the
-// operand's fixed names (see manifests.ConsoleOperand*): the operand's
-// session and OAuth secrets, and the console-operator's custom-certificate
-// carries (staged and effective) it writes from user-provided certificate
-// sources after validation — the carries only when they carry the
-// console-operator's managed-copy mark (see
+// The remaining operand resources are removed by their fixed names (see
+// manifests.ConsoleOperand*): the operand's session and OAuth secrets, and
+// the console-operator's custom-certificate carries (staged and effective)
+// it writes from user-provided certificate sources after validation — the
+// carries only when they carry the console-operator's managed-copy mark (see
 // manifests.ConsoleOperatorManagedCopyAnnotation), so a foreign object that
 // merely shares a carry's name survives. User-provided secrets are not
 // touched: a spec.console.servingCertSecretName secret is never deleted, and
@@ -2677,7 +2697,12 @@ func (r *HostedControlPlaneReconciler) cleanupConsoleOperatorOperands(ctx contex
 		objects = append(objects, secret)
 	}
 	if hasRouteCap {
-		objects = append(objects, manifests.ConsoleRoute(hcp.Namespace), manifests.DownloadsRoute(hcp.Namespace))
+		objects = append(objects,
+			manifests.ConsoleRoute(hcp.Namespace),
+			manifests.DownloadsRoute(hcp.Namespace),
+			manifests.ConsoleCustomRoute(hcp.Namespace),
+			manifests.DownloadsCustomRoute(hcp.Namespace),
+		)
 	}
 	for _, resource := range objects {
 		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, resource); err != nil {

@@ -44,16 +44,14 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 				"--console-url=https://"+consoleCfg.ConsoleHostname,
 				"--downloads-url=https://"+consoleCfg.DownloadsHostname,
 			)
-			// --console-route-hostname is deliberately not passed: the
-			// operator owns the console and downloads Routes and creates
-			// them from its --console-url/--downloads-url values, while the
-			// CPO labels and admits them and publishes the platform hostnames
-			// (the PSC ExternalName services on private clusters, the
-			// platform DNS services on public clusters carrying a custom
-			// hostname). The platform never publishes a custom hostname; the
-			// flag stays untouched for deployers that want the operator to
-			// manage the Route host explicitly, and the DNS record for such a
-			// host is the customer's.
+			// --console-route-hostname is deliberately not passed: the CPO
+			// owns the default console and downloads Routes and creates them
+			// from the platform hostnames (the --console-url/--downloads-url
+			// values), while the operator creates only its custom Routes
+			// (console-custom, downloads-custom) for user-chosen hostnames and
+			// the CPO labels them for admission. The platform never publishes a
+			// custom hostname; the DNS record for such a host is the
+			// customer's.
 		}
 	})
 

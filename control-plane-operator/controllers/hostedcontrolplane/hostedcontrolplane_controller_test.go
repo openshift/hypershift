@@ -762,7 +762,8 @@ func TestCleanupConsoleOperatorOperands(t *testing.T) {
 	}
 
 	// The operand resources the console-operator leaves behind when console
-	// placement is turned off.
+	// placement is turned off: the CPO-owned default Routes and the
+	// operator-owned custom Routes go with them.
 	operandResources := []client.Object{
 		newObject(manifests.ConsoleOperandDeployment(ns)),
 		newObject(manifests.DownloadsOperandDeployment(ns)),
@@ -772,6 +773,8 @@ func TestCleanupConsoleOperatorOperands(t *testing.T) {
 		newObject(manifests.DownloadsOperandPodDisruptionBudget(ns)),
 		newObject(manifests.ConsoleRoute(ns)),
 		newObject(manifests.DownloadsRoute(ns)),
+		newObject(manifests.ConsoleCustomRoute(ns)),
+		newObject(manifests.DownloadsCustomRoute(ns)),
 	}
 	for _, cm := range manifests.ConsoleOperandConfigMaps(ns) {
 		operandResources = append(operandResources, newObject(cm))
