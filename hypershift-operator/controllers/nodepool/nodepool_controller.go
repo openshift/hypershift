@@ -477,6 +477,13 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		return ctrl.Result{}, err
 	}
 	capi.scaleFromZeroPlatform = r.ScaleFromZeroPlatform
+	if nodePool.Spec.Platform.Type == hyperv1.AWSPlatform {
+		withhold, err := r.withholdAWSNetworkInterfaceType(ctx, nodePool, hcluster)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to check minimum HostedCluster version for AWS NodePool fields: %w", err)
+		}
+		capi.withholdAWSNetworkInterfaceType = withhold
+	}
 	if isPaused, duration := reconcilerpolicy.IsReconciliationPaused(log, nodePool.Spec.PausedUntil); isPaused {
 		if err := capi.Pause(ctx); err != nil {
 			return ctrl.Result{}, fmt.Errorf("error pausing CAPI: %w", err)

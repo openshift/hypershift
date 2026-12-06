@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	"github.com/openshift/hypershift/support/releaseinfo"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,6 +22,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/blang/semver"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 )
@@ -115,6 +117,7 @@ func awsMachineTemplateSpec(infraName string, hostedCluster *hyperv1.HostedClust
 
 	applyAWSCPUOptions(nodePool, awsMachineTemplateSpec)
 	applyAWSPlacementOptions(nodePool, awsMachineTemplateSpec)
+	applyAWSNetworkInterfaceType(nodePool, awsMachineTemplateSpec)
 
 	if hostedCluster.Annotations[hyperv1.AWSMachinePublicIPs] == "true" {
 		awsMachineTemplateSpec.Template.Spec.PublicIP = ptr.To(true)
@@ -237,6 +240,19 @@ func applyAWSCPUOptions(nodePool *hyperv1.NodePool, spec *capiaws.AWSMachineTemp
 		spec.Template.Spec.CPUOptions.NestedVirtualization = capiaws.NestedVirtualizationPolicyEnabled
 	case hyperv1.NestedVirtualizationDisabled:
 		spec.Template.Spec.CPUOptions.NestedVirtualization = capiaws.NestedVirtualizationPolicyDisabled
+	}
+}
+
+func applyAWSNetworkInterfaceType(nodePool *hyperv1.NodePool, spec *capiaws.AWSMachineTemplateSpec) {
+	if !featuregate.Gate().Enabled(featuregate.AWSEFA) || nodePool.Spec.Platform.AWS == nil {
+		return
+	}
+
+	switch nodePool.Spec.Platform.AWS.NetworkInterfaceType {
+	case hyperv1.AWSNetworkInterfaceTypeENA:
+		spec.Template.Spec.NetworkInterfaceType = capiaws.NetworkInterfaceTypeENI
+	case hyperv1.AWSNetworkInterfaceTypeEFA:
+		spec.Template.Spec.NetworkInterfaceType = capiaws.NetworkInterfaceTypeEFAWithENAInterface
 	}
 }
 
@@ -402,6 +418,11 @@ func (c *CAPI) awsMachineTemplate(ctx context.Context, templateNameGenerator fun
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate AWSMachineTemplateSpec: %w", err)
 	}
+	if c.withholdAWSNetworkInterfaceType {
+		// The HostedCluster's CAPA ignores this field, so writing it would only change the
+		// template hash and replace the instances. ValidPlatformConfig reports why.
+		desiredSpec.Template.Spec.NetworkInterfaceType = ""
+	}
 
 	hashedSpec := *desiredSpec.DeepCopy()
 	// set tags to nil so that it doesn't get considered in the hash calculation for the MachineTemplate name.
@@ -548,19 +569,8 @@ func (r *NodePoolReconciler) setAWSConditions(_ context.Context, nodePool *hyper
 }
 
 func (r NodePoolReconciler) validateAWSPlatformConfig(ctx context.Context, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, _ *hyperv1.NodePoolCondition) error {
-	if nodePool.Spec.Platform.AWS.Placement != nil && nodePool.Spec.Platform.AWS.Placement.CapacityReservation != nil {
-		pullSecretBytes, err := r.getPullSecretBytes(ctx, hc)
-		if err != nil {
-			return err
-		}
-		hostedClusterVersion, err := r.getHostedClusterVersion(ctx, hc, pullSecretBytes)
-		if err != nil {
-			return fmt.Errorf("failed to get controlPlane version: %w", err)
-		}
-
-		if hostedClusterVersion.Major == 4 && hostedClusterVersion.Minor < 19 {
-			return fmt.Errorf("capacityReservation is only supported on 4.19+ clusters")
-		}
+	if err := r.validateMinHostedClusterVersion(ctx, hc, awsMinVersionRequirements(nodePool, hc)); err != nil {
+		return err
 	}
 
 	if err := validateNestedVirtualizationInstanceType(nodePool.Spec.Platform.AWS.CPUOptions, nodePool.Spec.Platform.AWS.InstanceType); err != nil {
@@ -568,6 +578,117 @@ func (r NodePoolReconciler) validateAWSPlatformConfig(ctx context.Context, nodeP
 	}
 
 	return nil
+}
+
+// minVersionRequirement records that a NodePool field needs a minimum HostedCluster
+// control-plane minor version, typically because the CAPI provider in that release
+// payload added the field it is translated to.
+type minVersionRequirement struct {
+	// field is the NodePool field path reported to the user.
+	field string
+	// min is compared on major.minor only, so that pre-release and nightly payloads of
+	// the minimum minor (for example 4.19.0-rc.1) satisfy the requirement.
+	min semver.Version
+}
+
+var (
+	// awsCapacityReservationMinVersion is the first release whose CAPA supports capacity reservations.
+	awsCapacityReservationMinVersion = semver.MustParse("4.19.0")
+	// awsNetworkInterfaceTypeMinVersion is the first release whose CAPA supports AWSMachineSpec.NetworkInterfaceType.
+	awsNetworkInterfaceTypeMinVersion = semver.MustParse("4.19.0")
+)
+
+// awsMinVersionRequirements returns the minimum HostedCluster versions required by the AWS
+// NodePool fields that are set. A field is only included when it would be applied: feature
+// gated fields are skipped while their gate is disabled, and CAPA-dependent fields are skipped
+// when the HostedCluster overrides the CAPA image via the capi-provider-aws-image annotation.
+func awsMinVersionRequirements(nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster) []minVersionRequirement {
+	aws := nodePool.Spec.Platform.AWS
+	if aws == nil {
+		return nil
+	}
+
+	var reqs []minVersionRequirement
+	if aws.Placement != nil && aws.Placement.CapacityReservation != nil {
+		reqs = append(reqs, minVersionRequirement{field: "capacityReservation", min: awsCapacityReservationMinVersion})
+	}
+	if featuregate.Gate().Enabled(featuregate.AWSEFA) &&
+		aws.NetworkInterfaceType != "" &&
+		hc.Annotations[hyperv1.ClusterAPIProviderAWSImage] == "" {
+		reqs = append(reqs, minVersionRequirement{field: "networkInterfaceType", min: awsNetworkInterfaceTypeMinVersion})
+	}
+	return reqs
+}
+
+// unmetMinVersionRequirements returns the requirements that version does not satisfy,
+// comparing major.minor only.
+func unmetMinVersionRequirements(version semver.Version, reqs []minVersionRequirement) []minVersionRequirement {
+	current := semver.Version{Major: version.Major, Minor: version.Minor}
+	var unmet []minVersionRequirement
+	for _, req := range reqs {
+		if current.LT(semver.Version{Major: req.min.Major, Minor: req.min.Minor}) {
+			unmet = append(unmet, req)
+		}
+	}
+	return unmet
+}
+
+// validateMinHostedClusterVersion resolves the HostedCluster version once and returns an error
+// listing every requirement that version does not meet. An empty reqs slice does no lookup.
+func (r NodePoolReconciler) validateMinHostedClusterVersion(ctx context.Context, hc *hyperv1.HostedCluster, reqs []minVersionRequirement) error {
+	hostedClusterVersion, unmet, err := r.resolveUnmetMinVersionRequirements(ctx, hc, reqs)
+	if err != nil {
+		return err
+	}
+	if len(unmet) == 0 {
+		return nil
+	}
+	msgs := make([]string, 0, len(unmet))
+	for _, req := range unmet {
+		msgs = append(msgs, fmt.Sprintf("%s requires %d.%d+", req.field, req.min.Major, req.min.Minor))
+	}
+	return fmt.Errorf("HostedCluster version %s does not meet NodePool field requirements: %s",
+		hostedClusterVersion.String(), strings.Join(msgs, ", "))
+}
+
+// resolveUnmetMinVersionRequirements resolves the HostedCluster version once and returns it with
+// the requirements it does not meet. An empty reqs slice does no lookup and returns a nil version.
+// Validation and machine template rendering both use it, so the ValidPlatformConfig condition and
+// the rendered template always agree on which fields are below their minimum version.
+func (r NodePoolReconciler) resolveUnmetMinVersionRequirements(ctx context.Context, hc *hyperv1.HostedCluster, reqs []minVersionRequirement) (*semver.Version, []minVersionRequirement, error) {
+	if len(reqs) == 0 {
+		return nil, nil, nil
+	}
+
+	pullSecretBytes, err := r.getPullSecretBytes(ctx, hc)
+	if err != nil {
+		return nil, nil, err
+	}
+	hostedClusterVersion, err := r.getHostedClusterVersion(ctx, hc, pullSecretBytes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get controlPlane version: %w", err)
+	}
+	return hostedClusterVersion, unmetMinVersionRequirements(*hostedClusterVersion, reqs), nil
+}
+
+// withholdAWSNetworkInterfaceType reports whether networkInterfaceType must be left out of the
+// rendered AWSMachineTemplate because the HostedCluster control plane is older than the CAPA
+// release that supports it. Writing the field anyway would change the template hash and replace
+// the instances, while the older CAPA ignores it and launches the default interface type.
+// capacityReservation is deliberately not withheld here: it predates this check, so withholding it
+// would change the template hash of existing NodePools and replace their instances.
+func (r NodePoolReconciler) withholdAWSNetworkInterfaceType(ctx context.Context, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster) (bool, error) {
+	var reqs []minVersionRequirement
+	for _, req := range awsMinVersionRequirements(nodePool, hc) {
+		if req.field == "networkInterfaceType" {
+			reqs = append(reqs, req)
+		}
+	}
+	_, unmet, err := r.resolveUnmetMinVersionRequirements(ctx, hc, reqs)
+	if err != nil {
+		return false, err
+	}
+	return len(unmet) > 0, nil
 }
 
 // nestedVirtualizationSupportedInstanceFamilies are the EC2 instance families that support
