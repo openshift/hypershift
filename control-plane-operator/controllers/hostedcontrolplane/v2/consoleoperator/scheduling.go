@@ -12,6 +12,8 @@ import (
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
 
+	routev1 "github.com/openshift/api/route/v1"
+
 	corev1 "k8s.io/api/core/v1"
 
 	"sigs.k8s.io/yaml"
@@ -67,6 +69,15 @@ type consoleSchedulingTemplate struct {
 	// OIDC provider is actually configured: omitted when none is.
 	OIDCIssuerURL string `json:"oidcIssuerURL,omitempty"`
 
+	// CustomRoutes is the CPO↔operator contract for the custom Routes the
+	// console-operator creates for user-chosen hostnames (console-custom,
+	// downloads-custom): the settings a console operand Route needs to be
+	// admitted and served correctly on the platform's routers. The operator
+	// builds its custom Routes from these values instead of hardcoding the
+	// platform's conventions (the default console and downloads Routes are
+	// CPO-owned and never the operator's to shape).
+	CustomRoutes customRoutesTemplate `json:"customRoutes"`
+
 	KubeAPIServerEndpoint string              `json:"kubeAPIServerEndpoint"`
 	Replicas              int32               `json:"replicas"`
 	PriorityClassName     string              `json:"priorityClassName"`
@@ -76,6 +87,22 @@ type consoleSchedulingTemplate struct {
 
 	KonnectivitySidecar konnectivitySidecarTemplate `json:"konnectivitySidecar"`
 	TokenMinterSidecar  tokenMinterSidecarTemplate  `json:"tokenMinterSidecar"`
+}
+
+// customRoutesTemplate carries the Route settings the console-operator must
+// apply to the custom Routes it creates for user-chosen hostnames. The field
+// names are part of the scheduling-template contract: the operator's parser
+// (pkg/console/placement/scheduling.go in the console-operator checkout)
+// reads them to shape the custom Routes, so the CPO can evolve the contract
+// (add a setting) without the operator hardcoding a platform convention.
+type customRoutesTemplate struct {
+	// TLSTermination is the TLS termination the custom Routes must use:
+	// passthrough. The platform's routers serve console operand traffic as
+	// an SNI passthrough (they dial the operand's Service, which serves its
+	// own TLS); a terminating policy would break that path, and on the
+	// SNI-routed HCP router the Route would not be served at all. The value
+	// is the route.openshift.io/v1 TLSTerminationType literal.
+	TLSTermination string `json:"tlsTermination"`
 }
 
 // konnectivitySidecarTemplate describes the konnectivity socks5 proxy sidecar
@@ -183,7 +210,10 @@ func adaptConsoleSchedulingConfigMap(cpContext component.WorkloadContext, cm *co
 
 	kubeconfigSecret := manifests.KASServiceKubeconfigSecret(hcp.Namespace).Name
 	template := consoleSchedulingTemplate{
-		OIDCIssuerURL:         oidcIssuerURL,
+		OIDCIssuerURL: oidcIssuerURL,
+		CustomRoutes: customRoutesTemplate{
+			TLSTermination: string(routev1.TLSTerminationPassthrough),
+		},
 		KubeAPIServerEndpoint: kubeAPIServerEndpoint,
 		Replicas:              consoleReplicas,
 		PriorityClassName:     config.DefaultPriorityClass,

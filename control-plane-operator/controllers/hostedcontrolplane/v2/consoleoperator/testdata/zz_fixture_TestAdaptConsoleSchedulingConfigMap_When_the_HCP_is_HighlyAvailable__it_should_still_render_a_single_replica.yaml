@@ -1,3 +1,5 @@
+customRoutes:
+  tlsTermination: passthrough
 konnectivitySidecar:
   command: /usr/bin/control-plane-operator konnectivity-socks5-proxy --konnectivity-hostname=konnectivity-server-local
     --konnectivity-port=8090 --serving-port=8090
