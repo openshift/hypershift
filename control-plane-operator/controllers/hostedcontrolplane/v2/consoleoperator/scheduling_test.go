@@ -82,6 +82,22 @@ func TestAdaptConsoleSchedulingConfigMap(t *testing.T) {
 			},
 		},
 		{
+			// The custom-route labels are rendered per mode: on a public HCP
+			// whose KAS uses a LoadBalancer (no dedicated DNS, so the
+			// management cluster's router serves the routes) the admission
+			// labels are absent and only the external-dns exclusion remains,
+			// while the private-only base HCP renders the internal and
+			// HCP-router labels too.
+			name: "When the HCP is public with a LoadBalancer KAS, it should render the custom-route labels without the admission labels",
+			mutate: func(hcp *hyperv1.HostedControlPlane) {
+				hcp.Spec.Platform.GCP = &hyperv1.GCPPlatformSpec{EndpointAccess: hyperv1.GCPEndpointAccessPublicAndPrivate}
+				hcp.Spec.Services = []hyperv1.ServicePublishingStrategyMapping{{
+					Service:                   hyperv1.APIServer,
+					ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{Type: hyperv1.LoadBalancer},
+				}}
+			},
+		},
+		{
 			// The SA-token issuer (hcp.Spec.IssuerURL, set on the base HCP) must
 			// never leak into oidcIssuerURL: it is a different thing, and a
 			// user-auth provider is what the operator trusts for egress.

@@ -14,10 +14,10 @@ import (
 // placement is enabled (see the infra reconciler's ReconcileConsoleRoutes):
 // they carry the platform hostnames and target the operand's console and
 // downloads Services. The console-operator owns the custom Routes it
-// creates for user-chosen hostnames (console-custom, downloads-custom);
-// the CPO applies only admission-side labels to those (see
-// netutil.LabelConsoleCustomRouteForHCP) and never touches their
-// route-visibility label, which the operator sets to private at creation.
+// creates for user-chosen hostnames (console-custom, downloads-custom) and
+// applies the complete label set rendered into the console scheduling
+// template verbatim (see netutil.ConsoleCustomRouteLabelsForHCP): the CPO
+// never writes to the operator's custom Routes.
 const (
 	// ConsoleRouteName is the name of the default console Route the CPO owns
 	// in the HCP namespace while console placement is enabled.

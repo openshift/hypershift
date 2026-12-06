@@ -2,6 +2,12 @@ apiVersion: v1
 data:
   scheduling: |
     customRoutes:
+      downloadsName: downloads-custom
+      labels:
+        hypershift.openshift.io/hosted-control-plane: hcp-namespace
+        hypershift.openshift.io/internal-route: "true"
+        hypershift.openshift.io/route-visibility: private
+      name: console-custom
       tlsTermination: passthrough
     konnectivitySidecar:
       command: /usr/bin/control-plane-operator konnectivity-socks5-proxy --konnectivity-hostname=konnectivity-server-local
@@ -34,7 +40,7 @@ data:
 kind: ConfigMap
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: cb0fc55acb6430a03e5b68ec76c27b6ad56aadc52f85eec5f04585c5f3302c5d
+    hypershift.openshift.io/desired-state-hash: 06b7a76cac63055db58d9c1d5ca8fbf38a5903e6f6650bbb59271efe4c8aa318
   name: console-scheduling
   namespace: hcp-namespace
   ownerReferences:

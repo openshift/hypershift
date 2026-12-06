@@ -576,7 +576,7 @@ func TestLabelConsoleRouteForHCP(t *testing.T) {
 
 }
 
-func TestLabelConsoleCustomRouteForHCP(t *testing.T) {
+func TestConsoleCustomRouteLabelsForHCP(t *testing.T) {
 	gcpHCP := func(endpointAccess hyperv1.GCPEndpointAccessType, services ...hyperv1.ServicePublishingStrategyMapping) *hyperv1.HostedControlPlane {
 		return &hyperv1.HostedControlPlane{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
@@ -600,64 +600,42 @@ func TestLabelConsoleCustomRouteForHCP(t *testing.T) {
 		}
 	}
 
-	// customRoute builds a custom Route the console-operator created: it
-	// carries the operator's route-visibility=private label from creation
-	// (external-dns then ignores the customer-owned hostname).
-	customRoute := func() *routev1.Route {
-		return &routev1.Route{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "console-custom",
-				Namespace: "test-ns",
-				Labels:    map[string]string{hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate},
-			},
+	// assertLabels checks the rendered contract labels against an exact
+	// expectation: the map is the complete set the operator applies verbatim.
+	assertLabels := func(t *testing.T, hcp *hyperv1.HostedControlPlane, expected map[string]string) {
+		t.Helper()
+		got := ConsoleCustomRouteLabelsForHCP(hcp)
+		if len(got) != len(expected) {
+			t.Fatalf("expected %v labels, got %v", expected, got)
+		}
+		for k, v := range expected {
+			if got[k] != v {
+				t.Errorf("label %s: got %q, want %q", k, got[k], v)
+			}
 		}
 	}
 
-	t.Run("When the HCP is private, it should label the custom route internal and HCP-router", func(t *testing.T) {
-		route := customRoute()
-		LabelConsoleCustomRouteForHCP(gcpHCP(hyperv1.GCPEndpointAccessPrivate), route)
-		if got := route.Labels[HCPRouteLabel]; got != route.Namespace {
-			t.Errorf("expected the HCP route label %q, got %q", route.Namespace, got)
-		}
-		if got := route.Labels[InternalRouteLabel]; got != "true" {
-			t.Errorf("expected the internal route label, got %q", got)
-		}
-		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
-			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityPrivate, got)
-		}
+	t.Run("When the HCP is private, it should render the private, internal and HCP-router labels", func(t *testing.T) {
+		assertLabels(t, gcpHCP(hyperv1.GCPEndpointAccessPrivate), map[string]string{
+			hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate,
+			InternalRouteLabel:           "true",
+			HCPRouteLabel:                "test-ns",
+		})
 	})
 
-	// The single-writer caveat: the operator's private value on its custom
-	// Routes survives on public HCPs, where the CPO clears private only from
-	// its own default Routes.
-	t.Run("When the HCP is public, it should clear a stale internal label but never touch the visibility label", func(t *testing.T) {
-		route := customRoute()
-		route.Labels[InternalRouteLabel] = "true"
-		LabelConsoleCustomRouteForHCP(gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.Route)), route)
-		if got := route.Labels[HCPRouteLabel]; got != route.Namespace {
-			t.Errorf("expected the HCP route label %q, got %q", route.Namespace, got)
-		}
-		if _, ok := route.Labels[InternalRouteLabel]; ok {
-			t.Error("expected the stale internal route label to be removed")
-		}
-		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
-			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityPrivate, got)
-		}
+	t.Run("When the HCP is public with dedicated DNS, it should render the private and HCP-router labels", func(t *testing.T) {
+		assertLabels(t, gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.Route)), map[string]string{
+			hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate,
+			HCPRouteLabel:                "test-ns",
+		})
 	})
 
-	t.Run("When the HCP uses the management cluster router, it should remove the HCP route label", func(t *testing.T) {
-		route := customRoute()
-		route.Labels[HCPRouteLabel] = "test-ns"
-		LabelConsoleCustomRouteForHCP(gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.LoadBalancer)), route)
-		if _, ok := route.Labels[HCPRouteLabel]; ok {
-			t.Error("expected the HCP route label to be removed")
-		}
-		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
-			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityPrivate, got)
-		}
+	t.Run("When the HCP is public with the management cluster router, it should render the private label only", func(t *testing.T) {
+		assertLabels(t, gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.LoadBalancer)), map[string]string{
+			hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate,
+		})
 	})
 }
-
 func TestReconcileConsoleRoute(t *testing.T) {
 	hcp := &hyperv1.HostedControlPlane{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},

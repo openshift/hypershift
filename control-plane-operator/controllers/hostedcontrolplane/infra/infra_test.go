@@ -3167,82 +3167,32 @@ func TestReconcileConsoleRoutes(t *testing.T) {
 		assertDefaultRoute(g, r, manifests.ConsoleRouteName, "console.example.com")
 	})
 
-	t.Run("When custom routes exist, it should label them for admission but never touch their visibility label", func(t *testing.T) {
+	t.Run("When custom routes exist, it should not touch them", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
+		// Single writer per object: the operator applies the complete label
+		// set rendered into the console scheduling template verbatim (see
+		// netutil.ConsoleCustomRouteLabelsForHCP), so the CPO never writes to
+		// the operator's custom Routes — not their labels, not their spec.
 		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS())
 		r, err := reconcile(hcp, platformHostnames(),
 			customRoute(manifests.ConsoleCustomRouteName),
 			customRoute(manifests.DownloadsCustomRouteName))
 		g.Expect(err).To(Succeed())
 
-		// Admission labels only: the HCP router label, no internal label on a
-		// public HCP. The visibility label is the operator's (private at
-		// creation); the CPO never touches it, and it never creates or
-		// repoints the custom Routes.
-		for _, route := range []*routev1.Route{
-			manifests.ConsoleCustomRoute(testNamespace),
-			manifests.DownloadsCustomRoute(testNamespace),
-		} {
+		for _, name := range []string{manifests.ConsoleCustomRouteName, manifests.DownloadsCustomRouteName} {
+			route := &routev1.Route{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}}
 			g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
+			// The Route is untouched: same resource version as the fake
+			// client's initial write, same spec and labels the operator
+			// applied at creation.
+			g.Expect(route.ResourceVersion).To(Equal("999"))
 			g.Expect(route.Spec.Host).To(Equal("custom.example.com"))
-			g.Expect(route.Labels).To(HaveKeyWithValue(netutil.HCPRouteLabel, testNamespace))
-			g.Expect(route.Labels).ToNot(HaveKey(netutil.InternalRouteLabel))
+			g.Expect(route.Spec.To.Name).To(Equal("console"))
+			g.Expect(route.Labels).To(HaveLen(1))
 			g.Expect(route.Labels).To(HaveKeyWithValue(hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate))
 		}
-	})
-
-	t.Run("When a custom route carries a stale internal label on a public HCP, it should clear it", func(t *testing.T) {
-		t.Parallel()
-		g := NewWithT(t)
-
-		stale := customRoute(manifests.ConsoleCustomRouteName)
-		stale.Labels[netutil.InternalRouteLabel] = "true"
-		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS())
-		r, err := reconcile(hcp, platformHostnames(), stale)
-		g.Expect(err).To(Succeed())
-
-		route := manifests.ConsoleCustomRoute(testNamespace)
-		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
-		g.Expect(route.Labels).ToNot(HaveKey(netutil.InternalRouteLabel))
-		g.Expect(route.Labels).To(HaveKeyWithValue(hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate))
-	})
-
-	t.Run("When the HCP is private, it should label the custom routes internal", func(t *testing.T) {
-		t.Parallel()
-		g := NewWithT(t)
-
-		hcp := gcpHCP(hyperv1.GCPEndpointAccessPrivate)
-		r, err := reconcile(hcp, platformHostnames(), customRoute(manifests.ConsoleCustomRouteName))
-		g.Expect(err).To(Succeed())
-
-		route := manifests.ConsoleCustomRoute(testNamespace)
-		g.Expect(r.Client.Get(context.Background(), client.ObjectKeyFromObject(route), route)).To(Succeed())
-		g.Expect(route.Labels).To(HaveKeyWithValue(netutil.InternalRouteLabel, "true"))
-		g.Expect(route.Labels).To(HaveKeyWithValue(hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate))
-	})
-
-	t.Run("When a stale platform DNS service exists, it should remove it", func(t *testing.T) {
-		t.Parallel()
-		g := NewWithT(t)
-
-		// A leftover from the previous model's public path: the ExternalName
-		// Service that published the platform record while a custom hostname
-		// was active. It must not keep publishing a record (especially after
-		// the HCP turns private-only).
-		staleSvc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: "console-platform-external", Namespace: testNamespace},
-			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "router-default.apps.example.com"},
-		}
-		staleSvc.Annotations = map[string]string{hyperv1.ExternalDNSHostnameAnnotation: "console.example.com"}
-		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS())
-		r, err := reconcile(hcp, platformHostnames(), staleSvc)
-		g.Expect(err).To(Succeed())
-
-		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "console-platform-external", Namespace: testNamespace}}
-		err = r.Client.Get(context.Background(), client.ObjectKeyFromObject(svc), svc)
-		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
 
 	t.Run("When the platform hostname does not resolve, it should not create the routes", func(t *testing.T) {

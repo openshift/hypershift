@@ -2542,12 +2542,12 @@ func (r *HostedControlPlaneReconciler) cleanupOldRedHatMarketplaceCatalogResourc
 // while the gate passes. The operand resources carry no owner references in
 // placement mode, so they would otherwise keep running and keep the router
 // and external-dns routing to them after an opt-out.
-// reconcileConsoleOperandRoutes reconciles the console operand Routes
-// while the console placement gate passes: the CPO owns the default console
+// reconcileConsoleOperandRoutes reconciles the CPO-owned default console
 // and downloads Routes (the platform hostnames, targeting the operator's
-// Services) and applies the admission labels to the operator's custom
-// Routes (console-custom, downloads-custom) by name. It runs before route
-// admission so the HCP router admits the Routes in the same pass.
+// Services) while the console placement gate passes. The operator's custom
+// Routes are not touched here: the operator applies the complete label set
+// rendered into the console scheduling template verbatim. It runs before
+// route admission so the HCP router admits the Routes in the same pass.
 func (r *HostedControlPlaneReconciler) reconcileConsoleOperandRoutes(ctx context.Context, hcp *hyperv1.HostedControlPlane, placement consoleoperatorv2.ConsolePlacement, createOrUpdate upsert.CreateOrUpdateFN) error {
 	if !placement.Enabled {
 		return nil

@@ -27,10 +27,8 @@ import (
 	routev1 "github.com/openshift/api/route/v1"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -222,11 +220,11 @@ func areLoadBalancersReady(hcp *hyperv1.HostedControlPlane, s InfrastructureStat
 	return true
 }
 
-// ReconcileConsoleRoutes reconciles the console operand Routes in the HCP
-// namespace. The CPO owns the default console and downloads Routes while
-// console placement is enabled: they carry the platform hostnames (the
-// same values rendered into the console config; the caller resolves them
-// with consoleoperator.ResolveConsoleOperandHostnames) and target the
+// ReconcileConsoleRoutes reconciles the CPO-owned default console and
+// downloads Routes in the HCP namespace while console placement is
+// enabled: they carry the platform hostnames (the same values rendered
+// into the console config; the caller resolves them with
+// consoleoperator.ResolveConsoleOperandHostnames) and target the
 // console-operator's console and downloads Services (operator-owned, the
 // upstream placement behavior), with TLS passthrough and an owner
 // reference to the HCP — the same shape the CPO uses for its oauth and
@@ -237,17 +235,14 @@ func areLoadBalancersReady(hcp *hyperv1.HostedControlPlane, s InfrastructureStat
 // survive a Private to PublicAndPrivate transition — external-dns would
 // keep ignoring the platform record.
 //
-// The console-operator owns the custom Routes it creates for user-chosen
-// hostnames (console-custom, downloads-custom): route-visibility=private
-// is written by the operator at creation (external-dns then ignores the
-// customer-owned hostname) and never touched here. Single writer per
-// object: the CPO clears a stale private visibility label from its own
-// default Routes on public HCPs, never from the operator's custom Routes.
-// The CPO applies only the admission-side labels to those, by name (see
-// netutil.LabelConsoleCustomRouteForHCP): the HCP router label and, on
-// private-only HCPs, the internal label. Custom Routes the operator has
-// not created yet are skipped without an error; the periodic requeues and
-// the Route watch pick them up.
+// The console-operator's custom Routes (console-custom, downloads-custom)
+// are NOT touched here at all: the operator applies the complete label
+// set rendered into the console scheduling template verbatim (see
+// netutil.ConsoleCustomRouteLabelsForHCP), so its custom Routes are
+// created already-admittable and the CPO is never a second writer on
+// them. Their names stay whitelisted in
+// manifests.ConsoleOperandRouteNames for the SNI router's two-pass guard
+// and the Route watches.
 //
 // Call this only while the console placement gate is enabled (the caller
 // evaluates it): the opt-out cleanup owns removing the Routes when it is
@@ -274,42 +269,6 @@ func (r *Reconciler) ReconcileConsoleRoutes(ctx context.Context, hcp *hyperv1.Ho
 			return netutil.ReconcileConsoleRoute(entry.route, hcp, hostname, entry.serviceName)
 		}); err != nil {
 			return fmt.Errorf("failed to reconcile the %s route: %w", entry.route.Name, err)
-		}
-	}
-
-	for _, route := range []*routev1.Route{
-		manifests.ConsoleCustomRoute(hcp.Namespace),
-		manifests.DownloadsCustomRoute(hcp.Namespace),
-	} {
-		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(route), route); err != nil {
-			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || runtime.IsNotRegisteredError(err) {
-				// The console-operator has not created the custom Route yet
-				// (or the management cluster has no Route CRD): nothing to
-				// label.
-				continue
-			}
-			return fmt.Errorf("failed to get the %s route: %w", route.Name, err)
-		}
-
-		originalRoute := route.DeepCopy()
-		netutil.LabelConsoleCustomRouteForHCP(hcp, route)
-		if !equality.Semantic.DeepEqual(originalRoute.Labels, route.Labels) {
-			if err := r.Client.Patch(ctx, route, client.MergeFrom(originalRoute)); err != nil {
-				return fmt.Errorf("failed to label the %s route: %w", route.Name, err)
-			}
-		}
-	}
-
-	// Upgrade cleanup: the public platform-record Services of the previous
-	// model (ExternalName Services publishing the platform hostname while a
-	// custom hostname was active on the Route) are no longer reconciled —
-	// the default Route publishes the platform record itself in every
-	// public mode — so a leftover one must not keep publishing a record,
-	// most importantly after the HCP turns private-only.
-	for _, name := range []string{"console-platform-external", "downloads-platform-external"} {
-		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: hcp.Namespace}}
-		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, svc); err != nil {
-			return fmt.Errorf("failed to delete the stale %s platform DNS service: %w", name, err)
 		}
 	}
 	return nil

@@ -10,6 +10,7 @@ import (
 	kasv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/kas"
 	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/podspec"
 
 	routev1 "github.com/openshift/api/route/v1"
@@ -70,12 +71,12 @@ type consoleSchedulingTemplate struct {
 	OIDCIssuerURL string `json:"oidcIssuerURL,omitempty"`
 
 	// CustomRoutes is the CPO↔operator contract for the custom Routes the
-	// console-operator creates for user-chosen hostnames (console-custom,
-	// downloads-custom): the settings a console operand Route needs to be
-	// admitted and served correctly on the platform's routers. The operator
-	// builds its custom Routes from these values instead of hardcoding the
-	// platform's conventions (the default console and downloads Routes are
-	// CPO-owned and never the operator's to shape).
+	// console-operator creates for user-chosen hostnames: their names,
+	// TLS termination and the complete label set. The operator carries NO
+	// hypershift route knowledge of its own — it builds its custom Routes
+	// from these values instead of hardcoding the platform's conventions
+	// (the default console and downloads Routes are CPO-owned and never
+	// the operator's to shape).
 	CustomRoutes customRoutesTemplate `json:"customRoutes"`
 
 	KubeAPIServerEndpoint string              `json:"kubeAPIServerEndpoint"`
@@ -89,13 +90,24 @@ type consoleSchedulingTemplate struct {
 	TokenMinterSidecar  tokenMinterSidecarTemplate  `json:"tokenMinterSidecar"`
 }
 
-// customRoutesTemplate carries the Route settings the console-operator must
-// apply to the custom Routes it creates for user-chosen hostnames. The field
-// names are part of the scheduling-template contract: the operator's parser
-// (pkg/console/placement/scheduling.go in the console-operator checkout)
-// reads them to shape the custom Routes, so the CPO can evolve the contract
-// (add a setting) without the operator hardcoding a platform convention.
+// customRoutesTemplate carries the settings the console-operator must
+// apply to the custom Routes it creates for user-chosen hostnames. The
+// field names are part of the scheduling-template contract: the operator's
+// parser (pkg/console/placement/scheduling.go in the console-operator
+// checkout) reads them to shape the custom Routes, so the CPO can evolve
+// the contract (add a setting) without the operator hardcoding a platform
+// convention. With name, downloadsName, tlsTermination and labels the
+// contract is complete: the operator needs no other hypershift route
+// knowledge, and the CPO is never a second writer on the custom Routes.
 type customRoutesTemplate struct {
+	// Name and DownloadsName are the exact Route names the operator must
+	// use for its custom Routes: they are whitelisted on the CPO side
+	// (manifests.ConsoleOperandRouteNames) for the SNI router's two-pass
+	// guard and the Route watches, so a custom Route under any other name
+	// would not be admitted or served by the platform's routers.
+	Name          string `json:"name"`
+	DownloadsName string `json:"downloadsName"`
+
 	// TLSTermination is the TLS termination the custom Routes must use:
 	// passthrough. The platform's routers serve console operand traffic as
 	// an SNI passthrough (they dial the operand's Service, which serves its
@@ -103,6 +115,20 @@ type customRoutesTemplate struct {
 	// SNI-routed HCP router the Route would not be served at all. The value
 	// is the route.openshift.io/v1 TLSTerminationType literal.
 	TLSTermination string `json:"tlsTermination"`
+
+	// Labels are the labels the operator must apply verbatim to its custom
+	// Routes: the external-dns exclusion (route-visibility=private — a
+	// custom hostname is customer-owned, so external-dns must never
+	// register it; the value is deliberately the existing upstream private,
+	// so external-dns needs no new filter value) plus the router-admission
+	// labels (the HCP router label and, on private-only HCPs, the internal
+	// label), per mode — see netutil.ConsoleCustomRouteLabelsForHCP. A
+	// custom Route is thus created already-admittable and carrying its
+	// router selection: there is no unlabeled-route window in which it
+	// would fall to the management cluster's router, and mode transitions
+	// converge through the re-rendered template (the operator re-labels
+	// from the new values).
+	Labels map[string]string `json:"labels"`
 }
 
 // konnectivitySidecarTemplate describes the konnectivity socks5 proxy sidecar
@@ -212,7 +238,10 @@ func adaptConsoleSchedulingConfigMap(cpContext component.WorkloadContext, cm *co
 	template := consoleSchedulingTemplate{
 		OIDCIssuerURL: oidcIssuerURL,
 		CustomRoutes: customRoutesTemplate{
+			Name:           manifests.ConsoleCustomRouteName,
+			DownloadsName:  manifests.DownloadsCustomRouteName,
 			TLSTermination: string(routev1.TLSTerminationPassthrough),
+			Labels:         netutil.ConsoleCustomRouteLabelsForHCP(hcp),
 		},
 		KubeAPIServerEndpoint: kubeAPIServerEndpoint,
 		Replicas:              consoleReplicas,

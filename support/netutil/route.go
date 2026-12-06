@@ -230,35 +230,33 @@ func LabelConsoleRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Rou
 	}
 }
 
-// LabelConsoleCustomRouteForHCP applies the admission-side labels to a
-// custom Route the console-operator created for a user-chosen hostname
-// (console-custom, downloads-custom): the HCP router label (per
-// LabelHCPRoutes) and, on private-only HCPs, the internal label (the
-// private HCP router serves it; on public HCPs a stale internal label from
-// a previous private-only period is cleared the same way). It never
-// touches the route-visibility label: single writer per object, the
-// operator owns it on its custom Routes and writes
-// route-visibility=private at creation (external-dns then ignores the
-// customer-owned hostname). That private value survives on public HCPs
-// too, where the CPO clears private only from its own default Routes (see
-// LabelConsoleRouteForHCP). Admission labeling and visibility are
-// different keys, so the two owners never contend.
-func LabelConsoleCustomRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Route) {
-	if route.Labels == nil {
-		route.Labels = map[string]string{}
+// ConsoleCustomRouteLabelsForHCP returns the complete label set the
+// console-operator must apply verbatim to its custom Routes
+// (console-custom, downloads-custom): the external-dns exclusion
+// (route-visibility=private — a customer-owned hostname is never
+// published) plus the router-admission labels (the HCP router label per
+// LabelHCPRoutes and, on private-only HCPs, the internal label the
+// private HCP router serves).
+//
+// The values are rendered into the console scheduling template, which is
+// the operator's complete custom-route contract: the custom Routes are
+// created already-admittable and carrying their router selection, so
+// there is no unlabeled-route window (a Route without the admission label
+// would fall to the management cluster's router). The CPO touches nothing
+// on the operator's custom Routes — single writer per object — and mode
+// transitions converge through the re-rendered template: the operator
+// re-labels its custom Routes from the new values.
+func ConsoleCustomRouteLabelsForHCP(hcp *hyperv1.HostedControlPlane) map[string]string {
+	labels := map[string]string{
+		hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate,
 	}
-
-	if IsPublicHCP(hcp) {
-		delete(route.Labels, InternalRouteLabel)
-	} else {
-		route.Labels[InternalRouteLabel] = "true"
+	if !IsPublicHCP(hcp) {
+		labels[InternalRouteLabel] = "true"
 	}
-
 	if LabelHCPRoutes(hcp) {
-		route.Labels[HCPRouteLabel] = route.Namespace
-	} else {
-		delete(route.Labels, HCPRouteLabel)
+		labels[HCPRouteLabel] = hcp.Namespace
 	}
+	return labels
 }
 
 // ReconcileConsoleRoute reconciles a default console operand Route the CPO
