@@ -425,6 +425,13 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 							"hosted-cluster-health || hosted-cluster-metrics || hosted-cluster-image-registry || storage-kms || " +
 							"hosted-cluster-event-ttl || installation-diagnostics",
 					},
+					// Separate sequential step so the short-lived EFA NodePool does not
+					// race with the other public variant tests.
+					{
+						Name:        "public-nodepool-aws-efa",
+						Variant:     "public",
+						LabelFilter: "nodepool-aws-efa",
+					},
 				},
 			},
 			{
