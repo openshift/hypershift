@@ -11,6 +11,10 @@
 # guest-side permissions for the minted token (CRs, cluster config, leader
 # election, events) come from the guest payload RBAC and are not repeated here.
 #
+# The contract for this Role is the console-operator checkout's
+# examples/placement/role.yaml: the rendered Role may exceed it (the
+# placement-specific additions below), never undercut it.
+#
 # The shape follows the operand's fixed names (see pkg/api/api.go in the
 # console-operator checkout):
 #   - create cannot be name-restricted (the object name is not in the request
@@ -28,8 +32,9 @@
 #     guest identity ServiceAccount), so no serviceaccounts permissions.
 #   - The serving-cert secrets (the cpo-*-serving-cert fallbacks or the
 #     user-provided spec.console.servingCertSecretName and
-#     spec.console.downloadsCertSecretName) are read-only: the adapter in
-#     component.go rewrites that rule's resourceNames to the resolved names.
+#     spec.console.downloadsCertSecretName) carry get plus the example
+#     contract's write verbs: the adapter in component.go rewrites that
+#     rule's resourceNames to the resolved names.
 kind: Role
 apiVersion: rbac.authorization.k8s.io/v1
 metadata:
@@ -83,9 +88,11 @@ rules:
   - update
   - patch
   - delete
-# the console and downloads serving certificates; read-only, and the
-# resourceNames are rewritten to the resolved secret names by the manifest
-# adapter (see adaptRole in component.go)
+# the console and downloads serving certificates; the resourceNames are
+# rewritten to the resolved secret names by the manifest adapter (see
+# adaptRole in component.go). The operator itself only reads them, but the
+# example contract grants update/patch/delete on the serving-cert names
+# too, so the verbs stay
 - apiGroups:
   - ""
   resources:
@@ -95,6 +102,9 @@ rules:
   - cpo-downloads-serving-cert
   verbs:
   - get
+  - update
+  - patch
+  - delete
 - apiGroups:
   - ""
   resources:
@@ -104,7 +114,9 @@ rules:
   - list
   - watch
   - create
-# the console and downloads Services
+# the console and downloads Services, and the redirect Service: the console
+# service controller deletes console-redirect whenever no custom hostname
+# is active, and RBAC authorizes the delete before the not-found check
 - apiGroups:
   - ""
   resources:
@@ -112,6 +124,7 @@ rules:
   resourceNames:
   - console
   - downloads
+  - console-redirect
   verbs:
   - update
   - patch
@@ -157,7 +170,11 @@ rules:
   - list
   - watch
   - create
-# the console and downloads Routes (managed by the placement route controller)
+# the console and downloads Routes (managed by the placement route
+# controller), plus the custom Route names the example contract grants
+# (the operator never manages them in placement mode — the generic route
+# controllers are skipped — but the rendered Role must not undercut the
+# contract)
 - apiGroups:
   - route.openshift.io
   resources:
@@ -165,6 +182,8 @@ rules:
   resourceNames:
   - console
   - downloads
+  - console-custom
+  - downloads-custom
   verbs:
   - update
   - patch

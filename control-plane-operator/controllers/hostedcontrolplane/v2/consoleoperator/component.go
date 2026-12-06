@@ -2,6 +2,7 @@ package consoleoperator
 
 import (
 	"fmt"
+	"slices"
 
 	oapiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/oapi"
 	"github.com/openshift/hypershift/control-plane-operator/featuregates"
@@ -86,12 +87,13 @@ func NewComponent() component.ControlPlaneComponent {
 		Build()
 }
 
-// adaptRole narrows the shipped Role to the resolved console placement
-// configuration: the serving-cert secrets rule's resourceNames are rewritten
-// to the secrets the operator is actually pointed at (--serving-cert-secret
-// and --downloads-serving-cert-secret, the user-provided names or the
+// adaptRole rewrites the shipped Role's serving-cert secrets rule to the
+// resolved console placement configuration: its resourceNames become the
+// secrets the operator is actually pointed at (--serving-cert-secret and
+// --downloads-serving-cert-secret, the user-provided names or the
 // component-managed fallbacks), so a user-provided certificate secret is
-// readable while the write verbs stay scoped to the operand's own objects.
+// covered by the rule while the write verbs on the operand's own objects
+// stay scoped to their names.
 func adaptRole(cpContext component.WorkloadContext, role *rbacv1.Role) error {
 	servingCertSecretName, err := resolveServingCertSecretName(cpContext)
 	if err != nil {
@@ -102,16 +104,19 @@ func adaptRole(cpContext component.WorkloadContext, role *rbacv1.Role) error {
 		return err
 	}
 
-	// The read-only serving-cert secrets rule is the only secrets rule with
-	// exactly the get verb (see role.yaml).
+	// The serving-cert secrets rule is the only secrets rule naming the
+	// console fallback (see role.yaml).
 	for i, rule := range role.Rules {
-		if len(rule.Verbs) != 1 || rule.Verbs[0] != "get" || len(rule.Resources) != 1 || rule.Resources[0] != "secrets" {
+		if len(rule.Resources) != 1 || rule.Resources[0] != "secrets" {
+			continue
+		}
+		if !slices.Contains(rule.ResourceNames, ConsoleServingCertSecretName) {
 			continue
 		}
 		role.Rules[i].ResourceNames = []string{servingCertSecretName, downloadsCertSecretName}
 		return nil
 	}
-	return fmt.Errorf("the console-operator Role has no read-only secrets rule to scope to the serving certificate secrets")
+	return fmt.Errorf("the console-operator Role has no serving-cert secrets rule to scope to the resolved certificate secrets")
 }
 
 // isConsoleComponentEnabled gates the component on the shared console

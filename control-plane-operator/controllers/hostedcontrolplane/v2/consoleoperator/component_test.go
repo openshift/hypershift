@@ -2,6 +2,7 @@ package consoleoperator
 
 import (
 	"os"
+	"slices"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -259,17 +260,18 @@ func newServingCertTestContext(t *testing.T, console hyperv1.ConsoleConfig, obje
 func TestAdaptRole(t *testing.T) {
 	t.Parallel()
 
-	readOnlySecretsRule := func(role *rbacv1.Role) *rbacv1.PolicyRule {
+	servingCertSecretsRule := func(role *rbacv1.Role) *rbacv1.PolicyRule {
 		for i, rule := range role.Rules {
-			if len(rule.Verbs) == 1 && rule.Verbs[0] == "get" && len(rule.Resources) == 1 && rule.Resources[0] == "secrets" {
+			if len(rule.Resources) == 1 && rule.Resources[0] == "secrets" &&
+				slices.Contains(rule.Verbs, "get") && slices.Contains(rule.Verbs, "delete") {
 				return &role.Rules[i]
 			}
 		}
-		t.Fatal("the Role has no read-only secrets rule")
+		t.Fatal("the Role has no serving-cert secrets rule")
 		return nil
 	}
 
-	t.Run("When the certificate secrets resolve to the fallbacks, it should scope the get rule to them", func(t *testing.T) {
+	t.Run("When the certificate secrets resolve to the fallbacks, it should scope the serving-cert rule to them", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
@@ -281,10 +283,11 @@ func TestAdaptRole(t *testing.T) {
 
 		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: ComponentName, Namespace: "clusters-example"}}
 		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(role), role)).To(Succeed())
-		g.Expect(readOnlySecretsRule(role).ResourceNames).To(ConsistOf(ConsoleServingCertSecretName, DownloadsServingCertSecretName))
+		g.Expect(servingCertSecretsRule(role).ResourceNames).To(ConsistOf(ConsoleServingCertSecretName, DownloadsServingCertSecretName))
+		g.Expect(servingCertSecretsRule(role).Verbs).To(ConsistOf("get", "update", "patch", "delete"))
 	})
 
-	t.Run("When the user provides certificate secrets, it should scope the get rule to those names", func(t *testing.T) {
+	t.Run("When the user provides certificate secrets, it should scope the serving-cert rule to those names", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 
@@ -298,7 +301,7 @@ func TestAdaptRole(t *testing.T) {
 
 		role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: ComponentName, Namespace: "clusters-example"}}
 		g.Expect(cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(role), role)).To(Succeed())
-		g.Expect(readOnlySecretsRule(role).ResourceNames).To(ConsistOf("user-console-cert", "user-downloads-cert"))
+		g.Expect(servingCertSecretsRule(role).ResourceNames).To(ConsistOf("user-console-cert", "user-downloads-cert"))
 	})
 }
 
