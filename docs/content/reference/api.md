@@ -2127,6 +2127,31 @@ delegation and certificate management.</p>
 </tr>
 </tbody>
 </table>
+###AWSNetworkInterfaceType { #hypershift.openshift.io/v1beta1.AWSNetworkInterfaceType }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.AWSNodePoolPlatform">AWSNodePoolPlatform</a>)
+</p>
+<p>
+<p>AWSNetworkInterfaceType specifies the type of primary network interface for EC2 instances.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;EFA&#34;</p></td>
+<td><p>AWSNetworkInterfaceTypeEFA selects the Elastic Fabric Adapter with Elastic Network Adapter
+(AWS &ldquo;efa&rdquo;) network interface type.</p>
+</td>
+</tr><tr><td><p>&#34;ENA&#34;</p></td>
+<td><p>AWSNetworkInterfaceTypeENA selects the standard Elastic Network Adapter (AWS &ldquo;interface&rdquo;)
+network interface type.</p>
+</td>
+</tr></tbody>
+</table>
 ###AWSNodePoolPlatform { #hypershift.openshift.io/v1beta1.AWSNodePoolPlatform }
 <p>
 (<em>Appears on:</em>
@@ -2301,6 +2326,41 @@ Supported on C8i, M8i, and R8i instance families.
 When omitted, AWS defaults are used (nested virtualization is not enabled).
 To revert to default behavior after setting cpuOptions, remove the entire
 cpuOptions field rather than clearing individual sub-fields.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>networkInterfaceType</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.AWSNetworkInterfaceType">
+AWSNetworkInterfaceType
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>networkInterfaceType specifies the type of network interface to be used for the primary
+network interface on EC2 instances in the NodePool.
+Valid values are &ldquo;ENA&rdquo;, &ldquo;EFA&rdquo;, or omitted.
+When omitted, this means no opinion and the platform chooses a reasonable default,
+which is subject to change over time. The current default is &ldquo;ENA&rdquo;.
+Set this to &ldquo;ENA&rdquo; to explicitly select the standard Elastic Network Adapter interface.
+Set this to &ldquo;EFA&rdquo; to attach an Elastic Fabric Adapter (with Elastic Network Adapter) for
+low-latency, high-throughput inter-node networking, such as distributed AI/ML or HPC
+workloads.
+EFA requires an EC2 instance type that supports it. See
+<a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html">https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html</a> for the supported instance
+types. The instance type is not checked against EFA support: EC2 rejects the launch, and the
+error is reported only in the NodePool AllMachinesReady condition.
+EFA also requires a security group that allows all inbound and outbound traffic to and from
+itself. Add that security group to securityGroups.
+This field requires a HostedCluster control plane running OpenShift 4.19 or later. On an
+older control plane the NodePool reports ValidPlatformConfig=False and this field is
+ignored, so instances launch with the default interface type. Once the control plane
+runs 4.19 or later the field is applied, which replaces the EC2 instances.
+Changing this value replaces the EC2 instances in the NodePool. For NodePools using the
+InPlace upgrade type, changing this value affects only instances created after the change;
+existing instances keep their original network interface type.</p>
 </td>
 </tr>
 </tbody>
