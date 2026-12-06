@@ -335,7 +335,7 @@ func (o ExternalDNSDeployment) Build() *appsv1.Deployment {
 								"--registry=txt",
 								"--txt-suffix=-external-dns",
 								fmt.Sprintf("--txt-owner-id=%s", txtOwnerId),
-								fmt.Sprintf("--label-filter=%s notin (%s,%s)", hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate, hyperv1.RouteVisibilityCustom),
+								fmt.Sprintf("--label-filter=%s!=%s", hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate),
 								fmt.Sprintf("--interval=%s", interval),
 								"--txt-cache-interval=1h",
 							},

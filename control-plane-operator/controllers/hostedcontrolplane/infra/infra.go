@@ -238,9 +238,12 @@ func areLoadBalancersReady(hcp *hyperv1.HostedControlPlane, s InfrastructureStat
 // keep ignoring the platform record.
 //
 // The console-operator owns the custom Routes it creates for user-chosen
-// hostnames (console-custom, downloads-custom): route-visibility=custom is
-// written by the operator at creation and never touched here. The CPO
-// applies only the admission-side labels to them, by name (see
+// hostnames (console-custom, downloads-custom): route-visibility=private
+// is written by the operator at creation (external-dns then ignores the
+// customer-owned hostname) and never touched here. Single writer per
+// object: the CPO clears a stale private visibility label from its own
+// default Routes on public HCPs, never from the operator's custom Routes.
+// The CPO applies only the admission-side labels to those, by name (see
 // netutil.LabelConsoleCustomRouteForHCP): the HCP router label and, on
 // private-only HCPs, the internal label. Custom Routes the operator has
 // not created yet are skipped without an error; the periodic requeues and

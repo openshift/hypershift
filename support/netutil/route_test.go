@@ -551,6 +551,8 @@ func TestLabelConsoleRouteForHCP(t *testing.T) {
 		})
 	}
 
+	// Single writer per object: the CPO owns the visibility label on its own
+	// default Routes and clears a stale private value on public HCPs.
 	t.Run("When the route carries stale labels on a public HCP, it should clear them all", func(t *testing.T) {
 		hcp := gcpHCP(hyperv1.GCPEndpointAccessPublicAndPrivate, routeWithKAS(hyperv1.LoadBalancer))
 		route := &routev1.Route{
@@ -572,20 +574,6 @@ func TestLabelConsoleRouteForHCP(t *testing.T) {
 		}
 	})
 
-	t.Run("When the route carries the custom label on a private HCP, it should win with private", func(t *testing.T) {
-		hcp := gcpHCP(hyperv1.GCPEndpointAccessPrivate)
-		route := &routev1.Route{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "console",
-				Namespace: "test-ns",
-				Labels:    map[string]string{hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityCustom},
-			},
-		}
-		LabelConsoleRouteForHCP(hcp, route)
-		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
-			t.Errorf("expected the private visibility label, got %q", got)
-		}
-	})
 }
 
 func TestLabelConsoleCustomRouteForHCP(t *testing.T) {
@@ -613,13 +601,14 @@ func TestLabelConsoleCustomRouteForHCP(t *testing.T) {
 	}
 
 	// customRoute builds a custom Route the console-operator created: it
-	// carries the operator's route-visibility=custom label from creation.
+	// carries the operator's route-visibility=private label from creation
+	// (external-dns then ignores the customer-owned hostname).
 	customRoute := func() *routev1.Route {
 		return &routev1.Route{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "console-custom",
 				Namespace: "test-ns",
-				Labels:    map[string]string{hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityCustom},
+				Labels:    map[string]string{hyperv1.RouteVisibilityLabel: hyperv1.RouteVisibilityPrivate},
 			},
 		}
 	}
@@ -633,11 +622,14 @@ func TestLabelConsoleCustomRouteForHCP(t *testing.T) {
 		if got := route.Labels[InternalRouteLabel]; got != "true" {
 			t.Errorf("expected the internal route label, got %q", got)
 		}
-		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityCustom {
-			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityCustom, got)
+		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
+			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityPrivate, got)
 		}
 	})
 
+	// The single-writer caveat: the operator's private value on its custom
+	// Routes survives on public HCPs, where the CPO clears private only from
+	// its own default Routes.
 	t.Run("When the HCP is public, it should clear a stale internal label but never touch the visibility label", func(t *testing.T) {
 		route := customRoute()
 		route.Labels[InternalRouteLabel] = "true"
@@ -648,8 +640,8 @@ func TestLabelConsoleCustomRouteForHCP(t *testing.T) {
 		if _, ok := route.Labels[InternalRouteLabel]; ok {
 			t.Error("expected the stale internal route label to be removed")
 		}
-		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityCustom {
-			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityCustom, got)
+		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
+			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityPrivate, got)
 		}
 	})
 
@@ -660,8 +652,8 @@ func TestLabelConsoleCustomRouteForHCP(t *testing.T) {
 		if _, ok := route.Labels[HCPRouteLabel]; ok {
 			t.Error("expected the HCP route label to be removed")
 		}
-		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityCustom {
-			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityCustom, got)
+		if got := route.Labels[hyperv1.RouteVisibilityLabel]; got != hyperv1.RouteVisibilityPrivate {
+			t.Errorf("expected the visibility label to stay %q, got %q", hyperv1.RouteVisibilityPrivate, got)
 		}
 	})
 }

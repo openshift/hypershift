@@ -17,7 +17,7 @@ import (
 // creates for user-chosen hostnames (console-custom, downloads-custom);
 // the CPO applies only admission-side labels to those (see
 // netutil.LabelConsoleCustomRouteForHCP) and never touches their
-// route-visibility label, which the operator sets to custom at creation.
+// route-visibility label, which the operator sets to private at creation.
 const (
 	// ConsoleRouteName is the name of the default console Route the CPO owns
 	// in the HCP namespace while console placement is enabled.

@@ -236,10 +236,13 @@ func LabelConsoleRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Rou
 // LabelHCPRoutes) and, on private-only HCPs, the internal label (the
 // private HCP router serves it; on public HCPs a stale internal label from
 // a previous private-only period is cleared the same way). It never
-// touches the route-visibility label: the operator owns it on its custom
-// Routes and writes route-visibility=custom at creation. Admission
-// labeling and visibility are different keys, so the two owners never
-// contend.
+// touches the route-visibility label: single writer per object, the
+// operator owns it on its custom Routes and writes
+// route-visibility=private at creation (external-dns then ignores the
+// customer-owned hostname). That private value survives on public HCPs
+// too, where the CPO clears private only from its own default Routes (see
+// LabelConsoleRouteForHCP). Admission labeling and visibility are
+// different keys, so the two owners never contend.
 func LabelConsoleCustomRouteForHCP(hcp *hyperv1.HostedControlPlane, route *routev1.Route) {
 	if route.Labels == nil {
 		route.Labels = map[string]string{}
