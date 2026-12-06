@@ -85,6 +85,8 @@ func newReconciler(
 			if err != nil {
 				return false, fmt.Errorf("failed to resolve control plane release pull secret: %w", err)
 			}
+			// TODO(OCPSTRAT-3877): registry overrides are not applied to the CPO image here;
+			// metadata lookups may reach the original registry in mirrored environments.
 			controlPlaneOperatorImage, cpoImagePullSecret, err := imageregistry.ResolveControlPlaneOperatorImage(ctx, hostedCluster, releaseProvider, hypershiftOperatorImage, pullSecretBytes, cpPullSecretBytes)
 			if err != nil {
 				return false, fmt.Errorf("failed to get controlPlaneOperatorImage: %w", err)
