@@ -61,6 +61,18 @@ func Replace(image string, overrides map[string]string) string {
 // legitimate rewrite. An identity entry such as "quay.io=quay.io", or an entry that
 // happens to mirror some other registry into "quay.io", must not make every image
 // under quay.io look mirrored and bypass a more specific override.
+//
+// Two shapes are deliberately not handled, neither of which occurs in the override
+// maps this is used with today:
+//
+//   - A self-overlapping entry alongside a more specific one, for example
+//     "quay.io=quay.io/mirror" with "quay.io/mirror/team=other.example.com/team".
+//     An image under "quay.io/mirror/team" counts as mirrored and is left alone,
+//     even though Replace would have picked the longer, more specific entry.
+//   - Chained entries, for example "a.example.com=b.example.com" with
+//     "b.example.com=c.example.com". Neither entry is self-overlapping, so an image
+//     already at "b.example.com" is not treated as mirrored and Replace moves it on
+//     to "c.example.com".
 func HasMirroredPrefix(image string, overrides map[string]string) bool {
 	if image == "" || len(overrides) == 0 {
 		return false

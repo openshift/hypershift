@@ -244,6 +244,30 @@ func TestHasMirroredPrefix(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			// Documented limitation: the self-overlapping entry wins even though Replace
+			// would have picked the longer, more specific one. Pinned here so the
+			// behavior cannot change unnoticed.
+			name:  "When a self-overlapping override covers an image a more specific override would rewrite, it should report mirrored",
+			image: "quay.io/mirror/team/cpo:latest",
+			overrides: map[string]string{
+				"quay.io":             "quay.io/mirror",
+				"quay.io/mirror/team": "other.example.com/team",
+			},
+			want: true,
+		},
+		{
+			// Documented limitation: neither link of a chain is self-overlapping, so an
+			// image already sitting at the intermediate registry is not treated as
+			// mirrored and Replace moves it on to the final one.
+			name:  "When overrides are chained and the image sits at the intermediate registry, it should report not mirrored",
+			image: "b.example.com/team/cpo:latest",
+			overrides: map[string]string{
+				"a.example.com": "b.example.com",
+				"b.example.com": "c.example.com",
+			},
+			want: false,
+		},
 	}
 
 	for _, tc := range cases {

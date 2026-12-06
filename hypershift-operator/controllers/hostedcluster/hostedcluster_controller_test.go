@@ -12569,9 +12569,13 @@ func TestEffectiveGMPMonitoring(t *testing.T) {
 type stubReleaseImageProvider struct {
 	releaseImage *releaseinfo.ReleaseImage
 	err          error
+	// lookupPullSecret records the pull secret the payload was read with, so tests can
+	// pin that the control plane release credential is the one used for the lookup.
+	lookupPullSecret []byte
 }
 
-func (p *stubReleaseImageProvider) Lookup(_ context.Context, _ string, _ []byte) (*releaseinfo.ReleaseImage, error) {
+func (p *stubReleaseImageProvider) Lookup(_ context.Context, _ string, pullSecret []byte) (*releaseinfo.ReleaseImage, error) {
+	p.lookupPullSecret = pullSecret
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -12607,6 +12611,14 @@ func TestMirroredControlPlaneOperatorImage(t *testing.T) {
 		// payloadCPOImage is the hypershift component image as it ships in the release
 		// payload, before the release provider mirrors it.
 		payloadCPOImage = "quay.io/openshift-release-dev/ocp-v4.0-art-dev:4.20.0-hypershift"
+	)
+
+	// Two distinct credentials, so a swap between them is caught. The control plane
+	// release credential covers a privately hosted control plane payload; every other
+	// source is looked up with the cluster pull secret.
+	var (
+		basePullSecret    = []byte(`{"auths":{"base":{}}}`)
+		releasePullSecret = []byte(`{"auths":{"release":{}}}`)
 	)
 
 	// Read the image from the override table rather than hardcoding it, so the
@@ -12654,87 +12666,101 @@ func TestMirroredControlPlaneOperatorImage(t *testing.T) {
 		payloadCPOImage string
 		lookupErr       error
 		expectedImage   string
+		expectedSource  imageregistry.CPOImageSource
 		expectErr       bool
 	}{
 		{
-			name:          "When the CPO image is overridden by annotation and a registry override matches, it should return the mirrored image",
-			annotation:    cpoOverrideImage,
-			overrides:     mirrorOverrides,
-			expectedImage: mirroredCPOImage,
+			name:           "When the CPO image is overridden by annotation and a registry override matches, it should return the mirrored image",
+			annotation:     cpoOverrideImage,
+			overrides:      mirrorOverrides,
+			expectedImage:  mirroredCPOImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
 		},
 		{
 			name:            "When the CPO image comes from the override table and a registry override matches, it should return the mirrored image",
 			enableOverrides: true,
 			overrides:       mirrorOverrides,
 			expectedImage:   mirroredCPOImage,
+			expectedSource:  imageregistry.CPOImageSourceOverrideTable,
 		},
 		{
 			name:            "When the CPO image comes from the override table and no registry override matches, it should return the image unchanged",
 			enableOverrides: true,
 			overrides:       map[string]string{"registry.redhat.io/redhat": "arohcpocpdev.azurecr.io/redhat"},
 			expectedImage:   cpoOverrideImage,
+			expectedSource:  imageregistry.CPOImageSourceOverrideTable,
 		},
 		{
-			name:          "When the CPO image is already mirrored, it should return the image unchanged",
-			annotation:    mirroredCPOImage,
-			overrides:     mirrorOverrides,
-			expectedImage: mirroredCPOImage,
+			name:           "When the CPO image is already mirrored, it should return the image unchanged",
+			annotation:     mirroredCPOImage,
+			overrides:      mirrorOverrides,
+			expectedImage:  mirroredCPOImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
 		},
 		{
-			name:          "When no registry override matches the CPO image, it should return the image unchanged",
-			annotation:    cpoOverrideImage,
-			overrides:     map[string]string{"registry.redhat.io/redhat": "arohcpocpdev.azurecr.io/redhat"},
-			expectedImage: cpoOverrideImage,
+			name:           "When no registry override matches the CPO image, it should return the image unchanged",
+			annotation:     cpoOverrideImage,
+			overrides:      map[string]string{"registry.redhat.io/redhat": "arohcpocpdev.azurecr.io/redhat"},
+			expectedImage:  cpoOverrideImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
 		},
 		{
-			name:          "When no registry overrides are configured, it should return the image unchanged",
-			annotation:    cpoOverrideImage,
-			overrides:     nil,
-			expectedImage: cpoOverrideImage,
+			name:           "When no registry overrides are configured, it should return the image unchanged",
+			annotation:     cpoOverrideImage,
+			overrides:      nil,
+			expectedImage:  cpoOverrideImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
 		},
 		{
 			name:            "When the CPO image comes from the release payload and the override destination matches its own source, it should rewrite the image only once",
 			overrides:       overlappingOverrides,
 			payloadCPOImage: payloadCPOImage,
 			expectedImage:   "quay.io/cache/openshift-release-dev/ocp-v4.0-art-dev:4.20.0-hypershift",
+			expectedSource:  imageregistry.CPOImageSourcePayload,
 		},
 		{
 			name:            "When the CPO image comes from the release payload and a registry override matches, it should return the image mirrored by the release provider",
 			overrides:       mirrorOverrides,
 			payloadCPOImage: payloadCPOImage,
 			expectedImage:   "arohcpocpdev.azurecr.io/openshift-release-dev/ocp-v4.0-art-dev:4.20.0-hypershift",
+			expectedSource:  imageregistry.CPOImageSourcePayload,
 		},
 		{
-			name:          "When the CPO image is overridden by annotation and the override destination matches its own source, it should rewrite the image only once",
-			annotation:    cpoOverrideImage,
-			overrides:     overlappingOverrides,
-			expectedImage: cachedCPOOverrideImage,
+			name:           "When the CPO image is overridden by annotation and the override destination matches its own source, it should rewrite the image only once",
+			annotation:     cpoOverrideImage,
+			overrides:      overlappingOverrides,
+			expectedImage:  cachedCPOOverrideImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
 		},
 		{
 			// Annotating an already mirrored image was the workaround for the CPO not
 			// being mirrored at all, so such HostedClusters must keep resolving to the
 			// same image once the operator starts applying the overrides itself.
-			name:          "When the annotation already names a mirrored image and the override destination matches its own source, it should return the image unchanged",
-			annotation:    cachedCPOOverrideImage,
-			overrides:     overlappingOverrides,
-			expectedImage: cachedCPOOverrideImage,
+			name:           "When the annotation already names a mirrored image and the override destination matches its own source, it should return the image unchanged",
+			annotation:     cachedCPOOverrideImage,
+			overrides:      overlappingOverrides,
+			expectedImage:  cachedCPOOverrideImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
 		},
 		{
-			name:          "When an identity override covers the registry of an annotated CPO image, it should still apply the more specific override",
-			annotation:    cpoOverrideImage,
-			overrides:     identityOverrides,
-			expectedImage: mirroredCPOImage,
+			name:           "When an identity override covers the registry of an annotated CPO image, it should still apply the more specific override",
+			annotation:     cpoOverrideImage,
+			overrides:      identityOverrides,
+			expectedImage:  mirroredCPOImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
 		},
 		{
-			name:          "When another registry is mirrored into the registry of an annotated CPO image, it should still apply the more specific override",
-			annotation:    cpoOverrideImage,
-			overrides:     mirroredIntoSourceOverrides,
-			expectedImage: mirroredCPOImage,
+			name:           "When another registry is mirrored into the registry of an annotated CPO image, it should still apply the more specific override",
+			annotation:     cpoOverrideImage,
+			overrides:      mirroredIntoSourceOverrides,
+			expectedImage:  mirroredCPOImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
 		},
 		{
-			name:          "When the release payload ships no CPO image, it should return the hypershift operator image unchanged",
-			overrides:     overlappingOverrides,
-			expectedImage: hypershiftOperatorImage,
+			name:           "When the release payload ships no CPO image, it should return the hypershift operator image unchanged",
+			overrides:      overlappingOverrides,
+			expectedImage:  hypershiftOperatorImage,
+			expectedSource: imageregistry.CPOImageSourceOperator,
 		},
 		{
 			name:      "When the release image lookup fails, it should return an error",
@@ -12764,15 +12790,16 @@ func TestMirroredControlPlaneOperatorImage(t *testing.T) {
 
 			// The real decorator, not a mock, so the payload path goes through the same
 			// rewriting it does in production.
+			delegate := &stubReleaseImageProvider{
+				releaseImage: releaseImageWithCPO(overrideTableVersion, tc.payloadCPOImage),
+				err:          tc.lookupErr,
+			}
 			releaseProvider := &releaseinfo.RegistryMirrorProviderDecorator{
-				Delegate: &stubReleaseImageProvider{
-					releaseImage: releaseImageWithCPO(overrideTableVersion, tc.payloadCPOImage),
-					err:          tc.lookupErr,
-				},
+				Delegate:          delegate,
 				RegistryOverrides: tc.overrides,
 			}
 
-			image, _, err := mirroredControlPlaneOperatorImage(t.Context(), hcluster, releaseProvider, hypershiftOperatorImage, nil, nil)
+			image, imagePullSecret, err := mirroredControlPlaneOperatorImage(t.Context(), hcluster, releaseProvider, hypershiftOperatorImage, basePullSecret, releasePullSecret)
 
 			if tc.expectErr {
 				g.Expect(err).To(HaveOccurred(), "it should return an error when the release image lookup fails")
@@ -12780,6 +12807,26 @@ func TestMirroredControlPlaneOperatorImage(t *testing.T) {
 			}
 			g.Expect(err).ToNot(HaveOccurred(), "it should resolve the control plane operator image")
 			g.Expect(image).To(Equal(tc.expectedImage), "it should apply the registry overrides to the control plane operator image exactly once")
+
+			// Only the payload image is read out of the control plane release, so only it
+			// may be looked up with the release credential. Handing that credential to an
+			// image outside the private release can make a readable image unreadable.
+			expectedPullSecret := basePullSecret
+			if tc.expectedSource == imageregistry.CPOImageSourcePayload {
+				expectedPullSecret = releasePullSecret
+			}
+			g.Expect(imagePullSecret).To(Equal(expectedPullSecret), "it should return the pull secret matching the image source")
+
+			// The exported resolver is what the other callers use, so pin the source it
+			// reports rather than inferring it from the image alone.
+			_, source, resolvedPullSecret, err := imageregistry.ResolveControlPlaneOperatorImageWithSource(t.Context(), hcluster, releaseProvider, hypershiftOperatorImage, basePullSecret, releasePullSecret)
+			g.Expect(err).ToNot(HaveOccurred(), "it should resolve the control plane operator image with its source")
+			g.Expect(source).To(Equal(tc.expectedSource), "it should report the precedence rule that produced the image")
+			g.Expect(resolvedPullSecret).To(Equal(expectedPullSecret), "it should return the pull secret matching the image source")
+
+			if tc.annotation == "" {
+				g.Expect(delegate.lookupPullSecret).To(Equal(releasePullSecret), "it should read the release payload with the control plane release pull secret")
+			}
 		})
 	}
 }
