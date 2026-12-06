@@ -119,6 +119,12 @@ const (
 	// owner: @csrwng
 	// alpha: v0.1.84
 	ClusterWideCertRotation featuregate.Feature = "ClusterWideCertRotation"
+
+	// AWSEFA enables configuring AWS Elastic Fabric Adapter (EFA) primary network interfaces
+	// on NodePool machines via AWSNodePoolPlatform.networkInterfaceType.
+	// owner: @cuppett
+	// alpha: v0.1.85
+	AWSEFA featuregate.Feature = "AWSEFA"
 )
 
 // Initialize new features here
@@ -139,6 +145,7 @@ var (
 	configurablePKIFeature                      = featuregates.NewFeature(ConfigurablePKI, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	hostedClusterAutoscalerConfigurationFeature = featuregates.NewFeature(HostedClusterAutoscalerConfiguration, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	clusterWideCertRotationFeature              = featuregates.NewFeature(ClusterWideCertRotation, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	awsEFAFeature                               = featuregates.NewFeature(AWSEFA, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -157,6 +164,7 @@ func init() {
 	allFeatures.AddFeature(configurablePKIFeature)
 	allFeatures.AddFeature(hostedClusterAutoscalerConfigurationFeature)
 	allFeatures.AddFeature(clusterWideCertRotationFeature)
+	allFeatures.AddFeature(awsEFAFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
