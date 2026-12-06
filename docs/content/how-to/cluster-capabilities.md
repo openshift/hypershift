@@ -26,7 +26,6 @@ When `spec.capabilities` is not set on a HostedCluster, the cluster uses the Ope
 The following rules apply when combining capability settings:
 
 - **No overlap**: A capability cannot appear in both `enabled` and `disabled` lists simultaneously.
-- **Console requires Ingress**: The `Ingress` capability can only be disabled if `Console` is also disabled, because the console depends on Ingress ([OCPBUGS-58422](https://issues.redhat.com/browse/OCPBUGS-58422)).
 - **Version requirement**: Disabling `openshift-samples`, `Insights`, `Console`, `NodeTuning`, or `Ingress` requires OpenShift 4.20 or later. `ImageRegistry` and `baremetal` can be disabled on earlier versions.
 - **Baremetal default exclusion**: The `baremetal` capability is already excluded from the default set. Explicitly disabling it is a no-op; explicitly enabling it will add it to the cluster.
 
@@ -39,7 +38,7 @@ Use the `--disable-cluster-capabilities` flag when creating a cluster:
 ```shell
 hypershift create cluster aws \
   --name my-cluster \
-  --disable-cluster-capabilities=ImageRegistry,Console,Ingress
+  --disable-cluster-capabilities=ImageRegistry,Ingress
 ```
 
 Multiple capabilities can be specified as a comma-separated list. The supported values are: `ImageRegistry`, `openshift-samples`, `Insights`, `baremetal`, `Console`, `NodeTuning`, `Ingress`.
@@ -58,7 +57,6 @@ spec:
   capabilities:
     disabled:
       - ImageRegistry
-      - Console
       - Ingress
   # ... rest of spec
 ```
