@@ -24,6 +24,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/internal/generated"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/internal/shared"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/internal/sasurl"
 )
 
 // ClientOptions contains the optional parameters when creating a Client.
@@ -276,10 +277,18 @@ func (b *Client) GetSASURL(permissions sas.BlobPermissions, expiry time.Time, o 
 		return "", err
 	}
 
-	t, err := time.Parse(SnapshotTimeFormat, urlParts.Snapshot)
-
-	if err != nil {
-		t = time.Time{}
+	// An empty snapshot means a base blob (or version) SAS. A non-empty snapshot must parse to a
+	// non-zero time; otherwise the SAS would silently be scoped to the base blob (sr=b) instead
+	// of the snapshot (sr=bs).
+	var t time.Time
+	if urlParts.Snapshot != "" {
+		t, err = time.Parse(SnapshotTimeFormat, urlParts.Snapshot)
+		if err != nil {
+			return "", fmt.Errorf("invalid snapshot %q: %s", urlParts.Snapshot, err)
+		}
+		if t.IsZero() {
+			return "", fmt.Errorf("invalid snapshot %q: snapshot time must not be the zero time", urlParts.Snapshot)
+		}
 	}
 	st := o.format()
 
@@ -291,15 +300,14 @@ func (b *Client) GetSASURL(permissions sas.BlobPermissions, expiry time.Time, o 
 		Permissions:   permissions.String(),
 		StartTime:     st,
 		ExpiryTime:    expiry.UTC(),
+		BlobVersion:   urlParts.VersionID,
 	}.SignWithSharedKey(b.sharedKey())
 
 	if err != nil {
 		return "", err
 	}
 
-	endpoint := b.URL() + "?" + qps.Encode()
-
-	return endpoint, nil
+	return sasurl.Append(b.URL(), qps.Encode()), nil
 }
 
 // Concurrent Download Functions -----------------------------------------------------------------------------------------
