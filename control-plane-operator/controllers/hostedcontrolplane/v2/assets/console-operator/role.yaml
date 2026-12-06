@@ -1,9 +1,10 @@
 # Management-cluster (deployment API) permissions for the console-operator's
 # in-cluster identity: everything it needs to apply and observe the console
 # operand in this namespace (the HCP namespace, which is also the operand
-# namespace via the OPERAND_NAMESPACE downward API). The operator owns the
-# console and downloads Routes in control-plane placement mode (its placement
-# route controller manages them), so Route writes are granted here — the same
+# namespace via the OPERAND_NAMESPACE downward API). CPO owns the default
+# console and downloads Routes in control-plane placement mode; the operator
+# owns only the custom Routes (console-custom/downloads-custom, created while
+# a custom hostname is active), whose writes are granted here — the same
 # shape as the example placement Role in the console-operator checkout
 # (examples/placement/role.yaml). The OAuthClients and CLI-downloads
 # controllers also watch Routes for hostname discovery, and a controller whose
