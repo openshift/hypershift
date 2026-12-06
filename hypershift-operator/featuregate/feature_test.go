@@ -161,6 +161,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               true,
 				"DeterministicLBIP":       false,
 				"KubeletHAProxyRouting":   false,
+				"AWSEFA":                  false,
 			},
 		},
 		{
@@ -175,6 +176,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               true,
 				"DeterministicLBIP":       true,
 				"KubeletHAProxyRouting":   true,
+				"AWSEFA":                  true,
 			},
 		},
 		{
@@ -189,6 +191,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               false,
 				"DeterministicLBIP":       false,
 				"KubeletHAProxyRouting":   false,
+				"AWSEFA":                  false,
 			},
 		},
 	}
@@ -245,6 +248,12 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 			assert.Equal(t, tc.expected["KubeletHAProxyRouting"], actualKubeletHAProxyRouting,
 				"KubeletHAProxyRouting should be %v for feature set %s",
 				tc.expected["KubeletHAProxyRouting"], tc.featureSet)
+
+			// Test AWSEFA
+			actualAWSEFA := featuregate.Gate().Enabled(featuregate.AWSEFA)
+			assert.Equal(t, tc.expected["AWSEFA"], actualAWSEFA,
+				"AWSEFA should be %v for feature set %s",
+				tc.expected["AWSEFA"], tc.featureSet)
 		})
 	}
 }
@@ -259,4 +268,5 @@ func TestFeatureGateConstants(t *testing.T) {
 	assert.Equal(t, "OSStreams", string(featuregate.OSStreams))
 	assert.Equal(t, "DeterministicLBIP", string(featuregate.DeterministicLBIP))
 	assert.Equal(t, "KubeletHAProxyRouting", string(featuregate.KubeletHAProxyRouting))
+	assert.Equal(t, "AWSEFA", string(featuregate.AWSEFA))
 }

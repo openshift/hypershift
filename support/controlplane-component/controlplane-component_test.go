@@ -11,7 +11,9 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/certs"
+	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/testutil"
 	"github.com/openshift/hypershift/support/thirdparty/library-go/pkg/image/dockerv1client"
 	"github.com/openshift/hypershift/support/upsert"
@@ -19,12 +21,14 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const (
@@ -90,6 +94,8 @@ type workloadResult struct {
 }
 
 func TestReconcile(t *testing.T) {
+	t.Run("When the cache still has the previous Ready provider Deployment, it should retain the last rolled out version", testCAPIProviderRollout)
+
 	tests := []struct {
 		name         string
 		newComponent func() ControlPlaneComponent
@@ -340,6 +346,139 @@ func TestReconcile(t *testing.T) {
 			g.Expect(sa.Annotations).To(HaveKeyWithValue("hypershift.openshift.io/cluster", "test-cluster"))
 		})
 	}
+}
+
+func testCAPIProviderRollout(t *testing.T) {
+	g := NewWithT(t)
+	key := client.ObjectKey{Namespace: testComponentNamespace, Name: capiProviderComponentName}
+	installed := &hyperv1.ControlPlaneComponent{
+		ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, Generation: 1},
+		Status:     hyperv1.ControlPlaneComponentStatus{Version: "4.18.0"},
+	}
+	old := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "provider", Generation: 1},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To[int32](1),
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: testComponentName, Image: "provider:4.18"}}}},
+		},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1, AvailableReplicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1, Replicas: 1,
+			Conditions: []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}},
+		},
+	}
+	server := fake.NewClientBuilder().WithScheme(api.Scheme).WithStatusSubresource(installed).WithObjects(installed, old).Build()
+	g.Expect(server.Get(t.Context(), key, old)).To(Succeed())
+	// Keep serving the old Ready Deployment from the informer after the API server accepts the update.
+	cached := old
+	deploymentUpdates := 0
+	var beforeStatus func()
+	cl := interceptor.NewClient(server, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*hyperv1.ControlPlaneComponent); ok && beforeStatus != nil {
+				beforeStatus()
+				beforeStatus = nil
+			}
+			if d, ok := obj.(*appsv1.Deployment); ok {
+				if cached != nil {
+					cached.DeepCopyInto(d)
+				} else if err := c.Get(ctx, key, d, opts...); err != nil {
+					return err
+				}
+				// Informer reads set the GVK; the fake client strips it from typed objects.
+				d.SetGroupVersionKind(appsv1.SchemeGroupVersion.WithKind("Deployment"))
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if d, ok := obj.(*appsv1.Deployment); ok {
+				// The fake client does not populate server-managed generation or UID on update.
+				deploymentUpdates++
+				d.Generation = old.Generation + int64(deploymentUpdates)
+				d.UID = old.UID
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	cpContext := ControlPlaneContext{
+		Context: t.Context(), Client: cl, RolloutReader: server, ApplyProvider: upsert.NewApplyProvider(false),
+		HCP:                  &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace}},
+		ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.19.0"), testutil.WithImages(map[string]string{testComponentName: "provider:4.19"})),
+	}
+	component := NewDeploymentComponent(key.Name, &testComponent{}).WithAssetDir(testComponentName).Build()
+	assertRollout := func(version string, complete metav1.ConditionStatus, verified string) {
+		t.Helper()
+		g.Expect(component.Reconcile(cpContext)).To(Succeed())
+		got := &hyperv1.ControlPlaneComponent{}
+		g.Expect(server.Get(t.Context(), key, got)).To(Succeed())
+		g.Expect(got.Status.Version).To(Equal(version))
+		g.Expect(got.Annotations[LastVerifiedProviderVersionAnnotation]).To(Equal(verified))
+		g.Expect(HasVerifiedProviderVersion(got)).To(Equal(verified != ""))
+		if verified == "" {
+			// A metadata-only edit cannot manufacture verification of legacy status.
+			got.Annotations = map[string]string{LastVerifiedProviderVersionAnnotation: version}
+			g.Expect(HasVerifiedProviderVersion(got)).To(BeFalse())
+		}
+		g.Expect(meta.IsStatusConditionPresentAndEqual(got.Status.Conditions, string(hyperv1.ControlPlaneComponentRolloutComplete), complete)).To(BeTrue())
+		g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, string(hyperv1.ControlPlaneComponentAvailable))).To(BeTrue())
+	}
+	assertRollout("4.18.0", metav1.ConditionFalse, "")
+
+	// The cache has caught up with the apply, but the Deployment controller has not.
+	cached = nil
+	assertRollout("4.18.0", metav1.ConditionFalse, "")
+	updated := &appsv1.Deployment{}
+	g.Expect(server.Get(t.Context(), key, updated)).To(Succeed())
+	g.Expect(updated.Generation).To(Equal(int64(2)))
+	g.Expect(updated.Spec.Template.Spec.Containers[0].Image).To(Equal("provider:4.19"))
+	// The Deployment controller reports readiness between the no-op apply and
+	// the component status read: resourceVersion changes, UID and generation do not.
+	beforeStatus = func() {
+		updated.Status.ObservedGeneration = updated.Generation
+		g.Expect(server.Status().Update(t.Context(), updated)).To(Succeed())
+	}
+	assertRollout("4.19.0", metav1.ConditionTrue, "4.19.0")
+	g.Expect(deploymentUpdates).To(Equal(1), "status reconciliation must not cause another Deployment update")
+
+	// A no-op apply can also be served entirely by the cache. Its old Ready
+	// revision must not confirm a rollout after the live Deployment has changed.
+	cached = updated.DeepCopy()
+	updated.Generation++
+	updated.Spec.Replicas = ptr.To[int32](0)
+	g.Expect(server.Update(t.Context(), updated)).To(Succeed())
+	assertRollout("4.19.0", metav1.ConditionFalse, "4.19.0")
+	cached = nil
+
+	// A debug Deployment can be fully observed with zero desired and available replicas.
+	cpContext.HCP.Annotations = map[string]string{k8sutil.DebugDeploymentsAnnotation: key.Name}
+	cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion("4.19.1"), testutil.WithImages(map[string]string{testComponentName: "provider:4.19.1"}))
+	assertRollout("4.19.0", metav1.ConditionFalse, "4.19.0")
+	g.Expect(server.Get(t.Context(), key, updated)).To(Succeed())
+	g.Expect(updated.Spec.Replicas).To(HaveValue(Equal(int32(0))))
+	updated.Status = appsv1.DeploymentStatus{ObservedGeneration: updated.Generation, Conditions: updated.Status.Conditions}
+	g.Expect(server.Status().Update(t.Context(), updated)).To(Succeed())
+	assertRollout("4.19.0", metav1.ConditionFalse, "4.19.0")
+
+	// A downgraded writer preserves annotations but rewrites the condition and
+	// may publish the desired version even at zero. After upgrading the writer
+	// again, a failed rollout must not resurrect the previous witness.
+	got := &hyperv1.ControlPlaneComponent{}
+	g.Expect(server.Get(t.Context(), key, got)).To(Succeed())
+	got.Status.Version = "4.19.1"
+	meta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{Type: string(hyperv1.ControlPlaneComponentRolloutComplete), Status: metav1.ConditionTrue, Reason: hyperv1.AsExpectedReason})
+	g.Expect(server.Status().Update(t.Context(), got)).To(Succeed())
+	assertRollout("4.19.1", metav1.ConditionFalse, "")
+
+	// A genuinely completed provider downgrade replaces, rather than inherits,
+	// the verified version. No revision is certified while the old status lags.
+	delete(cpContext.HCP.Annotations, k8sutil.DebugDeploymentsAnnotation)
+	cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion("4.18.0"), testutil.WithImages(map[string]string{testComponentName: "provider:4.18"}))
+	assertRollout("4.19.1", metav1.ConditionFalse, "")
+	g.Expect(server.Get(t.Context(), key, updated)).To(Succeed())
+	updated.Status = old.Status
+	updated.Status.ObservedGeneration = updated.Generation
+	g.Expect(server.Status().Update(t.Context(), updated)).To(Succeed())
+	assertRollout("4.18.0", metav1.ConditionTrue, "4.18.0")
 }
 
 func componentsFakeObjects() ([]client.Object, error) {
