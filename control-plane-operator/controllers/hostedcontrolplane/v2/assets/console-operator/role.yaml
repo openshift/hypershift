@@ -171,18 +171,16 @@ rules:
   - list
   - watch
   - create
-# the console and downloads Routes (managed by the placement route
-# controller), plus the custom Route names the example contract grants
-# (the operator never manages them in placement mode — the generic route
-# controllers are skipped — but the rendered Role must not undercut the
-# contract)
+# the custom Routes only (console-custom/downloads-custom, managed by
+# the placement route controller while a custom hostname is active;
+# the default Routes are CPO-owned). The resourceNames follow the
+# rendered customRoutes contract — see the loud comment in the
+# console-operator's examples/placement/role.yaml
 - apiGroups:
   - route.openshift.io
   resources:
   - routes
   resourceNames:
-  - console
-  - downloads
   - console-custom
   - downloads-custom
   verbs:
