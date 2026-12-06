@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/releaseinfo"
 	supportutil "github.com/openshift/hypershift/support/util"
@@ -624,54 +625,114 @@ func fakePullSecret(hc *hyperv1.HostedCluster) *corev1.Secret {
 }
 
 func TestValidateAWSPlatformConfig(t *testing.T) {
-	hostedcluster := &hyperv1.HostedCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "test",
-		},
-		Spec: hyperv1.HostedClusterSpec{
-			PullSecret: corev1.LocalObjectReference{Name: "fake-pullsecret"},
-		},
-	}
-
 	capacityReservationID := "cr-fakeID"
-
-	pullSecret := fakePullSecret(hostedcluster)
-	fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(pullSecret).Build()
 
 	testCases := []struct {
 		name                 string
+		featureSet           configv1.FeatureSet
 		hostedClusterVersion string
+		annotations          map[string]string
+		awsPlatform          *hyperv1.AWSNodePoolPlatform
 		oldCondition         *hyperv1.NodePoolCondition
 		expectedError        string
 	}{
 		{
 			name:                 "When hostedCluster version is below 4.19, it should fail",
+			featureSet:           configv1.Default,
 			hostedClusterVersion: "4.18.0",
-			expectedError:        "capacityReservation is only supported on 4.19+ clusters",
+			awsPlatform: &hyperv1.AWSNodePoolPlatform{
+				Placement: &hyperv1.PlacementOptions{
+					CapacityReservation: &hyperv1.CapacityReservationOptions{
+						ID: &capacityReservationID,
+					},
+				},
+			},
+			expectedError: "capacityReservation is only supported on 4.19+ clusters",
+		},
+		{
+			name:                 "When AWSEFA is enabled and HostedCluster version is below 4.19, it should fail",
+			featureSet:           configv1.TechPreviewNoUpgrade,
+			hostedClusterVersion: "4.18.0",
+			awsPlatform: &hyperv1.AWSNodePoolPlatform{
+				NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+			},
+			expectedError: "networkInterfaceType is only supported on 4.19+ clusters",
+		},
+		{
+			name:                 "When AWSEFA is enabled and HostedCluster version is 4.19, it should succeed",
+			featureSet:           configv1.TechPreviewNoUpgrade,
+			hostedClusterVersion: "4.19.0",
+			awsPlatform: &hyperv1.AWSNodePoolPlatform{
+				NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+			},
+		},
+		{
+			name:                 "When AWSEFA is enabled and HostedCluster version is 5.0, it should succeed",
+			featureSet:           configv1.TechPreviewNoUpgrade,
+			hostedClusterVersion: "5.0.0",
+			awsPlatform: &hyperv1.AWSNodePoolPlatform{
+				NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+			},
+		},
+		{
+			name:                 "When AWSEFA is enabled on 4.18 with capi-provider-aws-image override, it should succeed",
+			featureSet:           configv1.TechPreviewNoUpgrade,
+			hostedClusterVersion: "4.18.0",
+			annotations:          map[string]string{hyperv1.ClusterAPIProviderAWSImage: "quay.io/example/capa:custom"},
+			awsPlatform: &hyperv1.AWSNodePoolPlatform{
+				NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+			},
+		},
+		{
+			name:                 "When AWSEFA is disabled on 4.18 with networkInterfaceType set, it should skip validation",
+			featureSet:           configv1.Default,
+			hostedClusterVersion: "4.18.0",
+			awsPlatform: &hyperv1.AWSNodePoolPlatform{
+				NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+			},
+		},
+		{
+			name:                 "When networkInterfaceType is omitted on 4.18, it should succeed",
+			featureSet:           configv1.TechPreviewNoUpgrade,
+			hostedClusterVersion: "4.18.0",
+			awsPlatform:          &hyperv1.AWSNodePoolPlatform{},
 		},
 	}
 
+	t.Cleanup(func() {
+		featuregate.ConfigureFeatureSet(string(configv1.Default))
+	})
+
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			hostedcluster.Status.Version = &hyperv1.ClusterVersionStatus{
-				History: []configv1.UpdateHistory{
-					{
-						CompletionTime: &metav1.Time{},
-						Version:        tc.hostedClusterVersion,
+			featuregate.ConfigureFeatureSet(string(tc.featureSet))
+
+			hostedcluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:   "test",
+					Annotations: tc.annotations,
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					PullSecret: corev1.LocalObjectReference{Name: "fake-pullsecret"},
+				},
+				Status: hyperv1.HostedClusterStatus{
+					Version: &hyperv1.ClusterVersionStatus{
+						History: []configv1.UpdateHistory{
+							{
+								CompletionTime: &metav1.Time{},
+								Version:        tc.hostedClusterVersion,
+							},
+						},
 					},
 				},
 			}
+			pullSecret := fakePullSecret(hostedcluster)
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(pullSecret).Build()
 
 			nodePool := &hyperv1.NodePool{
 				Spec: hyperv1.NodePoolSpec{
 					Platform: hyperv1.NodePoolPlatform{
-						AWS: &hyperv1.AWSNodePoolPlatform{
-							Placement: &hyperv1.PlacementOptions{
-								CapacityReservation: &hyperv1.CapacityReservationOptions{
-									ID: &capacityReservationID,
-								},
-							},
-						},
+						AWS: tc.awsPlatform,
 					},
 				},
 			}
@@ -2154,6 +2215,94 @@ func TestApplyAWSMachineOptions(t *testing.T) {
 			g.Expect(spec.Template.Spec.Tenancy).To(Equal(tc.expectedTenancy), "Tenancy mismatch")
 			g.Expect(spec.Template.Spec.CapacityReservationID).To(Equal(tc.expectedCapacityReservationID), "CapacityReservationID mismatch")
 			g.Expect(spec.Template.Spec.CapacityReservationPreference).To(Equal(tc.expectedCapReservationPreference), "CapacityReservationPreference mismatch")
+		})
+	}
+}
+
+func TestApplyAWSNetworkInterfaceType(t *testing.T) {
+	testCases := []struct {
+		name                         string
+		featureSet                   configv1.FeatureSet
+		nodePool                     *hyperv1.NodePool
+		expectedNetworkInterfaceType capiaws.NetworkInterfaceType
+	}{
+		{
+			name:       "When AWSEFA is enabled and networkInterfaceType is EFA, it should set efa network interface type",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						AWS: &hyperv1.AWSNodePoolPlatform{
+							NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+						},
+					},
+				},
+			},
+			expectedNetworkInterfaceType: capiaws.NetworkInterfaceTypeEFAWithENAInterface,
+		},
+		{
+			name:       "When AWSEFA is enabled and networkInterfaceType is ENA, it should set interface network interface type",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						AWS: &hyperv1.AWSNodePoolPlatform{
+							NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeENA,
+						},
+					},
+				},
+			},
+			expectedNetworkInterfaceType: capiaws.NetworkInterfaceTypeENI,
+		},
+		{
+			name:       "When AWSEFA is enabled and networkInterfaceType is omitted, it should leave networkInterfaceType empty",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						AWS: &hyperv1.AWSNodePoolPlatform{},
+					},
+				},
+			},
+			expectedNetworkInterfaceType: "",
+		},
+		{
+			name:       "When AWSEFA is disabled and networkInterfaceType is EFA, it should not modify spec",
+			featureSet: configv1.Default,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{
+						AWS: &hyperv1.AWSNodePoolPlatform{
+							NetworkInterfaceType: hyperv1.AWSNetworkInterfaceTypeEFA,
+						},
+					},
+				},
+			},
+			expectedNetworkInterfaceType: "",
+		},
+		{
+			name:       "When AWS platform is nil, it should not modify spec",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			nodePool: &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Platform: hyperv1.NodePoolPlatform{},
+				},
+			},
+			expectedNetworkInterfaceType: "",
+		},
+	}
+
+	t.Cleanup(func() {
+		featuregate.ConfigureFeatureSet(string(configv1.Default))
+	})
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			featuregate.ConfigureFeatureSet(string(tc.featureSet))
+			spec := &capiaws.AWSMachineTemplateSpec{}
+			applyAWSNetworkInterfaceType(tc.nodePool, spec)
+			g.Expect(spec.Template.Spec.NetworkInterfaceType).To(Equal(tc.expectedNetworkInterfaceType))
 		})
 	}
 }

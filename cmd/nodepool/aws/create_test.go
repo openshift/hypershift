@@ -118,37 +118,56 @@ func TestCreateNodePool_When_flags_are_parsed_it_should_generate_correct_nodepoo
 	}
 }
 
-// TestValidate_When_root_volume_size_is_too_small_it_should_return_error tests validation logic.
+// TestValidate_When_root_volume_size_is_too_small_it_should_return_error tests validation error cases.
 func TestValidate_When_root_volume_size_is_too_small_it_should_return_error(t *testing.T) {
-	opts := DefaultOptions()
-	opts.RootVolumeSize = 7 // Less than minimum of 8
+	t.Run("When root volume size is too small, it should return an error", func(t *testing.T) {
+		opts := DefaultOptions()
+		opts.RootVolumeSize = 7 // Less than minimum of 8
 
-	_, err := opts.Validate(t.Context(), nil)
-	if err == nil {
-		t.Fatal("expected validation to fail for root volume size < 8")
-	}
+		_, err := opts.Validate(t.Context(), nil)
+		if err == nil {
+			t.Fatal("expected validation to fail for root volume size < 8")
+		}
 
-	expectedError := "root volume size must be at least 8 GB, got 7"
-	if err.Error() != expectedError {
-		t.Fatalf("expected error %q, got %q", expectedError, err.Error())
-	}
+		expectedError := "root volume size must be at least 8 GB, got 7"
+		if err.Error() != expectedError {
+			t.Fatalf("expected error %q, got %q", expectedError, err.Error())
+		}
+	})
+
+	t.Run("When networkInterfaceType is invalid, it should return an error", func(t *testing.T) {
+		opts := DefaultOptions()
+		opts.NetworkInterfaceType = "invalid"
+
+		_, err := opts.Validate(t.Context(), nil)
+		if err == nil {
+			t.Fatal("expected validation to fail for invalid networkInterfaceType")
+		}
+
+		expectedError := `invalid network interface type "invalid", must be "ENA" or "EFA"`
+		if err.Error() != expectedError {
+			t.Fatalf("expected error %q, got %q", expectedError, err.Error())
+		}
+	})
 }
 
-// TestValidate_When_root_volume_size_is_valid_it_should_succeed tests validation success.
+// TestValidate_When_root_volume_size_is_valid_it_should_succeed tests validation success cases.
 func TestValidate_When_root_volume_size_is_valid_it_should_succeed(t *testing.T) {
-	testCases := []struct {
-		name string
-		size int64
+	for _, tc := range []struct {
+		name                 string
+		size                 int64
+		networkInterfaceType string
 	}{
-		{"When size is minimum it should succeed", 8},
-		{"When size is default it should succeed", 120},
-		{"When size is large it should succeed", 1000},
-	}
-
-	for _, tc := range testCases {
+		{"When root volume size is minimum, it should succeed", 8, ""},
+		{"When root volume size is default, it should succeed", 120, ""},
+		{"When root volume size is large, it should succeed", 1000, ""},
+		{"When networkInterfaceType is ENA, it should succeed", 120, "ENA"},
+		{"When networkInterfaceType is EFA, it should succeed", 120, "EFA"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := DefaultOptions()
 			opts.RootVolumeSize = tc.size
+			opts.NetworkInterfaceType = tc.networkInterfaceType
 
 			_, err := opts.Validate(t.Context(), nil)
 			if err != nil {
@@ -158,102 +177,99 @@ func TestValidate_When_root_volume_size_is_valid_it_should_succeed(t *testing.T)
 	}
 }
 
-// TestUpdateNodePool_When_instance_profile_is_empty_it_should_default_to_infraID tests defaulting logic.
-func TestUpdateNodePool_When_instance_profile_is_empty_it_should_default_to_infraID(t *testing.T) {
-	ctx := t.Context()
-	opts := &CompletedAWSPlatformCreateOptions{
-		completedAWSPlatformCreateOptions: &completedAWSPlatformCreateOptions{
-			AWSPlatformCreateOptions: &AWSPlatformCreateOptions{
-				InstanceProfile: "", // Empty
-				SubnetID:        "subnet-test",
-				InstanceType:    "m5.large",
-				RootVolumeType:  "gp3",
-				RootVolumeSize:  120,
+// TestCompletedAWSPlatformCreateOptions_UpdateNodePool tests UpdateNodePool defaulting and field mapping.
+func TestCompletedAWSPlatformCreateOptions_UpdateNodePool(t *testing.T) {
+	t.Run("When instance profile is empty, it should default to infraID", func(t *testing.T) {
+		ctx := t.Context()
+		opts := &CompletedAWSPlatformCreateOptions{
+			completedAWSPlatformCreateOptions: &completedAWSPlatformCreateOptions{
+				AWSPlatformCreateOptions: &AWSPlatformCreateOptions{
+					InstanceProfile: "", // Empty
+					SubnetID:        "subnet-test",
+					InstanceType:    "m5.large",
+					RootVolumeType:  "gp3",
+					RootVolumeSize:  120,
+				},
 			},
-		},
-	}
+		}
 
-	nodePool := &hyperv1.NodePool{
-		Spec: hyperv1.NodePoolSpec{
-			Arch: "amd64",
-		},
-	}
-
-	hcluster := &hyperv1.HostedCluster{
-		Spec: hyperv1.HostedClusterSpec{
-			InfraID: "test-infra-id",
-			Platform: hyperv1.PlatformSpec{
-				Type: hyperv1.AWSPlatform,
+		nodePool := &hyperv1.NodePool{
+			Spec: hyperv1.NodePoolSpec{
+				Arch: "amd64",
 			},
-		},
-	}
+		}
 
-	if err := opts.UpdateNodePool(ctx, nodePool, hcluster, nil); err != nil {
-		t.Fatalf("failed to update nodepool: %v", err)
-	}
-
-	if nodePool.Spec.Platform.AWS.InstanceProfile != "test-infra-id-worker" {
-		t.Errorf("expected instance profile to be 'test-infra-id-worker', got %q", nodePool.Spec.Platform.AWS.InstanceProfile)
-	}
-}
-
-// TestUpdateNodePool_When_subnet_is_empty_it_should_use_hostedcluster_subnet tests subnet defaulting.
-func TestUpdateNodePool_When_subnet_is_empty_it_should_use_hostedcluster_subnet(t *testing.T) {
-	ctx := t.Context()
-	opts := &CompletedAWSPlatformCreateOptions{
-		completedAWSPlatformCreateOptions: &completedAWSPlatformCreateOptions{
-			AWSPlatformCreateOptions: &AWSPlatformCreateOptions{
-				SubnetID:       "", // Empty
-				InstanceType:   "m5.large",
-				RootVolumeType: "gp3",
-				RootVolumeSize: 120,
+		hcluster := &hyperv1.HostedCluster{
+			Spec: hyperv1.HostedClusterSpec{
+				InfraID: "test-infra-id",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+				},
 			},
-		},
-	}
+		}
 
-	nodePool := &hyperv1.NodePool{
-		Spec: hyperv1.NodePoolSpec{
-			Arch: "amd64",
-		},
-	}
+		if err := opts.UpdateNodePool(ctx, nodePool, hcluster, nil); err != nil {
+			t.Fatalf("failed to update nodepool: %v", err)
+		}
 
-	hcluster := &hyperv1.HostedCluster{
-		Spec: hyperv1.HostedClusterSpec{
-			InfraID: "test-infra",
-			Platform: hyperv1.PlatformSpec{
-				Type: hyperv1.AWSPlatform,
-				AWS: &hyperv1.AWSPlatformSpec{
-					CloudProviderConfig: &hyperv1.AWSCloudProviderConfig{
-						Subnet: &hyperv1.AWSResourceReference{
-							ID: strPtr("subnet-from-hostedcluster"),
+		if nodePool.Spec.Platform.AWS.InstanceProfile != "test-infra-id-worker" {
+			t.Errorf("expected instance profile to be 'test-infra-id-worker', got %q", nodePool.Spec.Platform.AWS.InstanceProfile)
+		}
+	})
+
+	t.Run("When subnet is empty, it should use hostedcluster subnet", func(t *testing.T) {
+		ctx := t.Context()
+		opts := &CompletedAWSPlatformCreateOptions{
+			completedAWSPlatformCreateOptions: &completedAWSPlatformCreateOptions{
+				AWSPlatformCreateOptions: &AWSPlatformCreateOptions{
+					SubnetID:       "", // Empty
+					InstanceType:   "m5.large",
+					RootVolumeType: "gp3",
+					RootVolumeSize: 120,
+				},
+			},
+		}
+
+		nodePool := &hyperv1.NodePool{
+			Spec: hyperv1.NodePoolSpec{
+				Arch: "amd64",
+			},
+		}
+
+		hcluster := &hyperv1.HostedCluster{
+			Spec: hyperv1.HostedClusterSpec{
+				InfraID: "test-infra",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+					AWS: &hyperv1.AWSPlatformSpec{
+						CloudProviderConfig: &hyperv1.AWSCloudProviderConfig{
+							Subnet: &hyperv1.AWSResourceReference{
+								ID: strPtr("subnet-from-hostedcluster"),
+							},
 						},
 					},
 				},
 			},
-		},
-	}
+		}
 
-	if err := opts.UpdateNodePool(ctx, nodePool, hcluster, nil); err != nil {
-		t.Fatalf("failed to update nodepool: %v", err)
-	}
+		if err := opts.UpdateNodePool(ctx, nodePool, hcluster, nil); err != nil {
+			t.Fatalf("failed to update nodepool: %v", err)
+		}
 
-	if *nodePool.Spec.Platform.AWS.Subnet.ID != "subnet-from-hostedcluster" {
-		t.Errorf("expected subnet ID to be 'subnet-from-hostedcluster', got %q", *nodePool.Spec.Platform.AWS.Subnet.ID)
-	}
-}
+		if *nodePool.Spec.Platform.AWS.Subnet.ID != "subnet-from-hostedcluster" {
+			t.Errorf("expected subnet ID to be 'subnet-from-hostedcluster', got %q", *nodePool.Spec.Platform.AWS.Subnet.ID)
+		}
+	})
 
-// TestUpdateNodePool_When_instance_type_is_empty_it_should_default_based_on_arch tests instance type defaulting.
-func TestUpdateNodePool_When_instance_type_is_empty_it_should_default_based_on_arch(t *testing.T) {
-	testCases := []struct {
+	for _, tc := range []struct {
+		name                 string
 		arch                 string
 		expectedInstanceType string
 	}{
-		{"amd64", "m5.large"},
-		{"arm64", "m6g.large"},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.arch, func(t *testing.T) {
+		{"When arch is amd64 and instance type is empty, it should default to m5.large", "amd64", "m5.large"},
+		{"When arch is arm64 and instance type is empty, it should default to m6g.large", "arm64", "m6g.large"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			opts := &CompletedAWSPlatformCreateOptions{
 				completedAWSPlatformCreateOptions: &completedAWSPlatformCreateOptions{
@@ -287,6 +303,59 @@ func TestUpdateNodePool_When_instance_type_is_empty_it_should_default_based_on_a
 
 			if nodePool.Spec.Platform.AWS.InstanceType != tc.expectedInstanceType {
 				t.Errorf("expected instance type to be %q, got %q", tc.expectedInstanceType, nodePool.Spec.Platform.AWS.InstanceType)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name                 string
+		networkInterfaceType string
+		expected             hyperv1.AWSNetworkInterfaceType
+	}{
+		{
+			name:                 "When networkInterfaceType is EFA, it should set EFA",
+			networkInterfaceType: "EFA",
+			expected:             hyperv1.AWSNetworkInterfaceTypeEFA,
+		},
+		{
+			name:                 "When networkInterfaceType is ENA, it should set ENA",
+			networkInterfaceType: "ENA",
+			expected:             hyperv1.AWSNetworkInterfaceTypeENA,
+		},
+		{
+			name:                 "When networkInterfaceType is empty, it should leave field empty",
+			networkInterfaceType: "",
+			expected:             "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := &CompletedAWSPlatformCreateOptions{
+				completedAWSPlatformCreateOptions: &completedAWSPlatformCreateOptions{
+					AWSPlatformCreateOptions: &AWSPlatformCreateOptions{
+						SubnetID:             "subnet-test",
+						InstanceType:         "c5n.9xlarge",
+						RootVolumeType:       "gp3",
+						RootVolumeSize:       120,
+						NetworkInterfaceType: tc.networkInterfaceType,
+					},
+				},
+			}
+			nodePool := &hyperv1.NodePool{
+				Spec: hyperv1.NodePoolSpec{
+					Arch: "amd64",
+				},
+			}
+			hcluster := &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					InfraID: "test-infra",
+				},
+			}
+
+			if err := opts.UpdateNodePool(t.Context(), nodePool, hcluster, nil); err != nil {
+				t.Fatalf("failed to update nodepool: %v", err)
+			}
+			if nodePool.Spec.Platform.AWS.NetworkInterfaceType != tc.expected {
+				t.Errorf("expected NetworkInterfaceType %q, got %q", tc.expected, nodePool.Spec.Platform.AWS.NetworkInterfaceType)
 			}
 		})
 	}

@@ -84,6 +84,26 @@ type AWSNodePoolPlatform struct {
 	//
 	// +optional
 	CPUOptions CPUOptions `json:"cpuOptions,omitzero"`
+
+	// networkInterfaceType specifies the type of network interface to be used for the primary
+	// network interface on EC2 instances in the NodePool.
+	// Valid values are "ENA", "EFA", or omitted.
+	// Requires a HostedCluster control plane running OpenShift 4.19 or later (unless
+	// hypershift.openshift.io/capi-provider-aws-image overrides the CAPA image).
+	// Set this to "EFA" to attach an Elastic Fabric Adapter (with Elastic Network Adapter) for
+	// low-latency, high-throughput inter-node networking, such as distributed AI/ML or HPC
+	// workloads. Enabling EFA requires an EFA-compatible EC2 instance type and a security group
+	// that allows all inbound and outbound traffic to and from itself.
+	// Set this to "ENA" to explicitly select the standard Elastic Network Adapter interface.
+	// When omitted, AWS applies the default standard Elastic Network Adapter behavior.
+	// Changing this value replaces the EC2 instances in the NodePool. For NodePools using the
+	// InPlace upgrade type, changing this value affects only instances created after the change;
+	// existing instances keep their original network interface type.
+	//
+	// +optional
+	// +kubebuilder:validation:Enum=ENA;EFA
+	// +openshift:enable:FeatureGate=AWSEFA
+	NetworkInterfaceType AWSNetworkInterfaceType `json:"networkInterfaceType,omitempty"`
 }
 
 // PlacementOptions specifies the placement options for the EC2 instances.
@@ -208,6 +228,19 @@ const (
 
 	// NestedVirtualizationDisabled disables nested virtualization on the instance.
 	NestedVirtualizationDisabled NestedVirtualizationPolicy = "Disabled"
+)
+
+// AWSNetworkInterfaceType specifies the type of primary network interface for EC2 instances.
+type AWSNetworkInterfaceType string
+
+const (
+	// AWSNetworkInterfaceTypeENA selects the standard Elastic Network Adapter (AWS "interface")
+	// network interface type.
+	AWSNetworkInterfaceTypeENA AWSNetworkInterfaceType = "ENA"
+
+	// AWSNetworkInterfaceTypeEFA selects the Elastic Fabric Adapter with Elastic Network Adapter
+	// (AWS "efa") network interface type.
+	AWSNetworkInterfaceTypeEFA AWSNetworkInterfaceType = "EFA"
 )
 
 // MarketType describes the market type for EC2 instances.
