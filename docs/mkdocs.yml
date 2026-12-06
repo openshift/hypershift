@@ -181,6 +181,7 @@ nav:
       - how-to/aws/define-custom-kube-api-name.md
       - how-to/aws/deploy-aws-private-clusters.md
       - how-to/aws/disaster-recovery.md
+      - how-to/aws/efa-nodepools.md
       - how-to/aws/etc-backup-restore.md
       - how-to/aws/external-dns.md
       - 'Global Pull Secret': how-to/aws/global-pull-secret.md
