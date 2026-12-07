@@ -98,10 +98,12 @@ func TestAdaptDeployment(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name           string
-		hcpAnnotations map[string]string
+		name                 string
+		hcpAnnotations       map[string]string
+		maxNodeProvisionTime string
 
-		expectedImage string
+		expectedImage               string
+		expectedRegistrationTimeout string
 	}{
 		{
 			name: "When HCP has KarpenterProviderAWSImage annotation, it should override the image",
@@ -114,11 +116,24 @@ func TestAdaptDeployment(t *testing.T) {
 			name:          "When no image override annotation is set, it should use the default image",
 			expectedImage: "aws-karpenter-provider-aws",
 		},
+		{
+			name:                        "When maxNodeProvisionTime is set, it should set REGISTRATION_TIMEOUT to it",
+			maxNodeProvisionTime:        "30m",
+			expectedImage:               "aws-karpenter-provider-aws",
+			expectedRegistrationTimeout: "30m",
+		},
+		{
+			name:                        "When maxNodeProvisionTime is 0s, it should not set REGISTRATION_TIMEOUT",
+			maxNodeProvisionTime:        "0s",
+			expectedImage:               "aws-karpenter-provider-aws",
+			expectedRegistrationTimeout: "",
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			hcp.Annotations = tc.hcpAnnotations
+			hcp.Spec.Autoscaling.MaxNodeProvisionTime = tc.maxNodeProvisionTime
 
 			cpContext := controlplanecomponent.WorkloadContext{
 				HCP: hcp,
@@ -161,6 +176,15 @@ func TestAdaptDeployment(t *testing.T) {
 
 			// expect correct image
 			g.Expect(deployment.Spec.Template.Spec.Containers[0].Image).To(Equal(tc.expectedImage))
+
+			if tc.expectedRegistrationTimeout == "" {
+				g.Expect(deployment.Spec.Template.Spec.Containers[0].Env).ToNot(ContainElement(HaveField("Name", "REGISTRATION_TIMEOUT")))
+			} else {
+				g.Expect(deployment.Spec.Template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{
+					Name:  "REGISTRATION_TIMEOUT",
+					Value: tc.expectedRegistrationTimeout,
+				}))
+			}
 		})
 	}
 }
