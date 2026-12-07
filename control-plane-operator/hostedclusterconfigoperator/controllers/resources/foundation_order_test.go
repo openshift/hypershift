@@ -41,6 +41,25 @@ func (provider foundationUpserter) CreateOrUpdate(ctx context.Context, guest cli
 	return provider.CreateOrUpdateFN(ctx, guest, obj, mutate)
 }
 
+// expectIntegrationStage asserts that an integration stage ran as one contiguous block, in its own
+// order, between the root steps that immediately surround its call site. Unrelated root phases are
+// not pinned. Gomega records failures and continues, so it returns before any out-of-range index.
+func expectIntegrationStage(assert Gomega, attempts []string, stage, before string, owned []string, after string) {
+	if !assert.Expect(owned).NotTo(BeEmpty(), "%s stage must list its operations", stage) {
+		return
+	}
+	first := slices.Index(attempts, owned[0])
+	if !assert.Expect(first).To(BeNumerically(">", 0), "%s stage start %q must have a preceding root step; attempts: %v", stage, owned[0], attempts) {
+		return
+	}
+	if !assert.Expect(len(attempts)).To(BeNumerically(">", first+len(owned)), "%s stage needs %d operations and a following root step after index %d; attempts: %v", stage, len(owned), first, attempts) {
+		return
+	}
+	assert.Expect(attempts[first-1]).To(Equal(before), "%s stage must follow its preceding root step", stage)
+	assert.Expect(attempts[first:first+len(owned)]).To(Equal(owned), "%s stage order", stage)
+	assert.Expect(attempts[first+len(owned)]).To(Equal(after), "%s stage must precede its following root step", stage)
+}
+
 func TestReconcile(t *testing.T) {
 	t.Run("When foundation phases fail, it should preserve global interleaving and wrapped error order", func(t *testing.T) {
 		assert := NewWithT(t)
@@ -253,25 +272,6 @@ func TestReconcile(t *testing.T) {
 		baselineErrors := aggregateErrors(baselineErr)
 		assert.Expect(integrationErrors(baselineErrors)).To(BeEmpty())
 
-		// Each integration stage must run as one contiguous block, in its own order, between the
-		// root steps that immediately surround its call site. Unrelated root phases are not pinned.
-		expectStage := func(stage, before string, owned []string, after string) {
-			attempts := *baselineAttempts
-			// Gomega records failures and continues, so return before any out-of-range index or slice.
-			if !assert.Expect(owned).NotTo(BeEmpty(), "%s stage must list its operations", stage) {
-				return
-			}
-			first := slices.Index(attempts, owned[0])
-			if !assert.Expect(first).To(BeNumerically(">", 0), "%s stage start %q must have a preceding root step; attempts: %v", stage, owned[0], attempts) {
-				return
-			}
-			if !assert.Expect(len(attempts)).To(BeNumerically(">", first+len(owned)), "%s stage needs %d operations and a following root step after index %d; attempts: %v", stage, len(owned), first, attempts) {
-				return
-			}
-			assert.Expect(attempts[first-1]).To(Equal(before), "%s stage must follow its preceding root step", stage)
-			assert.Expect(attempts[first:first+len(owned)]).To(Equal(owned), "%s stage order", stage)
-			assert.Expect(attempts[first+len(owned)]).To(Equal(after), "%s stage must precede its following root step", stage)
-		}
 		var apiServiceStage []string
 		for _, group := range manifests.OpenShiftAPIServerAPIServiceGroups() {
 			apiServiceStage = append(apiServiceStage, fmt.Sprintf("upsert hosted *v1.APIService /v1.%s.openshift.io", group))
@@ -286,11 +286,11 @@ func TestReconcile(t *testing.T) {
 			"upsert hosted *v1.Secret kube-system/kubeadmin",
 			"upsert control-plane *v1.Secret bar/kubeadmin-password",
 		)
-		expectStage("APIServiceProjections",
+		expectIntegrationStage(assert, *baselineAttempts, "APIServiceProjections",
 			"upsert hosted *v1.Deployment kube-system/kas-connection-checker",
 			apiServiceStage,
 			"upsert hosted *v1.ServiceMonitor openshift-kube-apiserver/openshift-kube-apiserver")
-		expectStage("OAuthProjections",
+		expectIntegrationStage(assert, *baselineAttempts, "OAuthProjections",
 			"upsert hosted *v1.Secret openshift/pull-secret",
 			[]string{
 				"upsert hosted *v1.ConfigMap openshift-config-managed/oauth-serving-cert",
