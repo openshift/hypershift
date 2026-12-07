@@ -105,6 +105,11 @@ func (r *HAProxy) isHAProxyIgnitionConfigManaged(ctx context.Context, hcluster *
 		return false, "", fmt.Errorf("failed to resolve control plane release pull secret: %w", err)
 	}
 
+	// TODO(OCPSTRAT-3877): the metadata lookup below does not use the
+	// --registry-overrides mirror, so it may reach the original registry in mirrored
+	// environments. The image itself goes to guest nodes through the HAProxy ignition
+	// config and must stay unmirrored, because management-side overrides are
+	// deliberately not propagated to the data plane.
 	controlPlaneOperatorImage, cpoImagePullSecret, err := imageregistry.ResolveControlPlaneOperatorImage(ctx, hcluster, r.ReleaseProvider, r.HypershiftOperatorImage, pullSecretBytes, cpPullSecretBytes)
 	if err != nil {
 		return false, "", fmt.Errorf("failed to get controlPlaneOperatorImage: %w", err)
