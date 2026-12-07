@@ -284,10 +284,36 @@ func TestPutResourceBundle(t *testing.T) {
 		require.Contains(t, err.Error(), "does not match")
 	})
 
-	t.Run("When the bundle is missing hostedCluster, it should return an error", func(t *testing.T) {
+	t.Run("When the bundle is nil, it should return an error", func(t *testing.T) {
 		err := putResourceBundle(context.Background(), &Options{}, "example", nil)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "hosted cluster name is required")
+		require.Contains(t, err.Error(), "resource bundle is required")
+	})
+
+	t.Run("When the bundle has only NodePools, it should send a PUT", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.Equal(t, http.MethodPut, r.Method)
+			var body map[string]json.RawMessage
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			_, hasHC := body["hostedCluster"]
+			require.False(t, hasHC)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		np := hypershiftv1beta1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "workers"}}
+		bundle := &ResourceBundle{
+			NodePools: []hypershiftv1beta1.NodePool{np},
+			nodePoolWire: map[string]json.RawMessage{
+				"workers": []byte(`{"metadata":{"name":"workers"},"spec":{"replicas":2}}`),
+			},
+		}
+		err := putResourceBundle(context.Background(), &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, "example", bundle)
+		require.NoError(t, err)
 	})
 }
 

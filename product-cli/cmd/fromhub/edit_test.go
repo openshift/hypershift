@@ -660,6 +660,7 @@ func TestRunEdit(t *testing.T) {
 	t.Run("When the proxy returns a conflict, it should save a draft", testRunEditConflict)
 	t.Run("When version-check is disabled, it should skip version metadata", testRunEditVersionCheckDisabled)
 	t.Run("When the proxy PUT fails once, it should retry after showing the error", testRunEditProxyPUTRetry)
+	t.Run("When the user closes the editor after a rejected PUT, it should return an error", testRunEditCloseAfterPUTRejection)
 	t.Run("When the edited file has no effective changes, it should stop", testRunEditNoEffectiveChanges)
 }
 
@@ -702,7 +703,10 @@ func testRunEditVersionCheckDisabled(t *testing.T) {
 }
 
 func testRunEditProxyPUTRetry(t *testing.T) {
-	stubOpenInEditor(t, []byte(editedHostedClusterYAML), true)
+	stubOpenInEditorSequence(t, []openInEditorStubCall{
+		{edited: []byte(editedHostedClusterYAML), changed: true},
+		{edited: []byte(editedHostedClusterYAML), changed: true},
+	})
 
 	putAttempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -745,6 +749,47 @@ func testRunEditProxyPUTRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, putAttempts)
 	require.Contains(t, out.String(), "hostedcluster edited")
+}
+
+func testRunEditCloseAfterPUTRejection(t *testing.T) {
+	stubOpenInEditorSequence(t, []openInEditorStubCall{
+		{edited: []byte(editedHostedClusterYAML), changed: true},
+		{changed: false},
+	})
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHostingVersionMetadataRequest(r) {
+			writeHostingVersionMetadataOK(w)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostedCluster": map[string]any{
+					"apiVersion": "hypershift.openshift.io/v1beta1",
+					"kind":       "HostedCluster",
+					"metadata":   map[string]any{"name": "example", "namespace": "clusters", "resourceVersion": "9"},
+					"spec":       map[string]any{"infraID": "infra-1"},
+				},
+			})
+		case http.MethodPut:
+			http.Error(w, "forbidden", http.StatusForbidden)
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	err := runEdit(cmd, &Options{
+		testProxyURL:   server.URL,
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, "example", true)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "rejected the last save")
+	require.Contains(t, err.Error(), "403")
 }
 
 func testRunEditNoEffectiveChanges(t *testing.T) {

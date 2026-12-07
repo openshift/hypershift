@@ -147,11 +147,17 @@ func runDeleteAWS(ctx context.Context, cmd *cobra.Command, hubOpts *Options, des
 		return err
 	}
 
+	if cmd.Flags().Changed("infra-id") && strings.TrimSpace(destroyOpts.InfraID) == "" {
+		return fmt.Errorf("--infra-id cannot be empty when set; omit the flag to use the HostedCluster spec.infraID")
+	}
 	hc, err := deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, destroyOpts.ClusterGracePeriod, hypershiftv1beta1.AWSPlatform)
 	if err != nil {
 		return err
 	}
 	applyHostedClusterInfra(cmd, destroyOpts, hc)
+	if strings.TrimSpace(destroyOpts.InfraID) == "" {
+		return fmt.Errorf("infrastructure ID is required for AWS teardown (set --infra-id or ensure the HostedCluster has spec.infraID)")
+	}
 
 	if err := destroyAWSInfraFn(ctx, destroyOpts); err != nil {
 		return err

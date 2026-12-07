@@ -1,6 +1,7 @@
 package fromhub
 
 import (
+	"encoding/json"
 	"testing"
 
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -75,6 +76,11 @@ func TestMergePutBundleFromSource(t *testing.T) {
 		require.Equal(t, int32(3), *put.NodePools[0].Spec.Replicas)
 		require.Equal(t, "example", put.HostedCluster.Name)
 		require.Equal(t, "1", put.HostedCluster.ResourceVersion)
+		require.Contains(t, string(put.hostedClusterWire), `"unknown":"stay"`)
+
+		raw, err := json.Marshal(put)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `"unknown":"stay"`)
 	})
 
 	t.Run("When the GET source JSON is invalid, it should return an error", func(t *testing.T) {
@@ -97,6 +103,27 @@ func TestFinalizePutBundle(t *testing.T) {
 		}
 		require.NoError(t, finalizePutBundle(fetched, put, editChangeSummary{hostedCluster: true}))
 		require.Equal(t, "new", put.HostedCluster.Spec.InfraID)
+	})
+
+	t.Run("When only one NodePool changed, it should omit HostedCluster from the PUT payload", func(t *testing.T) {
+		fetched := &ResourceBundle{
+			getSource: []byte(`{"hostedCluster":{"metadata":{"name":"example"},"spec":{"infraID":"same"}},"nodePools":[{"metadata":{"name":"a"},"spec":{"clusterName":"example"}}]}`),
+		}
+		put := &ResourceBundle{
+			HostedCluster: &hypershiftv1beta1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "example"},
+				Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "same"},
+			},
+			NodePools: []hypershiftv1beta1.NodePool{
+				{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Spec: hypershiftv1beta1.NodePoolSpec{ClusterName: "example", Replicas: ptr.To(int32(2))}},
+			},
+		}
+		summary := editChangeSummary{nodePools: []string{"a"}}
+		require.NoError(t, finalizePutBundle(fetched, put, summary))
+		require.Nil(t, put.HostedCluster)
+		raw, err := json.Marshal(put)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), `"hostedCluster"`)
 	})
 
 	t.Run("When only one NodePool changed, it should include only that pool in the PUT", func(t *testing.T) {

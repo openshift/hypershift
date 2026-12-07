@@ -19,6 +19,10 @@ func finalizePutBundle(fetched *ResourceBundle, put *ResourceBundle, summary edi
 		return nil
 	}
 	put.NodePools = filterNodePoolsForPut(put.NodePools, summary)
+	if !summary.hostedCluster {
+		put.HostedCluster = nil
+		put.hostedClusterWire = nil
+	}
 	if len(fetched.getSource) == 0 {
 		return nil
 	}
@@ -60,6 +64,7 @@ func mergePutBundleFromSource(sourceGET []byte, put *ResourceBundle, summary edi
 		if err != nil {
 			return err
 		}
+		put.hostedClusterWire = append(json.RawMessage(nil), merged...)
 		var hc hypershiftv1beta1.HostedCluster
 		if err := json.Unmarshal(merged, &hc); err != nil {
 			return fmt.Errorf("decode merged HostedCluster: %w", err)
@@ -95,6 +100,10 @@ func mergePutBundleFromSource(sourceGET []byte, put *ResourceBundle, summary edi
 		if err != nil {
 			return err
 		}
+		if put.nodePoolWire == nil {
+			put.nodePoolWire = make(map[string]json.RawMessage)
+		}
+		put.nodePoolWire[np.Name] = append(json.RawMessage(nil), merged...)
 		if err := json.Unmarshal(merged, np); err != nil {
 			return fmt.Errorf("decode merged NodePool %q: %w", np.Name, err)
 		}

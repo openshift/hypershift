@@ -500,8 +500,11 @@ func postToProxy(cmd *cobra.Command, opts *Options, req CreateRequest) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
+		raw, readErr := io.ReadAll(resp.Body)
 		msg := fmt.Sprintf("proxy returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		if readErr != nil {
+			msg = fmt.Sprintf("%s (read response body: %v)", msg, readErr)
+		}
 		msg += createPOSTRecoverySuffix(req)
 		return fmt.Errorf("%s", msg)
 	}

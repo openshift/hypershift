@@ -299,10 +299,14 @@ func getResourceBundleFromProxy(ctx context.Context, opts *Options, name string)
 // putResourceBundle sends the ResourceBundle to the proxy with PUT, including
 // ExtraObjects from GET so a replace-all proxy does not drop trust bundles.
 func putResourceBundle(ctx context.Context, opts *Options, name string, bundle *ResourceBundle) error {
-	if bundle == nil || bundle.HostedCluster == nil || bundle.HostedCluster.Name == "" {
-		return fmt.Errorf("hosted cluster name is required")
+	if bundle == nil {
+		return fmt.Errorf("resource bundle is required")
 	}
-	if bundle.HostedCluster.Name != name {
+	hasHC := bundle.HostedCluster != nil && bundle.HostedCluster.Name != ""
+	if !hasHC && len(bundle.hostedClusterWire) == 0 && len(bundle.NodePools) == 0 {
+		return fmt.Errorf("no hosted cluster or node pools to update")
+	}
+	if hasHC && bundle.HostedCluster.Name != name {
 		return fmt.Errorf("edited HostedCluster name %q does not match %q", bundle.HostedCluster.Name, name)
 	}
 	httpClient, host, err := buildHTTPClient(opts)
@@ -325,7 +329,10 @@ func putResourceBundle(ctx context.Context, opts *Options, name string, bundle *
 		return fmt.Errorf("PUT request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		return fmt.Errorf("read PUT response: %w", readErr)
+	}
 	if resp.StatusCode == http.StatusConflict {
 		return &conflictError{name: name, detail: string(raw)}
 	}

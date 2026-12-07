@@ -38,12 +38,20 @@ func TestNewCommand(t *testing.T) {
 		}
 		require.ElementsMatch(t, []string{"aws", "kubevirt"}, names)
 
-		_, _, err = cmd.Find([]string{"edit"})
+		edit, args, err := cmd.Find([]string{"edit"})
 		require.NoError(t, err)
-		_, _, err = cmd.Find([]string{"delete", "aws"})
+		require.Empty(t, args)
+		require.Equal(t, "edit", edit.Name())
+
+		delAWS, args, err := cmd.Find([]string{"delete", "aws"})
 		require.NoError(t, err)
-		_, _, err = cmd.Find([]string{"delete", "kubevirt"})
+		require.Empty(t, args)
+		require.Equal(t, "aws", delAWS.Name())
+
+		delKV, args, err := cmd.Find([]string{"delete", "kubevirt"})
 		require.NoError(t, err)
+		require.Empty(t, args)
+		require.Equal(t, "kubevirt", delKV.Name())
 	})
 
 	t.Run("When the from-hub command is built, it should not expose local-dev proxy flags", func(t *testing.T) {
@@ -728,6 +736,38 @@ func TestPostToProxy(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, http.MethodPost, method)
 		require.Contains(t, out.String(), "example")
+	})
+
+	t.Run("When the proxy returns 201, the POST body should include rendered resources without a Namespace", func(t *testing.T) {
+		var body CreateRequest
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			w.WriteHeader(http.StatusCreated)
+		}))
+		defer server.Close()
+		cmd := &cobra.Command{}
+		cmd.SetContext(context.Background())
+		req := CreateRequest{
+			HostedCluster: &hypershiftv1beta1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"}},
+			NodePools: []*hypershiftv1beta1.NodePool{{
+				ObjectMeta: metav1.ObjectMeta{Name: "example-workers", Namespace: "clusters"},
+				Spec:       hypershiftv1beta1.NodePoolSpec{ClusterName: "example"},
+			}},
+			Secrets: []corev1.Secret{{ObjectMeta: metav1.ObjectMeta{Name: "pull", Namespace: "clusters"}}},
+		}
+		require.NoError(t, stampFromHubLabels(&req))
+		err := postToProxy(cmd, &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, req)
+		require.NoError(t, err)
+		require.NotNil(t, body.HostedCluster)
+		require.Equal(t, "example", body.HostedCluster.Name)
+		require.Len(t, body.NodePools, 1)
+		require.Equal(t, "example-workers", body.NodePools[0].Name)
+		require.Len(t, body.Secrets, 1)
+		require.Equal(t, LabelFromHubCLIValue, body.HostedCluster.Labels[LabelFromHubCLI])
 	})
 
 	t.Run("When the proxy returns an error, it should include the status", func(t *testing.T) {

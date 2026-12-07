@@ -74,6 +74,9 @@ func runEdit(cmd *cobra.Command, opts *Options, name string, versionCheck bool) 
 
 	content := editYAML
 	var serverErrMsg string
+	var lastRejectedPut error
+	serverErrAttempts := 0
+	const maxEditServerErrAttempts = 8
 
 	for {
 		editContent := content
@@ -87,9 +90,13 @@ func runEdit(cmd *cobra.Command, opts *Options, name string, versionCheck bool) 
 			return err
 		}
 		if !changed {
+			if lastRejectedPut != nil {
+				return fmt.Errorf("edit closed after the proxy rejected the last save; your draft was not applied: %w", lastRejectedPut)
+			}
 			fmt.Fprintln(cmd.OutOrStdout(), "Edit canceled, no changes made.")
 			return nil
 		}
+		lastRejectedPut = nil
 
 		updated, changeSummary, err := bundleForPut(bundle, edited, opts.Namespace)
 		if err != nil {
@@ -117,6 +124,11 @@ func runEdit(cmd *cobra.Command, opts *Options, name string, versionCheck bool) 
 			if errors.As(err, &conflict) {
 				return conflictWithDraft(name, edited, err)
 			}
+			serverErrAttempts++
+			if serverErrAttempts >= maxEditServerErrAttempts {
+				return fmt.Errorf("proxy rejected the update after %d attempts: %w", serverErrAttempts, err)
+			}
+			lastRejectedPut = err
 			serverErrMsg = err.Error()
 			content = edited
 			continue
@@ -390,7 +402,12 @@ func openInEditor(ctx context.Context, content []byte) (edited []byte, changed b
 	if err != nil {
 		return nil, false, fmt.Errorf("create temp file: %w", err)
 	}
-	defer os.Remove(tmp.Name())
+	tmpPath := tmp.Name()
+	defer func() {
+		if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "warning: could not remove editor temp file %q: %v\n", tmpPath, rmErr)
+		}
+	}()
 
 	if _, err := tmp.Write(content); err != nil {
 		closeErr := tmp.Close()
@@ -413,7 +430,7 @@ func openInEditor(ctx context.Context, content []byte) (edited []byte, changed b
 	if err := validateEditorExtraArgs(parts[1:]); err != nil {
 		return nil, false, err
 	}
-	draftPath := tmp.Name()
+	draftPath := tmpPath
 	editorArgs := append(slices.Clone(parts[1:]), draftPath)
 
 	editorCmd := exec.CommandContext(ctx, execPath, editorArgs...)
@@ -425,7 +442,7 @@ func openInEditor(ctx context.Context, content []byte) (edited []byte, changed b
 		return nil, false, fmt.Errorf("editor %q exited with error: %w", editor, err)
 	}
 
-	edited, err = os.ReadFile(tmp.Name())
+	edited, err = os.ReadFile(tmpPath)
 	if err != nil {
 		return nil, false, fmt.Errorf("read edited file: %w", err)
 	}

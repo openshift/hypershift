@@ -20,13 +20,29 @@ spec:
 
 func stubOpenInEditor(t *testing.T, edited []byte, changed bool) {
 	t.Helper()
+	stubOpenInEditorSequence(t, []openInEditorStubCall{{edited: edited, changed: changed}})
+}
+
+type openInEditorStubCall struct {
+	edited  []byte
+	changed bool
+}
+
+func stubOpenInEditorSequence(t *testing.T, calls []openInEditorStubCall) {
+	t.Helper()
 	orig := openInEditorFn
 	t.Cleanup(func() { openInEditorFn = orig })
+	call := 0
 	openInEditorFn = func(_ context.Context, content []byte) ([]byte, bool, error) {
-		if !changed {
+		if call >= len(calls) {
 			return content, false, nil
 		}
-		return edited, true, nil
+		c := calls[call]
+		call++
+		if !c.changed {
+			return content, false, nil
+		}
+		return c.edited, true, nil
 	}
 }
 

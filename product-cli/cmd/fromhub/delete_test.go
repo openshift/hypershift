@@ -235,6 +235,22 @@ func TestRunDeleteAWS(t *testing.T) {
 	t.Run("When delete aws is used on a KubeVirt HostedCluster, it should return an error and not destroy AWS", testRunDeleteAWSKubevirtRejected)
 	t.Run("When the HostedCluster UID changes during wait, it should abort infrastructure teardown", testRunDeleteAWSUIDChanged)
 	t.Run("When hosting-cluster is omitted, it should return an error", testRunDeleteAWSRequiresHosting)
+	t.Run("When --infra-id is set to an empty value, it should return an error before contacting the proxy", testRunDeleteAWSEmptyInfraID)
+}
+
+func testRunDeleteAWSEmptyInfraID(t *testing.T) {
+	cmd := newAWSDeleteTestCommand()
+	require.NoError(t, cmd.ParseFlags([]string{"--infra-id="}))
+	err := runDeleteAWS(context.Background(), cmd, &Options{
+		testProxyURL:   "http://127.0.0.1:1",
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, &core.DestroyOptions{
+		Name: "example",
+		Log:  logr.Discard(),
+	}, "example")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "--infra-id cannot be empty")
 }
 
 func testRunDeleteAWSRequiresHosting(t *testing.T) {
