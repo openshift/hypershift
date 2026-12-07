@@ -521,6 +521,16 @@ func TestConflictWithDraft(t *testing.T) {
 	})
 }
 
+func TestNewEditCommand(t *testing.T) {
+	t.Run("When --version-check is omitted, it should default to false", func(t *testing.T) {
+		cmd := newEditCommand(&Options{})
+		require.NoError(t, cmd.ParseFlags(nil))
+		val, err := cmd.Flags().GetBool("version-check")
+		require.NoError(t, err)
+		require.False(t, val)
+	})
+}
+
 func TestRunEdit(t *testing.T) {
 	t.Run("When hosting-cluster is omitted, it should return an error", func(t *testing.T) {
 		cmd := &cobra.Command{}

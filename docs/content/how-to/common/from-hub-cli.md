@@ -200,11 +200,11 @@ blocks are kept.
 hcp from-hub edit <name> --hosting-cluster <cluster>
 ```
 
-By default, `--version-check` (on) compares the embedded `hcp` build to
-`serverVersion` from the hosting version-metadata proxy (same source as
-`hcp from-hub create --version-check`) and aborts on mismatch. Use
-`--version-check=false` only when you accept the risk of editing through a CLI
-that may not understand newer API fields.
+By default, `--version-check` is off (same as `hcp from-hub create`). Pass
+`--version-check` to compare the embedded `hcp` build to `serverVersion` from
+the hosting version-metadata proxy and abort on mismatch before opening the
+editor. Use that when you want typed YAML decoding to stay aligned with the
+operator API revision on the hosting cluster.
 
 ### PUT payload and proxy behavior
 

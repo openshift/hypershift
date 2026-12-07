@@ -30,12 +30,12 @@ var openInEditorFn = openInEditor
 var editorExtraArgPattern = regexp.MustCompile(`^(-[a-zA-Z]|--[a-zA-Z0-9-]+)$`)
 
 func newEditCommand(opts *Options) *cobra.Command {
-	versionCheck := true
+	versionCheck := false
 	cmd := &cobra.Command{
 		Use:   "edit <name>",
 		Short: "Edit a HostedCluster and its NodePools in your $EDITOR (like kubectl edit)",
 		Long: `Opens the live ResourceBundle in $EDITOR and PUTs only changed objects back
-through the HCP proxy. By default, --version-check compares the CLI build to the
+through the HCP proxy. Use --version-check to compare the CLI build to the
 hosting HyperShift operator before editing so typed YAML decoding stays aligned with
 the operator API.`,
 		SilenceUsage: true,
@@ -44,7 +44,7 @@ the operator API.`,
 			return runEdit(cmd, opts, args[0], versionCheck)
 		},
 	}
-	cmd.Flags().BoolVar(&versionCheck, "version-check", true,
+	cmd.Flags().BoolVar(&versionCheck, "version-check", false,
 		"Compare the CLI build to the hosting HyperShift operator version metadata before editing")
 	return cmd
 }
