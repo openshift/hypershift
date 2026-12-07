@@ -1339,13 +1339,34 @@ func KarpenterKubeletPropagationTest(getTestCtx internal.TestContextGetter) {
 
 			v2util.CreateKarpenterNodePoolAndWorkload(Default, ctx, hcClient, hc.Spec.Platform.Type, testNodePool, testWorkLoads, testNodeLabels, false)
 
-			// Wait for nodes to be provisioned
-			e2eutil.WaitForReadyNodesByLabels(t, ctx, hcClient, hc.Spec.Platform.Type, 1, testNodeLabels)
-
-			// Build a clientset for the hosted cluster (needed for pod log fetching)
+			// Build a clientset for the hosted cluster before waiting for nodes so we
+			// can immediately verify kubelet :10250 serving readiness once Ready.
 			guestConfig := e2eutil.WaitForGuestRestConfig(t, ctx, tc.MgmtClient, hc)
 			guestClientset, err := kubeclient.NewForConfig(guestConfig)
 			Expect(err).NotTo(HaveOccurred())
+
+			// Wait for nodes to be provisioned
+			readyNodes := e2eutil.WaitForReadyNodesByLabels(t, ctx, hcClient, hc.Spec.Platform.Type, 1, testNodeLabels)
+			Expect(readyNodes).To(HaveLen(1))
+			karpenterNodeName := readyNodes[0].Name
+
+			// Assert that the kubelet serving endpoint (:10250) on the freshly
+			// provisioned Karpenter node is usable within 30s of reaching Ready
+			// (verifying serving CSR approval and TLS certificate reload).
+			const kubeletServingReadyTimeout = 30 * time.Second
+			healthzCtx, cancelHealthz := context.WithTimeout(ctx, kubeletServingReadyTimeout)
+			defer cancelHealthz()
+			Eventually(func(g Gomega) {
+				body, err := guestClientset.CoreV1().RESTClient().Get().
+					Resource("nodes").
+					Name(karpenterNodeName).
+					SubResource("proxy").
+					Suffix("healthz").
+					DoRaw(healthzCtx)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(string(body)).To(Equal("ok"))
+			}).WithContext(healthzCtx).WithTimeout(kubeletServingReadyTimeout).WithPolling(2*time.Second).Should(Succeed(),
+				"kubelet serving endpoint (:10250) on Karpenter node %q should be usable within %s of Ready", karpenterNodeName, kubeletServingReadyTimeout)
 
 			// Run a privileged pod on the karpenter node that prints kubelet.conf then
 			// greps each expected field, exiting non-zero if any is missing.
@@ -1368,19 +1389,13 @@ func KarpenterKubeletPropagationTest(getTestCtx internal.TestContextGetter) {
 				g.Expect(p.Status.Phase).To(BeElementOf(corev1.PodSucceeded, corev1.PodFailed))
 			}).WithTimeout(5 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
 
-			// Fetch pod output with retries — the kubelet serving cert on freshly
-			// provisioned Karpenter nodes may not be ready immediately after the
-			// node is marked Ready, causing transient TLS or HTTP/2 errors on the
-			// proxied log request.
-			var logBytes []byte
-			Eventually(func(g Gomega) {
-				logReq := guestClientset.CoreV1().Pods(checkerPod.Namespace).GetLogs(checkerPod.Name, &corev1.PodLogOptions{Container: "checker"})
-				logStream, err := logReq.Stream(ctx)
-				g.Expect(err).NotTo(HaveOccurred())
-				defer logStream.Close()
-				logBytes, err = io.ReadAll(logStream)
-				g.Expect(err).NotTo(HaveOccurred())
-			}).WithTimeout(2 * time.Minute).WithPolling(10 * time.Second).Should(Succeed())
+			// Fetch pod logs directly once the pod completes (kubelet serving cert is already active).
+			logReq := guestClientset.CoreV1().Pods(checkerPod.Namespace).GetLogs(checkerPod.Name, &corev1.PodLogOptions{Container: "checker"})
+			logStream, err := logReq.Stream(ctx)
+			Expect(err).NotTo(HaveOccurred(), "failed to stream logs for pod %s/%s on Karpenter node %q", checkerPod.Namespace, checkerPod.Name, karpenterNodeName)
+			defer logStream.Close()
+			logBytes, err := io.ReadAll(logStream)
+			Expect(err).NotTo(HaveOccurred(), "failed to read logs for pod %s/%s on Karpenter node %q", checkerPod.Namespace, checkerPod.Name, karpenterNodeName)
 			GinkgoWriter.Printf("kubelet-config-checker output:\n%s\n", string(logBytes))
 
 			// Assert the pod succeeded (grep chain exited 0 = all fields found)
