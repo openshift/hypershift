@@ -8,7 +8,6 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	etcdutil "github.com/openshift/hypershift/support/etcd"
-	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/podspec"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -123,9 +122,12 @@ func NewShardComponent(shard hyperv1.ManagedEtcdShardSpec) component.ControlPlan
 // service names in the YAML. This function handles dynamic values that depend on runtime
 // state: replica count, member list construction, env var overrides, init container
 // scripts (complex bash that's easier to override wholesale in Go), volume secret
-// remapping, IPv6 adaptation, defrag sidecar injection, storage, and scheduling.
+// remapping, defrag sidecar injection, storage, and scheduling. It uses the same
+// helpers as the default StatefulSet to configure etcd startup and metrics listeners.
 func adaptStatefulSetForShard(cpContext component.WorkloadContext, sts *appsv1.StatefulSet, shard hyperv1.ManagedEtcdShardSpec) error {
 	hcp := cpContext.HCP
+	clusterNetwork := hcp.Spec.Networking.ClusterNetwork
+	containers := sts.Spec.Template.Spec.Containers
 	shardName := fmt.Sprintf("etcd-%s", shard.Name)
 	discoveryService := etcdutil.DiscoveryServiceName(shardName)
 	clientService := etcdutil.ClientServiceName(shardName)
@@ -139,7 +141,10 @@ func adaptStatefulSetForShard(cpContext component.WorkloadContext, sts *appsv1.S
 		members = append(members, fmt.Sprintf("%s=https://%s.%s.%s.svc:2380", name, name, discoveryService, hcp.Namespace))
 	}
 
-	podspec.UpdateContainer(ComponentName, sts.Spec.Template.Spec.Containers, func(c *corev1.Container) {
+	if err := configureEtcdServerStartup(clusterNetwork, containers); err != nil {
+		return err
+	}
+	podspec.UpdateContainer(ComponentName, containers, func(c *corev1.Container) {
 		podspec.UpsertEnvVar(c, corev1.EnvVar{
 			Name:  "ETCD_INITIAL_CLUSTER",
 			Value: strings.Join(members, ","),
@@ -153,6 +158,10 @@ func adaptStatefulSetForShard(cpContext component.WorkloadContext, sts *appsv1.S
 			Value: fmt.Sprintf("https://$(HOSTNAME).%s.$(NAMESPACE).svc:2379", discoveryService),
 		})
 	})
+
+	if err := configureEtcdMetricsProxyListeners(clusterNetwork, containers); err != nil {
+		return err
+	}
 
 	podspec.UpdateContainer("ensure-dns", sts.Spec.Template.Spec.InitContainers, func(c *corev1.Container) {
 		c.Args = []string{"-c", fmt.Sprintf("exec control-plane-operator resolve-dns ${HOSTNAME}.%s.${NAMESPACE}.svc", discoveryService)}
@@ -207,46 +216,6 @@ fi
 			// share the same CA and KAS uses a single --etcd-certfile/keyfile.
 		}
 	}
-
-	// Apply IPv6 and metrics adaptations shared with the default etcd.
-	ipv4, err := netutil.IsIPv4CIDR(hcp.Spec.Networking.ClusterNetwork[0].CIDR.String())
-	if err != nil {
-		return fmt.Errorf("error checking the ClusterNetworkCIDR: %w", err)
-	}
-
-	podspec.UpdateContainer(ComponentName, sts.Spec.Template.Spec.Containers, func(c *corev1.Container) {
-		if !ipv4 {
-			podspec.UpsertEnvVar(c, corev1.EnvVar{
-				Name:  "ETCD_LISTEN_PEER_URLS",
-				Value: "https://[$(POD_IP)]:2380",
-			})
-			podspec.UpsertEnvVar(c, corev1.EnvVar{
-				Name:  "ETCD_LISTEN_CLIENT_URLS",
-				Value: "https://[$(POD_IP)]:2379,https://localhost:2379",
-			})
-			podspec.UpsertEnvVar(c, corev1.EnvVar{
-				Name:  "ETCD_LISTEN_METRICS_URLS",
-				Value: "https://[::]:2382",
-			})
-		}
-	})
-
-	// Configure the etcd-metrics grpc-proxy sidecar.
-	podspec.UpdateContainer("etcd-metrics", sts.Spec.Template.Spec.Containers, func(c *corev1.Container) {
-		var loInterface, allInterfaces string
-		if ipv4 {
-			loInterface = "127.0.0.1"
-			allInterfaces = "0.0.0.0"
-		} else {
-			loInterface = "[::1]"
-			allInterfaces = "[::]"
-		}
-		c.Args = append(c.Args,
-			fmt.Sprintf("--listen-addr=%s:2383", loInterface),
-			fmt.Sprintf("--metrics-addr=https://%s:2381", allInterfaces),
-			"--advertise-client-url=",
-		)
-	})
 
 	// Enable defrag for multi-replica shards.
 	if replicas >= 3 && defragControllerPredicate(cpContext) {

@@ -18,11 +18,7 @@ spec:
         app: {{ .Name }}
     spec:
       containers:
-      - command:
-        - /bin/sh
-        - -c
-        - ETCD_INITIAL_CLUSTER_STATE=$(cat /etc/etcd/clusterstate/state) /usr/bin/etcd
-        env:
+      - env:
         - name: POD_IP
           valueFrom:
             fieldRef:
@@ -43,14 +39,8 @@ spec:
           value: /var/lib/data
         - name: ETCD_INITIAL_ADVERTISE_PEER_URLS
           value: https://$(HOSTNAME).etcd-discovery.$(NAMESPACE).svc:2380
-        - name: ETCD_LISTEN_PEER_URLS
-          value: https://$(POD_IP):2380
-        - name: ETCD_LISTEN_CLIENT_URLS
-          value: https://$(POD_IP):2379,https://localhost:2379
         - name: ETCD_ADVERTISE_CLIENT_URLS
           value: https://$(HOSTNAME).etcd-discovery.$(NAMESPACE).svc:2379
-        - name: ETCD_LISTEN_METRICS_URLS
-          value: https://0.0.0.0:2382
         - name: ETCD_SNAPSHOT_COUNT
           value: "10000"
         - name: ETCD_PEER_CLIENT_CERT_AUTH
