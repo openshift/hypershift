@@ -2253,3 +2253,301 @@ func TestCollectInstallationStageMetric(t *testing.T) {
 		})
 	}
 }
+
+func findHistogramByCondition(mf *dto.MetricFamily, condition string) *dto.Histogram {
+	if mf == nil {
+		return nil
+	}
+	for _, m := range mf.Metric {
+		for _, lp := range m.Label {
+			if lp.GetName() == "condition" && lp.GetValue() == condition {
+				return m.Histogram
+			}
+		}
+	}
+	return nil
+}
+
+func bucketCountAt(hist *dto.Histogram, upperBound float64) (uint64, bool) {
+	for _, b := range hist.GetBucket() {
+		if b.GetUpperBound() == upperBound {
+			return b.GetCumulativeCount(), true
+		}
+	}
+	return 0, false
+}
+
+func TestHostedClustersMetricsCollector_CollectTransitionDurationMetrics(t *testing.T) {
+	expectedBucketBounds := []float64{5, 10, 20, 30, 60, 90, 120, 180, 240, 300, 360, 480, 600, 720, 900, 1200, 1500, 1800, 2400}
+
+	testCases := []struct {
+		name                   string
+		conditions             []metav1.Condition
+		expectedConditions     map[string]float64
+		expectedFirstHitBucket map[string]float64
+	}{
+		{
+			name: "When existing conditions are true, it should continue observing transition duration for each",
+			conditions: []metav1.Condition{
+				{
+					Type:               string(hyperv1.EtcdAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(2 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.InfrastructureReady),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(30 * time.Second)},
+				},
+				{
+					Type:               string(hyperv1.ExternalDNSReachable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(3 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.AWSEndpointServiceAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(2 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.AWSEndpointAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(4 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.GCPEndpointAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(4 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.GCPServiceAttachmentAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(2 * time.Minute)},
+				},
+			},
+			expectedConditions: map[string]float64{
+				string(hyperv1.EtcdAvailable):                 120,
+				string(hyperv1.InfrastructureReady):           30,
+				string(hyperv1.ExternalDNSReachable):          180,
+				string(hyperv1.AWSEndpointServiceAvailable):   120,
+				string(hyperv1.AWSEndpointAvailable):          240,
+				string(hyperv1.GCPEndpointAvailable):          240,
+				string(hyperv1.GCPServiceAttachmentAvailable): 120,
+			},
+		},
+		{
+			name: "When core lifecycle conditions are true, it should observe transition duration for each",
+			conditions: []metav1.Condition{
+				{
+					Type:               string(hyperv1.HostedClusterAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(5 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.KubeAPIServerAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(2 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.IgnitionEndpointAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(3 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.DataPlaneConnectionAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(4 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.ControlPlaneConnectionAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(4 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.ClusterVersionAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(9 * time.Minute)},
+				},
+			},
+			expectedConditions: map[string]float64{
+				string(hyperv1.HostedClusterAvailable):          300,
+				string(hyperv1.KubeAPIServerAvailable):          120,
+				string(hyperv1.IgnitionEndpointAvailable):       180,
+				string(hyperv1.DataPlaneConnectionAvailable):    240,
+				string(hyperv1.ControlPlaneConnectionAvailable): 240,
+				string(hyperv1.ClusterVersionAvailable):         540,
+			},
+		},
+		{
+			name: "When core lifecycle condition is false, it should not observe transition duration",
+			conditions: []metav1.Condition{
+				{
+					Type:               string(hyperv1.HostedClusterAvailable),
+					Status:             metav1.ConditionFalse,
+					LastTransitionTime: metav1.Time{Time: now.Add(5 * time.Minute)},
+				},
+			},
+			expectedConditions: map[string]float64{},
+		},
+		{
+			name: "When Azure Private Link conditions are true, it should observe transition duration for each",
+			conditions: []metav1.Condition{
+				{
+					Type:               string(hyperv1.AzurePrivateLinkServiceAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(6 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.AzureInternalLoadBalancerAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(2 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.AzurePLSCreated),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(3 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.AzurePrivateEndpointAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(4 * time.Minute)},
+				},
+				{
+					Type:               string(hyperv1.AzurePrivateDNSAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(5 * time.Minute)},
+				},
+			},
+			expectedConditions: map[string]float64{
+				string(hyperv1.AzurePrivateLinkServiceAvailable):   360,
+				string(hyperv1.AzureInternalLoadBalancerAvailable): 120,
+				string(hyperv1.AzurePLSCreated):                    180,
+				string(hyperv1.AzurePrivateEndpointAvailable):      240,
+				string(hyperv1.AzurePrivateDNSAvailable):           300,
+			},
+		},
+		{
+			name: "When Azure Private Link condition is false, it should not observe transition duration",
+			conditions: []metav1.Condition{
+				{
+					Type:               string(hyperv1.AzurePrivateLinkServiceAvailable),
+					Status:             metav1.ConditionFalse,
+					LastTransitionTime: metav1.Time{Time: now.Add(2 * time.Minute)},
+				},
+			},
+			expectedConditions: map[string]float64{},
+		},
+		{
+			name: "When transitions exceed 600 seconds, it should record them in extended histogram buckets up to 2400s",
+			conditions: []metav1.Condition{
+				{
+					Type:               string(hyperv1.HostedClusterAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(900 * time.Second)},
+				},
+				{
+					Type:               string(hyperv1.ClusterVersionAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(1500 * time.Second)},
+				},
+				{
+					Type:               string(hyperv1.DataPlaneConnectionAvailable),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(2400 * time.Second)},
+				},
+			},
+			expectedConditions: map[string]float64{
+				string(hyperv1.HostedClusterAvailable):       900,
+				string(hyperv1.ClusterVersionAvailable):      1500,
+				string(hyperv1.DataPlaneConnectionAvailable): 2400,
+			},
+			expectedFirstHitBucket: map[string]float64{
+				string(hyperv1.HostedClusterAvailable):       900,
+				string(hyperv1.ClusterVersionAvailable):      1500,
+				string(hyperv1.DataPlaneConnectionAvailable): 2400,
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			hcluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "hc",
+					Namespace:         "any",
+					CreationTimestamp: metav1.Time{Time: now},
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					ClusterID: "id",
+				},
+				Status: hyperv1.HostedClusterStatus{
+					Conditions: tc.conditions,
+				},
+			}
+
+			collectTime := now.Add(45 * time.Minute)
+			reg := prometheus.NewPedanticRegistry()
+			reg.MustRegister(createHostedClustersMetricsCollector(
+				fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcluster).Build(),
+				clocktesting.NewFakeClock(collectTime),
+			))
+
+			result, err := reg.Gather()
+			if err != nil {
+				t.Fatalf("gathering metrics failed: %v", err)
+			}
+
+			metricFamily := findMetricValue(&result, hcmetrics.TransitionDurationMetricName)
+			if len(tc.expectedConditions) == 0 {
+				if metricFamily != nil && len(metricFamily.Metric) > 0 {
+					t.Errorf("expected no transition duration observations, got %d series", len(metricFamily.Metric))
+				}
+				return
+			}
+
+			if metricFamily == nil {
+				t.Fatalf("expected metric %q to be gathered, but it was not found", hcmetrics.TransitionDurationMetricName)
+			}
+			if len(metricFamily.Metric) != len(tc.expectedConditions) {
+				t.Errorf("expected %d observed conditions, got %d", len(tc.expectedConditions), len(metricFamily.Metric))
+			}
+
+			for cond, wantSeconds := range tc.expectedConditions {
+				hist := findHistogramByCondition(metricFamily, cond)
+				if hist == nil {
+					t.Errorf("expected condition %q to be observed, but it was not", cond)
+					continue
+				}
+				if hist.GetSampleCount() != 1 {
+					t.Errorf("condition %q: expected sample count 1, got %d", cond, hist.GetSampleCount())
+				}
+				if hist.GetSampleSum() != wantSeconds {
+					t.Errorf("condition %q: expected sample sum %v, got %v", cond, wantSeconds, hist.GetSampleSum())
+				}
+
+				gotBounds := make([]float64, 0, len(hist.GetBucket()))
+				for _, b := range hist.GetBucket() {
+					gotBounds = append(gotBounds, b.GetUpperBound())
+				}
+				if diff := cmp.Diff(expectedBucketBounds, gotBounds); diff != "" {
+					t.Errorf("condition %q: histogram bucket boundaries differ (-want +got):\n%s", cond, diff)
+				}
+
+				if wantBound, ok := tc.expectedFirstHitBucket[cond]; ok {
+					for _, b := range hist.GetBucket() {
+						wantCount := uint64(0)
+						if b.GetUpperBound() >= wantBound {
+							wantCount = 1
+						}
+						if b.GetCumulativeCount() != wantCount {
+							t.Errorf("condition %q: bucket le=%v got count %d, want %d", cond, b.GetUpperBound(), b.GetCumulativeCount(), wantCount)
+						}
+					}
+					if count, ok := bucketCountAt(hist, wantBound); !ok || count != 1 {
+						t.Errorf("condition %q: expected bucket le=%v to exist with count 1, got ok=%v count=%d", cond, wantBound, ok, count)
+					}
+				}
+			}
+		})
+	}
+}
