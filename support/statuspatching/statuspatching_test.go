@@ -184,6 +184,73 @@ func TestPatchStatus(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("When the patch or mutate fails, it should leave the object as last fetched", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			patchErr error
+			mutate   func(node *corev1.Node) error
+		}{
+			{
+				name:     "When the patch fails it should leave the object as last fetched, without the mutation",
+				patchErr: fmt.Errorf("apiserver unavailable"),
+				mutate: func(node *corev1.Node) error {
+					node.Status.Phase = corev1.NodeTerminated
+					return nil
+				},
+			},
+			{
+				name: "When mutate fails after changing the object it should leave the object as last fetched",
+				mutate: func(node *corev1.Node) error {
+					node.Status.Phase = corev1.NodeTerminated
+					return fmt.Errorf("mutate failed")
+				},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				g := NewWithT(t)
+				node := &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-node"},
+					Status:     corev1.NodeStatus{Phase: corev1.NodeRunning},
+				}
+				c := newFakeClientFailingPatch(testScheme(), tt.patchErr, node)
+
+				err := PatchStatus(context.Background(), c, node, func() error { return tt.mutate(node) })
+				g.Expect(err).To(HaveOccurred())
+				g.Expect(node.Status.Phase).To(Equal(corev1.NodeRunning), "the unpersisted mutation is not left on the object")
+				g.Expect(node.ResourceVersion).ToNot(BeEmpty(), "the object is the fetched one")
+			})
+		}
+
+		t.Run("When a conflict is followed by a failed re-fetch it should leave the object as last fetched", func(t *testing.T) {
+			g := NewWithT(t)
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-node"},
+				Status:     corev1.NodeStatus{Phase: corev1.NodeRunning},
+			}
+			underlying := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(node).WithStatusSubresource(node).Build()
+			gets := 0
+			c := interceptor.NewClient(underlying, interceptor.Funcs{
+				Get: func(ctx context.Context, wc client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if gets++; gets > 1 {
+						return fmt.Errorf("apiserver unavailable")
+					}
+					return wc.Get(ctx, key, obj, opts...)
+				},
+				SubResourcePatch: func(_ context.Context, _ client.Client, _ string, obj client.Object, _ client.Patch, _ ...client.SubResourcePatchOption) error {
+					return apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, obj.GetName(), fmt.Errorf("the object has been modified"))
+				},
+			})
+
+			err := PatchStatus(context.Background(), c, node, func() error {
+				node.Status.Phase = corev1.NodeTerminated
+				return nil
+			})
+			g.Expect(err).To(MatchError(ContainSubstring("apiserver unavailable")))
+			g.Expect(node.Status.Phase).To(Equal(corev1.NodeRunning), "the first attempt's unpersisted mutation is not left on the object")
+		})
+	})
 }
 
 func TestPatchStatus_MutateError(t *testing.T) {
@@ -250,6 +317,20 @@ func TestPatchStatus_GetFailure(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	g.Expect(recorder.called).To(BeFalse())
+}
+
+// newFakeClientFailingPatch returns a client whose Status().Patch() always fails with err.
+func newFakeClientFailingPatch(scheme *runtime.Scheme, err error, objs ...client.Object) client.Client {
+	underlying := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(objs...).
+		WithStatusSubresource(objs...).
+		Build()
+	return interceptor.NewClient(underlying, interceptor.Funcs{
+		SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+			return err
+		},
+	})
 }
 
 //==================================================================
@@ -389,6 +470,20 @@ func TestPatchStatusCondition(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("When the patch fails, it should leave the object as last fetched", func(t *testing.T) {
+		t.Run("When the patch fails it should leave the object as last fetched, without the condition", func(t *testing.T) {
+			g := NewWithT(t)
+			svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "test-svc", Namespace: "default"}}
+			c := newFakeClientFailingPatch(testScheme(), fmt.Errorf("apiserver unavailable"), svc)
+
+			err := PatchStatusCondition(context.Background(), c, svc, &svc.Status.Conditions, metav1.Condition{
+				Type: "Ready", Status: metav1.ConditionTrue, Reason: "AsExpected",
+			})
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(svc.Status.Conditions).To(BeEmpty(), "the unpersisted condition is not left on the object")
+		})
+	})
 }
 
 func TestPatchStatusCondition_RetryOnConflict(t *testing.T) {
