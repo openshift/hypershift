@@ -253,41 +253,54 @@ func TestReconcile(t *testing.T) {
 		baselineErrors := aggregateErrors(baselineErr)
 		assert.Expect(integrationErrors(baselineErrors)).To(BeEmpty())
 
-		ordered := []string{
-			"upsert hosted *v1.Secret openshift-kube-apiserver-operator/kube-control-plane-signer",
-			"upsert hosted *v1.ConfigMap openshift-config-managed/kubelet-serving-ca",
-			"upsert hosted *v1.DaemonSet kube-system/konnectivity-agent",
-			"upsert hosted *v1.Deployment kube-system/kas-connection-checker",
+		// Each integration stage must run as one contiguous block, in its own order, between the
+		// root steps that immediately surround its call site. Unrelated root phases are not pinned.
+		expectStage := func(stage, before string, owned []string, after string) {
+			attempts := *baselineAttempts
+			// Gomega records failures and continues, so return before any out-of-range index or slice.
+			if !assert.Expect(owned).NotTo(BeEmpty(), "%s stage must list its operations", stage) {
+				return
+			}
+			first := slices.Index(attempts, owned[0])
+			if !assert.Expect(first).To(BeNumerically(">", 0), "%s stage start %q must have a preceding root step; attempts: %v", stage, owned[0], attempts) {
+				return
+			}
+			if !assert.Expect(len(attempts)).To(BeNumerically(">", first+len(owned)), "%s stage needs %d operations and a following root step after index %d; attempts: %v", stage, len(owned), first, attempts) {
+				return
+			}
+			assert.Expect(attempts[first-1]).To(Equal(before), "%s stage must follow its preceding root step", stage)
+			assert.Expect(attempts[first:first+len(owned)]).To(Equal(owned), "%s stage order", stage)
+			assert.Expect(attempts[first+len(owned)]).To(Equal(after), "%s stage must precede its following root step", stage)
 		}
+		var apiServiceStage []string
 		for _, group := range manifests.OpenShiftAPIServerAPIServiceGroups() {
-			ordered = append(ordered, fmt.Sprintf("upsert hosted *v1.APIService /v1.%s.openshift.io", group))
+			apiServiceStage = append(apiServiceStage, fmt.Sprintf("upsert hosted *v1.APIService /v1.%s.openshift.io", group))
 		}
-		ordered = append(ordered, "upsert hosted *v1.Service default/openshift-apiserver", "upsert hosted *v1.Endpoints default/openshift-apiserver")
+		apiServiceStage = append(apiServiceStage, "upsert hosted *v1.Service default/openshift-apiserver", "upsert hosted *v1.Endpoints default/openshift-apiserver")
 		for _, group := range manifests.OpenShiftOAuthAPIServerAPIServiceGroups() {
-			ordered = append(ordered, fmt.Sprintf("upsert hosted *v1.APIService /v1.%s.openshift.io", group))
+			apiServiceStage = append(apiServiceStage, fmt.Sprintf("upsert hosted *v1.APIService /v1.%s.openshift.io", group))
 		}
-		ordered = append(ordered,
+		apiServiceStage = append(apiServiceStage,
 			"upsert hosted *v1.Service default/openshift-oauth-apiserver",
 			"upsert hosted *v1.Endpoints default/openshift-oauth-apiserver",
 			"upsert hosted *v1.Secret kube-system/kubeadmin",
 			"upsert control-plane *v1.Secret bar/kubeadmin-password",
-			"upsert hosted *v1.ServiceMonitor openshift-kube-apiserver/openshift-kube-apiserver",
-			"upsert hosted *v1.Network /cluster",
-			"upsert hosted *v1.Secret openshift/pull-secret",
-			"upsert hosted *v1.ConfigMap openshift-config-managed/oauth-serving-cert",
-			"upsert hosted *v1.OAuthClient /openshift-browser-client",
-			"upsert hosted *v1.OAuthClient /openshift-challenging-client",
-			"upsert hosted *v1.OAuthClient /openshift-cli-client",
-			"upsert hosted *v1.Role openshift-config-managed/system:openshift:oauth-servercert-trust",
-			"upsert hosted *v1.RoleBinding openshift-config-managed/system:openshift:oauth-servercert-trust",
-			"upsert hosted *v1.ConfigMap openshift-controller-manager/openshift-service-ca",
 		)
-		previous := -1
-		for _, expected := range ordered {
-			found := slices.Index((*baselineAttempts)[previous+1:], expected)
-			assert.Expect(found).To(BeNumerically(">=", 0), "attempt %q after index %d; attempts: %v", expected, previous, *baselineAttempts)
-			previous += found + 1
-		}
+		expectStage("APIServiceProjections",
+			"upsert hosted *v1.Deployment kube-system/kas-connection-checker",
+			apiServiceStage,
+			"upsert hosted *v1.ServiceMonitor openshift-kube-apiserver/openshift-kube-apiserver")
+		expectStage("OAuthProjections",
+			"upsert hosted *v1.Secret openshift/pull-secret",
+			[]string{
+				"upsert hosted *v1.ConfigMap openshift-config-managed/oauth-serving-cert",
+				"upsert hosted *v1.OAuthClient /openshift-browser-client",
+				"upsert hosted *v1.OAuthClient /openshift-challenging-client",
+				"upsert hosted *v1.OAuthClient /openshift-cli-client",
+				"upsert hosted *v1.Role openshift-config-managed/system:openshift:oauth-servercert-trust",
+				"upsert hosted *v1.RoleBinding openshift-config-managed/system:openshift:oauth-servercert-trust",
+			},
+			"upsert hosted *v1.ConfigMap openshift-controller-manager/openshift-service-ca")
 
 		apiServiceFailure, endpointsFailure, hashFailure, browserFailure, roleFailure := errors.New("apiservice failure"), errors.New("endpoints failure"), errors.New("hash failure"), errors.New("browser failure"), errors.New("role failure")
 		failing, controlPlaneClient, _ := newRoot(map[string]error{
