@@ -18,12 +18,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 	certificatesv1client "k8s.io/client-go/kubernetes/typed/certificates/v1"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -33,11 +33,13 @@ import (
 const (
 	nodeBootstrapperUsername = "system:serviceaccount:openshift-machine-config-operator:node-bootstrapper"
 	nodeGroup                = "system:nodes"
+	nodeUsernamePrefix       = "system:node:"
 )
 
 type MachineApproverController struct {
-	client     client.Client
-	certClient *certificatesv1client.CertificatesV1Client
+	client       client.Client
+	certClient   certificatesv1client.CertificatesV1Interface
+	getEC2Client func() (awsapi.EC2API, error)
 }
 
 func (r *MachineApproverController) SetupWithManager(mgr ctrl.Manager) error {
@@ -47,6 +49,7 @@ func (r *MachineApproverController) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	r.certClient = certClient
 	r.client = mgr.GetClient()
+	r.getEC2Client = getEC2Client
 
 	c, err := controller.New("karpenter_machine_approver", mgr, controller.Options{Reconciler: r})
 	if err != nil {
@@ -67,8 +70,7 @@ func (r *MachineApproverController) SetupWithManager(mgr ctrl.Manager) error {
 				return false
 			}
 		case certificatesv1.KubeletServingSignerName:
-			groupSet := sets.NewString(csr.Spec.Groups...)
-			if !groupSet.Has(nodeGroup) {
+			if !slices.Contains(csr.Spec.Groups, nodeGroup) {
 				mgr.GetLogger().Info("Ignoring csr because it does not have the system:nodes group", "csr", csr.Name)
 				return false
 			}
@@ -88,7 +90,70 @@ func (r *MachineApproverController) SetupWithManager(mgr ctrl.Manager) error {
 		return fmt.Errorf("failed to watch CertificateSigningRequest: %w", err)
 	}
 
+	// Watch NodeClaims so pending kubelet-serving CSRs that arrived before
+	// Karpenter populated NodeClaim.Status.NodeName are re-enqueued once the
+	// NodeClaim registers its Node.
+	if err := c.Watch(source.Kind(
+		mgr.GetCache(),
+		&karpenterv1.NodeClaim{},
+		handler.TypedEnqueueRequestsFromMapFunc(r.mapNodeClaimToCSRs),
+		nodeClaimWatchPredicate(),
+	)); err != nil {
+		return fmt.Errorf("failed to watch NodeClaim: %w", err)
+	}
+
 	return nil
+}
+
+func isPendingServingCSRForNode(csr *certificatesv1.CertificateSigningRequest, nodeName string) bool {
+	return csr != nil &&
+		csr.DeletionTimestamp.IsZero() &&
+		certificates.IsCertificateRequestPending(csr) &&
+		csr.Spec.SignerName == certificatesv1.KubeletServingSignerName &&
+		csr.Spec.Username == nodeUsernamePrefix+nodeName &&
+		slices.Contains(csr.Spec.Groups, nodeGroup)
+}
+
+func nodeClaimWatchPredicate() predicate.TypedPredicate[*karpenterv1.NodeClaim] {
+	return predicate.TypedFuncs[*karpenterv1.NodeClaim]{
+		CreateFunc: func(e event.TypedCreateEvent[*karpenterv1.NodeClaim]) bool {
+			return e.Object != nil && e.Object.Status.NodeName != ""
+		},
+		UpdateFunc: func(e event.TypedUpdateEvent[*karpenterv1.NodeClaim]) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			return e.ObjectNew.Status.NodeName != "" && e.ObjectOld.Status.NodeName != e.ObjectNew.Status.NodeName
+		},
+		DeleteFunc: func(event.TypedDeleteEvent[*karpenterv1.NodeClaim]) bool {
+			return false
+		},
+		GenericFunc: func(event.TypedGenericEvent[*karpenterv1.NodeClaim]) bool {
+			return false
+		},
+	}
+}
+
+func (r *MachineApproverController) mapNodeClaimToCSRs(ctx context.Context, nodeClaim *karpenterv1.NodeClaim) []ctrl.Request {
+	if nodeClaim == nil || nodeClaim.Status.NodeName == "" {
+		return nil
+	}
+
+	csrList := &certificatesv1.CertificateSigningRequestList{}
+	if err := r.client.List(ctx, csrList); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Failed to list CertificateSigningRequests for NodeClaim", "nodeClaim", nodeClaim.Name)
+		return nil
+	}
+
+	var requests []ctrl.Request
+	for i := range csrList.Items {
+		csr := &csrList.Items[i]
+		if isPendingServingCSRForNode(csr, nodeClaim.Status.NodeName) {
+			requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(csr)})
+		}
+	}
+
+	return requests
 }
 
 func (r *MachineApproverController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -116,7 +181,11 @@ func (r *MachineApproverController) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, nil
 	}
 
-	ec2Client, err := getEC2Client()
+	ec2ClientFn := r.getEC2Client
+	if ec2ClientFn == nil {
+		ec2ClientFn = getEC2Client
+	}
+	ec2Client, err := ec2ClientFn()
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -154,7 +223,7 @@ func (r *MachineApproverController) authorizeClientCSR(ctx context.Context, csr 
 		return false, err
 	}
 
-	nodeName := strings.TrimPrefix(x509cr.Subject.CommonName, "system:node:")
+	nodeName := strings.TrimPrefix(x509cr.Subject.CommonName, nodeUsernamePrefix)
 	if len(nodeName) == 0 {
 		return false, fmt.Errorf("subject common name does not have a valid node name")
 	}
@@ -182,7 +251,7 @@ func (r *MachineApproverController) authorizeClientCSR(ctx context.Context, csr 
 }
 
 func (r *MachineApproverController) authorizeServingCSR(ctx context.Context, csr *certificatesv1.CertificateSigningRequest, ec2Client awsapi.EC2API) (bool, error) {
-	nodeName := strings.TrimPrefix(csr.Spec.Username, "system:node:")
+	nodeName := strings.TrimPrefix(csr.Spec.Username, nodeUsernamePrefix)
 	if len(nodeName) == 0 {
 		return false, fmt.Errorf("csr username does not have a valid node name")
 	}
@@ -205,11 +274,13 @@ func (r *MachineApproverController) authorizeServingCSR(ctx context.Context, csr
 }
 
 func getEC2InstancesDNSNames(ctx context.Context, nodeClaims []karpenterv1.NodeClaim, ec2Client awsapi.EC2API) ([]string, error) {
-	ec2InstanceIDs := []string{}
+	ec2InstanceIDs := make([]string, 0, len(nodeClaims))
 	for _, claim := range nodeClaims {
 		providerID := claim.Status.ProviderID
 		instanceID := providerID[strings.LastIndex(providerID, "/")+1:]
-
+		if instanceID == "" {
+			continue
+		}
 		ec2InstanceIDs = append(ec2InstanceIDs, instanceID)
 	}
 
