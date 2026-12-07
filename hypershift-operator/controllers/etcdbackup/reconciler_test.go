@@ -1666,6 +1666,94 @@ func TestCreateBackupJob(t *testing.T) {
 		podLabels := jobList.Items[0].Spec.Template.Labels
 		g.Expect(podLabels).ToNot(HaveKey("azure.workload.identity/use"))
 	})
+
+	// Expected tolerations are spelled out literally instead of being built with the
+	// production helper, so these cases independently pin the taint keys, values,
+	// effects and order. The fixtures use distinct HCP and operator namespaces.
+	controlPlaneToleration := corev1.Toleration{
+		Key:      "hypershift.openshift.io/control-plane",
+		Operator: corev1.TolerationOpEqual,
+		Value:    "true",
+		Effect:   corev1.TaintEffectNoSchedule,
+	}
+	hcpClusterToleration := corev1.Toleration{
+		Key:      "hypershift.openshift.io/cluster",
+		Operator: corev1.TolerationOpEqual,
+		Value:    testHCPNamespace,
+		Effect:   corev1.TaintEffectNoSchedule,
+	}
+	infraToleration := corev1.Toleration{
+		Key:      "node-role.kubernetes.io/infra",
+		Operator: corev1.TolerationOpExists,
+		Effect:   corev1.TaintEffectNoSchedule,
+	}
+	dedicatedToleration := corev1.Toleration{
+		Key:               "dedicated",
+		Operator:          corev1.TolerationOpEqual,
+		Value:             "etcd-backup",
+		Effect:            corev1.TaintEffectNoExecute,
+		TolerationSeconds: ptr.To[int64](120),
+	}
+
+	schedulingTests := []struct {
+		name                 string
+		nodeSelector         map[string]string
+		tolerations          []corev1.Toleration
+		expectedNodeSelector map[string]string
+		expectedTolerations  []corev1.Toleration
+	}{
+		{
+			name: "When the HostedControlPlane sets a nodeSelector and multiple tolerations, it should schedule the backup Job with them after the HCP namespace isolation tolerations",
+			nodeSelector: map[string]string{
+				"node-role.kubernetes.io/infra": "",
+				"topology.kubernetes.io/zone":   "us-east-1a",
+			},
+			// Deliberately not in sorted order, to show the HCP order is preserved.
+			tolerations: []corev1.Toleration{infraToleration, dedicatedToleration},
+			expectedNodeSelector: map[string]string{
+				"node-role.kubernetes.io/infra": "",
+				"topology.kubernetes.io/zone":   "us-east-1a",
+			},
+			expectedTolerations: []corev1.Toleration{controlPlaneToleration, hcpClusterToleration, infraToleration, dedicatedToleration},
+		},
+		{
+			name:                "When the HostedControlPlane sets no scheduling constraints, it should leave the nodeSelector unset and only tolerate the HCP namespace isolation taints",
+			expectedTolerations: []corev1.Toleration{controlPlaneToleration, hcpClusterToleration},
+		},
+	}
+	for _, tt := range schedulingTests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			backup := newHCPEtcdBackup()
+			hcp := newHostedControlPlane()
+			hcp.Spec.NodeSelector = tt.nodeSelector
+			hcp.Spec.Tolerations = tt.tolerations
+			pullSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: pullSecretName, Namespace: testHCPNamespace},
+				Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+			}
+			r := newReconciler(backup, hcp, pullSecret)
+			ctx := context.Background()
+
+			creds := resolvedCredentials{Mode: credentialModeAWSStatic, SecretName: "aws-creds"}
+			g.Expect(r.createBackupJob(ctx, backup, hcp, creds)).To(Succeed())
+
+			jobList := &batchv1.JobList{}
+			g.Expect(r.List(ctx, jobList, client.InNamespace(testHONamespace))).To(Succeed())
+			g.Expect(jobList.Items).To(HaveLen(1))
+			job := jobList.Items[0]
+
+			// The Job stays in the operator namespace; only its scheduling follows the HCP.
+			g.Expect(job.Namespace).To(Equal(testHONamespace))
+			podSpec := job.Spec.Template.Spec
+			g.Expect(podSpec.NodeSelector).To(Equal(tt.expectedNodeSelector))
+			// Checked before the exact match so a wrong namespace fails with this message.
+			g.Expect(podSpec.Tolerations).ToNot(ContainElement(HaveField("Value", testHONamespace)),
+				"isolation tolerations must target the HCP namespace, not the operator namespace the Job runs in")
+			g.Expect(podSpec.Tolerations).To(Equal(tt.expectedTolerations))
+			g.Expect(podSpec.Affinity).To(BeNil())
+		})
+	}
 }
 
 func TestEnsureServiceAccountWithCredentials(t *testing.T) {
