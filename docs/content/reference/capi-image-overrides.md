@@ -39,7 +39,7 @@ The table below includes the core CAPI manager (`cluster-capi-controllers`) and 
 
 The environment variables listed above (e.g. `IMAGE_AZURE_CAPI_PROVIDER`) are set on the HyperShift operator Deployment by the installation tooling. They are populated from the HyperShift operator's own image references file (`support/images/envvars.go`), which maps OCP release payload image names to environment variables.
 
-In all standard installation methods -- including MCE (Multicluster Engine) and the `hypershift install` CLI -- these env vars are set automatically. When an env var is present, it takes precedence over the payload image. The practical effect is that the CAPI provider version is determined by the **HyperShift operator version**, not the hosted cluster's OCP payload version.
+In standard installation methods, including MCE (Multicluster Engine) and the `hypershift install` CLI when `--image-refs` is supplied, these env vars are set by the installer. Without `--image-refs`, `hypershift install` does not populate them, so platforms with no payload fallback (such as KubeVirt) require setting `IMAGE_KUBEVIRT_CAPI_PROVIDER` via `--additional-operator-env-vars` or using the per-HostedCluster annotation. When an env var is present, it takes precedence over the payload image. The practical effect is that the CAPI provider version is determined by the **HyperShift operator version**, not the hosted cluster's OCP payload version.
 
 !!! note
     AWS is the only platform where the hosted cluster's OCP payload determines the CAPI provider image (for payloads >= 4.12). For all other platforms, the image is always determined by the HyperShift operator.
