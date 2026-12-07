@@ -42,7 +42,9 @@ func newLogger(extraOpts ...zap.Opts) logr.Logger {
 	return zap.New(opts...)
 }
 
-func newRootCommand() *cobra.Command {
+func main() {
+	ctrl.SetLogger(newLogger())
+
 	cmd := &cobra.Command{
 		Use:              "hcp",
 		SilenceUsage:     true,
@@ -54,21 +56,14 @@ func newRootCommand() *cobra.Command {
 		},
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+
+	defer cancel()
+
 	cmd.AddCommand(create.NewCommand())
 	cmd.AddCommand(destroy.NewCommand())
 	cmd.AddCommand(cliversion.NewVersionCommand())
 	cmd.AddCommand(fromhub.NewCommand())
-	return cmd
-}
-
-func main() {
-	ctrl.SetLogger(newLogger())
-
-	cmd := newRootCommand()
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	defer cancel()
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT)

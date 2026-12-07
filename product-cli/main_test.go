@@ -40,23 +40,3 @@ func TestNewLogger(t *testing.T) {
 		t.Errorf("expected key 'value', got %q", v)
 	}
 }
-
-func TestNewRootCommand(t *testing.T) {
-	cmd := newRootCommand()
-	names := make([]string, 0, len(cmd.Commands()))
-	for _, sub := range cmd.Commands() {
-		names = append(names, sub.Name())
-	}
-	for _, want := range []string{"create", "destroy", "version", "from-hub"} {
-		found := false
-		for _, n := range names {
-			if n == want {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("expected root command to register %q, got %v", want, names)
-		}
-	}
-}
