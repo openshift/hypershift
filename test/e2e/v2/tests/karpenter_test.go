@@ -73,7 +73,6 @@ func RegisterKarpenterTests(getTestCtx internal.TestContextGetter) {
 	// is preserved to help inform future refactors.
 
 	KarpenterPlumbingTests(getTestCtx)
-	KarpenterAMD64ProvisioningTest(getTestCtx)
 	KarpenterARM64ProvisioningTest(getTestCtx)
 	KarpenterInstanceProfileTest(getTestCtx)
 	KarpenterNodeClassVersionTest(getTestCtx)
@@ -337,36 +336,6 @@ func KarpenterPlumbingTests(getTestCtx internal.TestContextGetter) {
 	})
 }
 
-func KarpenterAMD64ProvisioningTest(getTestCtx internal.TestContextGetter) {
-	Context("[Feature:AutoNode] AMD64 instance provisioning", func() {
-		BeforeEach(func() {
-			tc := getTestCtx()
-			tc.SkipIfNotPlatform(hyperv1.AWSPlatform)
-			hc, err := tc.GetHostedCluster()
-			Expect(err).NotTo(HaveOccurred())
-			if !karpenterutil.IsKarpenterEnabled(hc.Spec.AutoNode) {
-				Skip("AutoNode not configured on hosted cluster")
-			}
-		})
-
-		It("[Skipped:Disconnected] should provision and deprovision AMD64 nodes", Label("karpenter-amd64"), func() {
-			tc := getTestCtx()
-			hc, err := tc.GetHostedCluster()
-			Expect(err).NotTo(HaveOccurred())
-			hcClient, err := tc.GetHostedClusterClient(hc)
-			Expect(err).NotTo(HaveOccurred())
-
-			nodePool := v2util.BaseNodePool("amd64-nodepool", karpenterassets.EC2NodeClassDefault)
-			nodePool.Spec.Template.Spec.Requirements = append(nodePool.Spec.Template.Spec.Requirements,
-				karpenterv1.NodeSelectorRequirementWithMinValues{
-					Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{"amd64"},
-				},
-			)
-			verifyKarpenterProvisioningAndDeprovisioning(tc, hc, hcClient, nodePool, "amd64", "t3.xlarge")
-		})
-	})
-}
-
 func KarpenterARM64ProvisioningTest(getTestCtx internal.TestContextGetter) {
 	Context("[Feature:AutoNode] ARM64 instance provisioning", func() {
 		BeforeEach(func() {
@@ -409,13 +378,8 @@ func KarpenterARM64ProvisioningTest(getTestCtx internal.TestContextGetter) {
 				}
 			})
 
-			armNodePool := v2util.BaseNodePool("arm-nodepool", armNodeClass.Name)
-			armNodePool.Spec.Template.Spec.Requirements = []karpenterv1.NodeSelectorRequirementWithMinValues{
-				{Key: "node.kubernetes.io/instance-type", Operator: corev1.NodeSelectorOpIn, Values: []string{"m6g.xlarge"}},
-				{Key: "kubernetes.io/arch", Operator: corev1.NodeSelectorOpIn, Values: []string{"arm64"}},
-				{Key: karpenterv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpenterv1.CapacityTypeOnDemand}},
-			}
-			verifyKarpenterProvisioningAndDeprovisioning(tc, hc, hcClient, armNodePool, "arm64", "m6g.xlarge")
+			armNodePool := v2util.BaseNodePoolForArchitecture("arm-nodepool", armNodeClass.Name, hyperv1.ArchitectureARM64)
+			verifyKarpenterProvisioningAndDeprovisioning(tc, hc, hcClient, armNodePool, hyperv1.ArchitectureARM64, "m6g.xlarge")
 		})
 	})
 }
@@ -1169,6 +1133,7 @@ func KarpenterCapacityReservationTest(getTestCtx internal.TestContextGetter) {
 			// capacity-type=reserved so karpenter launches the instance into the reservation (not alongside it).
 			crNodePool := v2util.BaseNodePool("capacity-reservation-test", "capacity-reservation-test")
 			crNodePool.Spec.Template.Spec.Requirements = []karpenterv1.NodeSelectorRequirementWithMinValues{
+				{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{hyperv1.ArchitectureAMD64}},
 				{Key: "node.kubernetes.io/instance-type", Operator: corev1.NodeSelectorOpIn, Values: []string{"t3.xlarge"}},
 				{Key: karpenterv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpenterv1.CapacityTypeReserved}},
 			}
@@ -1803,6 +1768,7 @@ func KarpenterCPUOptionsNestedVirtualization(getTestCtx internal.TestContextGett
 
 			testNodePool := v2util.BaseNodePool("cpu-options-test", nodeClass.Name)
 			testNodePool.Spec.Template.Spec.Requirements = []karpenterv1.NodeSelectorRequirementWithMinValues{
+				{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{hyperv1.ArchitectureAMD64}},
 				{Key: karpenterv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpenterv1.CapacityTypeOnDemand}},
 			}
 			testWorkLoads := v2util.TestWorkload("cpu-options-web-app", 1, map[string]string{
@@ -1842,7 +1808,7 @@ func KarpenterCPUOptionsNestedVirtualization(getTestCtx internal.TestContextGett
 }
 
 func KarpenterUnderutilizedConsolidationTest(getTestCtx internal.TestContextGetter) {
-	It("[Feature:AutoNode] [Skipped:Disconnected] should move running workloads onto one underutilized node", func() {
+	It("[Feature:AutoNode] [Skipped:Disconnected] should move running workloads onto one underutilized node", Label("karpenter-amd64"), func() {
 		tc := getTestCtx()
 		tc.SkipIfNotPlatform(hyperv1.AWSPlatform)
 		hc, err := tc.GetHostedCluster()
@@ -1890,7 +1856,9 @@ func KarpenterUnderutilizedConsolidationTest(getTestCtx internal.TestContextGett
 		ec2Client := v2util.NewEC2Client(ctx, internal.GetEnvVarValue("AWS_GUEST_INFRA_CREDENTIALS_FILE"), hc.Spec.Platform.AWS.Region)
 		instanceIDs := make(map[string]string, len(nodesBefore))
 		for _, node := range nodesBefore {
-			_, instanceID := v2util.DescribeEC2Instance(Default, ctx, ec2Client, node)
+			Expect(node.Labels).To(HaveKeyWithValue(corev1.LabelArchStable, hyperv1.ArchitectureAMD64))
+			instance, instanceID := v2util.DescribeEC2Instance(Default, ctx, ec2Client, node)
+			Expect(instance.InstanceType).To(Equal(ec2types.InstanceTypeT3Xlarge), "EC2 instance %s", instanceID)
 			instanceIDs[node.Name] = instanceID
 		}
 

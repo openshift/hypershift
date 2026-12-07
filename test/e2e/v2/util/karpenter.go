@@ -39,13 +39,23 @@ var karpenterE2ETestNodeTaint = corev1.Taint{
 	Effect: corev1.TaintEffectNoSchedule,
 }
 
-// BaseNodePool returns a NodePool template used across Karpenter e2e tests.
+// BaseNodePool returns an AMD64 NodePool template used across Karpenter e2e tests.
 // Nodes carry a test taint (karpenterE2ETestNodeTaint) so platform DaemonSet pods
 // and other workloads without a matching toleration will not schedule on them.
 // Any pod that needs to run on these nodes must tolerate this taint, either
 // explicitly or via a wildcard toleration (TolerationOpExists). It panics only
 // if the hard-coded consolidation duration cannot be parsed.
 func BaseNodePool(name, nodeClassName string) *karpenterv1.NodePool {
+	return BaseNodePoolForArchitecture(name, nodeClassName, hyperv1.ArchitectureAMD64)
+}
+
+// BaseNodePoolForArchitecture returns a NodePool template for the requested architecture.
+func BaseNodePoolForArchitecture(name, nodeClassName, architecture string) *karpenterv1.NodePool {
+	instanceType := "t3.xlarge"
+	if architecture == hyperv1.ArchitectureARM64 {
+		instanceType = "m6g.xlarge"
+	}
+
 	return &karpenterv1.NodePool{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: karpenterv1.NodePoolSpec{
@@ -58,7 +68,8 @@ func BaseNodePool(name, nodeClassName string) *karpenterv1.NodePool {
 			Template: karpenterv1.NodeClaimTemplate{
 				Spec: karpenterv1.NodeClaimTemplateSpec{
 					Requirements: []karpenterv1.NodeSelectorRequirementWithMinValues{
-						{Key: "node.kubernetes.io/instance-type", Operator: corev1.NodeSelectorOpIn, Values: []string{"t3.xlarge"}},
+						{Key: corev1.LabelArchStable, Operator: corev1.NodeSelectorOpIn, Values: []string{architecture}},
+						{Key: corev1.LabelInstanceTypeStable, Operator: corev1.NodeSelectorOpIn, Values: []string{instanceType}},
 						{Key: karpenterv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpenterv1.CapacityTypeOnDemand}},
 					},
 					NodeClassRef: &karpenterv1.NodeClassReference{
