@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -60,7 +61,9 @@ func (npPrevTest *NodePoolPrevReleaseCreateTest) Setup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to read pull secret file: %v", err)
 	}
-	releaseInfo, err := (&releaseinfo.RegistryClientProvider{}).Lookup(t.Context(), npPrevTest.release, pullSecret)
+	ctx, cancel := context.WithCancel(testContext)
+	defer cancel()
+	releaseInfo, err := (&releaseinfo.RegistryClientProvider{}).Lookup(ctx, npPrevTest.release, pullSecret)
 	if err != nil {
 		t.Fatalf("failed to look up release image %s: %v", npPrevTest.release, err)
 	}
