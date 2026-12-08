@@ -184,11 +184,14 @@ func TestGetCatalogImagesOverrides(t *testing.T) {
 	}
 }
 
-// TestCatalogDeploymentManifests asserts that every catalog deployment asset rebuilds the opm
-// cache from the extracted /configs instead of copying the (possibly stale) cache shipped inside
-// the catalog image. Filtered catalog images produced by oc-mirror v2 ship an opm cache that no
-// longer matches their filtered /configs (OCPBUGS-109376); copying that cache makes
-// `opm serve --cache-dir` fail its integrity check with "cache requires rebuild".
+// TestCatalogDeploymentManifests asserts that every catalog deployment asset copies the opm cache
+// shipped in the catalog image and then validates it, rebuilding from the extracted /configs only
+// when the shipped cache is missing or stale. Filtered catalog images produced by oc-mirror v2 ship
+// an opm cache that no longer matches their filtered /configs (OCPBUGS-109376); serving that stale
+// cache makes `opm serve --cache-dir` fail its integrity check with "cache requires rebuild", so the
+// rebuild-cache init container regenerates it. A valid shipped cache is kept as-is, because opm's
+// cache loader tolerates catalog content that its cache builder rejects (e.g. a malformed
+// relatedImages pull spec), so an unconditional rebuild would needlessly crash such catalogs.
 func TestCatalogDeploymentManifests(t *testing.T) {
 	t.Parallel()
 
@@ -208,25 +211,34 @@ func TestCatalogDeploymentManifests(t *testing.T) {
 
 			initContainers := deployment.Spec.Template.Spec.InitContainers
 
-			// When extracting the catalog content, it should copy only /configs and never the
-			// cache shipped in the image.
+			// When extracting the catalog content, it should copy both the /configs and the opm
+			// cache shipped in the image, so the rebuild-cache init container can validate the
+			// shipped cache before deciding whether to rebuild it.
 			extractContent := findContainer("extract-content", initContainers)
 			g.Expect(extractContent).ToNot(BeNil(), "extract-content init container should exist")
-			g.Expect(extractContent.Args).To(ContainElements("--catalog.from=/configs", "--catalog.to=/extracted-catalog/catalog"))
-			g.Expect(extractContent.Args).ToNot(ContainElement(ContainSubstring("--cache.from")))
-			g.Expect(extractContent.Args).ToNot(ContainElement(ContainSubstring("--cache.to")))
+			g.Expect(extractContent.Args).To(ContainElements(
+				"--catalog.from=/configs",
+				"--catalog.to=/extracted-catalog/catalog",
+				"--cache.from=/tmp/cache",
+				"--cache.to=/extracted-catalog/cache",
+			))
 
 			// When the catalog content has been extracted, a rebuild-cache init container should
-			// regenerate the opm cache from the extracted /configs.
+			// validate the shipped opm cache and rebuild it from the extracted /configs only when
+			// it is missing or stale.
 			rebuildCache := findContainer("rebuild-cache", initContainers)
 			g.Expect(rebuildCache).ToNot(BeNil(), "rebuild-cache init container should exist")
-			g.Expect(rebuildCache.Command).To(Equal([]string{"/bin/opm"}))
-			g.Expect(rebuildCache.Args).To(Equal([]string{
-				"serve",
-				"/extracted-catalog/catalog",
-				"--cache-dir=/extracted-catalog/cache",
-				"--cache-only",
-			}))
+			g.Expect(rebuildCache.Command).To(Equal([]string{"/bin/sh", "-c"}))
+			g.Expect(rebuildCache.Args).To(HaveLen(1), "rebuild-cache should run a single shell script")
+			script := rebuildCache.Args[0]
+			// It should first validate the shipped cache (enforce integrity, no rebuild)...
+			g.Expect(script).To(ContainSubstring("--cache-enforce-integrity=true"))
+			// ...and only rebuild from /configs when that validation fails.
+			g.Expect(script).To(ContainSubstring("--cache-enforce-integrity=false"))
+			// It should operate on the extracted catalog and its cache directory.
+			g.Expect(script).To(ContainSubstring("catalog=/extracted-catalog/catalog"))
+			g.Expect(script).To(ContainSubstring("cache=/extracted-catalog/cache"))
+			g.Expect(script).To(ContainSubstring(`--cache-dir="$cache"`))
 			g.Expect(rebuildCache.VolumeMounts).To(ContainElement(corev1.VolumeMount{
 				Name:      "catalog-content",
 				MountPath: "/extracted-catalog",
