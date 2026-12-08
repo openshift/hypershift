@@ -29,6 +29,10 @@ import (
 // rule this test removes. The test is skipped unless this is set.
 const udrSubnetIDEnvVar = "AZURE_UDR_SUBNET_ID"
 
+// hostedClusterCRDName is read to decide whether the AzureOutboundType gate is enabled on the
+// management cluster, since outboundType is only present in the TechPreviewNoUpgrade CRD variant.
+const hostedClusterCRDName = "hostedclusters.hypershift.openshift.io"
+
 // TestAzureUserDefinedRouting validates that a cluster created with
 // spec.platform.azure.outboundType: UserDefinedRouting provisions no HyperShift-owned egress path.
 // It verifies:
@@ -54,6 +58,23 @@ func TestAzureUserDefinedRouting(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(testContext)
 	defer cancel()
+
+	// outboundType is gated on AzureOutboundType, so the HyperShift Operator only installs it in
+	// the TechPreviewNoUpgrade CRD variant. On a Default management cluster the API server prunes
+	// the field from the HostedCluster write, and every assertion below would be checking a value
+	// that was never persisted.
+	schemaClient, err := e2eutil.GetClient()
+	if err != nil {
+		t.Fatalf("failed to create management cluster client: %v", err)
+	}
+	gated, err := e2eutil.HasFieldInCRDSchema(ctx, schemaClient, hostedClusterCRDName, "spec.platform.azure.outboundType")
+	if err != nil {
+		t.Fatalf("failed to check the HostedCluster CRD schema for outboundType: %v", err)
+	}
+	if !gated {
+		t.Skip("Skipping test because spec.platform.azure.outboundType is gated on AzureOutboundType and is absent " +
+			"from the installed HostedCluster CRD. Set HYPERSHIFT_FEATURESET=TechPreviewNoUpgrade on the HyperShift operator to enable it.")
+	}
 
 	clusterOpts := globalOpts.DefaultClusterOptions(t)
 	clusterOpts.ControlPlaneAvailabilityPolicy = string(hyperv1.SingleReplica)

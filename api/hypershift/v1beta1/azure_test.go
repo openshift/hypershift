@@ -2,6 +2,7 @@ package v1beta1
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -118,19 +119,16 @@ func TestAzurePlatformSpecOutboundTypeSerializationCompatibility(t *testing.T) {
 			if err := json.Unmarshal(data, &nMinus1); err != nil {
 				t.Fatalf("N-1 failed to unmarshal JSON from N: %v", err)
 			}
-			if nMinus1.Location != tt.nMinus1Result.Location {
-				t.Errorf("N-1 Location mismatch: got %s, want %s", nMinus1.Location, tt.nMinus1Result.Location)
-			}
-			if nMinus1.ResourceGroupName != tt.nMinus1Result.ResourceGroupName {
-				t.Errorf("N-1 ResourceGroupName mismatch: got %s, want %s", nMinus1.ResourceGroupName, tt.nMinus1Result.ResourceGroupName)
-			}
-			if nMinus1.SubscriptionID != tt.nMinus1Result.SubscriptionID {
-				t.Errorf("N-1 SubscriptionID mismatch: got %s, want %s", nMinus1.SubscriptionID, tt.nMinus1Result.SubscriptionID)
+			// Compare every field, not a sample of them: a field that silently fails to
+			// deserialize into N-1 is exactly the corruption this test exists to catch.
+			if !reflect.DeepEqual(nMinus1, tt.nMinus1Result) {
+				t.Errorf("N-1 decode mismatch:\n  got:  %#v\n  want: %#v", nMinus1, tt.nMinus1Result)
 			}
 
-			// Reverse: marshal N-1 and deserialize into current (N)
-			// (simulates new code reading data written by old code)
-			nMinus1Data, err := json.Marshal(tt.nMinus1Result)
+			// Reverse: marshal what N-1 actually decoded and read it back as current (N).
+			// Marshalling the decoded value rather than the expected one is what makes this a
+			// real read-modify-write by an N-1 writer, which is the case that drops OutboundType.
+			nMinus1Data, err := json.Marshal(nMinus1)
 			if err != nil {
 				t.Fatalf("failed to marshal N-1 struct: %v", err)
 			}
@@ -138,11 +136,13 @@ func TestAzurePlatformSpecOutboundTypeSerializationCompatibility(t *testing.T) {
 			if err := json.Unmarshal(nMinus1Data, &roundTripped); err != nil {
 				t.Fatalf("N failed to unmarshal JSON from N-1: %v", err)
 			}
-			if roundTripped.Location != tt.nMinus1Result.Location {
-				t.Errorf("Location mismatch after N-1 round-trip: got %s, want %s", roundTripped.Location, tt.nMinus1Result.Location)
-			}
-			if roundTripped.OutboundType != "" {
-				t.Errorf("OutboundType should be empty after N-1 round-trip: got %q", roundTripped.OutboundType)
+
+			// An N-1 round-trip must preserve every field it knows about and drop only
+			// OutboundType, which it has no field for.
+			wantAfterRoundTrip := tt.current
+			wantAfterRoundTrip.OutboundType = ""
+			if !reflect.DeepEqual(roundTripped, wantAfterRoundTrip) {
+				t.Errorf("N-1 round-trip mismatch:\n  got:  %#v\n  want: %#v", roundTripped, wantAfterRoundTrip)
 			}
 		})
 	}
