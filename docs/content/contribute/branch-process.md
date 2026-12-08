@@ -3,6 +3,15 @@ title: OCP Branching Tasks
 ---
 
 ## OCP Branching Tasks for the HyperShift Team
+
+!!! note "Agent skill"
+    AI coding agents can use the repository's
+    [`ocp-branching` skill](https://github.com/openshift/hypershift/blob/main/.claude/skills/ocp-branching/SKILL.md)
+    to plan, track, and verify these tasks. This page remains the source of truth for the tasks. An agent that
+    already has the skill active reads or rereads this page for its tasks and treats the skill link as reference
+    only. It must not follow the link to reload or re-invoke the skill, or paste another copy of it into its
+    context. An agent without the skill loads it once through its normal skill mechanism.
+
 These are a set of tasks we need to perform on every OCP branching. We need to:
 
 1. Update the HyperShift Repository to add the latest supported OCP version - [Update Supported Version](#update-supported-version)
@@ -12,6 +21,7 @@ These are a set of tasks we need to perform on every OCP branching. We need to:
 1. Update the OpenShift Release repository to fix the step registry configuration files - [OpenShift/Release](#openshiftrelease-repository)
 1. Update TestGrid to include the new OCP version tests - [TestGrid](#update-testgrid)
 1. Add upgrade-from-.0 periodic jobs for ROSA and ARO HCP once the new version is GA - [Upgrade-from-.0 Periodics](#add-upgrade-from-0-periodic-jobs)
+1. Verify the OLM catalog image version cap and fallback whenever the latest supported version changes - [OLM Catalog Images](#verify-olm-catalog-image-versions)
 
 !!! danger
     If test platform are testing new OCP releases before the release is cut the hypershift test will fail and block payloads until:
@@ -148,3 +158,18 @@ For detailed requirements and job specifications, see:
 
 - [CNTRLPLANE-1852](https://redhat.atlassian.net/browse/CNTRLPLANE-1852) — AWS (ROSA) upgrade-from-.0 periodic job spec
 - [CNTRLPLANE-1854](https://redhat.atlassian.net/browse/CNTRLPLANE-1854) — Azure (ARO HCP) upgrade-from-.0 periodic job spec
+
+---
+
+### Verify OLM Catalog Image Versions
+
+Do this verification on every branching that changes the latest supported OCP version (`LatestSupportedVersion`). It is a check, not an automatic code change, and it does not block the branching on its own.
+
+HyperShift selects the OLM catalog images (the certified, community, and Red Hat operator indexes) in `support/catalogs/images.go`. `computeCatalogImages` caps the catalog version at `maxCatalogVersion`, and when the tag for that version is missing, it falls back to earlier minor versions. Both the control plane catalogs and the hosted cluster's catalog sources use this selection. Check that:
+
+- The cap fits the new latest supported version and does not select another major version's catalog images unintentionally.
+- The fallback still works for the new version. It only lowers the minor version within the capped major version and tries a limited number of versions, so check it when the cap sits near the start of a major version. With guest catalog placement the registry check is skipped, so the tag at the capped version must exist.
+- The catalog tags that the code should select for the new version exist in the registry.
+- The tests in `support/catalogs/images_test.go` cover the case where the matching tag exists and the case where it is missing and the fallback applies.
+
+If the check finds a defect, track the fix in its own bug, with backports as needed. The fix becomes a dependency of the branching work only when the release owners explicitly decide that it blocks release readiness.
