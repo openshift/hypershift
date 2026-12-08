@@ -2,6 +2,7 @@ package catalogs
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -239,6 +240,16 @@ func TestCatalogDeploymentManifests(t *testing.T) {
 			g.Expect(script).To(ContainSubstring("catalog=/extracted-catalog/catalog"))
 			g.Expect(script).To(ContainSubstring("cache=/extracted-catalog/cache"))
 			g.Expect(script).To(ContainSubstring(`--cache-dir="$cache"`))
+			// It should validate the shipped cache BEFORE attempting any rebuild, so a valid
+			// cache is never needlessly rebuilt (which can fail on content opm's builder rejects).
+			validateIdx := strings.Index(script, "--cache-enforce-integrity=true")
+			rebuildIdx := strings.Index(script, "--cache-enforce-integrity=false")
+			g.Expect(validateIdx).To(BeNumerically(">=", 0))
+			g.Expect(rebuildIdx).To(BeNumerically(">", validateIdx), "validate (integrity=true) must come before rebuild (integrity=false)")
+			// It should clear any partial/stale cache before rebuilding so a previous
+			// interrupted rebuild cannot block the retry.
+			g.Expect(script).To(ContainSubstring("rm -rf"))
+			g.Expect(strings.Index(script, "rm -rf")).To(BeNumerically("<", rebuildIdx), "cache must be cleared before the rebuild")
 			g.Expect(rebuildCache.VolumeMounts).To(ContainElement(corev1.VolumeMount{
 				Name:      "catalog-content",
 				MountPath: "/extracted-catalog",
