@@ -15772,7 +15772,8 @@ Pull request callers resolve their reusable workflows from `main`, while post-me
 |--------|----------|---------|
 | `cpo-container-sync.yaml` | `cpo-container-sync-reusable.yaml` | Validate CPO container image references are in sync |
 | `dependabot-commit-fix.yaml` | `dependabot-commit-fix-reusable.yaml` | Rewrite dependabot commit messages to pass gitlint |
-| `dependabot-pr-title.yaml` | `dependabot-pr-title-reusable.yaml` | Prefix official Dependabot PR titles with `NO-JIRA:` while preserving conventional commit messages |
+| `dependabot-pr-title.yaml` | `dependabot-pr-title-reusable.yaml` | Prefix official Dependabot PR titles with `NO-JIRA:`; runs from `workflow_run` after the trigger workflow |
+| `dependabot-pr-title-trigger.yaml` | — | Unprivileged `pull_request` signal consumed by `dependabot-pr-title.yaml` |
 | `gocacheprog-test.yaml` | `gocacheprog-test-reusable.yaml` | Tests for the `contrib/ci/gocacheprog` build cache tool (path-filtered) |
 | `test-commit-layout.yaml` | `test-commit-layout-reusable.yaml` | Tests for the `skills/restructure-commits` layout tool and ownership generator (path-filtered) |
 | `validate-cpo-overrides.yaml` | — | Validate CPO override images contain the PRs claimed in the PR description |
@@ -15780,7 +15781,7 @@ Pull request callers resolve their reusable workflows from `main`, while post-me
 !!! note
     The `sync-community-fork.yaml` workflow runs on push to `main` only (not on PRs) and does not use the reusable pattern. See Sync Community Fork for details.
 
-The Dependabot title workflow runs on PR creation, reopening, title edits, and new commits targeting `main` or `release-4.22`. It checks the PR author's login and numeric ID, reads the current title, and adds `NO-JIRA: ` only when absent. It updates PR metadata without checking out code or rewriting commits. Run its handler tests with `python3 -m unittest discover -s hack/ci -p 'test_dependabot_pr_title.py'` after installing PyYAML.
+The Dependabot title workflow is a two-stage chain so it never needs `pull_request_target`, which GitHub blocks by default in public repositories. `dependabot-pr-title-trigger.yaml` runs on PR creation, reopening, and new commits targeting `main` or `release-4.22` with no permissions, and its job only runs for the official Dependabot bot. GitHub runs `pull_request` workflows from the pull request's merge commit, so a pull request can introduce this trigger even when its base branch lacks it; ordinary Dependabot pull requests branch from their base branch, so the `release-4.22` entry stays inert until the trigger workflow is backported to `release-4.22` and those PRs remain unprefixed until it lands there. Likewise, a Dependabot pull request opened before the trigger existed on its base branch is covered on its next push. When that run completes successfully, `dependabot-pr-title.yaml` starts from the default branch with `workflow_run`, finds the open pull request on that head branch that is authored by the Dependabot bot, and adds `NO-JIRA: ` only when absent. The title is metadata only, so the handler does not care whether the branch has advanced since the trigger run; other open pull requests on the same branch are ignored. It updates PR metadata without checking out code or rewriting commits. Because the trigger ignores title edits, a manually removed prefix returns on the next eligible push, meaning one whose `pull_request` run is allowed to execute; a push from `dependabot-commit-fix` uses `GITHUB_TOKEN`, so its run needs workflow approval before it can restore the prefix. Run its handler tests with `python3 -m unittest discover -s hack/ci -p 'test_dependabot_pr_title.py'` after installing PyYAML.
 
 ## ➕ Adding a New Workflow
 
@@ -15790,6 +15791,9 @@ To add a new GHA workflow:
 2. **Create the caller workflow** (e.g., `my-check.yaml`) that uses the reusable workflow pinned at `@main`.
 3. Add **branch filters** for `main` and each release branch where the workflow is intended to run. Do not assume every workflow should target every release branch.
 4. Use `arc-runner-set` as the runner.
+
+!!! warning "Do not use `pull_request_target`"
+    GitHub blocks `pull_request_target` by default in public repositories, so runs of such a workflow end in `startup_failure` without starting a job. If a workflow needs a write token and PR metadata, add an unprivileged `pull_request` trigger workflow and a `workflow_run` consumer, as `dependabot-pr-title-trigger.yaml` and `dependabot-pr-title.yaml` do.
 
 ### Post-merge runs
 
