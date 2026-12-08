@@ -4852,10 +4852,10 @@ created. Nodes will fail to pull images and reach the control plane if that rout
 Outbound SNAT on the cluster Load Balancer is disabled for both values, so a Service of type
 LoadBalancer never becomes an egress path.
 When omitted, behavior matches LoadBalancer.
-This field is immutable once set: the Load Balancer&rsquo;s outbound rule is created with the
-cluster&rsquo;s infrastructure and no component reconciles it afterwards, so switching between
-LoadBalancer and UserDefinedRouting on an existing cluster cannot change the egress path.
-UserDefinedRouting cannot be adopted on a cluster that was created without outboundType set.</p>
+This field can only be set at cluster creation and is immutable afterwards: the Load Balancer&rsquo;s
+outbound rule is created with the cluster&rsquo;s infrastructure and no component reconciles it
+afterwards, so switching between LoadBalancer and UserDefinedRouting on an existing cluster
+cannot change the egress path. It can neither be added to nor removed from an existing cluster.</p>
 </td>
 </tr>
 </tbody>

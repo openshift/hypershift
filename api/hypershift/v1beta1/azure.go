@@ -400,9 +400,7 @@ type AzureNodePoolOSDisk struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.topology) || !has(oldSelf.topology) || (self.topology == 'Public') == (oldSelf.topology == 'Public')",message="transitions between Public and non-Public topology are not supported"
 // +kubebuilder:validation:XValidation:rule="has(self.topology) && (self.topology == 'Private' || self.topology == 'PublicAndPrivate') ? has(self.private) : !has(self.private)",message="private is required when topology is Private or PublicAndPrivate, and forbidden otherwise"
 // +kubebuilder:validation:XValidation:rule="!has(self.private) || self.private.type != 'PrivateLink' || self.azureAuthenticationConfig.azureAuthenticationConfigType != 'WorkloadIdentities' || has(self.azureAuthenticationConfig.workloadIdentities.controlPlaneOperator)",message="workloadIdentities.controlPlaneOperator is required when Private Link is configured with WorkloadIdentities authentication"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.outboundType) || has(self.outboundType)",message="outboundType cannot be removed once set"
-// +kubebuilder:validation:XValidation:rule="!has(self.outboundType) || !has(oldSelf.outboundType) || self.outboundType == oldSelf.outboundType",message="outboundType is immutable once set"
-// +kubebuilder:validation:XValidation:rule="has(self.outboundType) && !has(oldSelf.outboundType) ? self.outboundType == 'LoadBalancer' : true",message="outboundType cannot be set to UserDefinedRouting on an existing cluster that was created without it"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=AzureOutboundType,rule="has(self.outboundType) == has(oldSelf.outboundType) && (!has(self.outboundType) || self.outboundType == oldSelf.outboundType)",message="outboundType is immutable and can only be set at cluster creation"
 type AzurePlatformSpec struct {
 	// cloud is the Azure cloud environment identifier.
 	//
@@ -550,11 +548,12 @@ type AzurePlatformSpec struct {
 	// Outbound SNAT on the cluster Load Balancer is disabled for both values, so a Service of type
 	// LoadBalancer never becomes an egress path.
 	// When omitted, behavior matches LoadBalancer.
-	// This field is immutable once set: the Load Balancer's outbound rule is created with the
-	// cluster's infrastructure and no component reconciles it afterwards, so switching between
-	// LoadBalancer and UserDefinedRouting on an existing cluster cannot change the egress path.
-	// UserDefinedRouting cannot be adopted on a cluster that was created without outboundType set.
+	// This field can only be set at cluster creation and is immutable afterwards: the Load Balancer's
+	// outbound rule is created with the cluster's infrastructure and no component reconciles it
+	// afterwards, so switching between LoadBalancer and UserDefinedRouting on an existing cluster
+	// cannot change the egress path. It can neither be added to nor removed from an existing cluster.
 	//
+	// +openshift:enable:FeatureGate=AzureOutboundType
 	// +optional
 	OutboundType AzureOutboundType `json:"outboundType,omitempty"`
 }
