@@ -321,21 +321,29 @@ func (o *CreateInfraOptions) createDNSAndLBResources(ctx context.Context, l logr
 	}
 	l.Info("Successfully created private DNS zone link")
 
+	// Under UserDefinedRouting there is nothing for a pre-created Load Balancer to do: no outbound
+	// rule is created, and CAPZ leaves NodeOutboundLB unset so no worker NIC joins the backend
+	// pool. It cannot be created without a frontend either, because Azure rejects a Load Balancer
+	// with an empty frontendIPConfigurations collection, so it would only exist to hold a public IP
+	// that carries no traffic and is billed for the life of the cluster. The Azure cloud provider
+	// creates the Load Balancer named after the InfraID on demand when the first Service of type
+	// LoadBalancer appears, so the cluster loses nothing by skipping both here.
+	if o.OutboundType == hyperv1.AzureOutboundTypeUserDefinedRouting {
+		l.Info("Skipping the guest cluster egress load balancer and its public IP; the cluster owner must provide egress for the node subnet", "outboundType", o.OutboundType)
+		return nil
+	}
+
 	publicIPAddress, err := netMgr.CreatePublicIPAddressForLB(ctx, resourceGroupName, o.InfraID, o.Location)
 	if err != nil {
 		return err
 	}
 	l.Info("Successfully created public IP address for guest cluster egress load balancer")
 
-	err = netMgr.CreateLoadBalancer(ctx, resourceGroupName, o.InfraID, o.Location, publicIPAddress, o.OutboundType)
+	err = netMgr.CreateLoadBalancer(ctx, resourceGroupName, o.InfraID, o.Location, publicIPAddress)
 	if err != nil {
 		return err
 	}
-	if o.OutboundType == hyperv1.AzureOutboundTypeUserDefinedRouting {
-		l.Info("Successfully created guest cluster load balancer without an outbound rule; the cluster owner must provide egress for the node subnet", "outboundType", o.OutboundType)
-	} else {
-		l.Info("Successfully created guest cluster egress load balancer")
-	}
+	l.Info("Successfully created guest cluster egress load balancer")
 	return nil
 }
 
@@ -366,7 +374,7 @@ func (o *CreateInfraOptions) Validate() error {
 		return fmt.Errorf("--dns-zone-rg-name is required when --assign-identity-roles or --assign-custom-hcp-roles is set")
 	}
 
-	if err := ValidateOutboundType(o.OutboundType); err != nil {
+	if err := ValidateOutboundType(o.OutboundType, o.SubnetID); err != nil {
 		return err
 	}
 
@@ -375,9 +383,20 @@ func (o *CreateInfraOptions) Validate() error {
 
 // ValidateOutboundType checks that outboundType is a value the API accepts. An empty value is
 // allowed and means the API default, LoadBalancer.
-func ValidateOutboundType(outboundType hyperv1.AzureOutboundType) error {
+//
+// UserDefinedRouting additionally requires a pre-existing subnet. Without one, infra creation
+// provisions a fresh vnet and subnet that have no egress, and UserDefinedRouting creates neither an
+// outbound rule nor a backend pool membership for worker NICs, so the nodes would have no route out
+// at all and never roll out. Azure's default outbound access is also being retired, so a new subnet
+// cannot be relied on to route out on its own.
+func ValidateOutboundType(outboundType hyperv1.AzureOutboundType, subnetID string) error {
 	switch outboundType {
-	case "", hyperv1.AzureOutboundTypeLoadBalancer, hyperv1.AzureOutboundTypeUserDefinedRouting:
+	case "", hyperv1.AzureOutboundTypeLoadBalancer:
+		return nil
+	case hyperv1.AzureOutboundTypeUserDefinedRouting:
+		if subnetID == "" {
+			return fmt.Errorf("--subnet-id is required when --outbound-type is %s; the subnet must already provide egress", hyperv1.AzureOutboundTypeUserDefinedRouting)
+		}
 		return nil
 	default:
 		return fmt.Errorf("--outbound-type must be either %s or %s", hyperv1.AzureOutboundTypeLoadBalancer, hyperv1.AzureOutboundTypeUserDefinedRouting)

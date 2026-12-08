@@ -15,8 +15,6 @@ import (
 
 	. "github.com/onsi/gomega"
 
-	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
-
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
@@ -217,7 +215,6 @@ func TestNewLoadBalancer(t *testing.T) {
 		infraID               string
 		idPrefix              string
 		loadBalancerName      string
-		outboundType          hyperv1.AzureOutboundType
 		expectedOutboundRules int
 	}{
 		"When standard configuration is provided it should create load balancer with correct settings": {
@@ -226,22 +223,6 @@ func TestNewLoadBalancer(t *testing.T) {
 			idPrefix:              "subscriptions/sub123/resourceGroups/test-rg/providers/Microsoft.Network/loadBalancers",
 			loadBalancerName:      "test-infra-id",
 			expectedOutboundRules: 1,
-		},
-		"When outboundType is LoadBalancer it should create an outbound rule": {
-			location:              "eastus",
-			infraID:               "test-infra-id",
-			idPrefix:              "subscriptions/sub123/resourceGroups/test-rg/providers/Microsoft.Network/loadBalancers",
-			loadBalancerName:      "test-infra-id",
-			outboundType:          hyperv1.AzureOutboundTypeLoadBalancer,
-			expectedOutboundRules: 1,
-		},
-		"When outboundType is UserDefinedRouting it should not create an outbound rule": {
-			location:              "eastus",
-			infraID:               "test-infra-id",
-			idPrefix:              "subscriptions/sub123/resourceGroups/test-rg/providers/Microsoft.Network/loadBalancers",
-			loadBalancerName:      "test-infra-id",
-			outboundType:          hyperv1.AzureOutboundTypeUserDefinedRouting,
-			expectedOutboundRules: 0,
 		},
 	}
 
@@ -253,7 +234,7 @@ func TestNewLoadBalancer(t *testing.T) {
 				ID: stringPtr("/subscriptions/sub123/resourceGroups/test-rg/providers/Microsoft.Network/publicIPAddresses/test-ip"),
 			}
 
-			lb := NewLoadBalancer(test.location, test.infraID, test.idPrefix, test.loadBalancerName, publicIP, test.outboundType)
+			lb := NewLoadBalancer(test.location, test.infraID, test.idPrefix, test.loadBalancerName, publicIP)
 
 			g.Expect(lb.Location).ToNot(BeNil())
 			g.Expect(*lb.Location).To(Equal(test.location))

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/azureutil"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -939,7 +938,7 @@ func newOutboundRule(name string, idPrefix string, loadBalancerName string, infr
 //   - outboundType: Outbound connectivity method; an empty value is treated as LoadBalancer
 //
 // Returns a fully configured armnetwork.LoadBalancer with Standard SKU.
-func NewLoadBalancer(location string, infraID string, idPrefix string, loadBalancerName string, publicIPAddress *armnetwork.PublicIPAddress, outboundType hyperv1.AzureOutboundType) armnetwork.LoadBalancer {
+func NewLoadBalancer(location string, infraID string, idPrefix string, loadBalancerName string, publicIPAddress *armnetwork.PublicIPAddress) armnetwork.LoadBalancer {
 	lb := armnetwork.LoadBalancer{
 		Location: ptr.To(location),
 		SKU: &armnetwork.LoadBalancerSKU{
@@ -955,21 +954,18 @@ func NewLoadBalancer(location string, infraID string, idPrefix string, loadBalan
 			Probes: []*armnetwork.Probe{
 				newHealthProbe(infraID, 30595, "/healthz"),
 			},
+			OutboundRules: []*armnetwork.OutboundRule{
+				newOutboundRule(infraID, idPrefix, loadBalancerName, infraID),
+			},
 		},
-	}
-
-	if outboundType != hyperv1.AzureOutboundTypeUserDefinedRouting {
-		lb.Properties.OutboundRules = []*armnetwork.OutboundRule{
-			newOutboundRule(infraID, idPrefix, loadBalancerName, infraID),
-		}
 	}
 
 	return lb
 }
 
 // CreateLoadBalancer creates a load balancer (LB) with an outbound rule for guest cluster egress; azure cloud provider will reuse this LB to add a public ip address and the load balancer rules.
-// When outboundType is UserDefinedRouting the outbound rule is omitted and the LB provides no egress.
-func (n *NetworkManager) CreateLoadBalancer(ctx context.Context, resourceGroupName string, infraID string, location string, publicIPAddress *armnetwork.PublicIPAddress, outboundType hyperv1.AzureOutboundType) error {
+// It is not called under UserDefinedRouting, where the cluster owner provides egress and the Azure cloud provider creates this LB on demand instead.
+func (n *NetworkManager) CreateLoadBalancer(ctx context.Context, resourceGroupName string, infraID string, location string, publicIPAddress *armnetwork.PublicIPAddress) error {
 	idPrefix := fmt.Sprintf("subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/loadBalancers", n.subscriptionID, resourceGroupName)
 	loadBalancerName := infraID
 
@@ -982,7 +978,7 @@ func (n *NetworkManager) CreateLoadBalancer(ctx context.Context, resourceGroupNa
 		return fmt.Errorf("failed to create load balancer client, %w", err)
 	}
 
-	loadBalancer := NewLoadBalancer(location, infraID, idPrefix, loadBalancerName, publicIPAddress, outboundType)
+	loadBalancer := NewLoadBalancer(location, infraID, idPrefix, loadBalancerName, publicIPAddress)
 	pollerResp, err := loadBalancerClient.BeginCreateOrUpdate(ctx, resourceGroupName, loadBalancerName, loadBalancer, nil)
 
 	if err != nil {

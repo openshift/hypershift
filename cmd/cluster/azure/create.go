@@ -209,7 +209,7 @@ func (o *RawCreateOptions) Validate(ctx context.Context, coreOpts *core.CreateOp
 		return nil, fmt.Errorf("--oauth-publishing-strategy must be either Route or LoadBalancer")
 	}
 
-	if err := azureinfra.ValidateOutboundType(hyperv1.AzureOutboundType(o.OutboundType)); err != nil {
+	if err := azureinfra.ValidateOutboundType(hyperv1.AzureOutboundType(o.OutboundType), o.SubnetID); err != nil {
 		return nil, err
 	}
 

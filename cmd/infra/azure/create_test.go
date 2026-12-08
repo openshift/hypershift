@@ -289,13 +289,23 @@ func TestValidate(t *testing.T) {
 			errorContains: "--outbound-type must be either LoadBalancer or UserDefinedRouting",
 			description:   "Should reject outbound types the API does not accept",
 		},
-		"When outbound-type is UserDefinedRouting it should pass validation": {
+		"When outbound-type is UserDefinedRouting with a subnet-id it should pass validation": {
+			opts: CreateInfraOptions{
+				BaseDomain:   "example.com",
+				OutboundType: hyperv1.AzureOutboundTypeUserDefinedRouting,
+				SubnetID:     "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/test-subnet",
+			},
+			expectedError: false,
+			description:   "Should accept UserDefinedRouting when the caller brings a subnet that already has egress",
+		},
+		"When outbound-type is UserDefinedRouting without a subnet-id it should return an error": {
 			opts: CreateInfraOptions{
 				BaseDomain:   "example.com",
 				OutboundType: hyperv1.AzureOutboundTypeUserDefinedRouting,
 			},
-			expectedError: false,
-			description:   "Should accept UserDefinedRouting",
+			expectedError: true,
+			errorContains: "--subnet-id is required when --outbound-type is UserDefinedRouting",
+			description:   "Should reject UserDefinedRouting without a subnet, since a freshly created subnet has no egress",
 		},
 		"When outbound-type is LoadBalancer it should pass validation": {
 			opts: CreateInfraOptions{
