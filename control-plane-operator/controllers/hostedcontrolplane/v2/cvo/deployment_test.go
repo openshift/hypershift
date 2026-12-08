@@ -12,12 +12,14 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/common"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	"github.com/openshift/hypershift/support/api"
+	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/testutil"
 	"github.com/openshift/hypershift/support/util/fakeimagemetadataprovider"
 
 	configv1 "github.com/openshift/api/config/v1"
+	libgocrypto "github.com/openshift/library-go/pkg/crypto"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -316,7 +318,7 @@ func extractResourceNames(objects []client.Object) []string {
 	return names
 }
 
-func createTestContext(hcp *hyperv1.HostedControlPlane) component.WorkloadContext {
+func createTestContext(hcp *hyperv1.HostedControlPlane, additionalObjects ...client.Object) component.WorkloadContext {
 	pullSecret := common.PullSecret(hcp.Namespace)
 	pullSecret.Data = map[string][]byte{
 		corev1.DockerConfigJsonKey: []byte(`{"auths":{"test.registry":{"auth":"dGVzdDp0ZXN0"}}}`),
@@ -325,6 +327,7 @@ func createTestContext(hcp *hyperv1.HostedControlPlane) component.WorkloadContex
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(api.Scheme).
 		WithObjects(pullSecret).
+		WithObjects(additionalObjects...).
 		Build()
 
 	fakeImageProvider := &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{
@@ -341,6 +344,13 @@ func createTestContext(hcp *hyperv1.HostedControlPlane) component.WorkloadContex
 		HCP:                   hcp,
 		ReleaseImageProvider:  testutil.FakeImageProvider(),
 		ImageMetadataProvider: fakeImageProvider,
+	}
+}
+
+func featureGateConfigMap(namespace, manifest string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: config.FeatureGateConfigMapName, Namespace: namespace},
+		Data:       map[string]string{config.FeatureGateConfigKey: manifest},
 	}
 }
 
@@ -379,7 +389,7 @@ func TestAdaptDeploymentClusterVersionCapabilities(t *testing.T) {
 			if test.omitConfiguration {
 				hcp.Spec.Configuration = nil
 			}
-			cpContext := createTestContext(hcp)
+			cpContext := createTestContext(hcp, featureGateConfigMap(hcp.Namespace, "{}"))
 			cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion(test.releaseVersion))
 
 			err = (&clusterVersionOperator{}).adaptDeployment(cpContext, deployment)
@@ -408,14 +418,103 @@ func TestAdaptDeploymentClusterVersionCapabilities(t *testing.T) {
 func TestAdaptDeployment(t *testing.T) {
 	t.Parallel()
 
+	const (
+		supportedReleaseVersion   = "5.1.0-rc.0"
+		unsupportedReleaseVersion = "5.0.0"
+		defaultTLSMinVersion      = "--tls-min-version=VersionTLS12"
+		defaultCipherSuites       = "--tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+		tlsGroupsEnabled          = `{"status":{"featureGates":[{"enabled":[{"name":"TLSGroupPreferences"}]}]}}`
+		tlsGroupsDisabled         = `{"status":{"featureGates":[{"disabled":[{"name":"TLSGroupPreferences"}]}]}}`
+	)
+	defaultTLSGroups := "--tls-curve-preferences=4588,29,23,24"
+	if libgocrypto.IsFIPSEnabled() {
+		defaultTLSGroups = "--tls-curve-preferences=23,24"
+	}
+
+	defaultHCP := &hyperv1.HostedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
+		Spec: hyperv1.HostedControlPlaneSpec{
+			Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+		},
+	}
+
+	hcpWithCustomGroups := func(groups []configv1.TLSGroup) *hyperv1.HostedControlPlane {
+		return &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				Configuration: &hyperv1.ClusterConfiguration{APIServer: &configv1.APIServerSpec{
+					TLSSecurityProfile: &configv1.TLSSecurityProfile{
+						Type: configv1.TLSProfileCustomType,
+						Custom: &configv1.CustomTLSProfile{TLSProfileSpec: configv1.TLSProfileSpec{
+							Groups: groups,
+						}},
+					},
+				}},
+			},
+		}
+	}
+
 	testCases := []struct {
 		name                  string
 		hcp                   *hyperv1.HostedControlPlane
+		releaseVersion        string
+		featureGateManifest   string
 		expectedTLSMinVersion string
 		expectedCipherSuites  string
+		expectedTLSGroups     string
+		expectedError         string
 	}{
 		{
-			name: "When TLS profile has empty cipher suites list, it should not add tls-cipher-suites flag",
+			name:                  "When TLS groups are enabled and configuration is omitted, it should use default TLS groups",
+			hcp:                   defaultHCP,
+			releaseVersion:        supportedReleaseVersion,
+			featureGateManifest:   tlsGroupsEnabled,
+			expectedTLSMinVersion: defaultTLSMinVersion,
+			expectedCipherSuites:  defaultCipherSuites,
+			expectedTLSGroups:     defaultTLSGroups,
+		},
+		{
+			name:                  "When the TLS groups feature gate is disabled, it should omit the curve preferences flag",
+			hcp:                   defaultHCP,
+			releaseVersion:        supportedReleaseVersion,
+			featureGateManifest:   tlsGroupsDisabled,
+			expectedTLSMinVersion: defaultTLSMinVersion,
+			expectedCipherSuites:  defaultCipherSuites,
+		},
+		{
+			name:           "When the control plane payload supports TLS groups and the feature gate ConfigMap is missing, it should return an error",
+			hcp:            defaultHCP,
+			releaseVersion: supportedReleaseVersion,
+			expectedError:  "failed to check TLS groups feature gate",
+		},
+		{
+			name:                  "When the control plane payload predates TLS group support and the gate is enabled, it should omit the curve preferences flag",
+			hcp:                   defaultHCP,
+			releaseVersion:        unsupportedReleaseVersion,
+			featureGateManifest:   tlsGroupsEnabled,
+			expectedTLSMinVersion: defaultTLSMinVersion,
+			expectedCipherSuites:  defaultCipherSuites,
+		},
+		{
+			name:                  "When the control plane payload predates TLS group support and the gate is disabled, it should omit the curve preferences flag",
+			hcp:                   defaultHCP,
+			releaseVersion:        unsupportedReleaseVersion,
+			featureGateManifest:   tlsGroupsDisabled,
+			expectedTLSMinVersion: defaultTLSMinVersion,
+			expectedCipherSuites:  defaultCipherSuites,
+		},
+		{
+			name:                  "When the control plane payload predates TLS group support and the feature gate ConfigMap is missing, it should omit the curve preferences flag without error",
+			hcp:                   defaultHCP,
+			releaseVersion:        unsupportedReleaseVersion,
+			expectedTLSMinVersion: defaultTLSMinVersion,
+			expectedCipherSuites:  defaultCipherSuites,
+		},
+		{
+			name:                "When TLS profile has empty cipher suites list, it should not add tls-cipher-suites flag",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
 				Spec: hyperv1.HostedControlPlaneSpec{
@@ -439,7 +538,9 @@ func TestAdaptDeployment(t *testing.T) {
 			expectedCipherSuites:  "",
 		},
 		{
-			name: "When TLS profile has empty MinTLSVersion, it should not add tls-min-version flag",
+			name:                "When TLS profile has empty MinTLSVersion, it should not add tls-min-version flag",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
 				Spec: hyperv1.HostedControlPlaneSpec{
@@ -463,7 +564,9 @@ func TestAdaptDeployment(t *testing.T) {
 			expectedCipherSuites:  "--tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
 		},
 		{
-			name: "When TLS profile has both fields empty, it should not add any TLS flags",
+			name:                "When TLS profile has both fields empty, it should not add any TLS flags",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
 				Spec: hyperv1.HostedControlPlaneSpec{
@@ -487,7 +590,9 @@ func TestAdaptDeployment(t *testing.T) {
 			expectedCipherSuites:  "",
 		},
 		{
-			name: "When TLS profile has both fields set and a single cipher suite, it should add both flags and a single cipher",
+			name:                "When TLS profile has both fields set and a single cipher suite, it should add both flags and a single cipher",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
 				Spec: hyperv1.HostedControlPlaneSpec{
@@ -511,7 +616,9 @@ func TestAdaptDeployment(t *testing.T) {
 			expectedCipherSuites:  "--tls-cipher-suites=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
 		},
 		{
-			name: "When TLS profile has both fields set and multiple cipher suites, it should add both flags and a comma-separated cipher list",
+			name:                "When TLS profile has both fields set and multiple cipher suites, it should add both flags and a comma-separated cipher list",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
 				Spec: hyperv1.HostedControlPlaneSpec{
@@ -538,7 +645,50 @@ func TestAdaptDeployment(t *testing.T) {
 			expectedCipherSuites:  "--tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
 		},
 		{
-			name: "When TLS profile type is Modern, it should set min version to TLS 1.3 and not add cipher suites flag",
+			name:                "When a custom TLS profile has no groups, it should omit the curve preferences flag",
+			hcp:                 hcpWithCustomGroups([]configv1.TLSGroup{}),
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
+		},
+		{
+			name:                "When a custom TLS profile has a configured group, it should pass the curve ID",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
+			hcp: hcpWithCustomGroups([]configv1.TLSGroup{
+				configv1.TLSGroupSecP256r1,
+			}),
+			expectedTLSGroups: "--tls-curve-preferences=23",
+		},
+		{
+			name:                "When a custom TLS profile has only unrecognized groups, it should omit the curve preferences flag",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
+			hcp: hcpWithCustomGroups([]configv1.TLSGroup{
+				"unrecognized-group",
+			}),
+		},
+		{
+			name:                "When TLS group preferences include unrecognized and supported groups, it should pass only supported curve IDs",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
+			hcp: hcpWithCustomGroups([]configv1.TLSGroup{
+				"unrecognized-group", configv1.TLSGroupSecP256r1,
+			}),
+			expectedTLSGroups: "--tls-curve-preferences=23",
+		},
+		{
+			name:                "When a custom TLS profile has groups, it should pass the profile groups as numeric curve IDs",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
+			hcp: hcpWithCustomGroups([]configv1.TLSGroup{
+				configv1.TLSGroupSecP384r1, configv1.TLSGroupSecP256r1,
+			}),
+			expectedTLSGroups: "--tls-curve-preferences=24,23",
+		},
+		{
+			name:                "When TLS profile type is Modern, it should set min version to TLS 1.3 and not add cipher suites flag",
+			releaseVersion:      supportedReleaseVersion,
+			featureGateManifest: tlsGroupsEnabled,
 			hcp: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
 				Spec: hyperv1.HostedControlPlaneSpec{
@@ -555,6 +705,7 @@ func TestAdaptDeployment(t *testing.T) {
 			},
 			expectedTLSMinVersion: "--tls-min-version=VersionTLS13",
 			expectedCipherSuites:  "",
+			expectedTLSGroups:     defaultTLSGroups,
 		},
 	}
 
@@ -566,10 +717,20 @@ func TestAdaptDeployment(t *testing.T) {
 			deployment, err := assets.LoadDeploymentManifest(ComponentName)
 			g.Expect(err).ToNot(HaveOccurred())
 
-			cpContext := createTestContext(tc.hcp)
+			hcp := tc.hcp.DeepCopy()
+			var additionalObjects []client.Object
+			if tc.featureGateManifest != "" {
+				additionalObjects = append(additionalObjects, featureGateConfigMap(hcp.Namespace, tc.featureGateManifest))
+			}
+			cpContext := createTestContext(hcp, additionalObjects...)
+			cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion(tc.releaseVersion))
 
 			cvo := &clusterVersionOperator{}
 			err = cvo.adaptDeployment(cpContext, deployment)
+			if tc.expectedError != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.expectedError)))
+				return
+			}
 			g.Expect(err).ToNot(HaveOccurred())
 
 			container := podspec.FindContainer(ComponentName, deployment.Spec.Template.Spec.Containers)
@@ -585,6 +746,11 @@ func TestAdaptDeployment(t *testing.T) {
 				g.Expect(container.Args).To(ContainElement(tc.expectedCipherSuites))
 			} else {
 				g.Expect(container.Args).ToNot(ContainElement(ContainSubstring("--tls-cipher-suites")))
+			}
+			if tc.expectedTLSGroups != "" {
+				g.Expect(container.Args).To(ContainElement(tc.expectedTLSGroups))
+			} else {
+				g.Expect(container.Args).ToNot(ContainElement(ContainSubstring("--tls-curve-preferences")))
 			}
 		})
 	}

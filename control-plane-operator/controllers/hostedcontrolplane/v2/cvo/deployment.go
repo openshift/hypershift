@@ -112,9 +112,24 @@ func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadC
 		})
 	})
 
-	tlsArgs, err := config.TLSArgs(cpContext.HCP.Spec.Configuration.GetTLSSecurityProfile())
+	profile := cpContext.HCP.Spec.Configuration.GetTLSSecurityProfile()
+	tlsArgs, err := config.TLSArgs(profile)
 	if err != nil {
 		return err
+	}
+
+	if config.VersionSupportsTLSGroups(releaseVersion) {
+		enabled, err := config.TLSGroupsFeatureGateEnabled(cpContext, cpContext.Client, cpContext.HCP.Namespace)
+		if err != nil {
+			return fmt.Errorf("failed to check TLS groups feature gate: %w", err)
+		}
+		if enabled {
+			curveArgs, err := config.TLSCurveArgs(cpContext, profile)
+			if err != nil {
+				return err
+			}
+			tlsArgs = append(tlsArgs, curveArgs...)
+		}
 	}
 
 	podspec.UpdateContainer(ComponentName, deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
