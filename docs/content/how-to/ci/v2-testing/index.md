@@ -9,6 +9,9 @@ for CI reporting and Component Readiness.
   responsibility and retiring the corresponding v1 execution.
 - [CI Pipeline Configuration](ci-pipeline.md): Job infrastructure and integration
   with the openshift/release step registry.
+- [ARO HCP Presubmit Testing](aro-hcp.md): Adding v2 checks or new cluster
+  variants to `e2e-aro-hcp-presubmit` across `openshift/hypershift` and
+  `Azure/ARO-HCP`.
 
 ## Execution model
 
