@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,14 +125,33 @@ func runEdit(cmd *cobra.Command, opts *Options, name string, versionCheck bool) 
 			if errors.As(err, &conflict) {
 				return conflictWithDraft(name, edited, err)
 			}
-			serverErrAttempts++
-			if serverErrAttempts >= maxEditServerErrAttempts {
-				return fmt.Errorf("proxy rejected the update after %d attempts: %w", serverErrAttempts, err)
+			var proxyErr *proxyHTTPError
+			if errors.As(err, &proxyErr) {
+				code := proxyErr.StatusCode()
+				if code >= http.StatusInternalServerError || code == http.StatusForbidden {
+					return fmt.Errorf(
+						"proxy rejected the update (HTTP %d): %s; re-run `hcp from-hub edit %s` to fetch the latest resource versions before retrying",
+						code, strings.TrimSpace(proxyErr.detail), name,
+					)
+				}
+				refreshed, getErr := getResourceBundleFromProxy(cmd.Context(), opts, name)
+				if getErr != nil {
+					return fmt.Errorf("after PUT HTTP %d, refresh from proxy failed: %w", code, getErr)
+				}
+				if refreshed == nil || refreshed.HostedCluster == nil {
+					return fmt.Errorf("after PUT HTTP %d, HostedCluster %q was not found on hosting cluster %q", code, name, opts.HostingCluster)
+				}
+				bundle = refreshed
+				serverErrAttempts++
+				if serverErrAttempts >= maxEditServerErrAttempts {
+					return fmt.Errorf("proxy rejected the update after %d attempts: %w", serverErrAttempts, err)
+				}
+				lastRejectedPut = err
+				serverErrMsg = err.Error() + " (refetched latest objects from the proxy; fix and save again)"
+				content = edited
+				continue
 			}
-			lastRejectedPut = err
-			serverErrMsg = err.Error()
-			content = edited
-			continue
+			return fmt.Errorf("PUT failed: %w", err)
 		}
 
 		for _, line := range changeSummary.Lines() {

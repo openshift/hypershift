@@ -659,7 +659,8 @@ func TestRunEdit(t *testing.T) {
 
 	t.Run("When the proxy returns a conflict, it should save a draft", testRunEditConflict)
 	t.Run("When version-check is disabled, it should skip version metadata", testRunEditVersionCheckDisabled)
-	t.Run("When the proxy PUT fails once, it should retry after showing the error", testRunEditProxyPUTRetry)
+	t.Run("When the proxy PUT fails once with a client error, it should re-GET and retry after showing the error", testRunEditProxyPUTRetry)
+	t.Run("When the proxy PUT fails with 5xx, it should fail fast without re-GET retries", testRunEditPut5xxFailsFast)
 	t.Run("When the user closes the editor after a rejected PUT, it should return an error", testRunEditCloseAfterPUTRejection)
 	t.Run("When the edited file has no effective changes, it should stop", testRunEditNoEffectiveChanges)
 }
@@ -709,6 +710,7 @@ func testRunEditProxyPUTRetry(t *testing.T) {
 	})
 
 	putAttempts := 0
+	getAttempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isHostingVersionMetadataRequest(r) {
 			writeHostingVersionMetadataOK(w)
@@ -716,18 +718,23 @@ func testRunEditProxyPUTRetry(t *testing.T) {
 		}
 		switch r.Method {
 		case http.MethodGet:
+			getAttempts++
+			rv := "9"
+			if getAttempts > 1 {
+				rv = "10"
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"hostedCluster": map[string]any{
 					"apiVersion": "hypershift.openshift.io/v1beta1",
 					"kind":       "HostedCluster",
-					"metadata":   map[string]any{"name": "example", "namespace": "clusters", "resourceVersion": "9"},
+					"metadata":   map[string]any{"name": "example", "namespace": "clusters", "resourceVersion": rv},
 					"spec":       map[string]any{"infraID": "infra-1"},
 				},
 			})
 		case http.MethodPut:
 			putAttempts++
 			if putAttempts == 1 {
-				http.Error(w, "temporary", http.StatusBadGateway)
+				http.Error(w, "bad field", http.StatusBadRequest)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -748,7 +755,52 @@ func testRunEditProxyPUTRetry(t *testing.T) {
 	}, "example", true)
 	require.NoError(t, err)
 	require.Equal(t, 2, putAttempts)
+	require.GreaterOrEqual(t, getAttempts, 2)
 	require.Contains(t, out.String(), "hostedcluster edited")
+}
+
+func testRunEditPut5xxFailsFast(t *testing.T) {
+	stubOpenInEditor(t, []byte(editedHostedClusterYAML), true)
+
+	putAttempts := 0
+	getAttempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHostingVersionMetadataRequest(r) {
+			writeHostingVersionMetadataOK(w)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			getAttempts++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostedCluster": map[string]any{
+					"apiVersion": "hypershift.openshift.io/v1beta1",
+					"kind":       "HostedCluster",
+					"metadata":   map[string]any{"name": "example", "namespace": "clusters", "resourceVersion": "9"},
+					"spec":       map[string]any{"infraID": "infra-1"},
+				},
+			})
+		case http.MethodPut:
+			putAttempts++
+			http.Error(w, "temporary", http.StatusBadGateway)
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	err := runEdit(cmd, &Options{
+		testProxyURL:   server.URL,
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, "example", true)
+	require.Error(t, err)
+	require.Equal(t, 1, putAttempts)
+	require.Equal(t, 1, getAttempts)
+	require.Contains(t, err.Error(), "502")
+	require.Contains(t, err.Error(), "re-run `hcp from-hub edit")
 }
 
 func testRunEditCloseAfterPUTRejection(t *testing.T) {
@@ -773,7 +825,7 @@ func testRunEditCloseAfterPUTRejection(t *testing.T) {
 				},
 			})
 		case http.MethodPut:
-			http.Error(w, "forbidden", http.StatusForbidden)
+			http.Error(w, "bad field", http.StatusBadRequest)
 		default:
 			http.Error(w, "unexpected", http.StatusBadRequest)
 		}
@@ -789,7 +841,7 @@ func testRunEditCloseAfterPUTRejection(t *testing.T) {
 	}, "example", true)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "rejected the last save")
-	require.Contains(t, err.Error(), "403")
+	require.Contains(t, err.Error(), "400")
 }
 
 func testRunEditNoEffectiveChanges(t *testing.T) {

@@ -259,6 +259,23 @@ func TestPutResourceBundle(t *testing.T) {
 		require.Contains(t, string(got.ExtraObjects[0].Raw), "user-ca-bundle")
 	})
 
+	t.Run("When the proxy returns a non-conflict error status, it should return a proxyHTTPError", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "nope", http.StatusBadRequest)
+		}))
+		defer server.Close()
+
+		err := putResourceBundle(context.Background(), &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, "example", &ResourceBundle{HostedCluster: hc})
+		require.Error(t, err)
+		var proxyErr *proxyHTTPError
+		require.ErrorAs(t, err, &proxyErr)
+		require.Equal(t, http.StatusBadRequest, proxyErr.StatusCode())
+	})
+
 	t.Run("When the proxy returns 409, it should return a conflict error", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "conflict", http.StatusConflict)

@@ -165,6 +165,21 @@ func (e *conflictError) Error() string {
 	return fmt.Sprintf("HostedCluster %q changed since it was read (HTTP 409): %s", e.name, strings.TrimSpace(e.detail))
 }
 
+// proxyHTTPError is returned for non-success proxy HTTP responses other than 409.
+type proxyHTTPError struct {
+	name       string
+	statusCode int
+	detail     string
+}
+
+func (e *proxyHTTPError) Error() string {
+	return fmt.Sprintf("proxy returned %d: %s", e.statusCode, strings.TrimSpace(e.detail))
+}
+
+func (e *proxyHTTPError) StatusCode() int {
+	return e.statusCode
+}
+
 // decodeHostedCluster accepts either a raw HostedCluster or the proxy envelope
 // {"hostedCluster": ...} used by from-hub edit and delete.
 func decodeHostedCluster(body []byte) (*hypershiftv1beta1.HostedCluster, error) {
@@ -337,7 +352,11 @@ func putResourceBundle(ctx context.Context, opts *Options, name string, bundle *
 		return &conflictError{name: name, detail: string(raw)}
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("proxy returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &proxyHTTPError{
+			name:       name,
+			statusCode: resp.StatusCode,
+			detail:     string(raw),
+		}
 	}
 	return nil
 }
