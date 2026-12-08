@@ -60,6 +60,11 @@ func TestAzurePlatformConfigClusterSpecs(t *testing.T) {
 			want:    2,
 		},
 		{
+			name:    "When the Azure performance variant is configured, it should request two initial replicas",
+			variant: AzurePerformanceVariant,
+			want:    2,
+		},
+		{
 			name:    "When upgrade Azure variant is configured, it should request two initial replicas",
 			variant: "upgrade",
 			want:    2,
@@ -161,6 +166,12 @@ func TestAzureOAuthLBPrivateCreateArgs(t *testing.T) {
 }
 
 func TestAzurePlatformConfigTestMatrix(t *testing.T) {
+	t.Run("When the default Azure plan runs, it should exclude the performance guest", func(t *testing.T) {
+		plan := (&AzurePlatformConfig{}).DefaultTestPlan()
+		if slices.Contains(plan.TestMatrix.Variants(), AzurePerformanceVariant) {
+			t.Fatal("the performance guest requires an explicit test plan")
+		}
+	})
 	t.Run("When the default Azure plan runs, it should select diagnostics checks on public and private clusters", func(t *testing.T) {
 		matrix := (&AzurePlatformConfig{}).TestMatrix()
 		var foundPublic, foundPrivate, foundBootstrap bool
