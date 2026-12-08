@@ -7,32 +7,45 @@ import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 import yaml
 
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/dependabot-pr-title-reusable.yaml"
 SCRIPT = yaml.safe_load(WORKFLOW.read_text())["jobs"]["prefix-title"]["steps"][0]["run"]
-ENDPOINT = "repos/openshift/hypershift/pulls/123"
+BRANCH = "dependabot/github_actions/astral-sh/setup-uv-10.4.2"
+ENDPOINT = f"repos/openshift/hypershift/pulls?state=open&head=openshift:{quote(BRANCH, safe='')}"
 
 
 class TestDependabotPRTitle(unittest.TestCase):
-    def run_handler(self, title, login="dependabot[bot]", user_id=49699333):
-        pull = {
-            "title": title,
-            "user": {"login": login, "id": user_id},
-            "head": {"sha": "unchanged-head"},
-        }
+    def run_handler(
+        self,
+        title,
+        login="dependabot[bot]",
+        user_id=49699333,
+        pulls=None,
+        number=123,
+    ):
+        if pulls is None:
+            pulls = [
+                {
+                    "number": number,
+                    "title": title,
+                    "user": {"login": login, "id": user_id},
+                }
+            ]
+        env = {"GH_REPO": "openshift/hypershift", "PR_BRANCH": BRANCH}
         with (
-            patch.dict(os.environ, {"GH_REPO": "openshift/hypershift", "PR_NUMBER": "123"}),
-            patch.object(subprocess, "check_output", return_value=json.dumps(pull)) as get,
+            patch.dict(os.environ, env),
+            patch.object(subprocess, "check_output", return_value=json.dumps(pulls)) as lookup,
             patch.object(subprocess, "run") as update,
         ):
             try:
                 exec(compile(SCRIPT, str(WORKFLOW), "exec"), {})
             except SystemExit as exit_result:
                 self.assertEqual(exit_result.code, 0)
-            get.assert_called_once_with(["gh", "api", ENDPOINT])
+            lookup.assert_called_once_with(["gh", "api", ENDPOINT])
         return update
 
     def test_prefixes_title_without_changing_other_pr_fields(self):
@@ -45,7 +58,7 @@ class TestDependabotPRTitle(unittest.TestCase):
             with self.subTest(title=title):
                 update = self.run_handler(title)
                 update.assert_called_once_with(
-                    ["gh", "api", "--method", "PATCH", ENDPOINT, "--input", "-"],
+                    ["gh", "api", "--method", "PATCH", "repos/openshift/hypershift/pulls/123", "--input", "-"],
                     input=json.dumps({"title": f"NO-JIRA: {title}"}),
                     text=True,
                     check=True,
@@ -75,6 +88,26 @@ class TestDependabotPRTitle(unittest.TestCase):
         ):
             with self.subTest(login=login, user_id=user_id):
                 self.run_handler("build(deps): bump dependencies", login, user_id).assert_not_called()
+
+    def test_missing_pull_request_is_ignored(self):
+        self.run_handler("build(deps): bump dependencies", pulls=[]).assert_not_called()
+
+    def test_prefixes_the_dependabot_pull_request_when_the_branch_has_several(self):
+        pulls = [
+            {"number": 900, "title": "manual backport", "user": {"login": "human", "id": 123}},
+            {"number": 123, "title": "build(deps): bump dependencies", "user": {"login": "dependabot[bot]", "id": 49699333}},
+        ]
+        update = self.run_handler(None, pulls=pulls)
+        update.assert_called_once_with(
+            ["gh", "api", "--method", "PATCH", "repos/openshift/hypershift/pulls/123", "--input", "-"],
+            input=json.dumps({"title": "NO-JIRA: build(deps): bump dependencies"}),
+            text=True,
+            check=True,
+        )
+
+    def test_branch_without_a_dependabot_pull_request_is_ignored(self):
+        pulls = [{"number": 900, "title": "manual backport", "user": {"login": "human", "id": 123}}]
+        self.run_handler(None, pulls=pulls).assert_not_called()
 
 
 if __name__ == "__main__":

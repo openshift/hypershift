@@ -2,6 +2,11 @@ name: Prefix Dependabot PR Titles (Reusable)
 
 on:
   workflow_call:
+    inputs:
+      head_branch:
+        description: "Head branch of the Dependabot pull request to prefix"
+        required: true
+        type: string
 
 permissions:
   pull-requests: write
@@ -15,24 +20,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BRANCH: ${{ inputs.head_branch }}
         shell: python3 {0}
         run: |
           import json
           import os
           import subprocess
+          from urllib.parse import quote
 
-          endpoint = f"repos/{os.environ['GH_REPO']}/pulls/{os.environ['PR_NUMBER']}"
-          pull = json.loads(subprocess.check_output(["gh", "api", endpoint]))
-          if pull["user"]["login"] != "dependabot[bot]" or pull["user"]["id"] != 49699333:
+          repo = os.environ["GH_REPO"]
+          owner = repo.split("/", 1)[0]
+          branch = quote(os.environ["PR_BRANCH"], safe="")
+
+          endpoint = f"repos/{repo}/pulls?state=open&head={owner}:{branch}"
+          pulls = json.loads(subprocess.check_output(["gh", "api", endpoint]))
+
+          # Another open pull request can share the head branch; only the
+          # official Dependabot one is eligible. Titles are metadata only, so a
+          # newer head commit does not make the current title stale.
+          bot_pulls = [
+              candidate
+              for candidate in pulls
+              if candidate["user"]["login"] == "dependabot[bot]" and candidate["user"]["id"] == 49699333
+          ]
+          if not bot_pulls:
               raise SystemExit(0)
 
+          pull = bot_pulls[0]
           title = pull["title"]
           if title.startswith("NO-JIRA:"):
               raise SystemExit(0)
 
+          patch_endpoint = f"repos/{repo}/pulls/{pull['number']}"
           subprocess.run(
-              ["gh", "api", "--method", "PATCH", endpoint, "--input", "-"],
+              ["gh", "api", "--method", "PATCH", patch_endpoint, "--input", "-"],
               input=json.dumps({"title": f"NO-JIRA: {title}"}),
               text=True,
               check=True,
