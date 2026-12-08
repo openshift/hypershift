@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/config"
@@ -61,6 +62,10 @@ func (ign *ignitionServer) adaptDeployment(cpContext component.WorkloadContext, 
 
 		if len(tlsArgs) > 0 {
 			c.Args = append(c.Args, tlsArgs...)
+		}
+
+		if featuregates.Gate().Enabled(featuregates.NodeAttestation) {
+			c.Args = append(c.Args, "--enable-node-attestation")
 		}
 
 		podspec.UpsertEnvVar(c, corev1.EnvVar{
