@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 1dfb3cd53c650dd6e8df4f05d844362c07e7e387e8133b3b460a13d4ab858b71
+    hypershift.openshift.io/desired-state-hash: 83a483f549d8ad0a58058878e4ef63053c7b1de0d8b7807cad33e44a5fe4b33a
     image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"catalogs:certified-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"extract-content\")].image"},
       {"from":{"kind":"ImageStreamTag","name":"catalogs:certified-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"rebuild-cache\")].image"},
       {"from":{"kind":"ImageStreamTag","name":"catalogs:certified-operators"},"fieldPath":"spec.template.spec.containers[?(@.name==\"registry\")].image"}]'
@@ -137,6 +137,8 @@ spec:
       - args:
         - --catalog.from=/configs
         - --catalog.to=/extracted-catalog/catalog
+        - --cache.from=/tmp/cache
+        - --cache.to=/extracted-catalog/cache
         command:
         - /utilities/copy-content
         image: from:imagestream
@@ -150,12 +152,20 @@ spec:
         - mountPath: /extracted-catalog
           name: catalog-content
       - args:
-        - serve
-        - /extracted-catalog/catalog
-        - --cache-dir=/extracted-catalog/cache
-        - --cache-only
+        - |
+          set -e
+          catalog=/extracted-catalog/catalog
+          cache=/extracted-catalog/cache
+          if /bin/opm serve "$catalog" --cache-dir="$cache" --cache-only --cache-enforce-integrity=true; then
+            echo "opm cache is consistent with the extracted catalog; keeping shipped cache"
+          else
+            echo "opm cache missing or stale; rebuilding from the extracted catalog"
+            rm -rf "$cache"/* "$cache"/.[!.]* 2>/dev/null || true
+            /bin/opm serve "$catalog" --cache-dir="$cache" --cache-only --cache-enforce-integrity=false
+          fi
         command:
-        - /bin/opm
+        - /bin/sh
+        - -c
         image: from:imagestream
         name: rebuild-cache
         resources: {}
