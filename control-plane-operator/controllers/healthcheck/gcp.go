@@ -37,12 +37,12 @@ var gcpRegionChecker = func(ctx context.Context, project, region string) error {
 // compute client cannot be initialized (e.g. missing credentials file).
 var errComputeClientUnavailable = fmt.Errorf("GCP compute client unavailable")
 
-func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
+func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedControlPlane) (checkOutcome, error) {
 	kasAvailable := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.KubeAPIServerAvailable))
 	if kasAvailable == nil || kasAvailable.Status != metav1.ConditionTrue {
 		setGCPConditions(hcp, metav1.ConditionUnknown, hyperv1.StatusUnknownReason,
 			"Cannot validate GCP credentials while KubeAPIServer is not available")
-		return nil
+		return checkPending, nil
 	}
 
 	if hcp.Spec.Platform.GCP == nil {
@@ -54,7 +54,7 @@ func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedCont
 		// would then persist that False through teardown.
 		setGCPConditions(hcp, metav1.ConditionUnknown, "MissingGCPConfiguration",
 			"GCP platform configuration is missing from HostedControlPlane spec")
-		return fmt.Errorf("GCP platform configuration is missing from HostedControlPlane spec")
+		return checkFailed, fmt.Errorf("GCP platform configuration is missing from HostedControlPlane spec")
 	}
 
 	project := hcp.Spec.Platform.GCP.Project
@@ -63,52 +63,42 @@ func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedCont
 		if errors.Is(err, errComputeClientUnavailable) {
 			setGCPConditions(hcp, metav1.ConditionUnknown, hyperv1.StatusUnknownReason,
 				"GCP compute client is not available")
-			return nil //nolint:nilerr // missing compute client is not a reconciler error; conditions are set to Unknown
+			return checkPending, nil //nolint:nilerr // missing compute client is not a reconciler error; conditions are set to Unknown
 		}
 		if isWIFTokenError(err) {
 			// WIF token exchange failed: the workload identity configuration is
 			// invalid. Credentials cannot be validated because the token cannot
 			// be obtained; mark ValidGCPCredentials as Unknown.
-			setGCPCondition(hcp, hyperv1.ValidGCPWorkloadIdentity, metav1.ConditionFalse,
+			setCondition(hcp, hyperv1.ValidGCPWorkloadIdentity, metav1.ConditionFalse,
 				hyperv1.InvalidIdentityProvider, "GCP Workload Identity Federation token exchange failed")
-			setGCPCondition(hcp, hyperv1.ValidGCPCredentials, metav1.ConditionUnknown,
+			setCondition(hcp, hyperv1.ValidGCPCredentials, metav1.ConditionUnknown,
 				hyperv1.StatusUnknownReason, "Cannot validate GCP credentials: WIF token exchange failed")
-			return fmt.Errorf("error health checking GCP identity provider: %w", err)
+			return checkFailed, fmt.Errorf("error health checking GCP identity provider: %w", err)
 		}
 		if isComputeAuthError(err) {
 			// The WIF token was obtained successfully (WorkloadIdentity is valid)
 			// but the Compute API rejected the resulting credential with HTTP 401.
 			// Only ValidGCPCredentials is False; ValidGCPWorkloadIdentity stays True
 			// because the token exchange itself succeeded.
-			setGCPCondition(hcp, hyperv1.ValidGCPWorkloadIdentity, metav1.ConditionTrue,
+			setCondition(hcp, hyperv1.ValidGCPWorkloadIdentity, metav1.ConditionTrue,
 				hyperv1.AsExpectedReason, "GCP Workload Identity Federation token exchange succeeded")
-			setGCPCondition(hcp, hyperv1.ValidGCPCredentials, metav1.ConditionFalse,
+			setCondition(hcp, hyperv1.ValidGCPCredentials, metav1.ConditionFalse,
 				hyperv1.InvalidIdentityProvider, "GCP credential validation failed: Compute API rejected the credential")
-			return fmt.Errorf("error health checking GCP identity provider: %w", err)
+			return checkFailed, fmt.Errorf("error health checking GCP identity provider: %w", err)
 		}
 
 		setGCPConditions(hcp, metav1.ConditionUnknown, hyperv1.StatusUnknownReason,
 			"GCP API error during credential validation")
-		return fmt.Errorf("error health checking GCP identity provider: %w", err)
+		return checkFailed, fmt.Errorf("error health checking GCP identity provider: %w", err)
 	}
 
 	setGCPConditions(hcp, metav1.ConditionTrue, hyperv1.AsExpectedReason, hyperv1.AllIsWellMessage)
-	return nil
-}
-
-func setGCPCondition(hcp *hyperv1.HostedControlPlane, condType hyperv1.ConditionType, status metav1.ConditionStatus, reason, message string) {
-	meta.SetStatusCondition(&hcp.Status.Conditions, metav1.Condition{
-		Type:               string(condType),
-		ObservedGeneration: hcp.Generation,
-		Status:             status,
-		Reason:             reason,
-		Message:            message,
-	})
+	return checkSucceeded, nil
 }
 
 func setGCPConditions(hcp *hyperv1.HostedControlPlane, status metav1.ConditionStatus, reason, message string) {
-	setGCPCondition(hcp, hyperv1.ValidGCPWorkloadIdentity, status, reason, message)
-	setGCPCondition(hcp, hyperv1.ValidGCPCredentials, status, reason, message)
+	setCondition(hcp, hyperv1.ValidGCPWorkloadIdentity, status, reason, message)
+	setCondition(hcp, hyperv1.ValidGCPCredentials, status, reason, message)
 }
 
 // isWIFTokenError returns true if the error indicates a non-transient WIF
