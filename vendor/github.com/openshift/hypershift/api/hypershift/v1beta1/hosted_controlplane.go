@@ -39,7 +39,12 @@ type HostedControlPlane struct {
 }
 
 // HostedControlPlaneSpec defines the desired state of HostedControlPlane
-// +kubebuilder:validation:XValidation:rule="self.platform.type == 'IBMCloud' ? size(self.services) >= 3 : size(self.services) >= 4",message="spec.services in body should have at least 4 items or 3 for IBMCloud"
+// +kubebuilder:validation:XValidation:rule="self.services == oldSelf.services || self.platform.type == 'IBMCloud' || self.services.exists(s, s.service == 'Ignition')",message="Services list must contain an Ignition service"
+// +kubebuilder:validation:XValidation:rule="self.services == oldSelf.services || self.services.exists(s, s.service == 'APIServer')",message="Services list must contain an APIServer service"
+// +kubebuilder:validation:XValidation:rule="self.services == oldSelf.services || self.services.exists(s, s.service == 'OAuthServer')",message="Services list must contain an OAuthServer service"
+// +kubebuilder:validation:XValidation:rule="self.services == oldSelf.services || self.services.exists(s, s.service == 'Konnectivity')",message="Services list must contain a Konnectivity service"
+// +kubebuilder:validation:XValidation:rule="self.services == oldSelf.services || self.services.all(s, self.services.exists_one(t, t.service == s.service))",message="Each service type must be unique within the Services list."
+// +kubebuilder:validation:XValidation:rule="self.services == oldSelf.services || !((self.platform.type != 'AWS' || self.platform.?aws.endpointAccess.orValue('Public') != 'Private') && (self.platform.type != 'Azure' || self.platform.?azure.topology.orValue('Public') != 'Private') && self.platform.type != 'GCP') || self.services.all(s, s.service != 'APIServer' || s.servicePublishingStrategy.type != 'Route' || (has(s.servicePublishingStrategy.route) && has(s.servicePublishingStrategy.route.hostname)))",message="route.hostname is required for the APIServer service when the API server endpoint is published publicly"
 // +kubebuilder:validation:XValidation:rule="!has(self.operatorConfiguration) || !has(self.operatorConfiguration.clusterNetworkOperator) || !has(self.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork) || !self.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork || self.networking.networkType == 'Other'",message="disableMultiNetwork can only be set to true when networkType is 'Other'"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.secretEncryption) || has(self.secretEncryption)",message="secretEncryption cannot be removed once configured"
 type HostedControlPlaneSpec struct {
@@ -161,7 +166,9 @@ type HostedControlPlaneSpec struct {
 	// services defines metadata about how control plane services are published
 	// in the management cluster.
 	// +required
+	// Max is 6 to account for OIDC;OVNSbDb for backward compatibility though they are no-op.
 	// +kubebuilder:validation:MaxItems=6
+	// +listType=atomic
 	Services []ServicePublishingStrategyMapping `json:"services"`
 
 	// auditWebhook contains metadata for configuring an audit webhook

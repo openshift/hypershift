@@ -6854,6 +6854,7 @@ spec:
                 description: |-
                   services defines metadata about how control plane services are published
                   in the management cluster.
+                  Max is 6 to account for OIDC;OVNSbDb for backward compatibility though they are no-op.
                 items:
                   description: |-
                     ServicePublishingStrategyMapping specifies how individual control plane services endpoints are published for consumption.
@@ -6928,14 +6929,15 @@ spec:
                             hostname:
                               description: |-
                                 hostname is the name of the DNS record that will be created pointing to the Route and passed through to consumers of the service.
-                                If omitted, the value will be inferred from management ingress.Spec.Domain.
+                                If omitted, the value may be inferred from the management cluster ingress domain where the component supports it.
+                                A publicly exposed APIServer requires an explicit hostname.
+                                MaxLength=253 is the RFC 1123 subdomain limit.
                               maxLength: 253
                               minLength: 1
                               type: string
                               x-kubernetes-validations:
-                              - message: hostname must be a valid domain name (e.g.,
-                                  example.com)
-                                rule: self.matches('^(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}$')
+                              - message: hostname must be a lowercase RFC 1123 subdomain
+                                rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                           type: object
                         type:
                           description: |-
@@ -6977,6 +6979,7 @@ spec:
                   type: object
                 maxItems: 6
                 type: array
+                x-kubernetes-list-type: atomic
               sshKey:
                 description: sshKey is a reference to a secret containing the SSH
                   key for the hosted control plane.
@@ -7051,10 +7054,29 @@ spec:
             - sshKey
             type: object
             x-kubernetes-validations:
-            - message: spec.services in body should have at least 4 items or 3 for
-                IBMCloud
-              rule: 'self.platform.type == ''IBMCloud'' ? size(self.services) >= 3
-                : size(self.services) >= 4'
+            - message: Services list must contain an Ignition service
+              rule: self.services == oldSelf.services || self.platform.type == 'IBMCloud'
+                || self.services.exists(s, s.service == 'Ignition')
+            - message: Services list must contain an APIServer service
+              rule: self.services == oldSelf.services || self.services.exists(s, s.service
+                == 'APIServer')
+            - message: Services list must contain an OAuthServer service
+              rule: self.services == oldSelf.services || self.services.exists(s, s.service
+                == 'OAuthServer')
+            - message: Services list must contain a Konnectivity service
+              rule: self.services == oldSelf.services || self.services.exists(s, s.service
+                == 'Konnectivity')
+            - message: Each service type must be unique within the Services list.
+              rule: self.services == oldSelf.services || self.services.all(s, self.services.exists_one(t,
+                t.service == s.service))
+            - message: route.hostname is required for the APIServer service when the
+                API server endpoint is published publicly
+              rule: self.services == oldSelf.services || !((self.platform.type !=
+                'AWS' || self.platform.?aws.endpointAccess.orValue('Public') != 'Private')
+                && (self.platform.type != 'Azure' || self.platform.?azure.topology.orValue('Public')
+                != 'Private') && self.platform.type != 'GCP') || self.services.all(s,
+                s.service != 'APIServer' || s.servicePublishingStrategy.type != 'Route'
+                || (has(s.servicePublishingStrategy.route) && has(s.servicePublishingStrategy.route.hostname)))
             - message: disableMultiNetwork can only be set to true when networkType
                 is 'Other'
               rule: '!has(self.operatorConfiguration) || !has(self.operatorConfiguration.clusterNetworkOperator)

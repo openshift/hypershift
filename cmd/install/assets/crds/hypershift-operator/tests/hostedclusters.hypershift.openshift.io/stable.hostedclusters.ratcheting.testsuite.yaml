@@ -32,7 +32,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -67,7 +68,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -110,7 +112,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -145,7 +148,8 @@ tests:
         - service: APIServer
           servicePublishingStrategy:
             type: Route
-            route: {}
+            route:
+              hostname: api.example.com
         - service: OAuthServer
           servicePublishingStrategy:
             type: Route
@@ -197,7 +201,8 @@ tests:
         services:
         - service: APIServer
           servicePublishingStrategy:
-            route: {}
+            route:
+              hostname: api.example.com
             type: Route
         - service: OAuthServer
           servicePublishingStrategy:
@@ -211,3 +216,206 @@ tests:
           servicePublishingStrategy:
             route: {}
             type: Route
+
+  - name: When changing services on a legacy IBMCloud HostedCluster without Konnectivity it should fail
+    initialCRDPatches:
+      # Drop the Konnectivity required-type rule so a pre-existing IBMCloud
+      # HostedCluster without Konnectivity can be created. After the CRD is
+      # restored, changing services must not use the legacy exemption.
+      - op: remove
+        path: /spec/versions/0/schema/openAPIV3Schema/properties/spec/x-kubernetes-validations/3
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: IBMCloud
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route:
+              hostname: api.example.com
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: IBMCloud
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route:
+              hostname: api.example.com
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route:
+              hostname: oauth.example.com
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "Services list must contain a Konnectivity service"
+
+  - name: When updating release image on a legacy HostedCluster without Ignition it should fail
+    initialCRDPatches:
+      # Drop the Ignition required-type rule so a pre-existing HostedCluster
+      # without Ignition can be created. The remaining spec-level Ignition
+      # rule is optionalOldSelf and is not evaluated on CREATE.
+      - op: remove
+        path: /spec/versions/0/schema/openAPIV3Schema/properties/spec/x-kubernetes-validations/0
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route:
+              hostname: api.example.com
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OVNSbDb
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route:
+              hostname: api.example.com
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OVNSbDb
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "Services list must contain an Ignition service"
+
+  - name: When updating release image on a legacy IBMCloud HostedCluster without Konnectivity it should fail
+    initialCRDPatches:
+      # Drop the Konnectivity required-type rule so a pre-existing IBMCloud
+      # HostedCluster without Konnectivity can be created. After the CRD is
+      # restored, updating release.image must ratchet the unchanged service list.
+      - op: remove
+        path: /spec/versions/0/schema/openAPIV3Schema/properties/spec/x-kubernetes-validations/3
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: IBMCloud
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route:
+              hostname: api.example.com
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: IBMCloud
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.16.0-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route:
+              hostname: api.example.com
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "Services list must contain a Konnectivity service"
+

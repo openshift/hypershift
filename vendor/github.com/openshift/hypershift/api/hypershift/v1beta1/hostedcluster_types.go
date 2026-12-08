@@ -561,7 +561,14 @@ type Capabilities struct {
 
 // HostedClusterSpec is the desired behavior of a HostedCluster.
 
-// +kubebuilder:validation:XValidation:rule="self.platform.type == 'IBMCloud' ? size(self.services) >= 3 : size(self.services) >= 4",message="spec.services in body should have at least 4 items or 3 for IBMCloud"
+// +kubebuilder:validation:XValidation:rule="self.platform.type == 'IBMCloud' || self.services.exists(s, s.service == 'Ignition')",message="Services list must contain an Ignition service"
+// +kubebuilder:validation:XValidation:rule="self.services.exists(s, s.service == 'APIServer')",message="Services list must contain an APIServer service"
+// +kubebuilder:validation:XValidation:rule="self.services.exists(s, s.service == 'OAuthServer')",message="Services list must contain an OAuthServer service"
+// +kubebuilder:validation:XValidation:rule="self.services.exists(s, s.service == 'Konnectivity')",message="Services list must contain a Konnectivity service"
+// +kubebuilder:validation:XValidation:rule="self.services.all(s, self.services.exists_one(t, t.service == s.service))",message="Each service type must be unique within the Services list."
+// +kubebuilder:validation:XValidation:rule="self.services.all(s, !(s.servicePublishingStrategy.type == 'NodePort' && has(s.servicePublishingStrategy.nodePort) && has(s.servicePublishingStrategy.nodePort.address) && has(s.servicePublishingStrategy.nodePort.port) && s.servicePublishingStrategy.nodePort.port > 0) || self.services.exists_one(t, t.servicePublishingStrategy.type == 'NodePort' && has(t.servicePublishingStrategy.nodePort) && has(t.servicePublishingStrategy.nodePort.address) && has(t.servicePublishingStrategy.nodePort.port) && t.servicePublishingStrategy.nodePort.port > 0 && t.servicePublishingStrategy.nodePort.address == s.servicePublishingStrategy.nodePort.address && t.servicePublishingStrategy.nodePort.port == s.servicePublishingStrategy.nodePort.port))",message="Each nodePort publishingStrategy address and port must be unique within the Services list."
+// +kubebuilder:validation:XValidation:rule="self.services.all(s, !(s.servicePublishingStrategy.type == 'Route' && has(s.servicePublishingStrategy.route) && has(s.servicePublishingStrategy.route.hostname)) || self.services.exists_one(t, t.servicePublishingStrategy.type == 'Route' && has(t.servicePublishingStrategy.route) && has(t.servicePublishingStrategy.route.hostname) && t.servicePublishingStrategy.route.hostname == s.servicePublishingStrategy.route.hostname))",message="Each route publishingStrategy 'hostname' must be unique within the Services list."
+// +kubebuilder:validation:XValidation:rule="(self.platform.type != 'AWS' || self.platform.?aws.endpointAccess.orValue('Public') != 'Private') && (self.platform.type != 'Azure' || self.platform.?azure.topology.orValue('Public') != 'Private') && self.platform.type != 'GCP' ? (self.services.all(s, s.service != 'APIServer' || s.servicePublishingStrategy.type != 'Route' || (has(s.servicePublishingStrategy.route) && has(s.servicePublishingStrategy.route.hostname)))) : true",message="route.hostname is required for the APIServer service when the API server endpoint is published publicly"
 // +kubebuilder:validation:XValidation:rule=`self.platform.type != "IBMCloud" ? self.services == oldSelf.services : true`, message="Services is immutable. Changes might result in unpredictable and disruptive behavior."
 // +kubebuilder:validation:XValidation:rule=`self.platform.type != "Azure" || self.platform.?azure.azureAuthenticationConfig.azureAuthenticationConfigType.orValue("") == "WorkloadIdentities" || self.services.exists(s, s.service == "OAuthServer" && s.servicePublishingStrategy.type == "Route")`,message="Azure managed platform (ARO HCP) requires OAuthServer to use Route"
 // +kubebuilder:validation:XValidation:rule=`self.platform.type != "Azure" || self.platform.?azure.azureAuthenticationConfig.azureAuthenticationConfigType.orValue("") != "WorkloadIdentities" || self.services.exists(s, s.service == "OAuthServer" && (s.servicePublishingStrategy.type == "Route" || s.servicePublishingStrategy.type == "LoadBalancer"))`,message="Self-managed Azure requires OAuthServer to use Route or LoadBalancer"
@@ -708,12 +715,7 @@ type HostedClusterSpec struct {
 	// Max is 6 to account for OIDC;OVNSbDb for backward compatibility though they are no-op.
 	//
 	// +kubebuilder:validation:MaxItems=6
-	// +kubebuilder:validation:ListType=atomic
-	// -kubebuilder:validation:XValidation:rule="self.all(s, !(s.service == 'APIServer' && s.servicePublishingStrategy.type == 'Route') || has(s.servicePublishingStrategy.route.hostname))",message="If serviceType is 'APIServer' and publishing strategy is 'Route', then hostname must be set"
-	// -kubebuilder:validation:XValidation:rule="self.platform.type == 'IBMCloud' ? ['APIServer', 'OAuthServer', 'Konnectivity'].all(requiredType, self.exists(s, s.service == requiredType))",message="Services list must contain at least 'APIServer', 'OAuthServer', and 'Konnectivity' service types" : ['APIServer', 'OAuthServer', 'Konnectivity', 'Ignition'].all(requiredType, self.exists(s, s.service == requiredType))",message="Services list must contain at least 'APIServer', 'OAuthServer', 'Konnectivity', and 'Ignition' service types"
-	// -kubebuilder:validation:XValidation:rule="self.filter(s, s.servicePublishingStrategy.type == 'Route' && has(s.servicePublishingStrategy.route) && has(s.servicePublishingStrategy.route.hostname)).all(x, self.filter(y, y.servicePublishingStrategy.type == 'Route' && (has(y.servicePublishingStrategy.route) && has(y.servicePublishingStrategy.route.hostname) && y.servicePublishingStrategy.route.hostname == x.servicePublishingStrategy.route.hostname)).size() <= 1)",message="Each route publishingStrategy 'hostname' must be unique within the Services list."
-	// -kubebuilder:validation:XValidation:rule="self.filter(s, s.servicePublishingStrategy.type == 'NodePort' && has(s.servicePublishingStrategy.nodePort) && has(s.servicePublishingStrategy.nodePort.address) && has(s.servicePublishingStrategy.nodePort.port)).all(x, self.filter(y, y.servicePublishingStrategy.type == 'NodePort' && (has(y.servicePublishingStrategy.nodePort) && has(y.servicePublishingStrategy.nodePort.address) && y.servicePublishingStrategy.nodePort.address == x.servicePublishingStrategy.nodePort.address && has(y.servicePublishingStrategy.nodePort.port) && y.servicePublishingStrategy.nodePort.port == x.servicePublishingStrategy.nodePort.port )).size() <= 1)",message="Each nodePort publishingStrategy 'nodePort' and 'hostname' must be unique within the Services list."
-	// TODO(alberto): this breaks the cost budget for < 4.17. We should figure why and enable it back. And If not fixable, consider imposing a minimum version on the management cluster.
+	// +listType=atomic
 	// +required
 	// +immutable
 	Services []ServicePublishingStrategyMapping `json:"services"`
@@ -1216,8 +1218,10 @@ type LoadBalancerPublishingStrategy struct {
 // RoutePublishingStrategy specifies options for exposing a service as a Route.
 type RoutePublishingStrategy struct {
 	// hostname is the name of the DNS record that will be created pointing to the Route and passed through to consumers of the service.
-	// If omitted, the value will be inferred from management ingress.Spec.Domain.
-	// +kubebuilder:validation:XValidation:rule=`self.matches('^(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}$')`,message="hostname must be a valid domain name (e.g., example.com)"
+	// If omitted, the value may be inferred from the management cluster ingress domain where the component supports it.
+	// A publicly exposed APIServer requires an explicit hostname.
+	// +kubebuilder:validation:XValidation:rule=`self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')`,message="hostname must be a lowercase RFC 1123 subdomain"
+	// MaxLength=253 is the RFC 1123 subdomain limit.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:MinLength=1
 	// +optional
