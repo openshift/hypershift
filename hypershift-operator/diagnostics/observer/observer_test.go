@@ -41,12 +41,12 @@ const (
 
 func TestObserver_Observe(t *testing.T) {
 	type observation struct {
-		prepare            func(*hyperv1.UpgradeReadiness, *corev1.Node, *policyv1.PodDisruptionBudget)
+		prepare            func(*hyperv1.DataPlaneDiagnosticsReport, *corev1.Node, *policyv1.PodDisruptionBudget)
 		guestList          interceptor.Funcs
 		managementObjects  []crclient.Object
 		omitReport         bool
 		expectedGuestCalls int
-		expectedCoverage   hyperv1.UpgradeReadinessCoverage
+		expectedCoverage   hyperv1.DataPlaneDiagnosticsReportCoverage
 		expectedCount      int
 	}
 	tests := []struct {
@@ -60,15 +60,15 @@ func TestObserver_Observe(t *testing.T) {
 		{
 			name: "When observation is disabled, it should skip all guest reads",
 			observation: observation{
-				prepare: func(report *hyperv1.UpgradeReadiness, _ *corev1.Node, _ *policyv1.PodDisruptionBudget) {
-					report.Spec.ObservationPolicy = hyperv1.UpgradeReadinessObservationPolicyDisabled
+				prepare: func(report *hyperv1.DataPlaneDiagnosticsReport, _ *corev1.Node, _ *policyv1.PodDisruptionBudget) {
+					report.Spec.ObservationPolicy = hyperv1.DataPlaneDiagnosticsReportObservationPolicyDisabled
 				},
 			},
 		},
 		{
 			name: "When the owner refers to a different hosted control plane, it should skip all guest reads",
 			observation: observation{
-				prepare: func(report *hyperv1.UpgradeReadiness, _ *corev1.Node, _ *policyv1.PodDisruptionBudget) {
+				prepare: func(report *hyperv1.DataPlaneDiagnosticsReport, _ *corev1.Node, _ *policyv1.PodDisruptionBudget) {
 					report.OwnerReferences[0].UID = "different-hosted-control-plane"
 				},
 			},
@@ -77,29 +77,29 @@ func TestObserver_Observe(t *testing.T) {
 			name: "When a worker has a structural blocker, it should publish the budget and a name-free feedback snapshot",
 			observation: observation{
 				expectedGuestCalls: 3,
-				expectedCoverage:   hyperv1.UpgradeReadinessCoverageComplete,
+				expectedCoverage:   hyperv1.DataPlaneDiagnosticsReportCoverageComplete,
 				expectedCount:      1,
 			},
 		},
 		{
 			name: "When a workload can be evicted, it should replace an earlier warning with complete empty feedback",
 			observation: observation{
-				prepare: func(report *hyperv1.UpgradeReadiness, _ *corev1.Node, budget *policyv1.PodDisruptionBudget) {
+				prepare: func(report *hyperv1.DataPlaneDiagnosticsReport, _ *corev1.Node, budget *policyv1.PodDisruptionBudget) {
 					report.Status.FeedbackSnapshot = "earlier accepted report"
 					budget.Status.DisruptionsAllowed = 1
 				},
 				expectedGuestCalls: 1,
-				expectedCoverage:   hyperv1.UpgradeReadinessCoverageComplete,
+				expectedCoverage:   hyperv1.DataPlaneDiagnosticsReportCoverageComplete,
 			},
 		},
 		{
 			name: "When the blocking budget has not observed its generation, it should report partial coverage without listing pods",
 			observation: observation{
-				prepare: func(_ *hyperv1.UpgradeReadiness, _ *corev1.Node, budget *policyv1.PodDisruptionBudget) {
+				prepare: func(_ *hyperv1.DataPlaneDiagnosticsReport, _ *corev1.Node, budget *policyv1.PodDisruptionBudget) {
 					budget.Generation++
 				},
 				expectedGuestCalls: 1,
-				expectedCoverage:   hyperv1.UpgradeReadinessCoveragePartial,
+				expectedCoverage:   hyperv1.DataPlaneDiagnosticsReportCoveragePartial,
 			},
 		},
 		{
@@ -109,17 +109,17 @@ func TestObserver_Observe(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "custom-drain"},
 				}},
 				expectedGuestCalls: 1,
-				expectedCoverage:   hyperv1.UpgradeReadinessCoveragePartial,
+				expectedCoverage:   hyperv1.DataPlaneDiagnosticsReportCoveragePartial,
 			},
 		},
 		{
 			name: "When the node does not match the machine, it should mark coverage partial without asserting a blocker",
 			observation: observation{
-				prepare: func(_ *hyperv1.UpgradeReadiness, node *corev1.Node, _ *policyv1.PodDisruptionBudget) {
+				prepare: func(_ *hyperv1.DataPlaneDiagnosticsReport, node *corev1.Node, _ *policyv1.PodDisruptionBudget) {
 					node.Spec.ProviderID = "aws:///us-east-1a/i-02f8950ce387928a4"
 				},
 				expectedGuestCalls: 3,
-				expectedCoverage:   hyperv1.UpgradeReadinessCoveragePartial,
+				expectedCoverage:   hyperv1.DataPlaneDiagnosticsReportCoveragePartial,
 			},
 		},
 		{
@@ -135,7 +135,7 @@ func TestObserver_Observe(t *testing.T) {
 					return nil
 				}},
 				expectedGuestCalls: 3,
-				expectedCoverage:   hyperv1.UpgradeReadinessCoveragePartial,
+				expectedCoverage:   hyperv1.DataPlaneDiagnosticsReportCoveragePartial,
 				expectedCount:      1,
 			},
 		},
@@ -146,7 +146,7 @@ func TestObserver_Observe(t *testing.T) {
 					return errors.New("guest currently unreachable")
 				}},
 				expectedGuestCalls: 1,
-				expectedCoverage:   hyperv1.UpgradeReadinessCoverageUnavailable,
+				expectedCoverage:   hyperv1.DataPlaneDiagnosticsReportCoverageUnavailable,
 			},
 		},
 	}
@@ -206,7 +206,7 @@ func TestObserver_Observe(t *testing.T) {
 			if test.omitReport {
 				return
 			}
-			current := &hyperv1.UpgradeReadiness{}
+			current := &hyperv1.DataPlaneDiagnosticsReport{}
 			g.Expect(management.Get(t.Context(), crclient.ObjectKeyFromObject(report), current)).To(Succeed())
 			if test.expectedCoverage == "" {
 				g.Expect(current.Status.FeedbackSnapshot).To(BeEmpty())
@@ -218,7 +218,7 @@ func TestObserver_Observe(t *testing.T) {
 			g.Expect(check.Findings).To(HaveLen(test.expectedCount))
 			g.Expect(check.ExpiresAt.Sub(check.CheckedAt.Time)).To(Equal(observationLifetime))
 			if test.expectedCount == 1 {
-				g.Expect(check.Findings[0]).To(Equal(hyperv1.UpgradeReadinessFinding{Namespace: testWorkloadNamespace, Name: testBudgetName}))
+				g.Expect(check.Findings[0]).To(Equal(hyperv1.DataPlaneDiagnosticsReportFinding{Namespace: testWorkloadNamespace, Name: testBudgetName}))
 			}
 			g.Expect(current.Status.FeedbackSnapshot).NotTo(ContainSubstring(testWorkloadNamespace))
 			g.Expect(current.Status.FeedbackSnapshot).NotTo(ContainSubstring(testBudgetName))
@@ -229,7 +229,7 @@ func TestObserver_Observe(t *testing.T) {
 				HostedControlPlaneUID: hostedControlPlane.UID,
 				ReportUID:             report.UID,
 				ObservedGeneration:    report.Generation,
-				CheckName:             hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+				CheckName:             hyperv1.DataPlaneDiagnosticsReportStructuralPodDisruptionBudgetDrain,
 				CheckedAt:             check.CheckedAt, ExpiresAt: check.ExpiresAt, Coverage: test.expectedCoverage,
 				Scope: "Cluster", BlockingPodDisruptionBudgetCount: test.expectedCount,
 			}))
@@ -241,62 +241,62 @@ func TestObserver_Publish(t *testing.T) {
 	now := metav1.Now()
 	tests := []struct {
 		name             string
-		change           func(*hyperv1.HostedControlPlane, *hyperv1.UpgradeReadiness)
-		check            *hyperv1.UpgradeReadinessCheck
+		change           func(*hyperv1.HostedControlPlane, *hyperv1.DataPlaneDiagnosticsReport)
+		check            *hyperv1.DataPlaneDiagnosticsReportCheck
 		concurrentOptOut bool
 		expectConflict   bool
 	}{
 		{
 			name: "When the report has been disabled since the scan began, it should leave the previous status untouched",
-			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.UpgradeReadiness) {
-				current.Spec.ObservationPolicy = hyperv1.UpgradeReadinessObservationPolicyDisabled
+			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.DataPlaneDiagnosticsReport) {
+				current.Spec.ObservationPolicy = hyperv1.DataPlaneDiagnosticsReportObservationPolicyDisabled
 			},
 		},
 		{
 			name: "When the report has been recreated with the same generation, it should leave the previous status untouched",
-			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.UpgradeReadiness) {
+			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.DataPlaneDiagnosticsReport) {
 				current.UID = "replacement-report"
 			},
 		},
 		{
 			name: "When the report generation has changed, it should leave the previous status untouched",
-			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.UpgradeReadiness) {
+			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.DataPlaneDiagnosticsReport) {
 				current.Generation++
 			},
 		},
 		{
 			name: "When the hosted control plane has been replaced, it should leave the previous status untouched",
-			change: func(current *hyperv1.HostedControlPlane, _ *hyperv1.UpgradeReadiness) {
+			change: func(current *hyperv1.HostedControlPlane, _ *hyperv1.DataPlaneDiagnosticsReport) {
 				current.UID = "replacement-control-plane"
 			},
 		},
 		{
 			name: "When there is already a newer observation, it should leave the previous status untouched",
-			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.UpgradeReadiness) {
+			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.DataPlaneDiagnosticsReport) {
 				current.Status.ObservedGeneration = current.Generation
-				current.Status.Checks = []hyperv1.UpgradeReadinessCheck{{
-					Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+				current.Status.Checks = []hyperv1.DataPlaneDiagnosticsReportCheck{{
+					Name:      hyperv1.DataPlaneDiagnosticsReportStructuralPodDisruptionBudgetDrain,
 					CheckedAt: metav1.NewTime(now.Add(time.Minute)),
 				}}
 			},
 		},
 		{
 			name: "When an incomplete scan finds nothing, it should retain a fresh blocking finding",
-			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.UpgradeReadiness) {
+			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.DataPlaneDiagnosticsReport) {
 				current.Status.ObservedGeneration = current.Generation
-				current.Status.Checks = []hyperv1.UpgradeReadinessCheck{{
-					Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+				current.Status.Checks = []hyperv1.DataPlaneDiagnosticsReportCheck{{
+					Name:      hyperv1.DataPlaneDiagnosticsReportStructuralPodDisruptionBudgetDrain,
 					CheckedAt: metav1.NewTime(now.Add(-time.Minute)),
 					ExpiresAt: metav1.NewTime(now.Add(time.Minute)),
-					Coverage:  hyperv1.UpgradeReadinessCoverageComplete,
-					Findings:  []hyperv1.UpgradeReadinessFinding{{Namespace: "team", Name: "web"}},
+					Coverage:  hyperv1.DataPlaneDiagnosticsReportCoverageComplete,
+					Findings:  []hyperv1.DataPlaneDiagnosticsReportFinding{{Namespace: "team", Name: "web"}},
 				}}
 			},
-			check: &hyperv1.UpgradeReadinessCheck{
-				Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+			check: &hyperv1.DataPlaneDiagnosticsReportCheck{
+				Name:      hyperv1.DataPlaneDiagnosticsReportStructuralPodDisruptionBudgetDrain,
 				CheckedAt: now,
 				ExpiresAt: metav1.NewTime(now.Add(5 * time.Minute)),
-				Coverage:  hyperv1.UpgradeReadinessCoveragePartial,
+				Coverage:  hyperv1.DataPlaneDiagnosticsReportCoveragePartial,
 			},
 		},
 		{
@@ -318,11 +318,11 @@ func TestObserver_Publish(t *testing.T) {
 				WithObjects(currentControlPlane, currentReport)
 			if test.concurrentOptOut {
 				builder.WithInterceptorFuncs(interceptor.Funcs{SubResourcePatch: func(ctx context.Context, client crclient.Client, name string, object crclient.Object, patch crclient.Patch, options ...crclient.SubResourcePatchOption) error {
-					enrollment := &hyperv1.UpgradeReadiness{}
+					enrollment := &hyperv1.DataPlaneDiagnosticsReport{}
 					if err := client.Get(ctx, crclient.ObjectKeyFromObject(object), enrollment); err != nil {
 						return err
 					}
-					enrollment.Spec.ObservationPolicy = hyperv1.UpgradeReadinessObservationPolicyDisabled
+					enrollment.Spec.ObservationPolicy = hyperv1.DataPlaneDiagnosticsReportObservationPolicyDisabled
 					enrollment.Generation++
 					if err := client.Update(ctx, enrollment); err != nil {
 						return err
@@ -336,7 +336,7 @@ func TestObserver_Publish(t *testing.T) {
 				hostedControlPlane:      crclient.ObjectKeyFromObject(hostedControlPlane),
 				expectedControlPlaneUID: hostedControlPlane.UID,
 			}
-			publishCheck := hyperv1.UpgradeReadinessCheck{Name: hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain, CheckedAt: now}
+			publishCheck := hyperv1.DataPlaneDiagnosticsReportCheck{Name: hyperv1.DataPlaneDiagnosticsReportStructuralPodDisruptionBudgetDrain, CheckedAt: now}
 			if test.check != nil {
 				publishCheck = *test.check
 			}
@@ -346,7 +346,7 @@ func TestObserver_Publish(t *testing.T) {
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
 			}
-			stored := &hyperv1.UpgradeReadiness{}
+			stored := &hyperv1.DataPlaneDiagnosticsReport{}
 			g.Expect(management.Get(t.Context(), crclient.ObjectKeyFromObject(report), stored)).To(Succeed())
 			g.Expect(stored.Status.FeedbackSnapshot).To(Equal("existing snapshot"))
 		})
@@ -359,11 +359,11 @@ func TestObserver_Start(t *testing.T) {
 		err  error
 	}{
 		{name: "When the CustomResourceDefinition has not been installed, it should return normally at shutdown",
-			err: apierrors.NewNotFound(schema.GroupResource{Group: hyperv1.GroupVersion.Group, Resource: "upgradereadinesses"}, hyperv1.UpgradeReadinessName)},
+			err: apierrors.NewNotFound(schema.GroupResource{Group: hyperv1.GroupVersion.Group, Resource: "dataplanediagnosticsreports"}, hyperv1.DataPlaneDiagnosticsReportName)},
 		{name: "When the discovery mapper cannot find the kind, it should return normally at shutdown",
-			err: &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: hyperv1.GroupVersion.Group, Kind: "UpgradeReadiness"}}},
+			err: &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: hyperv1.GroupVersion.Group, Kind: "DataPlaneDiagnosticsReport"}}},
 		{name: "When permission to read the report is denied, it should return normally at shutdown",
-			err: apierrors.NewForbidden(schema.GroupResource{Group: hyperv1.GroupVersion.Group, Resource: "upgradereadinesses"}, hyperv1.UpgradeReadinessName, errors.New("read forbidden"))},
+			err: apierrors.NewForbidden(schema.GroupResource{Group: hyperv1.GroupVersion.Group, Resource: "dataplanediagnosticsreports"}, hyperv1.DataPlaneDiagnosticsReportName, errors.New("read forbidden"))},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -511,7 +511,7 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	return scheme
 }
 
-func testEnrollment() (*hyperv1.HostedControlPlane, *hyperv1.UpgradeReadiness) {
+func testEnrollment() (*hyperv1.HostedControlPlane, *hyperv1.DataPlaneDiagnosticsReport) {
 	hostedControlPlane := &hyperv1.HostedControlPlane{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: testNamespace, Name: testControlPlaneName, UID: types.UID("hosted-control-plane"),
@@ -519,15 +519,15 @@ func testEnrollment() (*hyperv1.HostedControlPlane, *hyperv1.UpgradeReadiness) {
 		},
 		Spec: hyperv1.HostedControlPlaneSpec{Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform}},
 	}
-	return hostedControlPlane, &hyperv1.UpgradeReadiness{
+	return hostedControlPlane, &hyperv1.DataPlaneDiagnosticsReport{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: testNamespace, Name: hyperv1.UpgradeReadinessName, UID: types.UID("upgrade-readiness-report"), Generation: 1,
+			Namespace: testNamespace, Name: hyperv1.DataPlaneDiagnosticsReportName, UID: types.UID("data-plane-diagnostics-report"), Generation: 1,
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: hyperv1.GroupVersion.String(), Kind: "HostedControlPlane",
 				Name: hostedControlPlane.Name, UID: hostedControlPlane.UID, Controller: ptr.To(true),
 			}},
 		},
-		Spec: hyperv1.UpgradeReadinessSpec{ObservationPolicy: hyperv1.UpgradeReadinessObservationPolicyEnabled},
+		Spec: hyperv1.DataPlaneDiagnosticsReportSpec{ObservationPolicy: hyperv1.DataPlaneDiagnosticsReportObservationPolicyEnabled},
 	}
 }
 

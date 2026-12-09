@@ -30,7 +30,7 @@ const (
 	enrollmentPollInterval = 5 * time.Second
 )
 
-var errEnrollmentChanged = errors.New("upgrade readiness enrollment changed during the scan")
+var errEnrollmentChanged = errors.New("data plane diagnostics enrollment changed during the scan")
 
 type observer struct {
 	managementReader        crclient.Reader
@@ -47,7 +47,7 @@ func (o *observer) Start(ctx context.Context) error {
 		if err := o.observe(ctx); err != nil && ctx.Err() == nil {
 			// Error bodies can contain names from the customer cluster. Keep
 			// names in the management-side report and log only the reason.
-			log.V(1).Info("Upgrade readiness observation could not be published", "reason", apierrors.ReasonForError(err))
+			log.V(1).Info("Data plane diagnostics observation could not be published", "reason", apierrors.ReasonForError(err))
 		}
 	}, observationInterval, observationJitter, true)
 	return nil
@@ -61,7 +61,7 @@ func (o *observer) observe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if report.Spec.ObservationPolicy != hyperv1.UpgradeReadinessObservationPolicyEnabled || !report.DeletionTimestamp.IsZero() {
+	if report.Spec.ObservationPolicy != hyperv1.DataPlaneDiagnosticsReportObservationPolicyEnabled || !report.DeletionTimestamp.IsZero() {
 		return nil
 	}
 
@@ -122,19 +122,19 @@ func (o *observer) observe(ctx context.Context) error {
 		return nil
 	}
 
-	check.Name = hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain
+	check.Name = hyperv1.DataPlaneDiagnosticsReportStructuralPodDisruptionBudgetDrain
 	check.CheckedAt = checkedAt
 	check.ExpiresAt = metav1.NewTime(checkedAt.Add(observationLifetime))
 	return o.publish(ctx, report, hostedControlPlane.UID, check)
 }
 
-func (o *observer) readReport(ctx context.Context) (*hyperv1.UpgradeReadiness, error) {
+func (o *observer) readReport(ctx context.Context) (*hyperv1.DataPlaneDiagnosticsReport, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	report := &hyperv1.UpgradeReadiness{}
+	report := &hyperv1.DataPlaneDiagnosticsReport{}
 	err := o.managementReader.Get(ctx, types.NamespacedName{
 		Namespace: o.hostedControlPlane.Namespace,
-		Name:      hyperv1.UpgradeReadinessName,
+		Name:      hyperv1.DataPlaneDiagnosticsReportName,
 	}, report)
 	return report, err
 }
@@ -147,7 +147,7 @@ func (o *observer) readHostedControlPlane(ctx context.Context) (*hyperv1.HostedC
 	return hostedControlPlane, err
 }
 
-func (o *observer) matchesEnrollment(report *hyperv1.UpgradeReadiness, hcp *hyperv1.HostedControlPlane) bool {
+func (o *observer) matchesEnrollment(report *hyperv1.DataPlaneDiagnosticsReport, hcp *hyperv1.HostedControlPlane) bool {
 	if hcp.UID == "" || hcp.UID != o.expectedControlPlaneUID ||
 		hcp.Spec.Platform.Type != hyperv1.AWSPlatform || !hcp.DeletionTimestamp.IsZero() ||
 		hcp.Annotations[diagnostics.EnrollmentAnnotation] != "true" {
@@ -160,25 +160,25 @@ func (o *observer) matchesEnrollment(report *hyperv1.UpgradeReadiness, hcp *hype
 		report.Namespace == hcp.Namespace && owner.Name == hcp.Name && owner.UID == hcp.UID
 }
 
-func sameEnrollment(current, previous *hyperv1.UpgradeReadiness) bool {
-	return current.Spec.ObservationPolicy == hyperv1.UpgradeReadinessObservationPolicyEnabled && current.DeletionTimestamp.IsZero() &&
+func sameEnrollment(current, previous *hyperv1.DataPlaneDiagnosticsReport) bool {
+	return current.Spec.ObservationPolicy == hyperv1.DataPlaneDiagnosticsReportObservationPolicyEnabled && current.DeletionTimestamp.IsZero() &&
 		current.UID != "" && current.UID == previous.UID && current.Generation == previous.Generation
 }
 
 type feedbackSnapshot struct {
-	Version                          int                               `json:"version"`
-	HostedControlPlaneUID            types.UID                         `json:"hostedControlPlaneUID"`
-	ReportUID                        types.UID                         `json:"reportUID"`
-	ObservedGeneration               int64                             `json:"observedGeneration"`
-	CheckName                        hyperv1.UpgradeReadinessCheckName `json:"checkName"`
-	CheckedAt                        metav1.Time                       `json:"checkedAt"`
-	ExpiresAt                        metav1.Time                       `json:"expiresAt"`
-	Coverage                         hyperv1.UpgradeReadinessCoverage  `json:"coverage"`
-	Scope                            string                            `json:"scope"`
-	BlockingPodDisruptionBudgetCount int                               `json:"blockingPodDisruptionBudgetCount"`
+	Version                          int                                         `json:"version"`
+	HostedControlPlaneUID            types.UID                                   `json:"hostedControlPlaneUID"`
+	ReportUID                        types.UID                                   `json:"reportUID"`
+	ObservedGeneration               int64                                       `json:"observedGeneration"`
+	CheckName                        hyperv1.DataPlaneDiagnosticsReportCheckName `json:"checkName"`
+	CheckedAt                        metav1.Time                                 `json:"checkedAt"`
+	ExpiresAt                        metav1.Time                                 `json:"expiresAt"`
+	Coverage                         hyperv1.DataPlaneDiagnosticsReportCoverage  `json:"coverage"`
+	Scope                            string                                      `json:"scope"`
+	BlockingPodDisruptionBudgetCount int                                         `json:"blockingPodDisruptionBudgetCount"`
 }
 
-func (o *observer) publish(ctx context.Context, report *hyperv1.UpgradeReadiness, controlPlaneUID types.UID, check hyperv1.UpgradeReadinessCheck) error {
+func (o *observer) publish(ctx context.Context, report *hyperv1.DataPlaneDiagnosticsReport, controlPlaneUID types.UID, check hyperv1.DataPlaneDiagnosticsReportCheck) error {
 	current, err := o.readReport(ctx)
 	if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 		return nil
@@ -209,7 +209,7 @@ func (o *observer) publish(ctx context.Context, report *hyperv1.UpgradeReadiness
 	// An incomplete scan that found nothing must not clear a still-fresh
 	// confirmed finding. Only a fresh Complete scan with no findings clears a
 	// warning; otherwise retain the previous observation and its original expiry.
-	if check.Coverage != hyperv1.UpgradeReadinessCoverageComplete && len(check.Findings) == 0 {
+	if check.Coverage != hyperv1.DataPlaneDiagnosticsReportCoverageComplete && len(check.Findings) == 0 {
 		for _, previousCheck := range current.Status.Checks {
 			if previousCheck.Name == check.Name && len(previousCheck.Findings) > 0 && check.CheckedAt.Before(&previousCheck.ExpiresAt) {
 				return nil
@@ -232,14 +232,14 @@ func (o *observer) publish(ctx context.Context, report *hyperv1.UpgradeReadiness
 	if err != nil {
 		return err
 	}
-	if len(payload) > hyperv1.UpgradeReadinessMaxFeedbackSnapshotLength {
-		return errors.New("upgrade readiness feedback exceeds the snapshot limit")
+	if len(payload) > hyperv1.DataPlaneDiagnosticsReportMaxFeedbackSnapshotLength {
+		return errors.New("data plane diagnostics feedback exceeds the snapshot limit")
 	}
 
 	before := current.DeepCopy()
 	current.Status.HostedControlPlaneUID = controlPlaneUID
 	current.Status.ObservedGeneration = current.Generation
-	current.Status.Checks = []hyperv1.UpgradeReadinessCheck{check}
+	current.Status.Checks = []hyperv1.DataPlaneDiagnosticsReportCheck{check}
 	current.Status.FeedbackSnapshot = string(payload)
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()

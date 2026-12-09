@@ -26,8 +26,8 @@ const (
 	maxPodsPerBudget     = 500
 )
 
-func (o *observer) scan(ctx context.Context) hyperv1.UpgradeReadinessCheck {
-	check := hyperv1.UpgradeReadinessCheck{Coverage: hyperv1.UpgradeReadinessCoverageUnavailable}
+func (o *observer) scan(ctx context.Context) hyperv1.DataPlaneDiagnosticsReportCheck {
+	check := hyperv1.DataPlaneDiagnosticsReportCheck{Coverage: hyperv1.DataPlaneDiagnosticsReportCoverageUnavailable}
 	// Limit requests to the guest API during each scan.
 	limiter := rate.NewLimiter(5, 2)
 	listGuest := func(list crclient.ObjectList, options ...crclient.ListOption) error {
@@ -41,9 +41,9 @@ func (o *observer) scan(ctx context.Context) hyperv1.UpgradeReadinessCheck {
 		return check
 	}
 
-	coverage := hyperv1.UpgradeReadinessCoverageComplete
+	coverage := hyperv1.DataPlaneDiagnosticsReportCoverageComplete
 	if budgets.Continue != "" {
-		coverage = hyperv1.UpgradeReadinessCoveragePartial
+		coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 	}
 	var candidates []*policyv1.PodDisruptionBudget
 	for i := range budgets.Items {
@@ -54,7 +54,7 @@ func (o *observer) scan(ctx context.Context) hyperv1.UpgradeReadinessCheck {
 		switch pdbdrain.ClassifyPodDisruptionBudget(budget) {
 		case pdbdrain.BudgetNotBlocking:
 		case pdbdrain.BudgetUnknown:
-			coverage = hyperv1.UpgradeReadinessCoveragePartial
+			coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 		case pdbdrain.BudgetBlocking:
 			candidates = append(candidates, budget)
 		}
@@ -71,7 +71,7 @@ func (o *observer) scan(ctx context.Context) hyperv1.UpgradeReadinessCheck {
 	if customRules {
 		// Custom rules can suppress or delay eviction. Until the check can
 		// evaluate them, it cannot confirm that an eviction would be attempted.
-		check.Coverage = hyperv1.UpgradeReadinessCoveragePartial
+		check.Coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 		return check
 	}
 
@@ -84,28 +84,28 @@ func (o *observer) scan(ctx context.Context) hyperv1.UpgradeReadinessCheck {
 		return check
 	}
 	if nodes.Continue != "" || machines.Continue != "" {
-		coverage = hyperv1.UpgradeReadinessCoveragePartial
+		coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 	}
 	workers := verifiedWorkers(nodes, machines)
 
 	for i, budget := range candidates {
-		if ctx.Err() != nil || i >= maxPodLists || len(check.Findings) >= hyperv1.UpgradeReadinessMaxFindings {
-			coverage = hyperv1.UpgradeReadinessCoveragePartial
+		if ctx.Err() != nil || i >= maxPodLists || len(check.Findings) >= hyperv1.DataPlaneDiagnosticsReportMaxFindings {
+			coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 			break
 		}
 		selector, err := metav1.LabelSelectorAsSelector(budget.Spec.Selector)
 		if err != nil {
-			coverage = hyperv1.UpgradeReadinessCoveragePartial
+			coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 			continue
 		}
 		pods := &corev1.PodList{}
 		if err := listGuest(pods, crclient.InNamespace(budget.Namespace),
 			crclient.MatchingLabelsSelector{Selector: selector}, crclient.Limit(maxPodsPerBudget)); err != nil {
-			coverage = hyperv1.UpgradeReadinessCoveragePartial
+			coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 			continue
 		}
 		if pods.Continue != "" {
-			coverage = hyperv1.UpgradeReadinessCoveragePartial
+			coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 		}
 		for j := range pods.Items {
 			pod := &pods.Items[j]
@@ -113,10 +113,10 @@ func (o *observer) scan(ctx context.Context) hyperv1.UpgradeReadinessCheck {
 				continue
 			}
 			if _, verified := workers[pod.Spec.NodeName]; !verified {
-				coverage = hyperv1.UpgradeReadinessCoveragePartial
+				coverage = hyperv1.DataPlaneDiagnosticsReportCoveragePartial
 				continue
 			}
-			check.Findings = append(check.Findings, hyperv1.UpgradeReadinessFinding{
+			check.Findings = append(check.Findings, hyperv1.DataPlaneDiagnosticsReportFinding{
 				Namespace: budget.Namespace,
 				Name:      budget.Name,
 			})

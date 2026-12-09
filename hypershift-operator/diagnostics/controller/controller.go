@@ -127,8 +127,8 @@ func (r *reconciler) createOrUpdate(ctx context.Context, hcp *hyperv1.HostedCont
 	return err
 }
 
-func reportFor(hcp *hyperv1.HostedControlPlane) *hyperv1.UpgradeReadiness {
-	return &hyperv1.UpgradeReadiness{ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: hyperv1.UpgradeReadinessName}}
+func reportFor(hcp *hyperv1.HostedControlPlane) *hyperv1.DataPlaneDiagnosticsReport {
+	return &hyperv1.DataPlaneDiagnosticsReport{ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: hyperv1.DataPlaneDiagnosticsReportName}}
 }
 
 func (r *reconciler) enableReport(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
@@ -141,7 +141,7 @@ func (r *reconciler) enableReport(ctx context.Context, hcp *hyperv1.HostedContro
 			report.Labels = map[string]string{}
 		}
 		report.Labels[managedReportLabel] = "true"
-		report.Spec.ObservationPolicy = hyperv1.UpgradeReadinessObservationPolicyEnabled
+		report.Spec.ObservationPolicy = hyperv1.DataPlaneDiagnosticsReportObservationPolicyEnabled
 		return nil
 	})
 }
@@ -159,8 +159,8 @@ func (r *reconciler) reconcileAccess(ctx context.Context, hcp *hyperv1.HostedCon
 	if err := r.createOrUpdate(ctx, hcp, role, func() error {
 		role.Rules = []rbacv1.PolicyRule{
 			{APIGroups: []string{hyperv1.GroupVersion.Group}, Resources: []string{"hostedcontrolplanes"}, ResourceNames: []string{hcp.Name}, Verbs: []string{"get"}},
-			{APIGroups: []string{hyperv1.GroupVersion.Group}, Resources: []string{"upgradereadinesses"}, ResourceNames: []string{hyperv1.UpgradeReadinessName}, Verbs: []string{"get"}},
-			{APIGroups: []string{hyperv1.GroupVersion.Group}, Resources: []string{"upgradereadinesses/status"}, ResourceNames: []string{hyperv1.UpgradeReadinessName}, Verbs: []string{"patch"}},
+			{APIGroups: []string{hyperv1.GroupVersion.Group}, Resources: []string{"dataplanediagnosticsreports"}, ResourceNames: []string{hyperv1.DataPlaneDiagnosticsReportName}, Verbs: []string{"get"}},
+			{APIGroups: []string{hyperv1.GroupVersion.Group}, Resources: []string{"dataplanediagnosticsreports/status"}, ResourceNames: []string{hyperv1.DataPlaneDiagnosticsReportName}, Verbs: []string{"patch"}},
 			{APIGroups: []string{"cluster.x-k8s.io"}, Resources: []string{"machines", "machinedrainrules"}, Verbs: []string{"list"}},
 		}
 		return nil
@@ -269,8 +269,8 @@ func (r *reconciler) removeObserver(ctx context.Context, hcp *hyperv1.HostedCont
 			}
 		}
 	}
-	if ownedReport && report.Spec.ObservationPolicy != hyperv1.UpgradeReadinessObservationPolicyDisabled {
-		report.Spec.ObservationPolicy = hyperv1.UpgradeReadinessObservationPolicyDisabled
+	if ownedReport && report.Spec.ObservationPolicy != hyperv1.DataPlaneDiagnosticsReportObservationPolicyDisabled {
+		report.Spec.ObservationPolicy = hyperv1.DataPlaneDiagnosticsReportObservationPolicyDisabled
 		if err := r.mc.Update(ctx, report); err != nil {
 			return err
 		}

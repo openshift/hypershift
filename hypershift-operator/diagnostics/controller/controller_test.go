@@ -72,10 +72,10 @@ func TestEnableReport(t *testing.T) {
 
 		g.Expect(r.enableReport(t.Context(), hcp)).To(Succeed())
 
-		report := &hyperv1.UpgradeReadiness{}
-		g.Expect(fc.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: hyperv1.UpgradeReadinessName}, report)).To(Succeed())
+		report := &hyperv1.DataPlaneDiagnosticsReport{}
+		g.Expect(fc.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: hyperv1.DataPlaneDiagnosticsReportName}, report)).To(Succeed())
 		g.Expect(report.Labels).To(HaveKeyWithValue(managedReportLabel, "true"))
-		g.Expect(report.Spec.ObservationPolicy).To(Equal(hyperv1.UpgradeReadinessObservationPolicyEnabled))
+		g.Expect(report.Spec.ObservationPolicy).To(Equal(hyperv1.DataPlaneDiagnosticsReportObservationPolicyEnabled))
 		g.Expect(metav1.IsControlledBy(report, hcp)).To(BeTrue())
 	})
 
@@ -84,8 +84,8 @@ func TestEnableReport(t *testing.T) {
 		hcp := enrolledHCP()
 		// A report owned by the hosted control plane but lacking the managed label is
 		// a leftover from the proof of concept and must not be adopted silently.
-		poc := &hyperv1.UpgradeReadiness{ObjectMeta: metav1.ObjectMeta{
-			Namespace: hcp.Namespace, Name: hyperv1.UpgradeReadinessName,
+		poc := &hyperv1.DataPlaneDiagnosticsReport{ObjectMeta: metav1.ObjectMeta{
+			Namespace: hcp.Namespace, Name: hyperv1.DataPlaneDiagnosticsReportName,
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: hyperv1.GroupVersion.String(), Kind: "HostedControlPlane",
 				Name: hcp.Name, UID: hcp.UID, Controller: ptr.To(true),
@@ -118,7 +118,20 @@ func TestReconcileAccess(t *testing.T) {
 	g.Expect(fc.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: resourceName}, role)).To(Succeed())
 	g.Expect(metav1.IsControlledBy(role, hcp)).To(BeTrue())
 	// The management-side role must stay read-mostly: get/list only, plus status patch.
-	g.Expect(role.Rules).NotTo(BeEmpty())
+	g.Expect(role.Rules).To(ContainElements(
+		rbacv1.PolicyRule{
+			APIGroups:     []string{hyperv1.GroupVersion.Group},
+			Resources:     []string{"dataplanediagnosticsreports"},
+			ResourceNames: []string{"data-plane-diagnostics-report"},
+			Verbs:         []string{"get"},
+		},
+		rbacv1.PolicyRule{
+			APIGroups:     []string{hyperv1.GroupVersion.Group},
+			Resources:     []string{"dataplanediagnosticsreports/status"},
+			ResourceNames: []string{"data-plane-diagnostics-report"},
+			Verbs:         []string{"patch"},
+		},
+	))
 	for _, rule := range role.Rules {
 		for _, verb := range rule.Verbs {
 			g.Expect(verb).To(BeElementOf("get", "list", "patch"))

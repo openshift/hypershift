@@ -30,7 +30,7 @@ func NewCommand() *cobra.Command {
 	opts := options{}
 	cmd := &cobra.Command{
 		Use:   commandName,
-		Short: "Observe upgrade readiness for one hosted cluster",
+		Short: "Collect data plane diagnostics for one hosted cluster",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return opts.run(ctrl.SetupSignalHandler())
