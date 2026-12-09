@@ -141,7 +141,7 @@ filters:
   "^token-minter/.*":
     labels:
     - area/control-plane-operator
-  "^(karpenter-operator/.*|control-plane-operator/.*karpenter.*)":
+  "^(karpenter-operator/.*|control-plane-operator/.*karpenter.*|support/karpenter/.*)":
     labels:
     - area/karpenter-operator
     approvers:
