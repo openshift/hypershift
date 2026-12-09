@@ -15,6 +15,14 @@ updates:
       - "area/ci-tooling"
       - "ok-to-test"
     groups:
+      # CAPI providers and the API types their CRDs are generated from. A
+      # kubevirt.io bump regenerates cluster-api-provider-kubevirt's CRDs, so
+      # it is reviewed with the provider changes rather than in misc.
+      capi-provider-dependencies:
+        patterns:
+          - "kubevirt.io/*"
+          - "github.com/kubevirt/*"
+          - "github.com/openshift/cluster-api*"
       azure-github-dependencies:
         patterns:
           - "github.com/Azure*"
