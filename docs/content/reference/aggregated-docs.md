@@ -45517,6 +45517,82 @@ NodePoolStatus
 </tr>
 </tbody>
 </table>
+##UpgradeReadiness { #hypershift.openshift.io/v1beta1.UpgradeReadiness }
+<p>
+<p>UpgradeReadiness configures and reports read-only checks for a hosted control plane.
+The report named upgrade-readiness is used in the hosted control plane namespace.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>apiVersion</code></br>
+string</td>
+<td>
+<code>
+hypershift.openshift.io/v1beta1
+</code>
+</td>
+</tr>
+<tr>
+<td>
+<code>kind</code></br>
+string
+</td>
+<td><code>UpgradeReadiness</code></td>
+</tr>
+<tr>
+<td>
+<code>metadata,omitzero</code></br>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#objectmeta-v1-meta">
+Kubernetes meta/v1.ObjectMeta
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>metadata is standard object metadata.</p>
+Refer to the Kubernetes API documentation for the fields of the
+<code>metadata</code> field.
+</td>
+</tr>
+<tr>
+<td>
+<code>spec,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessSpec">
+UpgradeReadinessSpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>spec controls observation for the hosted control plane.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>status,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessStatus">
+UpgradeReadinessStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>status records the latest observations.</p>
+</td>
+</tr>
+</tbody>
+</table>
 ###AESCBCKeyStatus { #hypershift.openshift.io/v1beta1.AESCBCKeyStatus }
 <p>
 (<em>Appears on:</em>
@@ -64434,6 +64510,305 @@ and TLS configuration.
 Minimum 1, maximum 10 entries. Resources must not overlap across
 shards. Immutable after creation: shards cannot be added, removed,
 or reordered.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###UpgradeReadinessCheck { #hypershift.openshift.io/v1beta1.UpgradeReadinessCheck }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessStatus">UpgradeReadinessStatus</a>)
+</p>
+<p>
+<p>UpgradeReadinessCheck describes one observation of the named check.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>name</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessCheckName">
+UpgradeReadinessCheckName
+</a>
+</em>
+</td>
+<td>
+<p>name identifies the check.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>checkedAt,omitempty,omitzero</code></br>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#time-v1-meta">
+Kubernetes meta/v1.Time
+</a>
+</em>
+</td>
+<td>
+<p>checkedAt is the time at which observation began.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>expiresAt,omitempty,omitzero</code></br>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#time-v1-meta">
+Kubernetes meta/v1.Time
+</a>
+</em>
+</td>
+<td>
+<p>expiresAt is the time after which the observation should no longer be used.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>coverage</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessCoverage">
+UpgradeReadinessCoverage
+</a>
+</em>
+</td>
+<td>
+<p>coverage describes whether the observation examined the full intended scope.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>findings</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessFinding">
+[]UpgradeReadinessFinding
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>findings contains confirmed blockers. A complete observation with no findings
+means there were no blockers within the check&rsquo;s scope.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###UpgradeReadinessCheckName { #hypershift.openshift.io/v1beta1.UpgradeReadinessCheckName }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessCheck">UpgradeReadinessCheck</a>)
+</p>
+<p>
+<p>UpgradeReadinessCheckName identifies an upgrade readiness check.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;StructuralPodDisruptionBudgetDrain&#34;</p></td>
+<td><p>UpgradeReadinessStructuralPodDisruptionBudgetDrain checks for disruption budgets
+that structurally prevent worker drain.</p>
+</td>
+</tr></tbody>
+</table>
+###UpgradeReadinessCoverage { #hypershift.openshift.io/v1beta1.UpgradeReadinessCoverage }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessCheck">UpgradeReadinessCheck</a>)
+</p>
+<p>
+<p>UpgradeReadinessCoverage describes how much of the check&rsquo;s scope was observed.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Complete&#34;</p></td>
+<td><p>UpgradeReadinessCoverageComplete means the check examined its full scope.</p>
+</td>
+</tr><tr><td><p>&#34;Partial&#34;</p></td>
+<td><p>UpgradeReadinessCoveragePartial means the check verified only part of its scope.</p>
+</td>
+</tr><tr><td><p>&#34;Unavailable&#34;</p></td>
+<td><p>UpgradeReadinessCoverageUnavailable means the check could not verify its scope.</p>
+</td>
+</tr></tbody>
+</table>
+###UpgradeReadinessFinding { #hypershift.openshift.io/v1beta1.UpgradeReadinessFinding }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessCheck">UpgradeReadinessCheck</a>)
+</p>
+<p>
+<p>UpgradeReadinessFinding identifies an observed PodDisruptionBudget that blocks worker drain.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>namespace</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<p>namespace is the namespace of the PodDisruptionBudget in the hosted cluster.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>name</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<p>name is the name of the PodDisruptionBudget in that namespace.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###UpgradeReadinessObservationPolicy { #hypershift.openshift.io/v1beta1.UpgradeReadinessObservationPolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessSpec">UpgradeReadinessSpec</a>)
+</p>
+<p>
+<p>UpgradeReadinessObservationPolicy controls whether observations are collected.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Disabled&#34;</p></td>
+<td><p>UpgradeReadinessObservationPolicyDisabled stops collecting observations.</p>
+</td>
+</tr><tr><td><p>&#34;Enabled&#34;</p></td>
+<td><p>UpgradeReadinessObservationPolicyEnabled starts collecting observations.</p>
+</td>
+</tr></tbody>
+</table>
+###UpgradeReadinessSpec { #hypershift.openshift.io/v1beta1.UpgradeReadinessSpec }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadiness">UpgradeReadiness</a>)
+</p>
+<p>
+<p>UpgradeReadinessSpec controls observation for a hosted control plane.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>observationPolicy</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessObservationPolicy">
+UpgradeReadinessObservationPolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>observationPolicy controls whether the operator collects upgrade readiness observations.
+The default is Disabled.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###UpgradeReadinessStatus { #hypershift.openshift.io/v1beta1.UpgradeReadinessStatus }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadiness">UpgradeReadiness</a>)
+</p>
+<p>
+<p>UpgradeReadinessStatus records the latest observations for a hosted control plane.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>hostedControlPlaneUID</code></br>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#uid-types-pkg">
+k8s.io/apimachinery/pkg/types.UID
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>hostedControlPlaneUID identifies the observed HostedControlPlane instance.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>observedGeneration</code></br>
+<em>
+int64
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>observedGeneration is the report generation used for the observation.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>checks</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UpgradeReadinessCheck">
+[]UpgradeReadinessCheck
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>checks contains the observations for each check.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>feedbackSnapshot</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>feedbackSnapshot is a versioned JSON string containing the same observation
+without workload identifiers. It is suitable for delivery as scalar feedback.</p>
 </td>
 </tr>
 </tbody>
