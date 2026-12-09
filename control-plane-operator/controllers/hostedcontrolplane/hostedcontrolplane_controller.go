@@ -1678,11 +1678,8 @@ func (r *HostedControlPlaneReconciler) reconcileEtcdCerts(ctx context.Context, h
 
 	// CA-only mirror for the GMP etcd monitor; see reconcilePKI.
 	if r.EnableGMPMonitoring {
-		etcdCACertSecret := manifests.EtcdCACertSecret(hcp.Namespace)
-		if _, err := createOrUpdate(ctx, r, etcdCACertSecret, func() error {
-			return pki.ReconcileCASecretMirror(etcdCACertSecret, etcdSignerCM, p.OwnerRef)
-		}); err != nil {
-			return fmt.Errorf("failed to reconcile etcd CA mirror secret: %w", err)
+		if err := r.reconcileCAMirror(ctx, "etcd", manifests.EtcdCACertSecret(hcp.Namespace), etcdSignerCM, p.OwnerRef, createOrUpdate); err != nil {
+			return err
 		}
 	}
 
@@ -2272,6 +2269,29 @@ func (r *HostedControlPlaneReconciler) reconcileAzurePlatformCerts(ctx context.C
 	return nil
 }
 
+// reconcileCAMirror mirrors a CA ConfigMap into a CA-only Secret for the GMP
+// collector. A source bundle that fails validation is skipped, not returned:
+// the mirror is monitoring-only and the root CA bundle carries the
+// guest-observed ingress CA verbatim, so a cosmetic difference there must not
+// stall issuance and rotation of the control plane certificates, or the rest of
+// the HostedControlPlane reconcile. The mirror is left unwritten (an earlier
+// valid mirror stays) and is retried on the next reconcile, which any ConfigMap
+// change in the namespace and the periodic requeue both trigger. Failing to
+// write the Secret is a real error and is still returned.
+func (r *HostedControlPlaneReconciler) reconcileCAMirror(ctx context.Context, name string, mirror *corev1.Secret, source *corev1.ConfigMap, ownerRef config.OwnerRef, createOrUpdate upsert.CreateOrUpdateFN) error {
+	if err := pki.ValidateCAMirrorSource(source); err != nil {
+		r.Log.Error(err, "Skipping the GMP CA mirror because its source ConfigMap was rejected; GMP monitors that trust it cannot verify their targets until it is fixed",
+			"mirror", name, "secret", client.ObjectKeyFromObject(mirror).String(), "configMap", client.ObjectKeyFromObject(source).String())
+		return nil
+	}
+	if _, err := createOrUpdate(ctx, r, mirror, func() error {
+		return pki.ReconcileCASecretMirror(mirror, source, ownerRef)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile %s CA mirror secret: %w", name, err)
+	}
+	return nil
+}
+
 func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hyperv1.HostedControlPlane, infraStatus infra.InfrastructureStatus, createOrUpdate upsert.CreateOrUpdateFN) error {
 	p := pki.NewPKIParams(hcp, infraStatus.APIHost, infraStatus.OAuthHost, infraStatus.KonnectivityHost)
 
@@ -2307,11 +2327,8 @@ func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hy
 	// GMP monitors reference Secrets only, so mirror the public CA into a
 	// CA-only Secret. Skipped unless this management cluster uses GMP.
 	if r.EnableGMPMonitoring {
-		rootCACertSecret := manifests.RootCACertSecret(hcp.Namespace)
-		if _, err := createOrUpdate(ctx, r, rootCACertSecret, func() error {
-			return pki.ReconcileCASecretMirror(rootCACertSecret, rootCAConfigMap, p.OwnerRef)
-		}); err != nil {
-			return fmt.Errorf("failed to reconcile root CA mirror secret: %w", err)
+		if err := r.reconcileCAMirror(ctx, "root", manifests.RootCACertSecret(hcp.Namespace), rootCAConfigMap, p.OwnerRef, createOrUpdate); err != nil {
+			return err
 		}
 	}
 

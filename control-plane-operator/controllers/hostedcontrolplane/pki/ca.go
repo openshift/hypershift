@@ -198,20 +198,34 @@ func ReconcileRootCAConfigMap(cm *corev1.ConfigMap, ownerRef config.OwnerRef, ro
 // The bundle is mirrored byte for byte so the collector trusts exactly what the
 // CoreOS path trusts. It is refused, not filtered, when it holds anything other
 // than certificates, so the mirror can never carry key material.
+//
+// Callers that must not let a rejected bundle stall other work can run
+// ValidateCAMirrorSource first and skip the mirror when it fails.
 func ReconcileCASecretMirror(secret *corev1.Secret, configMap *corev1.ConfigMap, ownerRef config.OwnerRef) error {
-	caCert, ok := configMap.Data[certs.CASignerCertMapKey]
-	if !ok || caCert == "" {
-		return fmt.Errorf("CA configmap %s/%s has no %q value to mirror", configMap.Namespace, configMap.Name, certs.CASignerCertMapKey)
+	if err := ValidateCAMirrorSource(configMap); err != nil {
+		return err
 	}
-	if err := requireOnlyCertificates([]byte(caCert)); err != nil {
-		return fmt.Errorf("CA configmap %s/%s %q cannot be mirrored: %w", configMap.Namespace, configMap.Name, certs.CASignerCertMapKey, err)
-	}
+	caCert := configMap.Data[certs.CASignerCertMapKey]
 
 	ownerRef.ApplyTo(secret)
 	secret.Type = corev1.SecretTypeOpaque
 	// Replace the data instead of merging so a removed key cannot linger.
 	secret.Data = map[string][]byte{
 		certs.CASignerCertMapKey: []byte(caCert),
+	}
+	return nil
+}
+
+// ValidateCAMirrorSource reports whether the CA ConfigMap holds a bundle that
+// ReconcileCASecretMirror will mirror. It writes nothing. The error names the
+// ConfigMap and key and never includes the bundle contents.
+func ValidateCAMirrorSource(configMap *corev1.ConfigMap) error {
+	caCert, ok := configMap.Data[certs.CASignerCertMapKey]
+	if !ok || caCert == "" {
+		return fmt.Errorf("CA configmap %s/%s has no %q value to mirror", configMap.Namespace, configMap.Name, certs.CASignerCertMapKey)
+	}
+	if err := requireOnlyCertificates([]byte(caCert)); err != nil {
+		return fmt.Errorf("CA configmap %s/%s %q cannot be mirrored: %w", configMap.Namespace, configMap.Name, certs.CASignerCertMapKey, err)
 	}
 	return nil
 }
@@ -247,13 +261,15 @@ func requireOnlyCertificates(bundle []byte) error {
 			return fmt.Errorf("bundle has data that is not a PEM certificate block")
 		}
 		if block.Type != "CERTIFICATE" {
-			return fmt.Errorf("bundle holds a %q PEM block; only CERTIFICATE blocks are allowed", block.Type)
+			// Fixed messages throughout: the bundle is guest-observed data, and
+			// both the PEM block type and x509 parse errors can quote it.
+			return fmt.Errorf("bundle holds a PEM block that is not a CERTIFICATE block")
 		}
 		if len(block.Headers) > 0 {
 			return fmt.Errorf("bundle holds a PEM certificate block with headers")
 		}
 		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			return fmt.Errorf("bundle holds a PEM block that is not a valid X.509 certificate: %w", err)
+			return fmt.Errorf("bundle holds a CERTIFICATE block that is not a valid X.509 certificate")
 		}
 		certificates++
 		rest = remaining

@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1017,13 +1018,13 @@ func TestReconcileCASecretMirror(t *testing.T) {
 			name:        "When the bundle holds a private key block next to a certificate, it should refuse to mirror it",
 			configMap:   configMapWith("root-ca", rootCA+privateKey),
 			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
-			expectError: `holds a "EC PRIVATE KEY" PEM block`,
+			expectError: "not a CERTIFICATE block",
 		},
 		{
 			name:        "When the bundle is only a private key, it should refuse to mirror it",
 			configMap:   configMapWith("root-ca", privateKey),
 			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
-			expectError: `holds a "EC PRIVATE KEY" PEM block`,
+			expectError: "not a CERTIFICATE block",
 		},
 		{
 			name:        "When the bundle is not PEM, it should refuse to mirror it",
@@ -1112,6 +1113,65 @@ func TestReconcileCASecretMirror(t *testing.T) {
 			}
 			if len(tc.secret.OwnerReferences) != 1 || tc.secret.OwnerReferences[0].Name != "test" {
 				t.Errorf("expected the owner reference to be applied, got %+v", tc.secret.OwnerReferences)
+			}
+		})
+	}
+}
+
+// TestValidateCAMirrorSourceErrorsDoNotQuoteBundle pins the guarantee in
+// requireOnlyCertificates: a rejected bundle never leaks its contents into the
+// error, even when Go's X.509 parser would quote them.
+func TestValidateCAMirrorSourceErrorsDoNotQuoteBundle(t *testing.T) {
+	const marker = "leak-marker"
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	// The parser quotes this URI SAN verbatim when it rejects the certificate.
+	badSAN := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "bad-san"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		URIs:         []*url.URL{{Scheme: "http", Opaque: marker + "\x7f bad"}},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, badSAN, badSAN, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+	if _, parseErr := x509.ParseCertificate(der); parseErr == nil || !strings.Contains(parseErr.Error(), marker) {
+		t.Fatalf("test precondition: expected the X.509 parser to quote the SAN, got %v", parseErr)
+	}
+
+	tests := []struct {
+		name   string
+		bundle string
+	}{
+		{
+			name:   "When a certificate has a malformed URI SAN, it should not quote the SAN",
+			bundle: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		},
+		{
+			name:   "When a block has an unexpected type, it should not quote the type",
+			bundle: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY " + marker, Bytes: []byte("not-a-real-key")})),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			configMap := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: "test"},
+				Data:       map[string]string{certs.CASignerCertMapKey: tc.bundle},
+			}
+			err := ValidateCAMirrorSource(configMap)
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if strings.Contains(err.Error(), marker) {
+				t.Errorf("error quotes the bundle contents: %q", err.Error())
+			}
+			if !strings.Contains(err.Error(), "test/root-ca") {
+				t.Errorf("expected the error to name the ConfigMap, got %q", err.Error())
 			}
 		})
 	}
