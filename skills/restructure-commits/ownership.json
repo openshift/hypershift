@@ -96,6 +96,7 @@
     {"pattern": "GEMINI.md", "group": "Docs", "why": "root documentation"},
     {"pattern": "HACKING.md", "group": "Docs", "why": "root documentation"},
     {"pattern": "LICENSE", "group": "Tooling", "why": "root file"},
+    {"pattern": "MCS-1421-architecture.md", "group": "Docs", "why": "root documentation"},
     {"pattern": "Makefile", "group": "Tooling", "why": "root file"},
     {"pattern": "OWNERS", "group": "Tooling", "why": "root file"},
     {"pattern": "OWNERS_ALIASES", "group": "Tooling", "why": "root file"},
