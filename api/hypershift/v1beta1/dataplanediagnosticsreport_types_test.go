@@ -10,7 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-func TestUpgradeReadinessSerialization(t *testing.T) {
+func TestDataPlaneDiagnosticsReportSerialization(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -20,24 +20,24 @@ func TestUpgradeReadinessSerialization(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		spec   UpgradeReadinessSpec
-		status UpgradeReadinessStatus
+		spec   DataPlaneDiagnosticsReportSpec
+		status DataPlaneDiagnosticsReportStatus
 	}{
 		{
 			name: "When observation has not been enabled, it should round trip an empty specification and status",
 		},
 		{
 			name: "When an observation has a finding, it should round trip the observation and feedback",
-			spec: UpgradeReadinessSpec{ObservationPolicy: UpgradeReadinessObservationPolicyEnabled},
-			status: UpgradeReadinessStatus{
+			spec: DataPlaneDiagnosticsReportSpec{ObservationPolicy: DataPlaneDiagnosticsReportObservationPolicyEnabled},
+			status: DataPlaneDiagnosticsReportStatus{
 				HostedControlPlaneUID: "61f993bb-f899-4b73-8427-12006ceb20e6",
 				ObservedGeneration:    2,
-				Checks: []UpgradeReadinessCheck{{
-					Name:      UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+				Checks: []DataPlaneDiagnosticsReportCheck{{
+					Name:      DataPlaneDiagnosticsReportStructuralPodDisruptionBudgetDrain,
 					CheckedAt: checkedAt,
 					ExpiresAt: expiresAt,
-					Coverage:  UpgradeReadinessCoverageComplete,
-					Findings: []UpgradeReadinessFinding{{
+					Coverage:  DataPlaneDiagnosticsReportCoverageComplete,
+					Findings: []DataPlaneDiagnosticsReportFinding{{
 						Namespace: "payments",
 						Name:      "checkout",
 					}},
@@ -49,13 +49,13 @@ func TestUpgradeReadinessSerialization(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			report := &UpgradeReadiness{
+			report := &DataPlaneDiagnosticsReport{
 				TypeMeta: metav1.TypeMeta{
 					APIVersion: GroupVersion.String(),
-					Kind:       "UpgradeReadiness",
+					Kind:       "DataPlaneDiagnosticsReport",
 				},
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      UpgradeReadinessName,
+					Name:      DataPlaneDiagnosticsReportName,
 					Namespace: "clusters-trial",
 				},
 				Spec:   test.spec,
@@ -69,9 +69,9 @@ func TestUpgradeReadinessSerialization(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, ok := decoded.(*UpgradeReadiness)
+			result, ok := decoded.(*DataPlaneDiagnosticsReport)
 			if !ok {
-				t.Fatalf("decoded object has type %T, expected UpgradeReadiness", decoded)
+				t.Fatalf("decoded object has type %T, expected DataPlaneDiagnosticsReport", decoded)
 			}
 			if err := json.Unmarshal(data, result); err != nil {
 				t.Fatal(err)
