@@ -681,8 +681,13 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:CrossClusterRestore]
 		Expect(err).NotTo(HaveOccurred(), "failed to initialize source management context")
 		targetCtx, err = internal.SetupTestContextFromKubeconfig(ctx.Context, targetKubeconfig)
 		Expect(err).NotTo(HaveOccurred(), "failed to initialize target management context")
-		// Compare booleans so a failure does not print either management API host.
-		Expect(sourceCtx.MgmtRESTConfig.Host != targetCtx.MgmtRESTConfig.Host).To(BeTrue(), "source and target kubeconfigs must point to different management clusters")
+
+		// Separate management clusters can share an API URL through different proxies.
+		var sourceSystemNamespace, targetSystemNamespace corev1.Namespace
+		systemNamespaceKey := crclient.ObjectKey{Name: metav1.NamespaceSystem}
+		Expect(sourceCtx.MgmtClient.Get(ctx.Context, systemNamespaceKey, &sourceSystemNamespace)).To(Succeed(), "failed to read the source kube-system namespace")
+		Expect(targetCtx.MgmtClient.Get(ctx.Context, systemNamespaceKey, &targetSystemNamespace)).To(Succeed(), "failed to read the target kube-system namespace")
+		Expect(sourceSystemNamespace.UID != targetSystemNamespace.UID).To(BeTrue(), "source and target kubeconfigs must point to different management clusters")
 
 		hostedCluster, err := sourceCtx.GetHostedCluster()
 		Expect(err).NotTo(HaveOccurred(), "source HostedCluster should be available before backup")
