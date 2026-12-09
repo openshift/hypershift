@@ -3,6 +3,7 @@ kind: Service
 metadata:
   name: konnectivity-server-local
 spec:
+  clusterIP: None
   ports:
   - port: 8090
     protocol: TCP
