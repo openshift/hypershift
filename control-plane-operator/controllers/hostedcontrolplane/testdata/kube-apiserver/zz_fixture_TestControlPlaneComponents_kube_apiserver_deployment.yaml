@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 82db762ed521a84b3e2d0ba42f7b9bf596e21b24f9d87aa8ffc03252b179f3e1
+    hypershift.openshift.io/desired-state-hash: 799783e2312e8f2f5cb48900ed0f1c52476ad33e8880ce8ceef13b6bf43f3d7f
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: kube-apiserver
@@ -30,7 +30,7 @@ spec:
     metadata:
       annotations:
         cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: bootstrap-manifests,logs,tmp-dir
-        component.hypershift.openshift.io/config-hash: 0fd3eed819dc307e360eec754795efcb741638a5741638a5741638a5741638a58b110e88a2a4098ca2a4098ce7e69167
+        component.hypershift.openshift.io/config-hash: 0fd3eed819dc307e2d22d2f5360eec754795efcb741638a5741638a5741638a5741638a58b110e88a2a4098ca2a4098c
         hypershift.openshift.io/release-image: quay.io/openshift-release-dev/ocp-release:4.16.10-x86_64
       labels:
         app: kube-apiserver

@@ -17,13 +17,13 @@ data:
               caBundle: /etc/kubernetes/certs/konnectivity-ca/ca.crt
               clientCert: /etc/kubernetes/certs/konnectivity-client/tls.crt
               clientKey: /etc/kubernetes/certs/konnectivity-client/tls.key
-            url: https://konnectivity-server-local:8090
+            url: https://127.0.0.1:8090
       name: cluster
     kind: EgressSelectorConfiguration
 kind: ConfigMap
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: b6b3ee75d0ffc4b107c9142d4f5f0d6cd77393d74a98f91efe6547fbad36755f
+    hypershift.openshift.io/desired-state-hash: c240c3b08d102a2269ef17f70c7fe23a8a2f05a1afae9166112daf002870f0b5
   name: kas-egress-selector-config
   namespace: hcp-namespace
   ownerReferences:

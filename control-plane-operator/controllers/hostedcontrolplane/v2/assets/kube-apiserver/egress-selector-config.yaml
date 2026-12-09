@@ -17,7 +17,7 @@ data:
               caBundle: /etc/kubernetes/certs/konnectivity-ca/ca.crt
               clientCert: /etc/kubernetes/certs/konnectivity-client/tls.crt
               clientKey: /etc/kubernetes/certs/konnectivity-client/tls.key
-            url: https://konnectivity-server-local:8090
+            url: https://127.0.0.1:8090
       name: cluster
     kind: EgressSelectorConfiguration
 kind: ConfigMap
