@@ -8,7 +8,9 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/config"
+	"github.com/openshift/hypershift/support/util"
 
+	routev1 "github.com/openshift/api/route/v1"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -222,6 +224,74 @@ func TestKonnectivityServiceReconcile(t *testing.T) {
 			} else {
 				g.Expect(tc.err.Error()).To(Equal(err.Error()))
 			}
+		})
+	}
+}
+
+func TestReconcileExternalRouteLabel(t *testing.T) {
+	owner := &v1.OwnerReference{Name: "hcp"}
+	newRoute := func(labeled bool) *routev1.Route {
+		route := &routev1.Route{ObjectMeta: v1.ObjectMeta{Name: "kube-apiserver", Namespace: "test-ns", Labels: map[string]string{"other": "label"}}}
+		if labeled {
+			route.Labels[util.HCPRouteLabel] = "test-ns"
+		}
+		return route
+	}
+
+	tests := []struct {
+		name           string
+		reconcile      func(route *routev1.Route, labelHCPRoutes bool) error
+		labelHCPRoutes bool
+		existingLabel  bool
+		expectLabel    bool
+	}{
+		{
+			name: "When labelHCPRoutes is true the public route should be labeled",
+			reconcile: func(r *routev1.Route, l bool) error {
+				return ReconcileExternalPublicRoute(r, owner, "api.example.com", l)
+			},
+			labelHCPRoutes: true,
+			expectLabel:    true,
+		},
+		{
+			name: "When labelHCPRoutes is false the public route should not be labeled and a stale label is removed",
+			reconcile: func(r *routev1.Route, l bool) error {
+				return ReconcileExternalPublicRoute(r, owner, "api.example.com", l)
+			},
+			labelHCPRoutes: false,
+			existingLabel:  true,
+			expectLabel:    false,
+		},
+		{
+			name: "When labelHCPRoutes is true the private route should be labeled",
+			reconcile: func(r *routev1.Route, l bool) error {
+				return ReconcileExternalPrivateRoute(r, owner, "api.example.com", l)
+			},
+			labelHCPRoutes: true,
+			expectLabel:    true,
+		},
+		{
+			name: "When labelHCPRoutes is false the private route should not be labeled and a stale label is removed",
+			reconcile: func(r *routev1.Route, l bool) error {
+				return ReconcileExternalPrivateRoute(r, owner, "api.example.com", l)
+			},
+			labelHCPRoutes: false,
+			existingLabel:  true,
+			expectLabel:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			route := newRoute(tc.existingLabel)
+			g.Expect(tc.reconcile(route, tc.labelHCPRoutes)).To(Succeed())
+			if tc.expectLabel {
+				g.Expect(route.Labels).To(HaveKeyWithValue(util.HCPRouteLabel, "test-ns"))
+			} else {
+				g.Expect(route.Labels).ToNot(HaveKey(util.HCPRouteLabel))
+			}
+			g.Expect(route.Labels).To(HaveKeyWithValue("other", "label"))
 		})
 	}
 }

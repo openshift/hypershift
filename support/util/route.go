@@ -89,6 +89,10 @@ func hash(s string) string {
 func ReconcileExternalRoute(route *routev1.Route, hostname string, defaultIngressDomain string, serviceName string, labelHCPRoutes bool) error {
 	if labelHCPRoutes {
 		AddHCPRouteLabel(route)
+	} else {
+		// Remove a label left over from a previous reconciliation so the route is
+		// served by the management cluster router instead of the HCP router.
+		delete(route.Labels, HCPRouteLabel)
 	}
 	if hostname != "" {
 		route.Spec.Host = hostname

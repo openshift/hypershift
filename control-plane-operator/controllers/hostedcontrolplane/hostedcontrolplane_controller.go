@@ -1012,6 +1012,9 @@ func useHCPRouter(hostedControlPlane *hyperv1.HostedControlPlane) bool {
 }
 
 func labelHCPRoutes(hcp *hyperv1.HostedControlPlane) bool {
+	if hcp.Spec.Platform.Type == hyperv1.IBMCloudPlatform {
+		return false
+	}
 	return util.IsPrivateHCP(hcp) || util.IsPublicKASWithDNS(hcp)
 }
 
@@ -1640,6 +1643,9 @@ func (r *HostedControlPlaneReconciler) reconcileAPIServerService(ctx context.Con
 	}
 
 	if serviceStrategy.Type == hyperv1.Route {
+		// KAS routes have always been labeled for the HCP router; only IBM Cloud
+		// serves them through the management cluster router instead.
+		labelKASRoutes := hcp.Spec.Platform.Type != hyperv1.IBMCloudPlatform
 		externalPublicRoute := manifests.KubeAPIServerExternalPublicRoute(hcp.Namespace)
 		externalPrivateRoute := manifests.KubeAPIServerExternalPrivateRoute(hcp.Namespace)
 		if util.IsPublicHCP(hcp) {
@@ -1660,7 +1666,7 @@ func (r *HostedControlPlaneReconciler) reconcileAPIServerService(ctx context.Con
 				if serviceStrategy.Route != nil {
 					hostname = serviceStrategy.Route.Hostname
 				}
-				return kas.ReconcileExternalPublicRoute(externalPublicRoute, p.OwnerReference, hostname)
+				return kas.ReconcileExternalPublicRoute(externalPublicRoute, p.OwnerReference, hostname, labelKASRoutes)
 			}); err != nil {
 				return fmt.Errorf("failed to reconcile apiserver external public route %s: %w", externalPublicRoute.Name, err)
 			}
@@ -1682,7 +1688,7 @@ func (r *HostedControlPlaneReconciler) reconcileAPIServerService(ctx context.Con
 				if serviceStrategy.Route != nil {
 					hostname = serviceStrategy.Route.Hostname
 				}
-				return kas.ReconcileExternalPrivateRoute(externalPrivateRoute, p.OwnerReference, hostname)
+				return kas.ReconcileExternalPrivateRoute(externalPrivateRoute, p.OwnerReference, hostname, labelKASRoutes)
 			}); err != nil {
 				return fmt.Errorf("failed to reconcile apiserver external private route %s: %w", externalPrivateRoute.Name, err)
 			}
