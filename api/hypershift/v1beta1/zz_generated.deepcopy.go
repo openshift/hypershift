@@ -3050,6 +3050,7 @@ func (in *HostedControlPlaneStatus) DeepCopyInto(out *HostedControlPlaneStatus) 
 		**out = **in
 	}
 	out.ControlPlaneEndpoint = in.ControlPlaneEndpoint
+	out.SharedIngressWorkerAPIEndpoint = in.SharedIngressWorkerAPIEndpoint
 	in.ControlPlaneVersion.DeepCopyInto(&out.ControlPlaneVersion)
 	if in.VersionStatus != nil {
 		in, out := &in.VersionStatus, &out.VersionStatus

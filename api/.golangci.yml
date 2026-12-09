@@ -587,6 +587,10 @@ linters:
       - linters:
           - kubeapilinter
         path: hypershift/v1beta1/hosted_controlplane.go
+        text: 'optionalfields: field HostedControlPlaneStatus.SharedIngressWorkerAPIEndpoint has a valid zero value'
+      - linters:
+          - kubeapilinter
+        path: hypershift/v1beta1/hosted_controlplane.go
         text: 'optionalfields: field Spec should be a pointer'
       - linters:
           - kubeapilinter
