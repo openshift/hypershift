@@ -42,7 +42,7 @@ func TestAzureTestMatrix(t *testing.T) {
 	variantLanes := testMatrixVariantLanes(matrix)
 	expectedVariantLanes := map[string][]string{
 		"private":          {"parallel:private"},
-		"oauth-lb-private": {"parallel:oauth-lb-private"},
+		"oauth-lb-private": {"sequential:oauth-lb-private"},
 		"public":           {"sequential:public"},
 		"oauth-lb":         {"sequential:oauth-lb"},
 		"external-oidc":    {"sequential:external-oidc"},
