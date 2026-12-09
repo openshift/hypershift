@@ -1,10 +1,12 @@
-# MCS-1421 — Upgrade readiness for hosted control planes
+# MCS-1421 — Data plane diagnostics for hosted clusters
 
-A management cluster observer records when a customer `PodDisruptionBudget`
-could prevent eviction of a worker Pod. The first check is advisory and reports
-at cluster scope. One internal `UpgradeReadiness` report per enrolled hosted
-control plane covers all its machine pools. OCM and ROSA provide the customer
-entry points.
+A management cluster observer collects diagnostics about the customer cluster's
+data plane. HyperShift creates one internal `DataPlaneDiagnosticsReport` per
+enrolled hosted cluster in its hosted control plane namespace. The report covers
+all of the cluster's NodePools and can carry future checks for NodePool state
+and worker upgrade progress. The first check is advisory and reports when a
+customer `PodDisruptionBudget` could prevent eviction of a worker Pod. OCM and
+ROSA provide the customer entry points.
 
 ## Deploy and enroll the observer
 
@@ -47,8 +49,9 @@ Enroll an existing PrivateLink test cluster and confirm the management
 controller creates its report and starts the observer. Run a Deployment with
 one Ready replica on a worker and a matching `PodDisruptionBudget` with
 `maxUnavailable: 0`. Wait for the budget controller to observe the current
-generation. Read the `UpgradeReadiness` status on the management cluster. It
-should include the budget's namespace and name for site reliability engineers.
+generation. On the management cluster, read the status of
+`data-plane-diagnostics-report`. It should include the budget's namespace and
+name for site reliability engineers.
 Changing the fixture to `maxUnavailable: 1` should produce a fresh, complete
 observation with no findings. Remove the enrollment annotation and confirm
 that scans stop. Compare Machine templates and worker state before and after
@@ -112,9 +115,9 @@ spec:
   workload:
     manifests:
     - apiVersion: hypershift.openshift.io/v1beta1
-      kind: UpgradeReadiness
+      kind: DataPlaneDiagnosticsReport
       metadata:
-        name: upgrade-readiness
+        name: data-plane-diagnostics-report
         namespace: <hosted-control-plane-namespace>
     - apiVersion: hypershift.openshift.io/v1beta1
       kind: HostedControlPlane
@@ -124,8 +127,8 @@ spec:
   manifestConfigs:
   - resourceIdentifier:
       group: hypershift.openshift.io
-      resource: upgradereadinesses
-      name: upgrade-readiness
+      resource: dataplanediagnosticsreports
+      name: data-plane-diagnostics-report
       namespace: <hosted-control-plane-namespace>
     updateStrategy:
       type: ReadOnly
