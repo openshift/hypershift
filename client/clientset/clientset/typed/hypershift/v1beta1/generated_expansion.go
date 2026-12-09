@@ -32,3 +32,5 @@ type HostedControlPlaneExpansion interface{}
 type IgnitionPayloadExpansion interface{}
 
 type NodePoolExpansion interface{}
+
+type UpgradeReadinessExpansion interface{}

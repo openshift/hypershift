@@ -35,6 +35,7 @@ type HypershiftV1beta1Interface interface {
 	HostedControlPlanesGetter
 	IgnitionPayloadsGetter
 	NodePoolsGetter
+	UpgradeReadinessesGetter
 }
 
 // HypershiftV1beta1Client is used to interact with features provided by the hypershift.openshift.io group.
@@ -72,6 +73,10 @@ func (c *HypershiftV1beta1Client) IgnitionPayloads(namespace string) IgnitionPay
 
 func (c *HypershiftV1beta1Client) NodePools(namespace string) NodePoolInterface {
 	return newNodePools(c, namespace)
+}
+
+func (c *HypershiftV1beta1Client) UpgradeReadinesses(namespace string) UpgradeReadinessInterface {
+	return newUpgradeReadinesses(c, namespace)
 }
 
 // NewForConfig creates a new HypershiftV1beta1Client for the given config.

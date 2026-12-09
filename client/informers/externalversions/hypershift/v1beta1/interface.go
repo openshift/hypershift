@@ -39,6 +39,8 @@ type Interface interface {
 	IgnitionPayloads() IgnitionPayloadInformer
 	// NodePools returns a NodePoolInformer.
 	NodePools() NodePoolInformer
+	// UpgradeReadinesses returns a UpgradeReadinessInformer.
+	UpgradeReadinesses() UpgradeReadinessInformer
 }
 
 type version struct {
@@ -90,4 +92,9 @@ func (v *version) IgnitionPayloads() IgnitionPayloadInformer {
 // NodePools returns a NodePoolInformer.
 func (v *version) NodePools() NodePoolInformer {
 	return &nodePoolInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// UpgradeReadinesses returns a UpgradeReadinessInformer.
+func (v *version) UpgradeReadinesses() UpgradeReadinessInformer {
+	return &upgradeReadinessInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }

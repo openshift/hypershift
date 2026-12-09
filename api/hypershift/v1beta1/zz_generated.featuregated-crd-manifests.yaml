@@ -418,3 +418,24 @@ nodepools.hypershift.openshift.io:
   TopLevelFeatureGates: []
   Version: v1beta1
 
+upgradereadinesses.hypershift.openshift.io:
+  Annotations: {}
+  ApprovedPRNumber: ""
+  CRDName: upgradereadinesses.hypershift.openshift.io
+  Capability: ""
+  Category: ""
+  FeatureGates: []
+  FilenameOperatorName: ""
+  FilenameOperatorOrdering: ""
+  FilenameRunLevel: ""
+  GroupName: hypershift.openshift.io
+  HasStatus: true
+  KindName: UpgradeReadiness
+  Labels: {}
+  PluralName: upgradereadinesses
+  PrinterColumns: []
+  Scope: Namespaced
+  ShortNames: null
+  TopLevelFeatureGates: []
+  Version: v1beta1
+
