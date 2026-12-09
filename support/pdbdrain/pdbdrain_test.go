@@ -53,6 +53,21 @@ func TestClassifyPodDisruptionBudget(t *testing.T) {
 			want: BudgetBlocking,
 		},
 		{
+			name: "When minAvailable is one hundred percent with leading zeros, it should report a structural blocker",
+			mutate: func(budget *policyv1.PodDisruptionBudget) {
+				budget.Spec.MaxUnavailable = nil
+				budget.Spec.MinAvailable = ptr.To(intstr.FromString("0100%"))
+			},
+			want: BudgetBlocking,
+		},
+		{
+			name: "When maxUnavailable is zero percent with leading zeros, it should report a structural blocker",
+			mutate: func(budget *policyv1.PodDisruptionBudget) {
+				budget.Spec.MaxUnavailable = ptr.To(intstr.FromString("00%"))
+			},
+			want: BudgetBlocking,
+		},
+		{
 			name: "When integer minAvailable equals the observed Pod count, it should exclude a possible temporary shortage",
 			mutate: func(budget *policyv1.PodDisruptionBudget) {
 				budget.Spec.MaxUnavailable = nil

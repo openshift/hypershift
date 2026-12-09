@@ -3,6 +3,7 @@
 package pdbdrain
 
 import (
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -13,6 +14,17 @@ import (
 
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
+
+// isPercentValue reports whether v is a percentage string whose numeric value
+// equals target. Kubernetes admits leading-zero forms such as "00%" and
+// "0100%", so the value is compared numerically rather than by exact string.
+func isPercentValue(v *intstr.IntOrString, target int) bool {
+	if v == nil || v.Type != intstr.String || !strings.HasSuffix(v.StrVal, "%") {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(v.StrVal, "%"))
+	return err == nil && n == target
+}
 
 // DefaultPlatformNamespacePrefixes are the OpenShift-core namespaces excluded by default.
 // Managed deployments may extend this (e.g. "redhat-", "open-cluster-management") via config.
@@ -58,9 +70,9 @@ const (
 func ClassifyPodDisruptionBudget(budget *policyv1.PodDisruptionBudget) BudgetState {
 	maxUnavailable := budget.Spec.MaxUnavailable
 	minAvailable := budget.Spec.MinAvailable
-	requiresAllPods := minAvailable != nil && *minAvailable == intstr.FromString("100%")
+	requiresAllPods := isPercentValue(minAvailable, 100)
 	allowsNoUnavailablePods := maxUnavailable != nil &&
-		(*maxUnavailable == intstr.FromInt32(0) || *maxUnavailable == intstr.FromString("0%"))
+		((maxUnavailable.Type == intstr.Int && maxUnavailable.IntVal == 0) || isPercentValue(maxUnavailable, 0))
 	if !requiresAllPods && !allowsNoUnavailablePods {
 		return BudgetNotBlocking
 	}

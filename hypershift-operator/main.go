@@ -340,22 +340,6 @@ func run(ctx context.Context, opts *StartOptions, log logr.Logger) error {
 		return fmt.Errorf("failed to construct api reading client: %w", err)
 	}
 
-	diagnosticsImage := opts.ClusterDiagnosticsObserverImage
-	if diagnosticsImage == "" {
-		diagnosticsImage = operatorImage
-		if opts.ControlPlaneOperatorImage != "" {
-			// The observer command ships in the management operator image, so a
-			// Control Plane Operator override cannot be used for this workload.
-			diagnosticsImage, err = runningOperatorImage(ctx, mgr.GetAPIReader(), opts.Namespace, opts.PodName)
-			if err != nil {
-				log.Info("Cluster diagnostics requires an observer image override when the running operator image is unavailable", "reason", err.Error())
-			}
-		}
-	}
-	if err := diagnosticscontroller.SetupWithManager(mgr, apiReadingClient, diagnosticsImage, !mgmtClusterCaps.Has(capabilities.CapabilitySecurityContextConstraint)); err != nil {
-		return fmt.Errorf("failed to set up cluster diagnostics controller: %w", err)
-	}
-
 	if opts.CertDir != "" {
 		if err := setupWebhookCertificates(ctx, apiReadingClient, opts.Namespace, assets.HypershiftOperatorName, opts.CertDir); err != nil {
 			return err
@@ -661,6 +645,36 @@ func runningOperatorImage(ctx context.Context, reader crclient.Reader, namespace
 		}
 	}
 	return "", fmt.Errorf("couldn't locate operator container on deployment")
+}
+
+// setupClusterDiagnostics resolves the observer image and, when one is
+// available, registers the opt-in cluster diagnostics controller. When no image
+// can be resolved, diagnostics stays off rather than deploying an observer that
+// cannot start.
+func setupClusterDiagnostics(ctx context.Context, mgr ctrl.Manager, opts *StartOptions, operatorImage string, setDefaultSecurityContext bool, log logr.Logger) error {
+	diagnosticsImage := opts.ClusterDiagnosticsObserverImage
+	if diagnosticsImage == "" {
+		if opts.ControlPlaneOperatorImage == "" {
+			diagnosticsImage = operatorImage
+		} else if runningImage, imageErr := runningOperatorImage(ctx, mgr.GetAPIReader(), opts.Namespace, opts.PodName); imageErr != nil {
+			// The observer command ships in the management operator image, so a
+			// Control Plane Operator override (which operatorImage then carries)
+			// cannot run this workload. Keep diagnostics off when the running
+			// operator image cannot be resolved.
+			log.Info("Cluster diagnostics disabled: set --cluster-diagnostics-observer-image; could not resolve the running operator image", "reason", imageErr.Error())
+		} else {
+			diagnosticsImage = runningImage
+		}
+	}
+	if diagnosticsImage == "" {
+		return nil
+	}
+
+	apiReadingClient, err := crclient.New(mgr.GetConfig(), crclient.Options{Scheme: hyperapi.Scheme})
+	if err != nil {
+		return fmt.Errorf("failed to construct api reading client for cluster diagnostics: %w", err)
+	}
+	return diagnosticscontroller.SetupWithManager(mgr, apiReadingClient, diagnosticsImage, setDefaultSecurityContext)
 }
 
 func setupMetricsSet(mgr ctrl.Manager, opts *StartOptions, log logr.Logger) (metrics.MetricsSet, string, error) {
@@ -1100,6 +1114,10 @@ func setupSupportControllers(ctx context.Context, mgr ctrl.Manager, opts *StartO
 		if err := webhookCertReconciler.SetupWithManager(mgr, createOrUpdate); err != nil {
 			return fmt.Errorf("unable to create webhook cert controller: %w", err)
 		}
+	}
+
+	if err := setupClusterDiagnostics(ctx, mgr, opts, operatorImage, !mgmtClusterCaps.Has(capabilities.CapabilitySecurityContextConstraint), log); err != nil {
+		return fmt.Errorf("failed to set up cluster diagnostics controller: %w", err)
 	}
 	return nil
 }

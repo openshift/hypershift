@@ -73,7 +73,14 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !hcp.DeletionTimestamp.IsZero() {
-		// The namespace and owner reference handle deletion. Keep teardown
+		// Management-side objects (the observer Deployment, report, credential
+		// Secret, and RBAC) are namespaced and owner-referenced, so namespace and
+		// HostedControlPlane teardown remove them without the hosted Kubernetes
+		// API. The guest-side credential ServiceAccount and ClusterRole/Binding
+		// are not owner-referenced (they live in the guest) and are removed with
+		// the guest on deprovision; guestCredentialResourceName is UID-scoped so a
+		// restored guest never inherits a stale binding. Un-enrollment, by
+		// contrast, still cleans the guest RBAC via removeObserver. Keep teardown
 		// independent of the availability of the hosted Kubernetes API.
 		return ctrl.Result{}, nil
 	}
@@ -187,6 +194,11 @@ func (r *reconciler) reconcileDeployment(ctx context.Context, hcp *hyperv1.Hoste
 
 	deployment := &appsv1.Deployment{ObjectMeta: objectMeta(hcp)}
 	return r.createOrUpdate(ctx, hcp, deployment, func() error {
+		// One replica with Recreate is sufficient for this advisory, best-effort
+		// observer: a single writer per hosted control plane avoids competing
+		// status updates, and a missed interval only delays a non-critical report.
+		// The process has no serving endpoint, so it relies on crash restarts
+		// rather than liveness/readiness probes. Revisit before fleet rollout.
 		deployment.Spec.Replicas = ptr.To[int32](1)
 		deployment.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
 		deployment.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": resourceName}}

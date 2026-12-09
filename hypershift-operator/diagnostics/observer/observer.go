@@ -92,15 +92,25 @@ func (o *observer) observe(ctx context.Context) error {
 			case <-scanContext.Done():
 				return
 			case <-ticker.C:
+				// Only a definitive change (the report or hosted control plane is
+				// gone, or a successful read no longer matches) cancels the scan.
+				// A transient read error is not evidence of an enrollment change,
+				// so keep the bounded scan running and re-check on the next tick.
 				current, err := o.readReport(scanContext)
-				if err != nil || !sameEnrollment(current, report) {
+				if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) || (err == nil && !sameEnrollment(current, report)) {
 					stop(errEnrollmentChanged)
 					return
 				}
+				if err != nil {
+					continue
+				}
 				hcp, err := o.readHostedControlPlane(scanContext)
-				if err != nil || !o.matchesEnrollment(current, hcp) {
+				if apierrors.IsNotFound(err) || (err == nil && !o.matchesEnrollment(current, hcp)) {
 					stop(errEnrollmentChanged)
 					return
+				}
+				if err != nil {
+					continue
 				}
 			}
 		}
@@ -193,6 +203,17 @@ func (o *observer) publish(ctx context.Context, report *hyperv1.UpgradeReadiness
 		if current.Status.ObservedGeneration == current.Generation &&
 			previousCheck.Name == check.Name && !previousCheck.CheckedAt.Before(&check.CheckedAt) {
 			return nil
+		}
+	}
+
+	// An incomplete scan that found nothing must not clear a still-fresh
+	// confirmed finding. Only a fresh Complete scan with no findings clears a
+	// warning; otherwise retain the previous observation and its original expiry.
+	if check.Coverage != hyperv1.UpgradeReadinessCoverageComplete && len(check.Findings) == 0 {
+		for _, previousCheck := range current.Status.Checks {
+			if previousCheck.Name == check.Name && len(previousCheck.Findings) > 0 && check.CheckedAt.Before(&previousCheck.ExpiresAt) {
+				return nil
+			}
 		}
 	}
 

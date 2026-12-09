@@ -331,6 +331,47 @@ func TestObserver_Publish(t *testing.T) {
 	}
 }
 
+func TestObserver_PublishRetainsFreshFindingOnIncompleteScan(t *testing.T) {
+	g := NewWithT(t)
+	now := metav1.Now()
+	hostedControlPlane, report := testEnrollment()
+	currentReport := report.DeepCopy()
+	currentReport.Status = hyperv1.UpgradeReadinessStatus{
+		HostedControlPlaneUID: hostedControlPlane.UID,
+		ObservedGeneration:    currentReport.Generation,
+		FeedbackSnapshot:      "fresh blocking snapshot",
+		Checks: []hyperv1.UpgradeReadinessCheck{{
+			Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+			CheckedAt: metav1.NewTime(now.Add(-time.Minute)),
+			ExpiresAt: metav1.NewTime(now.Add(time.Minute)),
+			Coverage:  hyperv1.UpgradeReadinessCoverageComplete,
+			Findings:  []hyperv1.UpgradeReadinessFinding{{Namespace: "team", Name: "web"}},
+		}},
+	}
+	management := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(currentReport).
+		WithObjects(hostedControlPlane.DeepCopy(), currentReport).Build()
+	o := observer{
+		managementReader: management, managementWriter: management.Status(),
+		hostedControlPlane:      crclient.ObjectKeyFromObject(hostedControlPlane),
+		expectedControlPlaneUID: hostedControlPlane.UID,
+	}
+
+	// A later, incomplete scan that finds nothing must not clear the fresh warning.
+	incomplete := hyperv1.UpgradeReadinessCheck{
+		Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+		CheckedAt: now,
+		ExpiresAt: metav1.NewTime(now.Add(5 * time.Minute)),
+		Coverage:  hyperv1.UpgradeReadinessCoveragePartial,
+	}
+	g.Expect(o.publish(t.Context(), report, hostedControlPlane.UID, incomplete)).To(Succeed())
+
+	stored := &hyperv1.UpgradeReadiness{}
+	g.Expect(management.Get(t.Context(), crclient.ObjectKeyFromObject(report), stored)).To(Succeed())
+	g.Expect(stored.Status.FeedbackSnapshot).To(Equal("fresh blocking snapshot"))
+	g.Expect(stored.Status.Checks).To(HaveLen(1))
+	g.Expect(stored.Status.Checks[0].Findings).To(HaveLen(1))
+}
+
 func TestObserver_Start(t *testing.T) {
 	tests := []struct {
 		name string

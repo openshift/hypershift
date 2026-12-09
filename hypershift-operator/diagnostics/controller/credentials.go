@@ -41,9 +41,15 @@ const (
 	guestTokenKey            = "token"
 	guestOwnerAnnotation     = "hypershift.openshift.io/diagnostics-hosted-control-plane-uid"
 	guestTokenRenewAfter     = "hypershift.openshift.io/diagnostics-token-renew-after"
-	guestTokenLifetime       = 15 * time.Minute
-	guestBootstrapTimeout    = 20 * time.Second
-	guestRequestTimeout      = 3 * time.Second
+	// guestTokenLifetime is the TTL of the minted guest token. The controller
+	// re-mints at 4/5 of the remaining lifetime (recorded in guestTokenRenewAfter)
+	// and the reconciler requeues at most every maxMaintenanceInterval. That cap
+	// must stay below the renewal point so the refreshed token is written to the
+	// mounted Secret, and picked up after kubelet Secret-sync latency, before the
+	// previous token expires.
+	guestTokenLifetime    = 15 * time.Minute
+	guestBootstrapTimeout = 20 * time.Second
+	guestRequestTimeout   = 3 * time.Second
 )
 
 func reconcileGuestCredentials(ctx context.Context, mc client.Client, hcp *hyperv1.HostedControlPlane) (string, time.Duration, error) {
