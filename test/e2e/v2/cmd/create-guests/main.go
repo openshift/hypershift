@@ -152,6 +152,11 @@ func run(ctx context.Context, cfg envConfig) error {
 		return err
 	}
 	specs := plan.FilterClusterSpecs(allSpecs)
+	if azure, ok := cfg.platform.(*lifecycle.AzurePlatformConfig); ok {
+		if err := azure.ValidateDeterministicLBInput(plan.TestMatrix.Variants()); err != nil {
+			return fmt.Errorf("validating Azure provisioning prerequisites: %w", err)
+		}
+	}
 
 	// Phase 0: The manifest must exist before any infra is provisioned so
 	// destroy-guests can always clean up, even if create-guests fails

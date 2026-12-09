@@ -3,6 +3,9 @@
 package lifecycle
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -63,6 +66,11 @@ func TestAzurePlatformConfigClusterSpecs(t *testing.T) {
 			name:    "When the Azure performance variant is configured, it should request two initial replicas",
 			variant: AzurePerformanceVariant,
 			want:    2,
+		},
+		{
+			name:    "When the deterministic LB Azure variant is configured, it should request one initial replica",
+			variant: azureDeterministicLBVariant,
+			want:    1,
 		},
 		{
 			name:    "When upgrade Azure variant is configured, it should request two initial replicas",
@@ -166,11 +174,11 @@ func TestAzureOAuthLBPrivateCreateArgs(t *testing.T) {
 }
 
 func TestAzurePlatformConfigTestMatrix(t *testing.T) {
-	t.Run("When the default Azure plan runs, it should exclude the performance guest", func(t *testing.T) {
+	t.Run("When the default Azure plan runs, it should exclude dedicated guests", func(t *testing.T) {
 		plan := (&AzurePlatformConfig{}).DefaultTestPlan()
-		if slices.Contains(plan.TestMatrix.Variants(), AzurePerformanceVariant) {
-			t.Fatal("the performance guest requires an explicit test plan")
-		}
+		g := NewWithT(t)
+		g.Expect(plan.TestMatrix.Variants()).NotTo(ContainElement(AzurePerformanceVariant))
+		g.Expect(plan.TestMatrix.Variants()).NotTo(ContainElement(azureDeterministicLBVariant))
 	})
 	t.Run("When the default Azure plan runs, it should select diagnostics checks on public and private clusters", func(t *testing.T) {
 		matrix := (&AzurePlatformConfig{}).TestMatrix()
@@ -194,5 +202,70 @@ func TestAzurePlatformConfigTestMatrix(t *testing.T) {
 		if !foundPublic || !foundPrivate || !foundBootstrap {
 			t.Fatal("Azure diagnostics checks are missing from the default test matrix")
 		}
+	})
+}
+
+func TestAzureDeterministicLBPlan(t *testing.T) {
+	plan, err := ReadTestPlan(filepath.Join("plans", "azure-deterministic-lb.yaml"))
+	g := NewWithT(t)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(plan.Platform).To(Equal("azure"))
+	g.Expect(plan.TestMatrix.Parallel).To(ConsistOf(TestGroup{
+		Name: "azure-deterministic-lb", Variant: azureDeterministicLBVariant, LabelFilter: "azure-deterministic-lb-ip",
+	}))
+
+	t.Run("When Azure reserved an IPv4 address, it should configure the dedicated guest and export the expected IP to the suite", func(t *testing.T) {
+		g := NewWithT(t)
+		t.Setenv(deterministicLBIPEnv, "")
+		t.Setenv("AZURE_PRIVATE_NAT_SUBNET_ID", "")
+		sharedDir := t.TempDir()
+		g.Expect(os.WriteFile(filepath.Join(sharedDir, azureDeterministicLBIPFile), []byte("192.0.2.42\n"), 0600)).To(Succeed())
+		platform := NewAzurePlatformConfig(sharedDir)
+		allSpecs := platform.ClusterSpecs(t.Context(), "release-image", "n1-image")
+		g.Expect(plan.Validate(allSpecs)).To(Succeed())
+		g.Expect(platform.ValidateDeterministicLBInput(plan.TestMatrix.Variants())).To(Succeed())
+		specs := plan.FilterClusterSpecs(allSpecs)
+		g.Expect(specs).To(HaveLen(1))
+		g.Expect(specs[0].CreateArgs).To(ContainElements(
+			"--external-dns-domain=",
+			"--endpoint-access=Public",
+			"--kas-service-annotations=service.beta.kubernetes.io/azure-load-balancer-ipv4=192.0.2.42",
+		))
+		platform.SetupTestEnv(sharedDir)
+		g.Expect(os.Getenv(deterministicLBIPEnv)).To(Equal("192.0.2.42"))
+	})
+
+	t.Run("When the reserved IPv4 address is missing or invalid, it should reject only the dedicated plan", func(t *testing.T) {
+		g := NewWithT(t)
+		for address, want := range map[string]string{
+			"":             "must provide the reserved Azure public IPv4 address",
+			"invalid":      "invalid reserved Azure public IPv4 address from " + deterministicLBIPEnv,
+			"2001:db8::42": "is not IPv4",
+		} {
+			t.Setenv(deterministicLBIPEnv, address)
+			platform := NewAzurePlatformConfig("")
+			allSpecs := platform.ClusterSpecs(t.Context(), "release-image", "n1-image")
+			g.Expect(plan.Validate(allSpecs)).To(Succeed())
+			g.Expect(platform.ValidateDeterministicLBInput(plan.TestMatrix.Variants())).To(MatchError(ContainSubstring(want)), "input %q", address)
+			defaultPlan := platform.DefaultTestPlan()
+			g.Expect(platform.ValidateDeterministicLBInput(defaultPlan.TestMatrix.Variants())).To(Succeed())
+		}
+	})
+
+	t.Run("When the reservation path is unreadable, it should report the read error only for the dedicated variant", func(t *testing.T) {
+		g := NewWithT(t)
+		t.Setenv(deterministicLBIPEnv, "")
+		sharedDir := t.TempDir()
+		reservationPath := filepath.Join(sharedDir, azureDeterministicLBIPFile)
+		g.Expect(os.Mkdir(reservationPath, 0700)).To(Succeed())
+		platform := NewAzurePlatformConfig(sharedDir)
+		err := platform.ValidateDeterministicLBInput(plan.TestMatrix.Variants())
+		g.Expect(err).To(MatchError(ContainSubstring(reservationPath)))
+		var readErr *os.PathError
+		g.Expect(errors.As(err, &readErr)).To(BeTrue(), "preserve the underlying file read error")
+		defaultPlan := platform.DefaultTestPlan()
+		g.Expect(platform.ValidateDeterministicLBInput(defaultPlan.TestMatrix.Variants())).To(Succeed())
+		t.Setenv(deterministicLBIPEnv, "192.0.2.42")
+		g.Expect(NewAzurePlatformConfig(sharedDir).ValidateDeterministicLBInput(plan.TestMatrix.Variants())).To(Succeed())
 	})
 }
