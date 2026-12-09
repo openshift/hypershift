@@ -31,71 +31,71 @@ import (
 	cache "k8s.io/client-go/tools/cache"
 )
 
-// UpgradeReadinessInformer provides access to a shared informer and lister for
-// UpgradeReadinesses.
-type UpgradeReadinessInformer interface {
+// DataPlaneDiagnosticsReportInformer provides access to a shared informer and lister for
+// DataPlaneDiagnosticsReports.
+type DataPlaneDiagnosticsReportInformer interface {
 	Informer() cache.SharedIndexInformer
-	Lister() hypershiftv1beta1.UpgradeReadinessLister
+	Lister() hypershiftv1beta1.DataPlaneDiagnosticsReportLister
 }
 
-type upgradeReadinessInformer struct {
+type dataPlaneDiagnosticsReportInformer struct {
 	factory          internalinterfaces.SharedInformerFactory
 	tweakListOptions internalinterfaces.TweakListOptionsFunc
 	namespace        string
 }
 
-// NewUpgradeReadinessInformer constructs a new informer for UpgradeReadiness type.
+// NewDataPlaneDiagnosticsReportInformer constructs a new informer for DataPlaneDiagnosticsReport type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
-func NewUpgradeReadinessInformer(client clientset.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
-	return NewFilteredUpgradeReadinessInformer(client, namespace, resyncPeriod, indexers, nil)
+func NewDataPlaneDiagnosticsReportInformer(client clientset.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers) cache.SharedIndexInformer {
+	return NewFilteredDataPlaneDiagnosticsReportInformer(client, namespace, resyncPeriod, indexers, nil)
 }
 
-// NewFilteredUpgradeReadinessInformer constructs a new informer for UpgradeReadiness type.
+// NewFilteredDataPlaneDiagnosticsReportInformer constructs a new informer for DataPlaneDiagnosticsReport type.
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
-func NewFilteredUpgradeReadinessInformer(client clientset.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
+func NewFilteredDataPlaneDiagnosticsReportInformer(client clientset.Interface, namespace string, resyncPeriod time.Duration, indexers cache.Indexers, tweakListOptions internalinterfaces.TweakListOptionsFunc) cache.SharedIndexInformer {
 	return cache.NewSharedIndexInformer(
 		&cache.ListWatch{
 			ListFunc: func(options v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
 					tweakListOptions(&options)
 				}
-				return client.HypershiftV1beta1().UpgradeReadinesses(namespace).List(context.Background(), options)
+				return client.HypershiftV1beta1().DataPlaneDiagnosticsReports(namespace).List(context.Background(), options)
 			},
 			WatchFunc: func(options v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
 					tweakListOptions(&options)
 				}
-				return client.HypershiftV1beta1().UpgradeReadinesses(namespace).Watch(context.Background(), options)
+				return client.HypershiftV1beta1().DataPlaneDiagnosticsReports(namespace).Watch(context.Background(), options)
 			},
 			ListWithContextFunc: func(ctx context.Context, options v1.ListOptions) (runtime.Object, error) {
 				if tweakListOptions != nil {
 					tweakListOptions(&options)
 				}
-				return client.HypershiftV1beta1().UpgradeReadinesses(namespace).List(ctx, options)
+				return client.HypershiftV1beta1().DataPlaneDiagnosticsReports(namespace).List(ctx, options)
 			},
 			WatchFuncWithContext: func(ctx context.Context, options v1.ListOptions) (watch.Interface, error) {
 				if tweakListOptions != nil {
 					tweakListOptions(&options)
 				}
-				return client.HypershiftV1beta1().UpgradeReadinesses(namespace).Watch(ctx, options)
+				return client.HypershiftV1beta1().DataPlaneDiagnosticsReports(namespace).Watch(ctx, options)
 			},
 		},
-		&apihypershiftv1beta1.UpgradeReadiness{},
+		&apihypershiftv1beta1.DataPlaneDiagnosticsReport{},
 		resyncPeriod,
 		indexers,
 	)
 }
 
-func (f *upgradeReadinessInformer) defaultInformer(client clientset.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
-	return NewFilteredUpgradeReadinessInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
+func (f *dataPlaneDiagnosticsReportInformer) defaultInformer(client clientset.Interface, resyncPeriod time.Duration) cache.SharedIndexInformer {
+	return NewFilteredDataPlaneDiagnosticsReportInformer(client, f.namespace, resyncPeriod, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}, f.tweakListOptions)
 }
 
-func (f *upgradeReadinessInformer) Informer() cache.SharedIndexInformer {
-	return f.factory.InformerFor(&apihypershiftv1beta1.UpgradeReadiness{}, f.defaultInformer)
+func (f *dataPlaneDiagnosticsReportInformer) Informer() cache.SharedIndexInformer {
+	return f.factory.InformerFor(&apihypershiftv1beta1.DataPlaneDiagnosticsReport{}, f.defaultInformer)
 }
 
-func (f *upgradeReadinessInformer) Lister() hypershiftv1beta1.UpgradeReadinessLister {
-	return hypershiftv1beta1.NewUpgradeReadinessLister(f.Informer().GetIndexer())
+func (f *dataPlaneDiagnosticsReportInformer) Lister() hypershiftv1beta1.DataPlaneDiagnosticsReportLister {
+	return hypershiftv1beta1.NewDataPlaneDiagnosticsReportLister(f.Informer().GetIndexer())
 }

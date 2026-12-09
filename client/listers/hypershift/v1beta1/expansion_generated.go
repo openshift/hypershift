@@ -33,6 +33,14 @@ type CertificateSigningRequestApprovalListerExpansion interface{}
 // CertificateSigningRequestApprovalNamespaceLister.
 type CertificateSigningRequestApprovalNamespaceListerExpansion interface{}
 
+// DataPlaneDiagnosticsReportListerExpansion allows custom methods to be added to
+// DataPlaneDiagnosticsReportLister.
+type DataPlaneDiagnosticsReportListerExpansion interface{}
+
+// DataPlaneDiagnosticsReportNamespaceListerExpansion allows custom methods to be added to
+// DataPlaneDiagnosticsReportNamespaceLister.
+type DataPlaneDiagnosticsReportNamespaceListerExpansion interface{}
+
 // GCPPrivateServiceConnectListerExpansion allows custom methods to be added to
 // GCPPrivateServiceConnectLister.
 type GCPPrivateServiceConnectListerExpansion interface{}
@@ -80,11 +88,3 @@ type NodePoolListerExpansion interface{}
 // NodePoolNamespaceListerExpansion allows custom methods to be added to
 // NodePoolNamespaceLister.
 type NodePoolNamespaceListerExpansion interface{}
-
-// UpgradeReadinessListerExpansion allows custom methods to be added to
-// UpgradeReadinessLister.
-type UpgradeReadinessListerExpansion interface{}
-
-// UpgradeReadinessNamespaceListerExpansion allows custom methods to be added to
-// UpgradeReadinessNamespaceLister.
-type UpgradeReadinessNamespaceListerExpansion interface{}

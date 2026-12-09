@@ -35,6 +35,10 @@ func (c *FakeHypershiftV1beta1) CertificateSigningRequestApprovals(namespace str
 	return newFakeCertificateSigningRequestApprovals(c, namespace)
 }
 
+func (c *FakeHypershiftV1beta1) DataPlaneDiagnosticsReports(namespace string) v1beta1.DataPlaneDiagnosticsReportInterface {
+	return newFakeDataPlaneDiagnosticsReports(c, namespace)
+}
+
 func (c *FakeHypershiftV1beta1) GCPPrivateServiceConnects(namespace string) v1beta1.GCPPrivateServiceConnectInterface {
 	return newFakeGCPPrivateServiceConnects(c, namespace)
 }
@@ -57,10 +61,6 @@ func (c *FakeHypershiftV1beta1) IgnitionPayloads(namespace string) v1beta1.Ignit
 
 func (c *FakeHypershiftV1beta1) NodePools(namespace string) v1beta1.NodePoolInterface {
 	return newFakeNodePools(c, namespace)
-}
-
-func (c *FakeHypershiftV1beta1) UpgradeReadinesses(namespace string) v1beta1.UpgradeReadinessInterface {
-	return newFakeUpgradeReadinesses(c, namespace)
 }
 
 // RESTClient returns a RESTClient that is used to communicate

@@ -191,6 +191,16 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &hypershiftv1beta1.CPUOptionsApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("CSIDriverOperatorSpec"):
 		return &hypershiftv1beta1.CSIDriverOperatorSpecApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReport"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReportCheck"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportCheckApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReportFinding"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportFindingApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReportSpec"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportSpecApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReportStatus"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportStatusApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneManagedIdentities"):
 		return &hypershiftv1beta1.DataPlaneManagedIdentitiesApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("Diagnostics"):
@@ -495,16 +505,6 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &hypershiftv1beta1.UnmanagedEtcdShardSpecApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("UnmanagedEtcdSpec"):
 		return &hypershiftv1beta1.UnmanagedEtcdSpecApplyConfiguration{}
-	case v1beta1.SchemeGroupVersion.WithKind("UpgradeReadiness"):
-		return &hypershiftv1beta1.UpgradeReadinessApplyConfiguration{}
-	case v1beta1.SchemeGroupVersion.WithKind("UpgradeReadinessCheck"):
-		return &hypershiftv1beta1.UpgradeReadinessCheckApplyConfiguration{}
-	case v1beta1.SchemeGroupVersion.WithKind("UpgradeReadinessFinding"):
-		return &hypershiftv1beta1.UpgradeReadinessFindingApplyConfiguration{}
-	case v1beta1.SchemeGroupVersion.WithKind("UpgradeReadinessSpec"):
-		return &hypershiftv1beta1.UpgradeReadinessSpecApplyConfiguration{}
-	case v1beta1.SchemeGroupVersion.WithKind("UpgradeReadinessStatus"):
-		return &hypershiftv1beta1.UpgradeReadinessStatusApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("UserAssignedManagedIdentity"):
 		return &hypershiftv1beta1.UserAssignedManagedIdentityApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("UserManagedDiagnostics"):

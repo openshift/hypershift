@@ -21,22 +21,22 @@ import (
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 )
 
-// UpgradeReadinessSpecApplyConfiguration represents a declarative configuration of the UpgradeReadinessSpec type for use
+// DataPlaneDiagnosticsReportSpecApplyConfiguration represents a declarative configuration of the DataPlaneDiagnosticsReportSpec type for use
 // with apply.
-type UpgradeReadinessSpecApplyConfiguration struct {
-	ObservationPolicy *hypershiftv1beta1.UpgradeReadinessObservationPolicy `json:"observationPolicy,omitempty"`
+type DataPlaneDiagnosticsReportSpecApplyConfiguration struct {
+	ObservationPolicy *hypershiftv1beta1.DataPlaneDiagnosticsReportObservationPolicy `json:"observationPolicy,omitempty"`
 }
 
-// UpgradeReadinessSpecApplyConfiguration constructs a declarative configuration of the UpgradeReadinessSpec type for use with
+// DataPlaneDiagnosticsReportSpecApplyConfiguration constructs a declarative configuration of the DataPlaneDiagnosticsReportSpec type for use with
 // apply.
-func UpgradeReadinessSpec() *UpgradeReadinessSpecApplyConfiguration {
-	return &UpgradeReadinessSpecApplyConfiguration{}
+func DataPlaneDiagnosticsReportSpec() *DataPlaneDiagnosticsReportSpecApplyConfiguration {
+	return &DataPlaneDiagnosticsReportSpecApplyConfiguration{}
 }
 
 // WithObservationPolicy sets the ObservationPolicy field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the ObservationPolicy field is set to the value of the last call.
-func (b *UpgradeReadinessSpecApplyConfiguration) WithObservationPolicy(value hypershiftv1beta1.UpgradeReadinessObservationPolicy) *UpgradeReadinessSpecApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportSpecApplyConfiguration) WithObservationPolicy(value hypershiftv1beta1.DataPlaneDiagnosticsReportObservationPolicy) *DataPlaneDiagnosticsReportSpecApplyConfiguration {
 	b.ObservationPolicy = &value
 	return b
 }

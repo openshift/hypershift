@@ -21,6 +21,8 @@ type AzurePrivateLinkServiceExpansion interface{}
 
 type CertificateSigningRequestApprovalExpansion interface{}
 
+type DataPlaneDiagnosticsReportExpansion interface{}
+
 type GCPPrivateServiceConnectExpansion interface{}
 
 type HCPEtcdBackupExpansion interface{}
@@ -32,5 +34,3 @@ type HostedControlPlaneExpansion interface{}
 type IgnitionPayloadExpansion interface{}
 
 type NodePoolExpansion interface{}
-
-type UpgradeReadinessExpansion interface{}

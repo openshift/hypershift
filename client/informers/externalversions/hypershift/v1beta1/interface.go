@@ -27,6 +27,8 @@ type Interface interface {
 	AzurePrivateLinkServices() AzurePrivateLinkServiceInformer
 	// CertificateSigningRequestApprovals returns a CertificateSigningRequestApprovalInformer.
 	CertificateSigningRequestApprovals() CertificateSigningRequestApprovalInformer
+	// DataPlaneDiagnosticsReports returns a DataPlaneDiagnosticsReportInformer.
+	DataPlaneDiagnosticsReports() DataPlaneDiagnosticsReportInformer
 	// GCPPrivateServiceConnects returns a GCPPrivateServiceConnectInformer.
 	GCPPrivateServiceConnects() GCPPrivateServiceConnectInformer
 	// HCPEtcdBackups returns a HCPEtcdBackupInformer.
@@ -39,8 +41,6 @@ type Interface interface {
 	IgnitionPayloads() IgnitionPayloadInformer
 	// NodePools returns a NodePoolInformer.
 	NodePools() NodePoolInformer
-	// UpgradeReadinesses returns a UpgradeReadinessInformer.
-	UpgradeReadinesses() UpgradeReadinessInformer
 }
 
 type version struct {
@@ -62,6 +62,11 @@ func (v *version) AzurePrivateLinkServices() AzurePrivateLinkServiceInformer {
 // CertificateSigningRequestApprovals returns a CertificateSigningRequestApprovalInformer.
 func (v *version) CertificateSigningRequestApprovals() CertificateSigningRequestApprovalInformer {
 	return &certificateSigningRequestApprovalInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
+}
+
+// DataPlaneDiagnosticsReports returns a DataPlaneDiagnosticsReportInformer.
+func (v *version) DataPlaneDiagnosticsReports() DataPlaneDiagnosticsReportInformer {
+	return &dataPlaneDiagnosticsReportInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // GCPPrivateServiceConnects returns a GCPPrivateServiceConnectInformer.
@@ -92,9 +97,4 @@ func (v *version) IgnitionPayloads() IgnitionPayloadInformer {
 // NodePools returns a NodePoolInformer.
 func (v *version) NodePools() NodePoolInformer {
 	return &nodePoolInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
-}
-
-// UpgradeReadinesses returns a UpgradeReadinessInformer.
-func (v *version) UpgradeReadinesses() UpgradeReadinessInformer {
-	return &upgradeReadinessInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }

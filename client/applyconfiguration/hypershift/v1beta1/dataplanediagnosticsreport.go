@@ -23,31 +23,31 @@ import (
 	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
-// UpgradeReadinessApplyConfiguration represents a declarative configuration of the UpgradeReadiness type for use
+// DataPlaneDiagnosticsReportApplyConfiguration represents a declarative configuration of the DataPlaneDiagnosticsReport type for use
 // with apply.
-type UpgradeReadinessApplyConfiguration struct {
+type DataPlaneDiagnosticsReportApplyConfiguration struct {
 	v1.TypeMetaApplyConfiguration    `json:",inline"`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
-	Spec                             *UpgradeReadinessSpecApplyConfiguration   `json:"spec,omitempty"`
-	Status                           *UpgradeReadinessStatusApplyConfiguration `json:"status,omitempty"`
+	Spec                             *DataPlaneDiagnosticsReportSpecApplyConfiguration   `json:"spec,omitempty"`
+	Status                           *DataPlaneDiagnosticsReportStatusApplyConfiguration `json:"status,omitempty"`
 }
 
-// UpgradeReadiness constructs a declarative configuration of the UpgradeReadiness type for use with
+// DataPlaneDiagnosticsReport constructs a declarative configuration of the DataPlaneDiagnosticsReport type for use with
 // apply.
-func UpgradeReadiness(name, namespace string) *UpgradeReadinessApplyConfiguration {
-	b := &UpgradeReadinessApplyConfiguration{}
+func DataPlaneDiagnosticsReport(name, namespace string) *DataPlaneDiagnosticsReportApplyConfiguration {
+	b := &DataPlaneDiagnosticsReportApplyConfiguration{}
 	b.WithName(name)
 	b.WithNamespace(namespace)
-	b.WithKind("UpgradeReadiness")
+	b.WithKind("DataPlaneDiagnosticsReport")
 	b.WithAPIVersion("hypershift.openshift.io/v1beta1")
 	return b
 }
-func (b UpgradeReadinessApplyConfiguration) IsApplyConfiguration() {}
+func (b DataPlaneDiagnosticsReportApplyConfiguration) IsApplyConfiguration() {}
 
 // WithKind sets the Kind field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Kind field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithKind(value string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithKind(value string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.TypeMetaApplyConfiguration.Kind = &value
 	return b
 }
@@ -55,7 +55,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithKind(value string) *UpgradeRead
 // WithAPIVersion sets the APIVersion field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the APIVersion field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithAPIVersion(value string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithAPIVersion(value string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.TypeMetaApplyConfiguration.APIVersion = &value
 	return b
 }
@@ -63,7 +63,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithAPIVersion(value string) *Upgra
 // WithName sets the Name field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Name field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithName(value string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithName(value string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.Name = &value
 	return b
@@ -72,7 +72,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithName(value string) *UpgradeRead
 // WithGenerateName sets the GenerateName field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the GenerateName field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithGenerateName(value string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithGenerateName(value string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.GenerateName = &value
 	return b
@@ -81,7 +81,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithGenerateName(value string) *Upg
 // WithNamespace sets the Namespace field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Namespace field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithNamespace(value string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithNamespace(value string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.Namespace = &value
 	return b
@@ -90,7 +90,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithNamespace(value string) *Upgrad
 // WithUID sets the UID field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the UID field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithUID(value types.UID) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithUID(value types.UID) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.UID = &value
 	return b
@@ -99,7 +99,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithUID(value types.UID) *UpgradeRe
 // WithResourceVersion sets the ResourceVersion field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the ResourceVersion field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithResourceVersion(value string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithResourceVersion(value string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.ResourceVersion = &value
 	return b
@@ -108,7 +108,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithResourceVersion(value string) *
 // WithGeneration sets the Generation field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Generation field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithGeneration(value int64) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithGeneration(value int64) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.Generation = &value
 	return b
@@ -117,7 +117,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithGeneration(value int64) *Upgrad
 // WithCreationTimestamp sets the CreationTimestamp field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the CreationTimestamp field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithCreationTimestamp(value metav1.Time) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithCreationTimestamp(value metav1.Time) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.CreationTimestamp = &value
 	return b
@@ -126,7 +126,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithCreationTimestamp(value metav1.
 // WithDeletionTimestamp sets the DeletionTimestamp field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the DeletionTimestamp field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithDeletionTimestamp(value metav1.Time) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithDeletionTimestamp(value metav1.Time) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.DeletionTimestamp = &value
 	return b
@@ -135,7 +135,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithDeletionTimestamp(value metav1.
 // WithDeletionGracePeriodSeconds sets the DeletionGracePeriodSeconds field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the DeletionGracePeriodSeconds field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithDeletionGracePeriodSeconds(value int64) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithDeletionGracePeriodSeconds(value int64) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	b.ObjectMetaApplyConfiguration.DeletionGracePeriodSeconds = &value
 	return b
@@ -145,7 +145,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithDeletionGracePeriodSeconds(valu
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, the entries provided by each call will be put on the Labels field,
 // overwriting an existing map entries in Labels field with the same key.
-func (b *UpgradeReadinessApplyConfiguration) WithLabels(entries map[string]string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithLabels(entries map[string]string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	if b.ObjectMetaApplyConfiguration.Labels == nil && len(entries) > 0 {
 		b.ObjectMetaApplyConfiguration.Labels = make(map[string]string, len(entries))
@@ -160,7 +160,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithLabels(entries map[string]strin
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, the entries provided by each call will be put on the Annotations field,
 // overwriting an existing map entries in Annotations field with the same key.
-func (b *UpgradeReadinessApplyConfiguration) WithAnnotations(entries map[string]string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithAnnotations(entries map[string]string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	if b.ObjectMetaApplyConfiguration.Annotations == nil && len(entries) > 0 {
 		b.ObjectMetaApplyConfiguration.Annotations = make(map[string]string, len(entries))
@@ -174,7 +174,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithAnnotations(entries map[string]
 // WithOwnerReferences adds the given value to the OwnerReferences field in the declarative configuration
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, values provided by each call will be appended to the OwnerReferences field.
-func (b *UpgradeReadinessApplyConfiguration) WithOwnerReferences(values ...*v1.OwnerReferenceApplyConfiguration) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithOwnerReferences(values ...*v1.OwnerReferenceApplyConfiguration) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	for i := range values {
 		if values[i] == nil {
@@ -188,7 +188,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithOwnerReferences(values ...*v1.O
 // WithFinalizers adds the given value to the Finalizers field in the declarative configuration
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, values provided by each call will be appended to the Finalizers field.
-func (b *UpgradeReadinessApplyConfiguration) WithFinalizers(values ...string) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithFinalizers(values ...string) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.ensureObjectMetaApplyConfigurationExists()
 	for i := range values {
 		b.ObjectMetaApplyConfiguration.Finalizers = append(b.ObjectMetaApplyConfiguration.Finalizers, values[i])
@@ -196,7 +196,7 @@ func (b *UpgradeReadinessApplyConfiguration) WithFinalizers(values ...string) *U
 	return b
 }
 
-func (b *UpgradeReadinessApplyConfiguration) ensureObjectMetaApplyConfigurationExists() {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) ensureObjectMetaApplyConfigurationExists() {
 	if b.ObjectMetaApplyConfiguration == nil {
 		b.ObjectMetaApplyConfiguration = &v1.ObjectMetaApplyConfiguration{}
 	}
@@ -205,7 +205,7 @@ func (b *UpgradeReadinessApplyConfiguration) ensureObjectMetaApplyConfigurationE
 // WithSpec sets the Spec field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Spec field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithSpec(value *UpgradeReadinessSpecApplyConfiguration) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithSpec(value *DataPlaneDiagnosticsReportSpecApplyConfiguration) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.Spec = value
 	return b
 }
@@ -213,29 +213,29 @@ func (b *UpgradeReadinessApplyConfiguration) WithSpec(value *UpgradeReadinessSpe
 // WithStatus sets the Status field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Status field is set to the value of the last call.
-func (b *UpgradeReadinessApplyConfiguration) WithStatus(value *UpgradeReadinessStatusApplyConfiguration) *UpgradeReadinessApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) WithStatus(value *DataPlaneDiagnosticsReportStatusApplyConfiguration) *DataPlaneDiagnosticsReportApplyConfiguration {
 	b.Status = value
 	return b
 }
 
 // GetKind retrieves the value of the Kind field in the declarative configuration.
-func (b *UpgradeReadinessApplyConfiguration) GetKind() *string {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) GetKind() *string {
 	return b.TypeMetaApplyConfiguration.Kind
 }
 
 // GetAPIVersion retrieves the value of the APIVersion field in the declarative configuration.
-func (b *UpgradeReadinessApplyConfiguration) GetAPIVersion() *string {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) GetAPIVersion() *string {
 	return b.TypeMetaApplyConfiguration.APIVersion
 }
 
 // GetName retrieves the value of the Name field in the declarative configuration.
-func (b *UpgradeReadinessApplyConfiguration) GetName() *string {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) GetName() *string {
 	b.ensureObjectMetaApplyConfigurationExists()
 	return b.ObjectMetaApplyConfiguration.Name
 }
 
 // GetNamespace retrieves the value of the Namespace field in the declarative configuration.
-func (b *UpgradeReadinessApplyConfiguration) GetNamespace() *string {
+func (b *DataPlaneDiagnosticsReportApplyConfiguration) GetNamespace() *string {
 	b.ensureObjectMetaApplyConfigurationExists()
 	return b.ObjectMetaApplyConfiguration.Namespace
 }

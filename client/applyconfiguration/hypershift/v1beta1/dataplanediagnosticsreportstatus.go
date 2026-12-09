@@ -21,25 +21,25 @@ import (
 	types "k8s.io/apimachinery/pkg/types"
 )
 
-// UpgradeReadinessStatusApplyConfiguration represents a declarative configuration of the UpgradeReadinessStatus type for use
+// DataPlaneDiagnosticsReportStatusApplyConfiguration represents a declarative configuration of the DataPlaneDiagnosticsReportStatus type for use
 // with apply.
-type UpgradeReadinessStatusApplyConfiguration struct {
-	HostedControlPlaneUID *types.UID                                `json:"hostedControlPlaneUID,omitempty"`
-	ObservedGeneration    *int64                                    `json:"observedGeneration,omitempty"`
-	Checks                []UpgradeReadinessCheckApplyConfiguration `json:"checks,omitempty"`
-	FeedbackSnapshot      *string                                   `json:"feedbackSnapshot,omitempty"`
+type DataPlaneDiagnosticsReportStatusApplyConfiguration struct {
+	HostedControlPlaneUID *types.UID                                          `json:"hostedControlPlaneUID,omitempty"`
+	ObservedGeneration    *int64                                              `json:"observedGeneration,omitempty"`
+	Checks                []DataPlaneDiagnosticsReportCheckApplyConfiguration `json:"checks,omitempty"`
+	FeedbackSnapshot      *string                                             `json:"feedbackSnapshot,omitempty"`
 }
 
-// UpgradeReadinessStatusApplyConfiguration constructs a declarative configuration of the UpgradeReadinessStatus type for use with
+// DataPlaneDiagnosticsReportStatusApplyConfiguration constructs a declarative configuration of the DataPlaneDiagnosticsReportStatus type for use with
 // apply.
-func UpgradeReadinessStatus() *UpgradeReadinessStatusApplyConfiguration {
-	return &UpgradeReadinessStatusApplyConfiguration{}
+func DataPlaneDiagnosticsReportStatus() *DataPlaneDiagnosticsReportStatusApplyConfiguration {
+	return &DataPlaneDiagnosticsReportStatusApplyConfiguration{}
 }
 
 // WithHostedControlPlaneUID sets the HostedControlPlaneUID field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the HostedControlPlaneUID field is set to the value of the last call.
-func (b *UpgradeReadinessStatusApplyConfiguration) WithHostedControlPlaneUID(value types.UID) *UpgradeReadinessStatusApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportStatusApplyConfiguration) WithHostedControlPlaneUID(value types.UID) *DataPlaneDiagnosticsReportStatusApplyConfiguration {
 	b.HostedControlPlaneUID = &value
 	return b
 }
@@ -47,7 +47,7 @@ func (b *UpgradeReadinessStatusApplyConfiguration) WithHostedControlPlaneUID(val
 // WithObservedGeneration sets the ObservedGeneration field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the ObservedGeneration field is set to the value of the last call.
-func (b *UpgradeReadinessStatusApplyConfiguration) WithObservedGeneration(value int64) *UpgradeReadinessStatusApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportStatusApplyConfiguration) WithObservedGeneration(value int64) *DataPlaneDiagnosticsReportStatusApplyConfiguration {
 	b.ObservedGeneration = &value
 	return b
 }
@@ -55,7 +55,7 @@ func (b *UpgradeReadinessStatusApplyConfiguration) WithObservedGeneration(value 
 // WithChecks adds the given value to the Checks field in the declarative configuration
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, values provided by each call will be appended to the Checks field.
-func (b *UpgradeReadinessStatusApplyConfiguration) WithChecks(values ...*UpgradeReadinessCheckApplyConfiguration) *UpgradeReadinessStatusApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportStatusApplyConfiguration) WithChecks(values ...*DataPlaneDiagnosticsReportCheckApplyConfiguration) *DataPlaneDiagnosticsReportStatusApplyConfiguration {
 	for i := range values {
 		if values[i] == nil {
 			panic("nil value passed to WithChecks")
@@ -68,7 +68,7 @@ func (b *UpgradeReadinessStatusApplyConfiguration) WithChecks(values ...*Upgrade
 // WithFeedbackSnapshot sets the FeedbackSnapshot field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the FeedbackSnapshot field is set to the value of the last call.
-func (b *UpgradeReadinessStatusApplyConfiguration) WithFeedbackSnapshot(value string) *UpgradeReadinessStatusApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportStatusApplyConfiguration) WithFeedbackSnapshot(value string) *DataPlaneDiagnosticsReportStatusApplyConfiguration {
 	b.FeedbackSnapshot = &value
 	return b
 }

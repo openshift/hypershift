@@ -22,26 +22,26 @@ import (
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// UpgradeReadinessCheckApplyConfiguration represents a declarative configuration of the UpgradeReadinessCheck type for use
+// DataPlaneDiagnosticsReportCheckApplyConfiguration represents a declarative configuration of the DataPlaneDiagnosticsReportCheck type for use
 // with apply.
-type UpgradeReadinessCheckApplyConfiguration struct {
-	Name      *hypershiftv1beta1.UpgradeReadinessCheckName `json:"name,omitempty"`
-	CheckedAt *v1.Time                                     `json:"checkedAt,omitempty"`
-	ExpiresAt *v1.Time                                     `json:"expiresAt,omitempty"`
-	Coverage  *hypershiftv1beta1.UpgradeReadinessCoverage  `json:"coverage,omitempty"`
-	Findings  []UpgradeReadinessFindingApplyConfiguration  `json:"findings,omitempty"`
+type DataPlaneDiagnosticsReportCheckApplyConfiguration struct {
+	Name      *hypershiftv1beta1.DataPlaneDiagnosticsReportCheckName `json:"name,omitempty"`
+	CheckedAt *v1.Time                                               `json:"checkedAt,omitempty"`
+	ExpiresAt *v1.Time                                               `json:"expiresAt,omitempty"`
+	Coverage  *hypershiftv1beta1.DataPlaneDiagnosticsReportCoverage  `json:"coverage,omitempty"`
+	Findings  []DataPlaneDiagnosticsReportFindingApplyConfiguration  `json:"findings,omitempty"`
 }
 
-// UpgradeReadinessCheckApplyConfiguration constructs a declarative configuration of the UpgradeReadinessCheck type for use with
+// DataPlaneDiagnosticsReportCheckApplyConfiguration constructs a declarative configuration of the DataPlaneDiagnosticsReportCheck type for use with
 // apply.
-func UpgradeReadinessCheck() *UpgradeReadinessCheckApplyConfiguration {
-	return &UpgradeReadinessCheckApplyConfiguration{}
+func DataPlaneDiagnosticsReportCheck() *DataPlaneDiagnosticsReportCheckApplyConfiguration {
+	return &DataPlaneDiagnosticsReportCheckApplyConfiguration{}
 }
 
 // WithName sets the Name field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Name field is set to the value of the last call.
-func (b *UpgradeReadinessCheckApplyConfiguration) WithName(value hypershiftv1beta1.UpgradeReadinessCheckName) *UpgradeReadinessCheckApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportCheckApplyConfiguration) WithName(value hypershiftv1beta1.DataPlaneDiagnosticsReportCheckName) *DataPlaneDiagnosticsReportCheckApplyConfiguration {
 	b.Name = &value
 	return b
 }
@@ -49,7 +49,7 @@ func (b *UpgradeReadinessCheckApplyConfiguration) WithName(value hypershiftv1bet
 // WithCheckedAt sets the CheckedAt field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the CheckedAt field is set to the value of the last call.
-func (b *UpgradeReadinessCheckApplyConfiguration) WithCheckedAt(value v1.Time) *UpgradeReadinessCheckApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportCheckApplyConfiguration) WithCheckedAt(value v1.Time) *DataPlaneDiagnosticsReportCheckApplyConfiguration {
 	b.CheckedAt = &value
 	return b
 }
@@ -57,7 +57,7 @@ func (b *UpgradeReadinessCheckApplyConfiguration) WithCheckedAt(value v1.Time) *
 // WithExpiresAt sets the ExpiresAt field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the ExpiresAt field is set to the value of the last call.
-func (b *UpgradeReadinessCheckApplyConfiguration) WithExpiresAt(value v1.Time) *UpgradeReadinessCheckApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportCheckApplyConfiguration) WithExpiresAt(value v1.Time) *DataPlaneDiagnosticsReportCheckApplyConfiguration {
 	b.ExpiresAt = &value
 	return b
 }
@@ -65,7 +65,7 @@ func (b *UpgradeReadinessCheckApplyConfiguration) WithExpiresAt(value v1.Time) *
 // WithCoverage sets the Coverage field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Coverage field is set to the value of the last call.
-func (b *UpgradeReadinessCheckApplyConfiguration) WithCoverage(value hypershiftv1beta1.UpgradeReadinessCoverage) *UpgradeReadinessCheckApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportCheckApplyConfiguration) WithCoverage(value hypershiftv1beta1.DataPlaneDiagnosticsReportCoverage) *DataPlaneDiagnosticsReportCheckApplyConfiguration {
 	b.Coverage = &value
 	return b
 }
@@ -73,7 +73,7 @@ func (b *UpgradeReadinessCheckApplyConfiguration) WithCoverage(value hypershiftv
 // WithFindings adds the given value to the Findings field in the declarative configuration
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, values provided by each call will be appended to the Findings field.
-func (b *UpgradeReadinessCheckApplyConfiguration) WithFindings(values ...*UpgradeReadinessFindingApplyConfiguration) *UpgradeReadinessCheckApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportCheckApplyConfiguration) WithFindings(values ...*DataPlaneDiagnosticsReportFindingApplyConfiguration) *DataPlaneDiagnosticsReportCheckApplyConfiguration {
 	for i := range values {
 		if values[i] == nil {
 			panic("nil value passed to WithFindings")

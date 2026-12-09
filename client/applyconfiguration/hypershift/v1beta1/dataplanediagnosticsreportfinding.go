@@ -17,23 +17,23 @@ limitations under the License.
 
 package v1beta1
 
-// UpgradeReadinessFindingApplyConfiguration represents a declarative configuration of the UpgradeReadinessFinding type for use
+// DataPlaneDiagnosticsReportFindingApplyConfiguration represents a declarative configuration of the DataPlaneDiagnosticsReportFinding type for use
 // with apply.
-type UpgradeReadinessFindingApplyConfiguration struct {
+type DataPlaneDiagnosticsReportFindingApplyConfiguration struct {
 	Namespace *string `json:"namespace,omitempty"`
 	Name      *string `json:"name,omitempty"`
 }
 
-// UpgradeReadinessFindingApplyConfiguration constructs a declarative configuration of the UpgradeReadinessFinding type for use with
+// DataPlaneDiagnosticsReportFindingApplyConfiguration constructs a declarative configuration of the DataPlaneDiagnosticsReportFinding type for use with
 // apply.
-func UpgradeReadinessFinding() *UpgradeReadinessFindingApplyConfiguration {
-	return &UpgradeReadinessFindingApplyConfiguration{}
+func DataPlaneDiagnosticsReportFinding() *DataPlaneDiagnosticsReportFindingApplyConfiguration {
+	return &DataPlaneDiagnosticsReportFindingApplyConfiguration{}
 }
 
 // WithNamespace sets the Namespace field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Namespace field is set to the value of the last call.
-func (b *UpgradeReadinessFindingApplyConfiguration) WithNamespace(value string) *UpgradeReadinessFindingApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportFindingApplyConfiguration) WithNamespace(value string) *DataPlaneDiagnosticsReportFindingApplyConfiguration {
 	b.Namespace = &value
 	return b
 }
@@ -41,7 +41,7 @@ func (b *UpgradeReadinessFindingApplyConfiguration) WithNamespace(value string) 
 // WithName sets the Name field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the Name field is set to the value of the last call.
-func (b *UpgradeReadinessFindingApplyConfiguration) WithName(value string) *UpgradeReadinessFindingApplyConfiguration {
+func (b *DataPlaneDiagnosticsReportFindingApplyConfiguration) WithName(value string) *DataPlaneDiagnosticsReportFindingApplyConfiguration {
 	b.Name = &value
 	return b
 }
