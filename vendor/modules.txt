@@ -1046,7 +1046,7 @@ github.com/opencontainers/image-spec/specs-go/v1
 ## explicit; go 1.19
 github.com/opencontainers/selinux/go-selinux
 github.com/opencontainers/selinux/pkg/pwalkdir
-# github.com/openshift/api v0.0.0-20261117143457-152287f4050b
+# github.com/openshift/api v0.0.0-20261209011803-933acd433154
 ## explicit; go 1.26.0
 github.com/openshift/api
 github.com/openshift/api/annotations
