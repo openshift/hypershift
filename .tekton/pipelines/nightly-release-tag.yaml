@@ -217,6 +217,8 @@ spec:
     runAfter:
     - apply-mapping
     params:
+    - name: snapshot
+      value: $(params.snapshot)
     - name: snapshotPath
       value: $(tasks.collect-data.results.snapshotSpec)
     - name: sourceDataArtifact
@@ -239,6 +241,8 @@ spec:
       value: $(params.ci-cluster-credentials-secret)
     taskSpec:
       params:
+      - name: snapshot
+        type: string
       - name: snapshotPath
         type: string
       - name: sourceDataArtifact
@@ -325,12 +329,18 @@ spec:
           value: /credentials/kubeconfig
         - name: SNAPSHOT_SPEC_FILE
           value: $(params.dataDir)/$(params.snapshotPath)
+        - name: SNAPSHOT_REF
+          value: $(params.snapshot)
         script: |
           #!/usr/bin/env bash
           set -euo pipefail
 
           echo "=== tag-image ==="
           echo "Running as: $(oc whoami || echo unknown)"
+
+          # Release-service passes namespace/name. Release.spec.snapshot expects just the name.
+          snapshot_name=${SNAPSHOT_REF##*/}
+          : "${snapshot_name:?missing Snapshot name}"
 
           if [ ! -f "${SNAPSHOT_SPEC_FILE}" ]; then
             echo "ERROR: mapped snapshot spec file not found at ${SNAPSHOT_SPEC_FILE}"
@@ -497,8 +507,26 @@ spec:
             echo "Source image: ${IMAGE}"
             echo "Tagging into: ${IMAGE_STREAM_TAG}"
 
-            oc tag --source=docker --loglevel=2 --reference-policy='source' \
-              --import-mode='PreserveOriginal' "${IMAGE}" "${IMAGE_STREAM_TAG}"
+            # Create the tag with its Snapshot in one request so the controller
+            # can read the annotation as soon as it observes the candidate.
+            namespace=""
+            if [[ "${DESTINATION_IMAGESTREAM}" == */* ]]; then
+              namespace=${DESTINATION_IMAGESTREAM%/*}
+            fi
+            jq -n --arg name "${IMAGE_STREAM_TAG##*/}" --arg tag "${TAG}" \
+              --arg image "${IMAGE}" --arg snapshot "${snapshot_name}" '
+              {"release.openshift.io/konflux-snapshot": $snapshot} as $annotations | {
+                apiVersion: "image.openshift.io/v1",
+                kind: "ImageStreamTag",
+                metadata: {name: $name, annotations: $annotations},
+                tag: {
+                  name: $tag,
+                  annotations: $annotations,
+                  from: {kind: "DockerImage", name: $image},
+                  importPolicy: {importMode: "PreserveOriginal"},
+                  referencePolicy: {type: "Source"}
+                }
+              }' | oc create --namespace="${namespace}" -f -
           done
 
           echo "=== tag-image: done ==="

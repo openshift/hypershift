@@ -50,7 +50,7 @@ graph LR
         C --> D["Integration Service — Snapshot eligible, auto-release ReleasePlan"]
         D --> E["Release — admitted and configured by the ReleasePlanAdmission"]
         E --> F["Tekton pipeline — hypershift-nightly-release-tag"]
-        F --> G["oc tag into imagestream hypershift/hypershift-operator-main-nightly on app.ci"]
+        F --> G["Create annotated tag in hypershift/hypershift-operator-main-nightly on app.ci"]
     end
 
 ```
@@ -126,8 +126,9 @@ The Release runs
 3. [`apply-mapping`](https://github.com/konflux-ci/release-service-catalog/blob/production/tasks/managed/apply-mapping/apply-mapping.yaml)
    — merges the mapping into the Snapshot components, failing the release if
    nothing matches.
-4. `tag-image` — computes a tag per component and runs `oc tag` against the CI
-   cluster. Defined inline in the pipeline above, not in the catalog.
+4. `tag-image` — creates an ImageStreamTag for each mapped component on app.ci.
+   Its `release.openshift.io/konflux-snapshot` annotation records the Snapshot
+   name the release controller uses to request publication after acceptance.
 
 `tag-image` authenticates to app.ci with a kubeconfig from the
 `hypershift-ci-cluster-credentials` secret, mounted at `/credentials/kubeconfig`.
@@ -364,7 +365,7 @@ The RPA also references:
   [`EnterpriseContractPolicy`](https://github.com/conforma/crds) named for this
   release. The tagging pipeline itself does not evaluate it: it runs
   `verify-access-to-resources`, `collect-data`, `apply-mapping` and
-  `tag-image`, with no EC verification step before `oc tag`. Treat this as a
+  `tag-image`, with no EC verification step before tag creation. Treat this as a
   policy reference, and confirm where it is evaluated before relying on it as a
   pre-publication gate.
 - `serviceAccountName: release-service-account` — needs RBAC to GET
@@ -424,8 +425,8 @@ Work down the chain:
     - `tag-image` failing with `mapped snapshot contains 0 components` is its
       own defensive guard on the same condition, reached only if
       `apply-mapping` let an empty result through.
-    - `tag-image` failing at `oc tag` is usually an expired CI kubeconfig or
-      missing RBAC on app.ci.
+    - If app.ci rejects the ImageStreamTag creation, check the CI kubeconfig
+      and the ServiceAccount's permission to create ImageStreamTags.
 5. **Cadence** — `minCreationIntervalSeconds: 14400` and
    `maxUnreadyReleases: 1` both legitimately suppress new releases. A nightly
    stuck in verification blocks the next one. Tags that arrived during the
