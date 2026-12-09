@@ -17,6 +17,8 @@ import (
 	"github.com/openshift/hypershift/support/config"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,6 +28,7 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -208,4 +211,54 @@ func TestObserverKubeconfig(t *testing.T) {
 	// The observer reads its bearer token from the mounted token file, not from the kubeconfig.
 	g.Expect(loaded.AuthInfos[activeContext.AuthInfo].TokenFile).To(Equal(guestKubeconfigDir + "/" + guestTokenKey))
 	g.Expect(loaded.AuthInfos[activeContext.AuthInfo].Token).To(BeEmpty())
+}
+
+func TestEnsureGuestCredentialRBAC(t *testing.T) {
+	t.Run("When provisioning a guest observer identity, it should grant only the required list access", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		hcp := enrolledHCP()
+		guest := fake.NewClientBuilder().WithScheme(controllerScheme(t)).Build()
+		g.Expect(ensureGuestCredentialRBAC(ctx, guest, hcp)).To(Succeed())
+
+		name := guestCredentialResourceName(hcp)
+		account := &corev1.ServiceAccount{}
+		g.Expect(guest.Get(ctx, client.ObjectKey{Namespace: guestServiceAccountNS, Name: name}, account)).To(Succeed())
+		g.Expect(account.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+		g.Expect(account.Annotations).To(HaveKeyWithValue(guestOwnerAnnotation, string(hcp.UID)))
+
+		role := &rbacv1.ClusterRole{}
+		g.Expect(guest.Get(ctx, client.ObjectKey{Name: name}, role)).To(Succeed())
+		g.Expect(role.Annotations).To(HaveKeyWithValue(guestOwnerAnnotation, string(hcp.UID)))
+		g.Expect(role.Rules).To(ConsistOf(
+			rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"nodes", "pods"}, Verbs: []string{"list"}},
+			rbacv1.PolicyRule{APIGroups: []string{"policy"}, Resources: []string{"poddisruptionbudgets"}, Verbs: []string{"list"}},
+		))
+
+		binding := &rbacv1.ClusterRoleBinding{}
+		g.Expect(guest.Get(ctx, client.ObjectKey{Name: name}, binding)).To(Succeed())
+		g.Expect(binding.Annotations).To(HaveKeyWithValue(guestOwnerAnnotation, string(hcp.UID)))
+		g.Expect(binding.RoleRef).To(Equal(rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name}))
+		g.Expect(binding.Subjects).To(ConsistOf(
+			rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: guestServiceAccountNS, Name: name},
+		))
+	})
+
+	t.Run("When an existing guest identity has a different owner, it should refuse to provision access", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+		hcp := enrolledHCP()
+		name := guestCredentialResourceName(hcp)
+		account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+			Namespace: guestServiceAccountNS, Name: name,
+			Annotations: map[string]string{guestOwnerAnnotation: "previous-hosted-control-plane"},
+		}}
+		guest := fake.NewClientBuilder().WithScheme(controllerScheme(t)).WithObjects(account).Build()
+
+		g.Expect(ensureGuestCredentialRBAC(ctx, guest, hcp)).To(MatchError(ContainSubstring("different owner")))
+		g.Expect(guest.Get(ctx, client.ObjectKeyFromObject(account), account)).To(Succeed())
+		g.Expect(account.Annotations).To(HaveKeyWithValue(guestOwnerAnnotation, "previous-hosted-control-plane"))
+		g.Expect(guest.Get(ctx, client.ObjectKey{Name: name}, &rbacv1.ClusterRoleBinding{})).
+			To(MatchError(apierrors.IsNotFound, "no access should be granted to the foreign account"))
+	})
 }
