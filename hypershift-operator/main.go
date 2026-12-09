@@ -53,6 +53,8 @@ import (
 	hosupportedversion "github.com/openshift/hypershift/hypershift-operator/controllers/supportedversion"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/uwmtelemetry"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/webhookcerts"
+	diagnosticscontroller "github.com/openshift/hypershift/hypershift-operator/diagnostics/controller"
+	diagnosticsobserver "github.com/openshift/hypershift/hypershift-operator/diagnostics/observer"
 	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	ignitionpayloadcontroller "github.com/openshift/hypershift/ignition-payload-controller"
 	ignitionpayloadserver "github.com/openshift/hypershift/ignition-payload-server"
@@ -146,6 +148,7 @@ func main() {
 	cmd.AddCommand(sharedingressconfiggenerator.NewStartCommand())
 	cmd.AddCommand(ignitionpayloadcontroller.NewStartCommand())
 	cmd.AddCommand(ignitionpayloadserver.NewStartCommand())
+	cmd.AddCommand(diagnosticsobserver.NewCommand())
 
 	if err := cmd.Execute(); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
@@ -162,6 +165,7 @@ type StartOptions struct {
 	EnableOCPClusterMonitoring             bool
 	EnableCIDebugOutput                    bool
 	ControlPlaneOperatorImage              string
+	ClusterDiagnosticsObserverImage        string
 	RegistryOverrides                      map[string]string
 	PrivatePlatform                        string
 	OIDCStorageProviderS3BucketName        string
@@ -206,6 +210,7 @@ func NewStartCommand() *cobra.Command {
 	cmd.Flags().StringVar(&opts.MetricsAddr, "metrics-addr", opts.MetricsAddr, "The address the metric endpoint binds to.")
 	cmd.Flags().StringVar(&opts.CertDir, "cert-dir", opts.CertDir, "Path to the serving key and cert for manager")
 	cmd.Flags().StringVar(&opts.ControlPlaneOperatorImage, "control-plane-operator-image", opts.ControlPlaneOperatorImage, "A control plane operator image to use (defaults to match this operator if running in a deployment)")
+	cmd.Flags().StringVar(&opts.ClusterDiagnosticsObserverImage, "cluster-diagnostics-observer-image", opts.ClusterDiagnosticsObserverImage, "Management-side image for the cluster diagnostics observer (defaults to the running HyperShift Operator image)")
 	cmd.Flags().BoolVar(&opts.EnableOCPClusterMonitoring, "enable-ocp-cluster-monitoring", opts.EnableOCPClusterMonitoring, "Development-only option that will make your OCP cluster unsupported: If the cluster Prometheus should be configured to scrape metrics")
 	cmd.Flags().BoolVar(&opts.EnableCIDebugOutput, "enable-ci-debug-output", false, "If extra CI debug output should be enabled")
 	cmd.Flags().StringToStringVar(&opts.RegistryOverrides, "registry-overrides", map[string]string{}, "registry-overrides contains the source registry string as a key and the destination registry string as value. Images before being applied are scanned for the source registry string and if found the string is replaced with the destination registry string. Format is: sr1=dr1,sr2=dr2")
@@ -333,6 +338,22 @@ func run(ctx context.Context, opts *StartOptions, log logr.Logger) error {
 	apiReadingClient, err := crclient.New(mgr.GetConfig(), crclient.Options{Scheme: hyperapi.Scheme})
 	if err != nil {
 		return fmt.Errorf("failed to construct api reading client: %w", err)
+	}
+
+	diagnosticsImage := opts.ClusterDiagnosticsObserverImage
+	if diagnosticsImage == "" {
+		diagnosticsImage = operatorImage
+		if opts.ControlPlaneOperatorImage != "" {
+			// The observer command ships in the management operator image, so a
+			// Control Plane Operator override cannot be used for this workload.
+			diagnosticsImage, err = runningOperatorImage(ctx, mgr.GetAPIReader(), opts.Namespace, opts.PodName)
+			if err != nil {
+				log.Info("Cluster diagnostics requires an observer image override when the running operator image is unavailable", "reason", err.Error())
+			}
+		}
+	}
+	if err := diagnosticscontroller.SetupWithManager(mgr, apiReadingClient, diagnosticsImage, !mgmtClusterCaps.Has(capabilities.CapabilitySecurityContextConstraint)); err != nil {
+		return fmt.Errorf("failed to set up cluster diagnostics controller: %w", err)
 	}
 
 	if opts.CertDir != "" {
@@ -604,18 +625,7 @@ func resolveOperatorImage(ctx context.Context, mgr ctrl.Manager, opts *StartOpti
 			log.Info("using image from arguments", "image", userSpecifiedImage)
 			return userSpecifiedImage, nil
 		}
-		me := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: opts.Namespace, Name: opts.PodName}}
-		if err := mgr.GetAPIReader().Get(ctx, crclient.ObjectKeyFromObject(me), me); err != nil {
-			return "", fmt.Errorf("failed to get operator pod %s: %w", crclient.ObjectKeyFromObject(me), err)
-		}
-		// Use the container status to make sure we get the sha256 reference rather than a potentially
-		// floating tag.
-		for _, container := range me.Status.ContainerStatuses {
-			if container.Name == "operator" {
-				return strings.TrimPrefix(container.ImageID, "docker-pullable://"), nil
-			}
-		}
-		return "", fmt.Errorf("couldn't locate operator container on deployment")
+		return runningOperatorImage(ctx, mgr.GetAPIReader(), opts.Namespace, opts.PodName)
 	}
 	var operatorImage string
 	var err error
@@ -636,6 +646,21 @@ func resolveOperatorImage(ctx context.Context, mgr ctrl.Manager, opts *StartOpti
 
 	log.Info("using hosted control plane operator image", "operator-image", operatorImage)
 	return operatorImage, nil
+}
+
+func runningOperatorImage(ctx context.Context, reader crclient.Reader, namespace, podName string) (string, error) {
+	me := &corev1.Pod{}
+	key := crclient.ObjectKey{Namespace: namespace, Name: podName}
+	if err := reader.Get(ctx, key, me); err != nil {
+		return "", fmt.Errorf("failed to get operator pod %s: %w", key, err)
+	}
+	// Use the image ID rather than a potentially floating tag.
+	for _, container := range me.Status.ContainerStatuses {
+		if container.Name == "operator" {
+			return strings.TrimPrefix(container.ImageID, "docker-pullable://"), nil
+		}
+	}
+	return "", fmt.Errorf("couldn't locate operator container on deployment")
 }
 
 func setupMetricsSet(mgr ctrl.Manager, opts *StartOptions, log logr.Logger) (metrics.MetricsSet, string, error) {
