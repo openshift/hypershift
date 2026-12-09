@@ -1116,8 +1116,10 @@ func setupSupportControllers(ctx context.Context, mgr ctrl.Manager, opts *StartO
 		}
 	}
 
-	if err := setupClusterDiagnostics(ctx, mgr, opts, operatorImage, !mgmtClusterCaps.Has(capabilities.CapabilitySecurityContextConstraint), log); err != nil {
-		return fmt.Errorf("failed to set up cluster diagnostics controller: %w", err)
+	if featuregate.Gate().Enabled(featuregate.ClusterDiagnostics) {
+		if err := setupClusterDiagnostics(ctx, mgr, opts, operatorImage, !mgmtClusterCaps.Has(capabilities.CapabilitySecurityContextConstraint), log); err != nil {
+			return fmt.Errorf("failed to set up cluster diagnostics controller: %w", err)
+		}
 	}
 	return nil
 }

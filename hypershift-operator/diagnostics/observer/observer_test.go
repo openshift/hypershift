@@ -242,6 +242,7 @@ func TestObserver_Publish(t *testing.T) {
 	tests := []struct {
 		name             string
 		change           func(*hyperv1.HostedControlPlane, *hyperv1.UpgradeReadiness)
+		check            *hyperv1.UpgradeReadinessCheck
 		concurrentOptOut bool
 		expectConflict   bool
 	}{
@@ -277,6 +278,25 @@ func TestObserver_Publish(t *testing.T) {
 					Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
 					CheckedAt: metav1.NewTime(now.Add(time.Minute)),
 				}}
+			},
+		},
+		{
+			name: "When an incomplete scan finds nothing, it should retain a fresh blocking finding",
+			change: func(_ *hyperv1.HostedControlPlane, current *hyperv1.UpgradeReadiness) {
+				current.Status.ObservedGeneration = current.Generation
+				current.Status.Checks = []hyperv1.UpgradeReadinessCheck{{
+					Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+					CheckedAt: metav1.NewTime(now.Add(-time.Minute)),
+					ExpiresAt: metav1.NewTime(now.Add(time.Minute)),
+					Coverage:  hyperv1.UpgradeReadinessCoverageComplete,
+					Findings:  []hyperv1.UpgradeReadinessFinding{{Namespace: "team", Name: "web"}},
+				}}
+			},
+			check: &hyperv1.UpgradeReadinessCheck{
+				Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
+				CheckedAt: now,
+				ExpiresAt: metav1.NewTime(now.Add(5 * time.Minute)),
+				Coverage:  hyperv1.UpgradeReadinessCoveragePartial,
 			},
 		},
 		{
@@ -316,9 +336,11 @@ func TestObserver_Publish(t *testing.T) {
 				hostedControlPlane:      crclient.ObjectKeyFromObject(hostedControlPlane),
 				expectedControlPlaneUID: hostedControlPlane.UID,
 			}
-			err := observer.publish(t.Context(), report, hostedControlPlane.UID, hyperv1.UpgradeReadinessCheck{
-				Name: hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain, CheckedAt: now,
-			})
+			publishCheck := hyperv1.UpgradeReadinessCheck{Name: hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain, CheckedAt: now}
+			if test.check != nil {
+				publishCheck = *test.check
+			}
+			err := observer.publish(t.Context(), report, hostedControlPlane.UID, publishCheck)
 			if test.expectConflict {
 				g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "%v", err)
 			} else {
@@ -329,47 +351,6 @@ func TestObserver_Publish(t *testing.T) {
 			g.Expect(stored.Status.FeedbackSnapshot).To(Equal("existing snapshot"))
 		})
 	}
-}
-
-func TestObserver_PublishRetainsFreshFindingOnIncompleteScan(t *testing.T) {
-	g := NewWithT(t)
-	now := metav1.Now()
-	hostedControlPlane, report := testEnrollment()
-	currentReport := report.DeepCopy()
-	currentReport.Status = hyperv1.UpgradeReadinessStatus{
-		HostedControlPlaneUID: hostedControlPlane.UID,
-		ObservedGeneration:    currentReport.Generation,
-		FeedbackSnapshot:      "fresh blocking snapshot",
-		Checks: []hyperv1.UpgradeReadinessCheck{{
-			Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
-			CheckedAt: metav1.NewTime(now.Add(-time.Minute)),
-			ExpiresAt: metav1.NewTime(now.Add(time.Minute)),
-			Coverage:  hyperv1.UpgradeReadinessCoverageComplete,
-			Findings:  []hyperv1.UpgradeReadinessFinding{{Namespace: "team", Name: "web"}},
-		}},
-	}
-	management := fake.NewClientBuilder().WithScheme(testScheme(t)).WithStatusSubresource(currentReport).
-		WithObjects(hostedControlPlane.DeepCopy(), currentReport).Build()
-	o := observer{
-		managementReader: management, managementWriter: management.Status(),
-		hostedControlPlane:      crclient.ObjectKeyFromObject(hostedControlPlane),
-		expectedControlPlaneUID: hostedControlPlane.UID,
-	}
-
-	// A later, incomplete scan that finds nothing must not clear the fresh warning.
-	incomplete := hyperv1.UpgradeReadinessCheck{
-		Name:      hyperv1.UpgradeReadinessStructuralPodDisruptionBudgetDrain,
-		CheckedAt: now,
-		ExpiresAt: metav1.NewTime(now.Add(5 * time.Minute)),
-		Coverage:  hyperv1.UpgradeReadinessCoveragePartial,
-	}
-	g.Expect(o.publish(t.Context(), report, hostedControlPlane.UID, incomplete)).To(Succeed())
-
-	stored := &hyperv1.UpgradeReadiness{}
-	g.Expect(management.Get(t.Context(), crclient.ObjectKeyFromObject(report), stored)).To(Succeed())
-	g.Expect(stored.Status.FeedbackSnapshot).To(Equal("fresh blocking snapshot"))
-	g.Expect(stored.Status.Checks).To(HaveLen(1))
-	g.Expect(stored.Status.Checks[0].Findings).To(HaveLen(1))
 }
 
 func TestObserver_Start(t *testing.T) {
