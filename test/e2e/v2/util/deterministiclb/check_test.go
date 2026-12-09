@@ -17,7 +17,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestStoredIngressAddresses(t *testing.T) {
@@ -129,6 +131,44 @@ func TestVerifyServiceUnchanged(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckReconciliationPreservesProviderAnnotation(t *testing.T) {
+	t.Run("When the pool annotation disappears before the controller restores the label, it should fail and restore the label", func(t *testing.T) {
+		const poolAnnotation = "metallb.io/ip-allocated-from-pool"
+		label := hyperv1.ControlPlaneComponentLabel
+		lb := &hyperv1.LoadBalancerPublishingStrategy{}
+		svc := testService([]corev1.LoadBalancerIngress{{IP: "192.0.2.1"}}, lb, "uid-1")
+		svc.Labels = map[string]string{label: "kube-apiserver"}
+		svc.Annotations[poolAnnotation] = "test-pool"
+		scheme := runtime.NewScheme()
+		if err := corev1.AddToScheme(scheme); err != nil {
+			t.Fatal(err)
+		}
+		client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(svc).WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, patch crclient.Patch, opts ...crclient.PatchOption) error {
+				if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				if obj.GetLabels()[label] == "" {
+					delete(obj.GetAnnotations(), poolAnnotation)
+					return c.Update(ctx, obj)
+				}
+				return nil
+			},
+		}).Build()
+		err := CheckReconciliation(t.Context(), client, &hyperv1.HostedCluster{}, svc, lb, nil, poolAnnotation)
+		if err == nil || !strings.Contains(err.Error(), "lost or changed annotation "+poolAnnotation) {
+			t.Fatalf("expected a lost pool annotation error, got %v", err)
+		}
+		current := &corev1.Service{}
+		if err := client.Get(t.Context(), crclient.ObjectKeyFromObject(svc), current); err != nil {
+			t.Fatal(err)
+		}
+		if current.Labels[label] != "kube-apiserver" {
+			t.Fatal("expected cleanup to restore the component label")
+		}
+	})
 }
 
 func TestResolveIngressAddresses(t *testing.T) {

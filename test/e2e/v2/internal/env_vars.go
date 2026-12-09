@@ -259,7 +259,7 @@ func init() {
 	)
 	RegisterEnvVar(
 		"E2E_EXPECTED_DETERMINISTIC_LB_IP",
-		"Expected IPv4 address for the deterministic KAS LoadBalancer (an allocated AWS EIP or a reserved Azure public IP).",
+		"Expected IPv4 address reserved for the deterministic KAS LoadBalancer by the test's load balancer provider.",
 		false,
 	)
 	RegisterEnvVar(
@@ -270,6 +270,11 @@ func init() {
 	RegisterEnvVar(
 		"HYPERSHIFT_DETERMINISTIC_LB_SUBNET",
 		"Management cluster public subnet ID used by the deterministic LoadBalancer IP lifecycle variant.",
+		false,
+	)
+	RegisterEnvVar(
+		"E2E_METALLB_IP_POOL",
+		"Management cluster MetalLB pool expected to allocate the KAS LoadBalancer address. Defaults to deterministic-kas-ip.",
 		false,
 	)
 }
