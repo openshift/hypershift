@@ -259,7 +259,12 @@ func init() {
 	)
 	RegisterEnvVar(
 		"E2E_EXPECTED_DETERMINISTIC_LB_IP",
-		"Expected IPv4 address for the deterministic KAS LoadBalancer when the provider annotation carries an allocation ID instead of an IP.",
+		"Expected IPv4 address reserved for the deterministic KAS LoadBalancer (an AWS EIP or an Agent MetalLB pool address).",
+		false,
+	)
+	RegisterEnvVar(
+		"E2E_METALLB_IP_POOL",
+		"Management cluster MetalLB pool expected to allocate the KAS LoadBalancer address. Defaults to deterministic-kas-ip.",
 		false,
 	)
 	RegisterEnvVar(
