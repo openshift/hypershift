@@ -1,24 +1,31 @@
 name: Prefix Dependabot PR Titles
 
+# Consumes the unprivileged trigger workflow so the rename runs from the
+# default branch with a write token. pull_request_target is blocked by default
+# in public repositories, and workflow_run keeps pull request code out of the
+# privileged job.
+
 on:
-  pull_request_target:
-    branches:
-      - main
-      - release-4.22
-    types: [opened, reopened, edited, synchronize]
+  workflow_run:
+    workflows: ["Prefix Dependabot PR Titles Trigger"]
+    types: [completed]
 
 permissions: {}
 
 concurrency:
-  group: dependabot-pr-title-${{ github.event.pull_request.number }}
+  group: dependabot-pr-title-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
 jobs:
   prefix-title:
+    # The trigger job only runs for official Dependabot PRs, so a successful
+    # trigger run means the PR author was already checked.
     if: >-
       github.repository == 'openshift/hypershift' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.user.id == 49699333
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
     uses: openshift/hypershift/.github/workflows/dependabot-pr-title-reusable.yaml@main
+    with:
+      head_branch: ${{ github.event.workflow_run.head_branch }}
     permissions:
       pull-requests: write
