@@ -6929,6 +6929,18 @@ recovery job was triggered.</p>
 </td>
 </tr><tr><td><p>&#34;EtcdSnapshotRestored&#34;</p></td>
 <td></td>
+</tr><tr><td><p>&#34;EtcdVolumeSizeUpToDate&#34;</p></td>
+<td><p>EtcdVolumeSizeUpToDate bubbles up the same condition from HCP. It signals if every etcd
+volume has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
+True (AsExpected): every etcd volume has at least the requested size.
+False (Resizing): the new size has not reached the control plane yet, or the expansion is in progress.
+False (ResizeFailed): a resize was rejected or failed, for example because the StorageClass does not allow volume expansion.
+False (UnsupportedControlPlaneOperator): the control plane operator image cannot expand etcd volumes, so the previous size is kept.
+False (FeatureGateDisabled): the EtcdVolumeExpansion feature gate is not enabled, so the previous size is kept.
+Unknown (StatusUnknown): the state of the etcd volumes could not be read.
+Absent: etcd is unmanaged, spec.etcd.managed.storage.persistentVolume is not set, or the control plane
+operator does not report the condition and no increase is waiting to be applied.</p>
+</td>
 </tr><tr><td><p>&#34;ExternalDNSReachable&#34;</p></td>
 <td><p>ExternalDNSReachable bubbles up the same condition from HCP. It signals if the configured external DNS is reachable.
 A failure here requires external user intervention to resolve. E.g. changing the external DNS domain or making sure the domain is created
@@ -15206,7 +15218,11 @@ PersistentVolumeEtcdStorageSpec
 <p>persistentVolume is the configuration for PersistentVolume etcd storage.
 With this implementation, a PersistentVolume will be allocated for every
 etcd member (either 1 or 3 depending on the HostedCluster control plane
-availability configuration).</p>
+availability configuration).
+persistentVolume cannot be removed once set. When it is added after creation,
+size must be at least 8Gi and storageClassName cannot be set. When omitted,
+each etcd member gets an 8Gi volume from the default StorageClass of the
+management cluster.</p>
 </td>
 </tr>
 <tr>
@@ -17823,6 +17839,9 @@ string
 <em>(Optional)</em>
 <p>storageClassName is the StorageClass of the data volume for each etcd member.
 See <a href="https://kubernetes.io/docs/concepts/storage/persistent-volumes#class-1">https://kubernetes.io/docs/concepts/storage/persistent-volumes#class-1</a>.
+storageClassName can only be set when the HostedCluster is created. It cannot be
+changed, added or removed afterwards, and it cannot be set when persistentVolume
+is added after creation.
 TODO(alberto): This shouldn&rsquo;t really be a pointer. There&rsquo;s no real different semantic for nil and empty string. Revisit all pointer vs non-pointer choices.</p>
 </td>
 </tr>
@@ -17839,7 +17858,13 @@ k8s.io/apimachinery/pkg/api/resource.Quantity
 <em>(Optional)</em>
 <p>size is the minimum size of the data volume for each etcd member.
 Default is 8Gi.
-This field is immutable</p>
+This field can be increased but cannot be decreased. Increasing it expands
+the existing etcd volumes, which requires a StorageClass that allows volume
+expansion. It does not change the etcd backend quota. A resize cannot be
+reverted, even when the storage cannot provide the new size. Progress and
+failures are reported by the EtcdVolumeSizeUpToDate condition. An increase on
+an existing HostedCluster is only applied when the HyperShift Operator has the
+EtcdVolumeExpansion feature gate enabled.</p>
 </td>
 </tr>
 </tbody>
