@@ -602,7 +602,7 @@ func TestReconcileOLM(t *testing.T) {
 	newTerminatingLegacyServiceMonitor := func() client.Object {
 		terminating := newLegacyServiceMonitor()
 		terminating.DeletionTimestamp = ptr.To(metav1.Now())
-		terminating.Finalizers = []string{"example.com/finalizer"}
+		terminating.Finalizers = []string{metav1.FinalizerDeleteDependents}
 		return terminating
 	}
 	newOLMNamespace := func() client.Object {
