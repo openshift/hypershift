@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"testing"
@@ -11,11 +12,13 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/hypershift-operator/diagnostics"
 	"github.com/openshift/hypershift/support/config"
+	"github.com/openshift/hypershift/support/pullsecret"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,6 +29,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func controllerScheme(t *testing.T) *runtime.Scheme {
@@ -153,6 +157,7 @@ func TestReconcileAccess(t *testing.T) {
 func TestReconcileDeployment(t *testing.T) {
 	g := NewWithT(t)
 	hcp := enrolledHCP()
+	hcp.Spec.PullSecret.Name = "customer-pull-secret"
 	scheme := controllerScheme(t)
 	fc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(hcp).Build()
 	r := &reconciler{mc: fc, scheme: scheme, image: "observer:latest"}
@@ -166,6 +171,7 @@ func TestReconcileDeployment(t *testing.T) {
 	g.Expect(deployment.Spec.Strategy.Type).To(Equal(appsv1.RecreateDeploymentStrategyType))
 	g.Expect(deployment.Spec.Template.Annotations).To(HaveKeyWithValue(guestKubeconfigHash, "hash-123"))
 	g.Expect(deployment.Spec.Template.Labels).To(HaveKeyWithValue(config.NeedManagementKASAccessLabel, "true"))
+	g.Expect(deployment.Spec.Template.Spec.ImagePullSecrets).To(BeEmpty())
 
 	g.Expect(deployment.Spec.Template.Spec.Containers).To(HaveLen(1))
 	container := deployment.Spec.Template.Spec.Containers[0]
@@ -178,6 +184,52 @@ func TestReconcileDeployment(t *testing.T) {
 	))
 	g.Expect(ptr.Deref(container.SecurityContext.ReadOnlyRootFilesystem, false)).To(BeTrue())
 	g.Expect(ptr.Deref(container.SecurityContext.AllowPrivilegeEscalation, true)).To(BeFalse())
+}
+
+func TestReconciler_ReconcileImagePullSecret(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	hcp := enrolledHCP()
+	hcp.Spec.PullSecret.Name = "customer-pull-secret"
+	source := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "hypershift", Name: "observer-registry"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{
+			corev1.DockerConfigJsonKey: []byte(`{"auths":{"registry.example.com":{"auth":"dGVzdDpmaXJzdA=="}}}`),
+			"unrelated":                []byte("test"),
+		},
+	}
+	scheme := controllerScheme(t)
+	mc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(hcp, source).Build()
+	r := &reconciler{mc: mc, scheme: scheme, image: "registry.example.com/observer:latest", imagePullSecretSource: client.ObjectKeyFromObject(source)}
+
+	g.Expect(r.reconcileDeployment(ctx, hcp, "hash")).To(Succeed())
+	target := observerImagePullSecret(hcp)
+	targetKey := client.ObjectKeyFromObject(target)
+	g.Expect(mc.Get(ctx, targetKey, target)).To(Succeed())
+	g.Expect(metav1.IsControlledBy(target, hcp)).To(BeTrue())
+	g.Expect(target.Type).To(Equal(corev1.SecretTypeDockerConfigJson))
+	g.Expect(target.Labels).To(HaveKeyWithValue(pullsecret.VeleroExcludeFromBackupLabel, "true"))
+	g.Expect(target.Data).To(Equal(map[string][]byte{corev1.DockerConfigJsonKey: source.Data[corev1.DockerConfigJsonKey]}))
+
+	deployment := &appsv1.Deployment{ObjectMeta: objectMeta(hcp)}
+	g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(deployment), deployment)).To(Succeed())
+	g.Expect(deployment.Spec.Template.Spec.ImagePullSecrets).To(ConsistOf(corev1.LocalObjectReference{Name: target.Name}))
+
+	source.Data[corev1.DockerConfigJsonKey] = []byte(`{"auths":{"registry.example.com":{"auth":"dGVzdDpzZWNvbmQ="}}}`)
+	g.Expect(mc.Update(ctx, source)).To(Succeed())
+	g.Expect(r.reconcileDeployment(ctx, hcp, "hash")).To(Succeed())
+	g.Expect(mc.Get(ctx, targetKey, target)).To(Succeed())
+	g.Expect(target.Data[corev1.DockerConfigJsonKey]).To(Equal(source.Data[corev1.DockerConfigJsonKey]))
+
+	g.Expect(mc.Delete(ctx, source)).To(Succeed())
+	g.Expect(r.reconcileDeployment(ctx, hcp, "hash")).To(MatchError(apierrors.IsNotFound, "source Secret was removed"))
+	g.Expect(mc.Get(ctx, targetKey, target)).To(MatchError(apierrors.IsNotFound, "pull secret copy was removed"))
+
+	r.imagePullSecretSource = client.ObjectKey{}
+	g.Expect(r.reconcileDeployment(ctx, hcp, "hash")).To(Succeed())
+	g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(deployment), deployment)).To(Succeed())
+	g.Expect(deployment.Spec.Template.Spec.ImagePullSecrets).To(BeEmpty())
 }
 
 func TestReconciler_CreateOrUpdate(t *testing.T) {
@@ -264,39 +316,87 @@ func TestReconciler_Reconcile(t *testing.T) {
 		g.Expect(credential.ResourceVersion).To(Equal(credentialResourceVersion))
 	})
 
-	t.Run("When enrollment ends while guest cleanup is pending, it should stop observation and retry cleanup", func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		image  string
+		optOut bool
+	}{
+		{name: "When enrollment ends, it should stop observation and retry pending guest cleanup", image: "observer:latest", optOut: true},
+		{name: "When the feature is disabled with enrollment still set, it should stop observation and retry pending guest cleanup"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			hcp := enrolledHCP()
+			credential := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: hcp.Namespace, Name: guestKubeconfigName,
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(hcp, hyperv1.GroupVersion.WithKind("HostedControlPlane"))},
+				},
+			}
+			scheme := controllerScheme(t)
+			mc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(hcp, credential).Build()
+			reconciler := &reconciler{mc: mc, scheme: scheme, image: "observer:latest"}
+			g.Expect(reconciler.enableReport(ctx, hcp)).To(Succeed())
+			g.Expect(reconciler.reconcileAccess(ctx, hcp)).To(Succeed())
+			g.Expect(reconciler.reconcileDeployment(ctx, hcp, "previous-kubeconfig-hash")).To(Succeed())
+			pullSecret := observerImagePullSecret(hcp)
+			g.Expect(reconciler.createOrUpdate(ctx, hcp, pullSecret, func() error { return nil })).To(Succeed())
+
+			// A different operator configuration can take over while the
+			// enrollment annotation and all observer resources are still present.
+			reconciler.image = tc.image
+			if tc.optOut {
+				delete(hcp.Annotations, diagnostics.EnrollmentAnnotation)
+				g.Expect(mc.Update(ctx, hcp)).To(Succeed())
+			}
+
+			result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hcp)})
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result.RequeueAfter).To(Equal(credentialPendingRetry))
+
+			report := reportFor(hcp)
+			g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(report), report)).To(Succeed())
+			g.Expect(report.Spec.ObservationPolicy).To(Equal(hyperv1.DataPlaneDiagnosticsReportObservationPolicyDisabled))
+			g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(credential), &corev1.Secret{})).To(Succeed())
+			g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(pullSecret), &corev1.Secret{})).
+				To(MatchError(apierrors.IsNotFound, "observer pull secret was removed"))
+
+			observerKey := client.ObjectKey{Namespace: hcp.Namespace, Name: resourceName}
+			for _, obj := range []client.Object{
+				&appsv1.Deployment{}, &rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{},
+			} {
+				g.Expect(mc.Get(ctx, observerKey, obj)).To(MatchError(apierrors.IsNotFound, "observer resources should be removed"))
+			}
+		})
+	}
+
+	t.Run("When the feature is disabled and only the Deployment remains, it should stop the observer without the report CRD", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := t.Context()
 		hcp := enrolledHCP()
-		delete(hcp.Annotations, diagnostics.EnrollmentAnnotation)
-		credential := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: hcp.Namespace, Name: guestKubeconfigName,
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(hcp, hyperv1.GroupVersion.WithKind("HostedControlPlane"))},
-			},
-		}
 		scheme := controllerScheme(t)
-		mc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(hcp, credential).Build()
-		reconciler := &reconciler{mc: mc, scheme: scheme, image: "observer:latest"}
-		g.Expect(reconciler.enableReport(ctx, hcp)).To(Succeed())
-		g.Expect(reconciler.reconcileAccess(ctx, hcp)).To(Succeed())
-		g.Expect(reconciler.reconcileDeployment(ctx, hcp, "previous-kubeconfig-hash")).To(Succeed())
+		mc := fake.NewClientBuilder().WithScheme(scheme).WithObjects(hcp).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*hyperv1.DataPlaneDiagnosticsReport); ok {
+					return &meta.NoKindMatchError{GroupKind: hyperv1.GroupVersion.WithKind("DataPlaneDiagnosticsReport").GroupKind()}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+		r := &reconciler{mc: mc, scheme: scheme, image: "observer:latest"}
+		g.Expect(r.reconcileAccess(ctx, hcp)).To(Succeed())
+		g.Expect(r.reconcileDeployment(ctx, hcp, "previous-kubeconfig-hash")).To(Succeed())
 
-		result, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hcp)})
+		r.image = ""
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hcp)})
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(result.RequeueAfter).To(Equal(credentialPendingRetry))
-
-		report := reportFor(hcp)
-		g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(report), report)).To(Succeed())
-		g.Expect(report.Spec.ObservationPolicy).To(Equal(hyperv1.DataPlaneDiagnosticsReportObservationPolicyDisabled))
-		g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(credential), &corev1.Secret{})).To(Succeed())
-
-		observerKey := client.ObjectKey{Namespace: hcp.Namespace, Name: resourceName}
-		for _, obj := range []client.Object{
-			&appsv1.Deployment{}, &rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{},
-		} {
-			g.Expect(mc.Get(ctx, observerKey, obj)).To(MatchError(apierrors.IsNotFound, "observer resources should be removed"))
-		}
+		deployment := &appsv1.Deployment{ObjectMeta: objectMeta(hcp)}
+		g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(deployment), deployment)).To(Succeed())
+		g.Expect(deployment.Spec.Replicas).To(Equal(ptr.To[int32](0)))
+		g.Expect(mc.Get(ctx, client.ObjectKeyFromObject(deployment), &rbacv1.RoleBinding{})).
+			To(MatchError(apierrors.IsNotFound, "observer role binding was removed"))
 	})
 
 	t.Run("When a hosted control plane has never enrolled, it should leave it without diagnostics resources", func(t *testing.T) {

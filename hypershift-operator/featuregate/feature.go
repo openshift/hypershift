@@ -90,12 +90,10 @@ const (
 	// alpha: v0.1.84
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
 
-	// ClusterDiagnostics gates the management-side cluster-diagnostics controller in
-	// the HyperShift Operator. When disabled (the default), the operator does not
-	// register the controller at all, so it never watches HostedControlPlanes or
-	// deploys observers. When enabled, HostedControlPlanes still opt in individually
-	// through the hypershift.openshift.io/cluster-diagnostics annotation; the gate
-	// keeps the credential-issuing controller from activating fleet-wide by default.
+	// ClusterDiagnostics gates observation by the management-side diagnostics
+	// controller. When disabled, the controller removes previously deployed
+	// observers and their access. When enabled, HostedControlPlanes still opt in
+	// through the hypershift.openshift.io/cluster-diagnostics annotation.
 	// owner: @aliceh
 	// alpha: v0.1.89
 	ClusterDiagnostics featuregate.Feature = "ClusterDiagnostics"

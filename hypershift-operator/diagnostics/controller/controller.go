@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/openshift/hypershift/hypershift-operator/controllers/hostedcluster"
 	"github.com/openshift/hypershift/hypershift-operator/diagnostics"
 	"github.com/openshift/hypershift/support/config"
+	"github.com/openshift/hypershift/support/pullsecret"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -31,6 +33,7 @@ import (
 
 const (
 	resourceName           = "cluster-diagnostics-observer"
+	imagePullSecretName    = "cluster-diagnostics-observer-pull-secret"
 	guestKubeconfigName    = "cluster-diagnostics-kubeconfig"
 	guestKubeconfigKey     = "kubeconfig"
 	guestKubeconfigDir     = "/etc/diagnostics/kubeconfig"
@@ -41,9 +44,13 @@ const (
 )
 
 // SetupWithManager uses the management operator's release for the per-cluster
-// observer. The supplied client reads directly from the management API.
-func SetupWithManager(mgr ctrl.Manager, mc client.Client, image string, setDefaultSecurityContext bool) error {
-	r := &reconciler{mc: mc, scheme: mgr.GetScheme(), image: image, setDefaultSecurityContext: setDefaultSecurityContext}
+// observer. An empty image registers the reconciler in cleanup-only mode. The
+// supplied client reads directly from the management API.
+func SetupWithManager(mgr ctrl.Manager, mc client.Client, image string, imagePullSecretSource client.ObjectKey, setDefaultSecurityContext bool) error {
+	r := &reconciler{
+		mc: mc, scheme: mgr.GetScheme(), image: image, imagePullSecretSource: imagePullSecretSource,
+		setDefaultSecurityContext: setDefaultSecurityContext,
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("cluster-diagnostics").
 		For(&hyperv1.HostedControlPlane{}, builder.WithPredicates(predicate.Funcs{
@@ -52,7 +59,10 @@ func SetupWithManager(mgr ctrl.Manager, mc client.Client, image string, setDefau
 				return enrolled(before) != enrolled(after)
 			},
 		})).
-		Owns(&appsv1.Deployment{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Owns(&appsv1.Deployment{}, builder.WithPredicates(
+			predicate.NewPredicateFuncs(func(obj client.Object) bool { return obj.GetName() == resourceName }),
+			predicate.GenerationChangedPredicate{},
+		)).
 		Complete(r)
 }
 
@@ -60,6 +70,7 @@ type reconciler struct {
 	mc                        client.Client
 	scheme                    *runtime.Scheme
 	image                     string
+	imagePullSecretSource     client.ObjectKey
 	setDefaultSecurityContext bool
 }
 
@@ -84,17 +95,13 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// independent of the availability of the hosted Kubernetes API.
 		return ctrl.Result{}, nil
 	}
-	if !enrolled(hcp) {
+	if r.image == "" || !enrolled(hcp) {
 		err := r.removeObserver(ctx, hcp)
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{RequeueAfter: credentialPendingRetry}, nil
 		}
 		return ctrl.Result{}, err
 	}
-	if r.image == "" {
-		return ctrl.Result{}, fmt.Errorf("cluster diagnostics observer image is required for enrollment")
-	}
-
 	if err := r.enableReport(ctx, hcp); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -192,6 +199,10 @@ func (r *reconciler) reconcileDeployment(ctx context.Context, hcp *hyperv1.Hoste
 		podSecurity.RunAsUser = &uid
 	}
 
+	pullSecret, err := r.reconcileImagePullSecret(ctx, hcp)
+	if err != nil {
+		return fmt.Errorf("reconcile diagnostics observer image pull Secret: %w", err)
+	}
 	deployment := &appsv1.Deployment{ObjectMeta: objectMeta(hcp)}
 	return r.createOrUpdate(ctx, hcp, deployment, func() error {
 		// One replica with Recreate is sufficient for this advisory, best-effort
@@ -211,8 +222,9 @@ func (r *reconciler) reconcileDeployment(ctx context.Context, hcp *hyperv1.Hoste
 		pod.ServiceAccountName = resourceName
 		pod.AutomountServiceAccountToken = ptr.To(true)
 		pod.SecurityContext = podSecurity
-		if hcp.Spec.PullSecret.Name != "" {
-			pod.ImagePullSecrets = []corev1.LocalObjectReference{hcp.Spec.PullSecret}
+		pod.ImagePullSecrets = nil
+		if pullSecret != "" {
+			pod.ImagePullSecrets = []corev1.LocalObjectReference{{Name: pullSecret}}
 		}
 		pod.Containers = []corev1.Container{{
 			Name:                     resourceName,
@@ -244,6 +256,41 @@ func (r *reconciler) reconcileDeployment(ctx context.Context, hcp *hyperv1.Hoste
 		}}}
 		return nil
 	})
+}
+
+func observerImagePullSecret(hcp *hyperv1.HostedControlPlane) *corev1.Secret {
+	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: imagePullSecretName}}
+}
+
+func (r *reconciler) reconcileImagePullSecret(ctx context.Context, hcp *hyperv1.HostedControlPlane) (string, error) {
+	target := observerImagePullSecret(hcp)
+	if r.imagePullSecretSource.Name == "" {
+		return "", r.deleteOwned(ctx, hcp, target)
+	}
+	if r.imagePullSecretSource == client.ObjectKeyFromObject(target) {
+		return "", fmt.Errorf("source and destination Secrets must be different")
+	}
+	source := &corev1.Secret{}
+	if err := r.mc.Get(ctx, r.imagePullSecretSource, source); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", errors.Join(err, r.deleteOwned(ctx, hcp, target))
+		}
+		return "", err
+	}
+	data := source.Data[corev1.DockerConfigJsonKey]
+	if source.Type != corev1.SecretTypeDockerConfigJson || pullsecret.Validate(data) != nil {
+		return "", fmt.Errorf("source Secret %s must contain a valid dockerconfigjson", r.imagePullSecretSource)
+	}
+	err := r.createOrUpdate(ctx, hcp, target, func() error {
+		if target.Labels == nil {
+			target.Labels = map[string]string{}
+		}
+		target.Labels[pullsecret.VeleroExcludeFromBackupLabel] = "true"
+		target.Type = corev1.SecretTypeDockerConfigJson
+		target.Data = map[string][]byte{corev1.DockerConfigJsonKey: data}
+		return nil
+	})
+	return target.Name, err
 }
 
 func (r *reconciler) removeObserver(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
@@ -282,11 +329,20 @@ func (r *reconciler) removeObserver(ctx context.Context, hcp *hyperv1.HostedCont
 		if err := r.deleteOwned(ctx, hcp, deployment); err != nil {
 			return err
 		}
+	} else if ptr.Deref(deployment.Spec.Replicas, 1) != 0 {
+		// The Deployment is the only cleanup marker when both the report and
+		// credential Secret are absent. Stop the observer while retaining it.
+		before := deployment.DeepCopy()
+		deployment.Spec.Replicas = ptr.To[int32](0)
+		if err := r.mc.Patch(ctx, deployment, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return client.IgnoreNotFound(err)
+		}
 	}
 	for _, obj := range []client.Object{
 		&rbacv1.RoleBinding{ObjectMeta: objectMeta(hcp)},
 		&rbacv1.Role{ObjectMeta: objectMeta(hcp)},
 		&corev1.ServiceAccount{ObjectMeta: objectMeta(hcp)},
+		observerImagePullSecret(hcp),
 	} {
 		if err := r.deleteOwned(ctx, hcp, obj); err != nil {
 			return err

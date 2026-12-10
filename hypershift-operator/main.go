@@ -166,6 +166,7 @@ type StartOptions struct {
 	EnableCIDebugOutput                    bool
 	ControlPlaneOperatorImage              string
 	ClusterDiagnosticsObserverImage        string
+	ClusterDiagnosticsObserverPullSecret   string
 	RegistryOverrides                      map[string]string
 	PrivatePlatform                        string
 	OIDCStorageProviderS3BucketName        string
@@ -211,6 +212,7 @@ func NewStartCommand() *cobra.Command {
 	cmd.Flags().StringVar(&opts.CertDir, "cert-dir", opts.CertDir, "Path to the serving key and cert for manager")
 	cmd.Flags().StringVar(&opts.ControlPlaneOperatorImage, "control-plane-operator-image", opts.ControlPlaneOperatorImage, "A control plane operator image to use (defaults to match this operator if running in a deployment)")
 	cmd.Flags().StringVar(&opts.ClusterDiagnosticsObserverImage, "cluster-diagnostics-observer-image", opts.ClusterDiagnosticsObserverImage, "Management-side image for the cluster diagnostics observer (defaults to the running HyperShift Operator image)")
+	cmd.Flags().StringVar(&opts.ClusterDiagnosticsObserverPullSecret, "cluster-diagnostics-observer-pull-secret", opts.ClusterDiagnosticsObserverPullSecret, "Name of a dockerconfigjson Secret in the operator namespace containing pull-only credentials for the diagnostics observer image. Copied to enrolled control plane namespaces.")
 	cmd.Flags().BoolVar(&opts.EnableOCPClusterMonitoring, "enable-ocp-cluster-monitoring", opts.EnableOCPClusterMonitoring, "Development-only option that will make your OCP cluster unsupported: If the cluster Prometheus should be configured to scrape metrics")
 	cmd.Flags().BoolVar(&opts.EnableCIDebugOutput, "enable-ci-debug-output", false, "If extra CI debug output should be enabled")
 	cmd.Flags().StringToStringVar(&opts.RegistryOverrides, "registry-overrides", map[string]string{}, "registry-overrides contains the source registry string as a key and the destination registry string as value. Images before being applied are scanned for the source registry string and if found the string is replaced with the destination registry string. Format is: sr1=dr1,sr2=dr2")
@@ -647,34 +649,36 @@ func runningOperatorImage(ctx context.Context, reader crclient.Reader, namespace
 	return "", fmt.Errorf("couldn't locate operator container on deployment")
 }
 
-// setupClusterDiagnostics resolves the observer image and, when one is
-// available, registers the opt-in cluster diagnostics controller. When no image
-// can be resolved, diagnostics stays off rather than deploying an observer that
-// cannot start.
+// setupClusterDiagnostics registers cleanup in the Default feature set so a
+// restart can revoke access granted by the previous operator.
 func setupClusterDiagnostics(ctx context.Context, mgr ctrl.Manager, opts *StartOptions, operatorImage string, setDefaultSecurityContext bool, log logr.Logger) error {
-	diagnosticsImage := opts.ClusterDiagnosticsObserverImage
-	if diagnosticsImage == "" {
-		if opts.ControlPlaneOperatorImage == "" {
+	var diagnosticsImage string
+	if featuregate.Gate().Enabled(featuregate.ClusterDiagnostics) {
+		switch {
+		case opts.ClusterDiagnosticsObserverImage != "":
+			diagnosticsImage = opts.ClusterDiagnosticsObserverImage
+		case opts.ControlPlaneOperatorImage == "":
 			diagnosticsImage = operatorImage
-		} else if runningImage, imageErr := runningOperatorImage(ctx, mgr.GetAPIReader(), opts.Namespace, opts.PodName); imageErr != nil {
+		default:
 			// The observer command ships in the management operator image, so a
-			// Control Plane Operator override (which operatorImage then carries)
-			// cannot run this workload. Keep diagnostics off when the running
-			// operator image cannot be resolved.
-			log.Info("Cluster diagnostics disabled: set --cluster-diagnostics-observer-image; could not resolve the running operator image", "reason", imageErr.Error())
-		} else {
+			// Control Plane Operator override cannot run this workload.
+			runningImage, err := runningOperatorImage(ctx, mgr.GetAPIReader(), opts.Namespace, opts.PodName)
+			if err != nil {
+				log.Info("Cluster diagnostics disabled: set --cluster-diagnostics-observer-image; could not resolve the running operator image", "reason", err.Error())
+			}
 			diagnosticsImage = runningImage
 		}
-	}
-	if diagnosticsImage == "" {
-		return nil
+		if diagnosticsImage == "" {
+			return nil
+		}
 	}
 
 	apiReadingClient, err := crclient.New(mgr.GetConfig(), crclient.Options{Scheme: hyperapi.Scheme})
 	if err != nil {
 		return fmt.Errorf("failed to construct api reading client for cluster diagnostics: %w", err)
 	}
-	return diagnosticscontroller.SetupWithManager(mgr, apiReadingClient, diagnosticsImage, setDefaultSecurityContext)
+	pullSecret := crclient.ObjectKey{Namespace: opts.Namespace, Name: opts.ClusterDiagnosticsObserverPullSecret}
+	return diagnosticscontroller.SetupWithManager(mgr, apiReadingClient, diagnosticsImage, pullSecret, setDefaultSecurityContext)
 }
 
 func setupMetricsSet(mgr ctrl.Manager, opts *StartOptions, log logr.Logger) (metrics.MetricsSet, string, error) {
@@ -1116,10 +1120,8 @@ func setupSupportControllers(ctx context.Context, mgr ctrl.Manager, opts *StartO
 		}
 	}
 
-	if featuregate.Gate().Enabled(featuregate.ClusterDiagnostics) {
-		if err := setupClusterDiagnostics(ctx, mgr, opts, operatorImage, !mgmtClusterCaps.Has(capabilities.CapabilitySecurityContextConstraint), log); err != nil {
-			return fmt.Errorf("failed to set up cluster diagnostics controller: %w", err)
-		}
+	if err := setupClusterDiagnostics(ctx, mgr, opts, operatorImage, !mgmtClusterCaps.Has(capabilities.CapabilitySecurityContextConstraint), log); err != nil {
+		return fmt.Errorf("failed to set up cluster diagnostics controller: %w", err)
 	}
 	return nil
 }
