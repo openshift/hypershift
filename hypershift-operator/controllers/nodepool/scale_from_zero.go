@@ -71,7 +71,9 @@ func taintsToAnnotation(taints []hyperv1.Taint) string {
 // setScaleFromZeroAnnotationsOnObject reconciles scheduling metadata on MachineDeployment or MachineSet.
 // Resource-capacity workarounds are only needed when native capacity is absent
 // and an instance-type provider is configured. Labels and taints are always needed.
-func setScaleFromZeroAnnotationsOnObject(ctx context.Context, provider instancetype.Provider, nodePool *hyperv1.NodePool, object client.Object, machineTemplate interface{}) error {
+// region is the region of the HostedCluster this NodePool belongs to, used to look up
+// instance type information for the correct region rather than an operator-wide default.
+func setScaleFromZeroAnnotationsOnObject(ctx context.Context, provider instancetype.Provider, nodePool *hyperv1.NodePool, object client.Object, machineTemplate interface{}, region string) error {
 	annotations := maps.Clone(object.GetAnnotations())
 	if annotations == nil {
 		annotations = make(map[string]string)
@@ -110,7 +112,7 @@ func setScaleFromZeroAnnotationsOnObject(ctx context.Context, provider instancet
 		if instanceType == "" {
 			return fmt.Errorf("instanceType is empty in machine template")
 		}
-		instanceInfo, err := provider.GetInstanceTypeInfo(ctx, instanceType)
+		instanceInfo, err := provider.GetInstanceTypeInfo(ctx, instanceType, region)
 		if err != nil {
 			return fmt.Errorf("failed to get instance type information for %q: %w", instanceType, err)
 		}

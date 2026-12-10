@@ -295,8 +295,10 @@ func TestGetInstanceTypeInfo(t *testing.T) {
 		instanceTypes []ec2types.InstanceTypeInfo
 		describeErr   error
 		instanceType  string
+		region        string
 		expected      *instancetype.InstanceTypeInfo
 		expectedError string
+		expectAPICall bool
 	}{
 		{
 			name: "When instance type exists, it should return info",
@@ -304,6 +306,7 @@ func TestGetInstanceTypeInfo(t *testing.T) {
 				makeInstanceTypeInfo("m6i.xlarge", string(ec2types.ArchitectureTypeX8664), 4, 16384, 0),
 			},
 			instanceType: "m6i.xlarge",
+			region:       "us-east-1",
 			expected: &instancetype.InstanceTypeInfo{
 				InstanceType:    "m6i.xlarge",
 				VCPU:            4,
@@ -311,18 +314,30 @@ func TestGetInstanceTypeInfo(t *testing.T) {
 				GPU:             0,
 				CPUArchitecture: hyperv1.ArchitectureAMD64,
 			},
+			expectAPICall: true,
 		},
 		{
 			name:          "When instance type not found it should return error",
 			instanceTypes: []ec2types.InstanceTypeInfo{},
 			instanceType:  "nonexistent.xlarge",
+			region:        "us-east-1",
 			expectedError: "not found",
+			expectAPICall: true,
 		},
 		{
 			name:          "When API returns error it should propagate error",
 			describeErr:   fmt.Errorf("API error: throttling"),
 			instanceType:  "m6i.xlarge",
+			region:        "us-east-1",
 			expectedError: "describeInstanceTypes request failed",
+			expectAPICall: true,
+		},
+		{
+			name:          "When region is empty it should return error without calling the API",
+			instanceType:  "m6i.xlarge",
+			region:        "",
+			expectedError: "region is required",
+			expectAPICall: false,
 		},
 	}
 
@@ -330,13 +345,15 @@ func TestGetInstanceTypeInfo(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewGomegaWithT(t)
 			mockEC2 := awsapi.NewMockEC2API(gomock.NewController(t))
-			mockEC2.EXPECT().DescribeInstanceTypes(gomock.Any(), gomock.Any()).Return(
-				&ec2.DescribeInstanceTypesOutput{InstanceTypes: tt.instanceTypes},
-				tt.describeErr,
-			)
+			if tt.expectAPICall {
+				mockEC2.EXPECT().DescribeInstanceTypes(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+					&ec2.DescribeInstanceTypesOutput{InstanceTypes: tt.instanceTypes},
+					tt.describeErr,
+				)
+			}
 
 			provider := NewProvider(mockEC2)
-			result, err := provider.GetInstanceTypeInfo(context.Background(), tt.instanceType)
+			result, err := provider.GetInstanceTypeInfo(context.Background(), tt.instanceType, tt.region)
 
 			if tt.expectedError != "" {
 				g.Expect(err).To(HaveOccurred())

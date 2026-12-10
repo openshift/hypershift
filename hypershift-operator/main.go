@@ -772,6 +772,10 @@ func setupNodePoolController(ctx context.Context, mgr ctrl.Manager, opts *StartO
 	if opts.ScaleFromZeroCreds != "" && opts.ScaleFromZeroProvider != "" {
 		switch strings.ToLower(opts.ScaleFromZeroProvider) {
 		case "aws":
+			// No region is set here: the actual region is resolved per-NodePool from its
+			// owning HostedCluster's spec.platform.aws.region and passed into each
+			// DescribeInstanceTypes call, so one EC2 client can correctly serve
+			// HostedClusters in different regions.
 			awsSession := awsutil.NewSession(ctx, "hypershift-operator-scale-from-zero", opts.ScaleFromZeroCreds, "", "", "")
 			awsConfig := awsutil.NewConfig()
 			scaleFromZeroEC2Client := ec2.NewFromConfig(*awsSession, func(o *ec2.Options) {
