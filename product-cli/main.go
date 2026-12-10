@@ -24,7 +24,6 @@ import (
 	cliversion "github.com/openshift/hypershift/cmd/version"
 	"github.com/openshift/hypershift/product-cli/cmd/create"
 	"github.com/openshift/hypershift/product-cli/cmd/destroy"
-	"github.com/openshift/hypershift/product-cli/cmd/fromhub"
 	"github.com/openshift/hypershift/product-cli/cmd/plugin"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -67,7 +66,6 @@ func main() {
 	cmd.AddCommand(create.NewCommand())
 	cmd.AddCommand(destroy.NewCommand())
 	cmd.AddCommand(cliversion.NewVersionCommand())
-	cmd.AddCommand(fromhub.NewCommand())
 
 	// Commands that are not built in are dispatched to hcp-<name> plugin
 	// executables, for example "hcp from-hub" runs hcp-from-hub.
