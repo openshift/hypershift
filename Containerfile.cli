@@ -6,14 +6,15 @@ WORKDIR /hypershift
 COPY . .
 
 RUN make product-cli-release && \
-    # Create tar.gz files for Linux architectures \
+    # Create tar.gz files for Linux architectures. Each archive holds hcp plus \
+    # its hcp-* plugins (for example hcp-from-hub) so they install side by side. \
     for ARCH in amd64 arm64 ppc64le s390x; do \
-      tar -czvf ./bin/hcp-linux-${ARCH}.tar.gz -C ./bin/linux/${ARCH} ./hcp || exit 1; \
+      (cd ./bin/linux/${ARCH} && tar -czvf ../../hcp-linux-${ARCH}.tar.gz ./hcp ./hcp-*) || exit 1; \
     done && \
     # Create tar.gz files for Darwin and Windows architectures \
     for OS in darwin windows; do \
       for ARCH in amd64 arm64; do \
-        tar -czvf ./bin/hcp-${OS}-${ARCH}.tar.gz -C ./bin/${OS}/${ARCH} ./hcp || exit 1; \
+        (cd ./bin/${OS}/${ARCH} && tar -czvf ../../hcp-${OS}-${ARCH}.tar.gz ./hcp ./hcp-*) || exit 1; \
       done; \
     done && \
     # Remove OS/arch subdirectories, keep only flat tar.gz files \

@@ -80,6 +80,7 @@ CONVENTIONS = [
     ("**/CLAUDE.md", "Docs", "agent guidance"),
     ("test/**", "E2E", "e2e, integration, and envtest suites"),
     ("api/**/*_test.go", "E2E", "API validation tests"),
+    ("contrib/hcp-plugins/**", "CLI", "hcp CLI plugins shipped in the hcp archives"),
 ]
 # Path conventions for generated output, applied after per-file exceptions.
 GENERATED_PATTERNS = ["**/zz_generated*", "**/zz_generated*/**"]
