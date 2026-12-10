@@ -30,6 +30,17 @@ const (
 	// EtcdAvailable bubbles up the same condition from HCP. It signals if etcd is available.
 	// A failure here often means a software bug or a non-stable cluster.
 	EtcdAvailable ConditionType = "EtcdAvailable"
+	// EtcdVolumeSizeUpToDate bubbles up the same condition from HCP. It signals if every etcd
+	// volume has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
+	// True (AsExpected): every etcd volume has at least the requested size.
+	// False (Resizing): the new size has not reached the control plane yet, or the expansion is in progress.
+	// False (ResizeFailed): a resize was rejected or failed, for example because the StorageClass does not allow volume expansion.
+	// False (UnsupportedControlPlaneOperator): the control plane operator image cannot expand etcd volumes, so the previous size is kept.
+	// False (FeatureGateDisabled): the EtcdVolumeExpansion feature gate is not enabled, so the previous size is kept.
+	// Unknown (StatusUnknown): the state of the etcd volumes could not be read.
+	// Absent: etcd is unmanaged, spec.etcd.managed.storage.persistentVolume is not set, or the control plane
+	// operator does not report the condition and no increase is waiting to be applied.
+	EtcdVolumeSizeUpToDate ConditionType = "EtcdVolumeSizeUpToDate"
 	// ValidHostedControlPlaneConfiguration bubbles up the same condition from HCP. It signals if the hostedControlPlane input is valid and
 	// supported by the underlying management cluster.
 	// A failure here is unlikely to resolve without the changing user input.
@@ -373,9 +384,21 @@ const (
 	WaitingForGracePeriodReason        = "WaitingForGracePeriod"
 	BlockedReason                      = "Blocked"
 	// UnsupportedControlPlaneOperatorReason is used with the
-	// DeterministicLBIPSupported condition when the control plane operator image
-	// does not implement a feature the HostedCluster has configured.
+	// DeterministicLBIPSupported and EtcdVolumeSizeUpToDate conditions when the
+	// control plane operator image does not implement a feature the HostedCluster
+	// has configured.
 	UnsupportedControlPlaneOperatorReason = "UnsupportedControlPlaneOperator"
+	// EtcdVolumeResizingReason is used with the EtcdVolumeSizeUpToDate condition
+	// while the requested size is being applied to the etcd volumes.
+	EtcdVolumeResizingReason = "Resizing"
+	// EtcdVolumeResizeFailedReason is used with the EtcdVolumeSizeUpToDate condition
+	// when a resize was rejected or failed, for example because the StorageClass
+	// does not allow volume expansion.
+	EtcdVolumeResizeFailedReason = "ResizeFailed"
+	// EtcdVolumeExpansionDisabledReason is used with the EtcdVolumeSizeUpToDate
+	// condition when an increase is requested but the EtcdVolumeExpansion feature
+	// gate is not enabled on the HyperShift Operator.
+	EtcdVolumeExpansionDisabledReason = "FeatureGateDisabled"
 
 	InfraStatusFailureReason           = "InfraStatusFailure"
 	WaitingOnInfrastructureReadyReason = "WaitingOnInfrastructureReady"
