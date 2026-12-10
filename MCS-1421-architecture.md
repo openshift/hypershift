@@ -14,7 +14,16 @@ Run the observer as a separate Deployment in each enrolled hosted control plane
 namespace. The Deployment runs `hypershift-operator cluster-diagnostics-observer`
 from the running HyperShift Operator image by default. Set the operator's
 `--cluster-diagnostics-observer-image` flag to select a different management
-image. The management cluster release can update existing and new hosted clusters
+image. For a private image, create a `kubernetes.io/dockerconfigjson` Secret in
+the operator namespace with pull-only credentials scoped to the observer image
+repository. Set `--cluster-diagnostics-observer-pull-secret` on the operator to its
+name. The controller copies the registry configuration into each enrolled
+control plane namespace, references the copy in the observer Pod, and refreshes
+it during periodic maintenance. With the flag unset, the observer uses the
+management cluster's node-level registry credentials or a publicly pullable
+image. Validate a pull on a node without a cached observer image.
+
+The management cluster release can update existing and new hosted clusters
 independently of their OpenShift releases. Validate the internal Kubernetes API
 connection, credential rotation, and required guest and management APIs across
 supported versions before expanding enrollment.
@@ -22,14 +31,19 @@ supported versions before expanding enrollment.
 HyperShift Operator creates the control plane namespace and the
 `HostedControlPlane`. After the `HostedControlPlane` exists, the management
 controller creates the internal report and the observer resources, with
-ownership tied to that `HostedControlPlane` UID. The management cluster installs
-the report CustomResourceDefinition. The controller creates its namespaced
-instances. Cluster provisioning proceeds while the observer waits for guest
+ownership tied to that `HostedControlPlane` UID. Use
+`hypershift install --tech-preview-no-upgrade` to install the report
+CustomResourceDefinition and enable the management-side `ClusterDiagnostics`
+gate. Cluster provisioning proceeds while the observer waits for guest
 credentials and its first result.
 
 For the AWS pilot, management cluster administrators enroll a `HostedControlPlane`
 by setting `hypershift.openshift.io/cluster-diagnostics: "true"` on it. Removing
-the annotation opts it out. Retire any observer left from the HCCO proof of
+the annotation opts it out. The controller owns the report's
+`spec.observationPolicy`. When the operator starts with the Default feature set,
+it also stops existing observers and removes their management and guest access.
+If the guest API is temporarily unavailable, the controller retries guest RBAC
+removal and token revocation. Retire any observer left from the HCCO proof of
 concept before enrolling the same hosted control plane so the report has one
 writer.
 

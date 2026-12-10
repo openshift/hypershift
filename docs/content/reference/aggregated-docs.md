@@ -44307,7 +44307,8 @@ CertificateSigningRequestApprovalStatus
 ##DataPlaneDiagnosticsReport { #hypershift.openshift.io/v1beta1.DataPlaneDiagnosticsReport }
 <p>
 <p>DataPlaneDiagnosticsReport configures and reports read-only checks for a hosted cluster&rsquo;s data plane.
-The data-plane-diagnostics-report object lives in the hosted control plane namespace.</p>
+The diagnostics controller manages the data-plane-diagnostics-report object
+in the hosted control plane namespace.</p>
 </p>
 <table>
 <thead>
