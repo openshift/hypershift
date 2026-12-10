@@ -175,6 +175,26 @@ verify-codecov: ## Validate codecov.yml against Codecov's API.
 		--data-binary @codecov.yml https://codecov.io/validate \
 		| tee /dev/stderr | grep -q "^Valid!"
 
+LINTER_BASELINE_PKGS := ./hypershiftlinter/analyzers/testfuncstructure ./hypershiftlinter/analyzers/e2eutilallowlist
+LINTER_BASELINE_TESTS := ^(TestLegacyExceptions|TestAllowlist)$$
+
+.PHONY: verify-linter-baselines
+verify-linter-baselines: ## Verify hypershiftlinter baselines and allowlists only name existing tests and files.
+	@# go test passes when -run matches nothing, so first check that both tests still exist.
+	@cd $(TOOLS_DIR) && \
+	listed=$$($(GO) test -list '$(LINTER_BASELINE_TESTS)' $(LINTER_BASELINE_PKGS)) || { echo "$$listed"; exit 1; }; \
+	if [ "$$(echo "$$listed" | grep -c '^Test')" -ne 2 ]; then \
+		echo "verify-linter-baselines: expected TestLegacyExceptions and TestAllowlist, found:"; \
+		echo "$$listed"; \
+		echo "Update LINTER_BASELINE_PKGS and LINTER_BASELINE_TESTS in the Makefile."; \
+		exit 1; \
+	fi; \
+	$(GO) test $(LINTER_BASELINE_PKGS) -run '$(LINTER_BASELINE_TESTS)' -count=1 || { \
+		echo "If the failure above names a baselined test or file that no longer exists, remove its entry from" \
+			"hack/tools/hypershiftlinter/analyzers/testfuncstructure/legacy.go or" \
+			"hack/tools/hypershiftlinter/analyzers/e2eutilallowlist/allowlist.go."; \
+		exit 1; }
+
 .PHONY: verify-crd-schema
 verify-crd-schema: $(CRD_SCHEMA_CHECK) ## Verify CRD schemas for breaking changes against base branch.
 	$(CRD_SCHEMA_CHECK) --comparison-base=$(PULL_BASE_SHA) \
@@ -185,7 +205,7 @@ verify-crd-schema: $(CRD_SCHEMA_CHECK) ## Verify CRD schemas for breaking change
 # Targets that conflict, such as deleting or mutating a directory another target
 # reads, must move to verify-serial-targets instead of running in parallel here.
 .PHONY: verify-parallel-targets
-verify-parallel-targets: verify-codespell verify-codecov verify-api-deps verify-crd-schema lint cpo-container-sync run-gitlint verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health
+verify-parallel-targets: verify-linter-baselines verify-codespell verify-codecov verify-api-deps verify-crd-schema lint cpo-container-sync run-gitlint verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health
 
 # Run target checks sequentially after preparation.
 .PHONY: verify-serial-targets
@@ -195,7 +215,7 @@ verify-serial-targets:
 	$(MAKE) verify-capi-decoupling
 
 .PHONY: verify-ci
-verify-ci: generate update staticcheck fmt vet verify-api-deps verify-crd-schema verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health ## Run the same checks as the GHA verify workflow.
+verify-ci: verify-linter-baselines generate update staticcheck fmt vet verify-api-deps verify-crd-schema verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health ## Run the same checks as the GHA verify workflow.
 	$(MAKE) verify-serial-targets
 	$(MAKE) lint
 	$(MAKE) verify-git-clean
