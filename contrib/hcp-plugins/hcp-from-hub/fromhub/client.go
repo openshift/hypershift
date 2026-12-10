@@ -29,28 +29,39 @@ const (
 
 // buildHTTPClient returns an authenticated HTTP client and the base host URL.
 // Requests go through the hub kube-apiserver, which forwards to the HCP proxy
-// extension API. Unit tests set Options.testProxyURL to skip kubeconfig.
+// extension API. The client is cached on Options so repeated calls (poll
+// loops, edit retries) reuse one connection pool and do not re-read the
+// kubeconfig or re-run exec credential plugins on every request. Unit tests
+// set Options.testProxyURL to skip kubeconfig.
 func buildHTTPClient(opts *Options) (*http.Client, string, error) {
 	if opts == nil {
 		return nil, "", fmt.Errorf("from-hub options are required")
 	}
+	if opts.httpClient != nil {
+		return opts.httpClient, opts.proxyHost, nil
+	}
+	var (
+		client *http.Client
+		host   string
+	)
 	if opts.testProxyURL != "" {
-		return &http.Client{Timeout: proxyHTTPTimeout}, strings.TrimRight(opts.testProxyURL, "/"), nil
+		client = &http.Client{Timeout: proxyHTTPTimeout}
+		host = strings.TrimRight(opts.testProxyURL, "/")
+	} else {
+		cfg, err := loadConfig(opts)
+		if err != nil {
+			return nil, "", fmt.Errorf("load kubeconfig: %w", err)
+		}
+		rt, err := rest.TransportFor(cfg)
+		if err != nil {
+			return nil, "", fmt.Errorf("build transport: %w", err)
+		}
+		client = &http.Client{Transport: rt, Timeout: proxyHTTPTimeout}
+		host = cfg.Host
 	}
-	return buildHubClient(opts)
-}
-
-// buildHubClient connects via the hub kube-apiserver.
-func buildHubClient(opts *Options) (*http.Client, string, error) {
-	cfg, err := loadConfig(opts)
-	if err != nil {
-		return nil, "", fmt.Errorf("load kubeconfig: %w", err)
-	}
-	rt, err := rest.TransportFor(cfg)
-	if err != nil {
-		return nil, "", fmt.Errorf("build transport: %w", err)
-	}
-	return &http.Client{Transport: rt, Timeout: proxyHTTPTimeout}, cfg.Host, nil
+	opts.httpClient = client
+	opts.proxyHost = host
+	return client, host, nil
 }
 
 // loadConfig loads the REST config honoring --hub-kubeconfig and --context.
@@ -117,7 +128,7 @@ func patchHostedClusterFinalizers(ctx context.Context, opts *Options, name, oper
 		return fmt.Errorf("marshal finalizers request: %w", err)
 	}
 	url := hostedClusterFinalizersURL(host, opts.Namespace, name, opts.HostingCluster)
-	req, err := newRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("build PATCH finalizers request: %w", err)
 	}
@@ -140,10 +151,6 @@ func patchHostedClusterFinalizers(ctx context.Context, opts *Options, name, oper
 	}
 	_, err = decodeHostedCluster(raw)
 	return err
-}
-
-func newRequestWithContext(ctx context.Context, method, url string, body io.Reader) (*http.Request, error) {
-	return http.NewRequestWithContext(ctx, method, url, body)
 }
 
 // cliDestroyFinalizer matches cmd/cluster/core's destroy finalizer so
@@ -210,16 +217,17 @@ func decodeHostedCluster(body []byte) (*hypershiftv1beta1.HostedCluster, error) 
 	return hc, nil
 }
 
-// getHostedClusterFromProxy fetches a HostedCluster via the HCP proxy GET endpoint.
-// Returns (nil, nil) when the cluster is not found.
-func getHostedClusterFromProxy(ctx context.Context, opts *Options, name string) (*hypershiftv1beta1.HostedCluster, error) {
+// getFromProxy GETs the HostedCluster path for name through the HCP proxy and
+// returns the response body. It returns a nil body (not an error) when the
+// object is not found, so callers can equate 404 with absence.
+func getFromProxy(ctx context.Context, opts *Options, name string) ([]byte, error) {
 	httpClient, host, err := buildHTTPClient(opts)
 	if err != nil {
 		return nil, err
 	}
 
 	url := hostedClusterURL(host, opts.Namespace, name, opts.HostingCluster)
-	req, err := newRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build GET request: %w", err)
 	}
@@ -240,11 +248,20 @@ func getHostedClusterFromProxy(ctx context.Context, opts *Options, name string) 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("proxy returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	hc, err := decodeHostedCluster(raw)
+	return raw, nil
+}
+
+// getHostedClusterFromProxy fetches a HostedCluster via the HCP proxy GET endpoint.
+// Returns (nil, nil) when the cluster is not found.
+func getHostedClusterFromProxy(ctx context.Context, opts *Options, name string) (*hypershiftv1beta1.HostedCluster, error) {
+	raw, err := getFromProxy(ctx, opts, name)
 	if err != nil {
 		return nil, err
 	}
-	return hc, nil
+	if raw == nil {
+		return nil, nil
+	}
+	return decodeHostedCluster(raw)
 }
 
 // decodeResourceBundle decodes a proxy GET/PUT response or request body.
@@ -265,32 +282,12 @@ func decodeResourceBundle(body []byte) (*ResourceBundle, error) {
 // getResourceBundleFromProxy fetches the live ResourceBundle via the HCP proxy GET endpoint.
 // Returns (nil, nil) when the HostedCluster is not found.
 func getResourceBundleFromProxy(ctx context.Context, opts *Options, name string) (*ResourceBundle, error) {
-	httpClient, host, err := buildHTTPClient(opts)
+	raw, err := getFromProxy(ctx, opts, name)
 	if err != nil {
 		return nil, err
 	}
-
-	url := hostedClusterURL(host, opts.Namespace, name, opts.HostingCluster)
-	req, err := newRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build GET request: %w", err)
-	}
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("GET request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read GET response: %w", err)
-	}
-	if resp.StatusCode == http.StatusNotFound {
+	if raw == nil {
 		return nil, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("proxy returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {
@@ -333,7 +330,7 @@ func putResourceBundle(ctx context.Context, opts *Options, name string, bundle *
 		return fmt.Errorf("marshal ResourceBundle: %w", err)
 	}
 	url := hostedClusterURL(host, opts.Namespace, name, opts.HostingCluster)
-	req, err := newRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("build PUT request: %w", err)
 	}

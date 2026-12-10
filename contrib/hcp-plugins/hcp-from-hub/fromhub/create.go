@@ -217,6 +217,7 @@ func newCreateAWSCommand(hubOpts *Options, coreOpts *core.RawCreateOptions) *cob
 		Use:          "aws",
 		Short:        "Create a HostedCluster on AWS via the hub HCP proxy",
 		SilenceUsage: true,
+		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := rejectFlags(cmd, awsUnsupportedFlags); err != nil {
 				return err
@@ -273,6 +274,7 @@ func newCreateKubevirtCommand(hubOpts *Options, coreOpts *core.RawCreateOptions)
 		Use:          "kubevirt",
 		Short:        "Create a HostedCluster on KubeVirt via the hub HCP proxy",
 		SilenceUsage: true,
+		Args:         cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runViaProxy(cmd, hubOpts, coreOpts, kvOpts, nil)
 		},
@@ -314,7 +316,7 @@ func prepareCoreCreate(ctx context.Context, hubOpts *Options, coreOpts *core.Raw
 		}
 	}
 	if releaseStream != "" && releaseImage == "" {
-		image, err := releaseImageForStream(ctx, releaseStream, meta.SupportedVersions)
+		image, err := resolveReleaseImageForStream(ctx, releaseStream, meta.SupportedVersions)
 		if err != nil {
 			return fmt.Errorf("failed to resolve --release-stream %q from hosting supported versions: %w", releaseStream, err)
 		}
@@ -488,7 +490,7 @@ func postToProxy(cmd *cobra.Command, opts *Options, req CreateRequest) error {
 		return fmt.Errorf("marshal request: %w", err)
 	}
 
-	httpReq, err := newRequestWithContext(cmd.Context(), http.MethodPost, url, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("build POST request: %w", err)
 	}

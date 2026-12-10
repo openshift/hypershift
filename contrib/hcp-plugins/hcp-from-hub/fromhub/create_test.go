@@ -341,11 +341,10 @@ func TestPrepareCoreCreate(t *testing.T) {
 	})
 
 	t.Run("When --release-stream is set, it should resolve the image from hosting supported versions and clear the stream", func(t *testing.T) {
-		orig := releaseImageForStream
-		t.Cleanup(func() { releaseImageForStream = orig })
-		releaseImageForStream = func(ctx context.Context, stream string, supported []string) (string, error) {
+		orig := lookupReleasePullSpec
+		t.Cleanup(func() { lookupReleasePullSpec = orig })
+		lookupReleasePullSpec = func(ctx context.Context, stream string, c client.Client) (string, error) {
 			require.Equal(t, "4-stable-multi", stream)
-			require.Equal(t, []string{"4.18"}, supported)
 			return "quay.io/openshift-release-dev/ocp-release:4.18.10-x86_64", nil
 		}
 
@@ -423,9 +422,9 @@ func TestPrepareCoreCreate(t *testing.T) {
 	})
 
 	t.Run("When the stream resolver returns an empty pull spec, it should return an error", func(t *testing.T) {
-		orig := releaseImageForStream
-		t.Cleanup(func() { releaseImageForStream = orig })
-		releaseImageForStream = func(ctx context.Context, stream string, supported []string) (string, error) {
+		orig := lookupReleasePullSpec
+		t.Cleanup(func() { lookupReleasePullSpec = orig })
+		lookupReleasePullSpec = func(ctx context.Context, stream string, c client.Client) (string, error) {
 			return "", nil
 		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -444,9 +443,9 @@ func TestPrepareCoreCreate(t *testing.T) {
 	})
 
 	t.Run("When the stream resolver fails, it should wrap the error", func(t *testing.T) {
-		orig := releaseImageForStream
-		t.Cleanup(func() { releaseImageForStream = orig })
-		releaseImageForStream = func(ctx context.Context, stream string, supported []string) (string, error) {
+		orig := lookupReleasePullSpec
+		t.Cleanup(func() { lookupReleasePullSpec = orig })
+		lookupReleasePullSpec = func(ctx context.Context, stream string, c client.Client) (string, error) {
 			return "", os.ErrNotExist
 		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

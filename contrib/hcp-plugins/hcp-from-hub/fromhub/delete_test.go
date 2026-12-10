@@ -1,9 +1,11 @@
 package fromhub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -82,7 +84,7 @@ func TestRunDeleteKubevirt(t *testing.T) {
 	finalizerPollInterval = 5 * time.Millisecond
 
 	t.Run("When hosting-cluster is omitted, it should return an error", func(t *testing.T) {
-		err := runDeleteKubevirt(context.Background(), &Options{Namespace: "clusters"}, "example", time.Second)
+		err := runDeleteKubevirt(context.Background(), &Options{Namespace: "clusters"}, "example", time.Second, io.Discard)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "--hosting-cluster")
 	})
@@ -145,7 +147,7 @@ func TestRunDeleteKubevirt(t *testing.T) {
 		defer server.Close()
 
 		opts := &Options{testProxyURL: server.URL, HostingCluster: "local-cluster", Namespace: "clusters"}
-		err := runDeleteKubevirt(context.Background(), opts, "example", time.Second)
+		err := runDeleteKubevirt(context.Background(), opts, "example", time.Second, io.Discard)
 		require.NoError(t, err)
 
 		mu.Lock()
@@ -167,7 +169,7 @@ func TestRunDeleteKubevirt(t *testing.T) {
 			testProxyURL:   server.URL,
 			HostingCluster: "local-cluster",
 			Namespace:      "clusters",
-		}, "example", time.Second)
+		}, "example", time.Second, io.Discard)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "AWS")
 		require.Contains(t, err.Error(), "delete aws")
@@ -649,12 +651,14 @@ func TestWaitForCLIFinalizerOnly(t *testing.T) {
 			writeHostedClusterJSON(w, hc)
 		}))
 		defer server.Close()
+		var out bytes.Buffer
 		err := waitForCLIFinalizerOnly(context.Background(), &Options{
 			testProxyURL:   server.URL,
 			HostingCluster: "local-cluster",
 			Namespace:      "clusters",
-		}, "example", time.Second)
+		}, "example", time.Second, &out)
 		require.NoError(t, err)
+		require.Contains(t, out.String(), "ready for cloud teardown")
 	})
 
 	t.Run("When the HostedCluster disappears, it should return an error", func(t *testing.T) {
@@ -666,7 +670,7 @@ func TestWaitForCLIFinalizerOnly(t *testing.T) {
 			testProxyURL:   server.URL,
 			HostingCluster: "local-cluster",
 			Namespace:      "clusters",
-		}, "example", 50*time.Millisecond)
+		}, "example", 50*time.Millisecond, io.Discard)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "disappeared")
 	})
@@ -682,7 +686,7 @@ func TestWaitForCLIFinalizerOnly(t *testing.T) {
 			testProxyURL:   server.URL,
 			HostingCluster: "local-cluster",
 			Namespace:      "clusters",
-		}, "example", 20*time.Millisecond)
+		}, "example", 20*time.Millisecond, io.Discard)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "aborting delete")
 	})
@@ -859,7 +863,7 @@ func TestDeleteHostedClusterForInfrastructureCleanup(t *testing.T) {
 			testProxyURL:   server.URL,
 			HostingCluster: "local-cluster",
 			Namespace:      "clusters",
-		}, "example", time.Second, hypershiftv1beta1.AWSPlatform)
+		}, "example", time.Second, hypershiftv1beta1.AWSPlatform, io.Discard)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "delete kubevirt")
 	})

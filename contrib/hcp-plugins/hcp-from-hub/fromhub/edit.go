@@ -92,7 +92,12 @@ func runEdit(cmd *cobra.Command, opts *Options, name string, versionCheck bool) 
 		}
 		if !changed {
 			if lastRejectedPut != nil {
-				return fmt.Errorf("edit closed after the proxy rejected the last save; your draft was not applied: %w", lastRejectedPut)
+				msg := fmt.Errorf("edit closed after the proxy rejected the last save: %w", lastRejectedPut)
+				path, saveErr := saveEditDraft(content)
+				if saveErr != nil {
+					return fmt.Errorf("%w (failed to save a draft of your changes: %w)", msg, saveErr)
+				}
+				return fmt.Errorf("%w; unsaved draft written to %s", msg, path)
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), "Edit canceled, no changes made.")
 			return nil
@@ -318,9 +323,6 @@ func bundleForPut(original *ResourceBundle, edited []byte, expectedNamespace str
 	summary, err := summarizeBundleChanges(original, updated)
 	if err != nil {
 		return nil, editChangeSummary{}, err
-	}
-	if summary.Empty() {
-		return updated, summary, nil
 	}
 	return updated, summary, nil
 }
