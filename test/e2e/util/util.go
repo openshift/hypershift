@@ -2538,6 +2538,20 @@ func EnsureKubeAPIDNSNameCustomCert(t *testing.T, ctx context.Context, mgmtClien
 			g.Expect(updatedHC.Status.CustomKubeconfig).To(BeNil(), "HostedClusterKASCustomKubeconfigis not nil")
 		})
 
+		// Capture the KAS Deployment before removing the named certificate, so that the rollout that removes it
+		// can be told apart from the Deployment that is already ready or from an unrelated update.
+		kasDeployment := &appsv1.Deployment{}
+		err = mgmtClient.Get(ctx, types.NamespacedName{Namespace: hcpNamespace, Name: "kube-apiserver"}, kasDeployment)
+		g.Expect(err).NotTo(HaveOccurred(), "failed to get KAS Deployment before removing the named certificate")
+		kasBaseline := kasRolloutBaseline{
+			namespace:    hcpNamespace,
+			name:         kasDeployment.Name,
+			secretName:   kasCustomCertSecretName,
+			uid:          kasDeployment.UID,
+			generation:   kasDeployment.Generation,
+			mountsSecret: podSpecMountsSecret(&kasDeployment.Spec.Template.Spec, kasCustomCertSecretName),
+		}
+
 		// Delete NamedCertificates from the KAS
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			latestHC := &hyperv1.HostedCluster{}
@@ -2549,13 +2563,13 @@ func EnsureKubeAPIDNSNameCustomCert(t *testing.T, ctx context.Context, mgmtClien
 		})
 		g.Expect(err).NotTo(HaveOccurred(), "failed to update hosted cluster")
 
-		// Delete custom certificate secret
-		t.Log("Deleting custom certificate secret")
-		latestCustomCertSecret := customCertSecret.DeepCopy()
-		err = mgmtClient.Get(ctx, types.NamespacedName{Namespace: hcpNamespace, Name: kasCustomCertSecretName}, latestCustomCertSecret)
-		g.Expect(err).NotTo(HaveOccurred(), "failed to get custom certificate secret")
-		err = mgmtClient.Delete(ctx, latestCustomCertSecret)
-		g.Expect(err).NotTo(HaveOccurred(), "failed to delete custom certificate secret")
+		// Delete the custom certificate secret only after the KAS rollout that removes the named certificate has
+		// completed. While the certificate is still referenced, the HostedCluster controller copies the Secret into
+		// the control plane namespace, the control plane operator fails to reconcile without it, and old replicas
+		// still mount it. If the rollout does not complete, the Secret is left for namespace teardown.
+		t.Logf("Waiting for the KAS Deployment to roll out without secret %s before deleting it", kasCustomCertSecretName)
+		err = deleteNamedCertSecretAfterRollout(ctx, mgmtClient, kasBaseline, 10*time.Second, kasDeploymentTimeout)
+		g.Expect(err).NotTo(HaveOccurred(), "failed to delete the custom certificate secret after the KAS rollout")
 	})
 }
 
