@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"os"
 
-	supportawsutil "github.com/openshift/hypershift/support/awsutil"
-
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -26,16 +24,26 @@ func NewSTSSession(ctx context.Context, agent, roleArn, region string, assumeRol
 		return nil, fmt.Errorf("agent cannot be empty")
 	}
 
-	cfg, err := config.LoadDefaultConfig(ctx,
+	// The STS endpoint cannot be resolved without a region, so the explicit region must also apply
+	// to the AssumeRole config. Without one, the SDK falls back to AWS_REGION, AWS_DEFAULT_REGION,
+	// and the shared config.
+	assumeRoleOptions := []func(*config.LoadOptions) error{
 		config.WithCredentialsProvider(credentials.StaticCredentialsProvider{
 			Value: *assumeRoleCreds,
 		}),
-	)
+	}
+	if region != "" {
+		assumeRoleOptions = append(assumeRoleOptions, config.WithRegion(region))
+	}
+	cfg, err := config.LoadDefaultConfig(ctx, assumeRoleOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config: %w", err)
 	}
+	if cfg.Region == "" {
+		return nil, fmt.Errorf("%w: no region was provided and none is set in AWS_REGION, AWS_DEFAULT_REGION, or the shared AWS config", errRegionRequired)
+	}
 
-	assumedCreds, err := supportawsutil.AssumeRole(ctx, cfg, agent, roleArn)
+	assumedCreds, err := assumeRoleFn(ctx, cfg, agent, roleArn)
 	if err != nil {
 		return nil, err
 	}
