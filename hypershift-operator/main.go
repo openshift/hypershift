@@ -1352,3 +1352,5 @@ func reconcileEncryptionRotationGuardVAP(ctx context.Context, client crclient.Cl
 	log.Info("Successfully reconciled encryption rotation guard ValidatingAdmissionPolicy")
 	return nil
 }
+
+// ci-control: no-op marker to trigger e2e-aws for the OCPBUGS-109376 A/B baseline (do not merge).
