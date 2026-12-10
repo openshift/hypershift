@@ -17,18 +17,6 @@ func KubeAPIServerServiceMonitor() *prometheusoperatorv1.ServiceMonitor {
 	}
 }
 
-// PackageServerManagerMetricsServiceMonitor returns the legacy ServiceMonitor that the cluster-version
-// operator applied to hosted clusters before its manifest was excluded from the HyperShift payload.
-// It is only used to delete that leftover object.
-func PackageServerManagerMetricsServiceMonitor() *prometheusoperatorv1.ServiceMonitor {
-	return &prometheusoperatorv1.ServiceMonitor{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "package-server-manager-metrics",
-			Namespace: "openshift-operator-lifecycle-manager",
-		},
-	}
-}
-
 func MetricsForwarderDeployment() *appsv1.Deployment {
 	return &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
