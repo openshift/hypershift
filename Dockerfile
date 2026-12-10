@@ -15,6 +15,7 @@ FROM registry.access.redhat.com/ubi9:latest
 COPY --from=builder /hypershift/bin/hypershift \
                     /hypershift/bin/hypershift-no-cgo \
                     /hypershift/bin/hcp \
+                    /hypershift/bin/hcp-from-hub \
                     /hypershift/bin/hypershift-operator \
                     /hypershift/bin/karpenter-operator \
      /usr/bin/
