@@ -732,6 +732,7 @@ func TestSetupCRDs(t *testing.T) {
 			var machineDeploymentCRD crclient.Object
 			var awsEndpointServicesCRD crclient.Object
 			var dnsEndpointCRD crclient.Object
+			var diagnosticsCRD crclient.Object
 			for _, crd := range crds {
 				if _, ok := clusterCRDs[crd.GetName()]; ok {
 					clusterCRDs[crd.GetName()] = append(clusterCRDs[crd.GetName()], crd.(*apiextensionsv1.CustomResourceDefinition))
@@ -748,10 +749,19 @@ func TestSetupCRDs(t *testing.T) {
 				if crd.GetName() == "dnsendpoints.externaldns.k8s.io" {
 					dnsEndpointCRD = crd
 				}
+				if crd.GetName() == "dataplanediagnosticsreports.hypershift.openshift.io" {
+					diagnosticsCRD = crd
+				}
 			}
 
 			// Smoke test to ensure that CRDs that should apply for any feature gate are present.
 			g.Expect(machineDeploymentCRD).ToNot(BeNil())
+			if tc.inputOptions.TechPreviewNoUpgrade {
+				g.Expect(diagnosticsCRD).NotTo(BeNil())
+				g.Expect(diagnosticsCRD.GetAnnotations()).To(HaveKeyWithValue("release.openshift.io/feature-set", "TechPreviewNoUpgrade"))
+			} else {
+				g.Expect(diagnosticsCRD).To(BeNil())
+			}
 
 			// Component route labels must only be exposed by the preview installation.
 			for crdName, matchingCRDs := range clusterCRDs {
