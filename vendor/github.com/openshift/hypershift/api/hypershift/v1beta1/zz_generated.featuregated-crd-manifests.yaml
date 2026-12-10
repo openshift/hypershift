@@ -129,7 +129,8 @@ dataplanediagnosticsreports.hypershift.openshift.io:
   CRDName: dataplanediagnosticsreports.hypershift.openshift.io
   Capability: ""
   Category: ""
-  FeatureGates: []
+  FeatureGates:
+  - ClusterDiagnostics
   FilenameOperatorName: ""
   FilenameOperatorOrdering: ""
   FilenameRunLevel: ""
@@ -141,7 +142,8 @@ dataplanediagnosticsreports.hypershift.openshift.io:
   PrinterColumns: []
   Scope: Namespaced
   ShortNames: null
-  TopLevelFeatureGates: []
+  TopLevelFeatureGates:
+  - ClusterDiagnostics
   Version: v1beta1
 
 gcpprivateserviceconnects.hypershift.openshift.io:
