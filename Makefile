@@ -753,8 +753,27 @@ verify-capi-sync: generate
 verify-capi-decoupling: verify-capi-sync
 	@CAPI_PROVIDERS="$(CAPI_PROVIDERS)" $(DIR)/hack/verify-capi-decoupling.sh
 
+# go work sync loads packages with errors allowed and silenced, then rewrites the
+# workspace modules' go.mod files from what it loaded, so a module it fails to
+# download is dropped from go.mod without an error. Download the workspace build
+# list first so that a failed download stops here with Go's error, making up to
+# three attempts to ride out transient module proxy failures. go work use (no
+# arguments) first raises the go line in go.work to the modules' go lines, as go
+# work sync does afterwards, because go mod download rejects an older go.work.
 .PHONY: workspace-sync
 workspace-sync: api-deps
+	cd hack/workspace || exit 1; \
+	  $(GOWS) work use || exit 1; \
+	  attempt=1; \
+	  until $(GOWS) mod download; do \
+	    if [ "$$attempt" -ge 3 ]; then \
+	      echo "workspace-sync: go mod download failed after $$attempt attempts" >&2; \
+	      exit 1; \
+	    fi; \
+	    echo "workspace-sync: go mod download failed (attempt $$attempt of 3), retrying in $$((attempt * 5))s" >&2; \
+	    sleep $$((attempt * 5)); \
+	    attempt=$$((attempt + 1)); \
+	  done
 	cd hack/workspace && \
 	  $(GOWS) work sync
 	cd api && $(GO) mod download all && $(GO) mod vendor
