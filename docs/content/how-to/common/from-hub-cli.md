@@ -20,6 +20,7 @@ a hosting-cluster kubeconfig for those workflows.
 
 | Requirement | Notes |
 |---|---|
+| `hcp-from-hub` binary | Shipped next to `hcp` in the CLI archives; `hcp from-hub` runs it as an [hcp plugin](hcp-cli-plugins.md) |
 | ACM / MCE hub cluster | The `hypershift-addon-operator` must be running |
 | `cluster-proxy` addon | Enabled on the hosting ManagedCluster |
 | Hub kubeconfig | `$KUBECONFIG`, `~/.kube/config`, or `--hub-kubeconfig` |
