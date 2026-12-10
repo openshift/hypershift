@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -430,7 +431,8 @@ func (r *AzurePrivateLinkServiceReconciler) getHCPOrCleanupOrphan(ctx context.Co
 //
 // The flow is:
 //  1. If the HCP does not have our finalizer, nothing to do.
-//  2. Perform Azure resource cleanup for ALL CRs (PE, DNS zone, VNet link, A record).
+//  2. Perform Azure resource cleanup concurrently across all independent resource chains
+//     for ALL CRs (internal DNS, shared base-domain DNS, and Private Endpoints).
 //  3. Remove per-CR finalizers from ALL CRs so they can be garbage-collected with the namespace.
 //  4. Remove the shared HCP finalizer to unblock HCP deletion.
 func (r *AzurePrivateLinkServiceReconciler) reconcileHCPDeletion(ctx context.Context, azPLS *hyperv1.AzurePrivateLinkService, hcp *hyperv1.HostedControlPlane, log logr.Logger) (ctrl.Result, error) {
@@ -450,17 +452,8 @@ func (r *AzurePrivateLinkServiceReconciler) reconcileHCPDeletion(ctx context.Con
 		return ctrl.Result{}, fmt.Errorf("failed to list AzurePrivateLinkService resources: %w", err)
 	}
 
-	if err := r.cleanupAllAzureResources(ctx, allPLS.Items, log); err != nil {
+	if err := r.cleanupAllAzureResources(ctx, hcp.Name, allPLS.Items, log); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to clean up Azure resources during HCP deletion: %w", err)
-	}
-
-	// Delete the base domain DNS zone explicitly. When multiple CRs share the same
-	// base domain zone, each CR's reconcileDelete skips zone deletion because
-	// hasSiblingCR sees the other CR as still active (neither has DeletionTimestamp
-	// during HCP deletion). The per-CR cleanup above already removed all A records
-	// and VNet links from the zone, so it is safe to delete here.
-	if err := r.deleteBaseDomainDNSZone(ctx, allPLS.Items, log); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to delete base domain DNS zone during HCP deletion: %w", err)
 	}
 
 	if err := r.removeAllCRFinalizers(ctx, allPLS.Items, log); err != nil {
@@ -481,29 +474,194 @@ func (r *AzurePrivateLinkServiceReconciler) reconcileHCPDeletion(ctx context.Con
 	return ctrl.Result{}, nil
 }
 
-// deleteBaseDomainDNSZone finds the base domain from the CR list and deletes the
-// shared DNS zone. This is called during HCP deletion after all per-CR resources
-// (A records, VNet links, PEs) have been cleaned up by cleanupAllAzureResources.
-func (r *AzurePrivateLinkServiceReconciler) deleteBaseDomainDNSZone(ctx context.Context, items []hyperv1.AzurePrivateLinkService, log logr.Logger) error {
-	for i := range items {
-		if items[i].Spec.BaseDomain != "" {
-			log.Info("Deleting base domain DNS zone after all-CR cleanup", "zone", items[i].Spec.BaseDomain)
-			return r.deleteDNSZone(ctx, items[i].Spec.ResourceGroupName, items[i].Spec.BaseDomain, log)
-		}
-	}
-	return nil
+type dnsZoneKey struct {
+	resourceGroup string
+	zoneName      string
 }
 
-func (r *AzurePrivateLinkServiceReconciler) cleanupAllAzureResources(ctx context.Context, items []hyperv1.AzurePrivateLinkService, log logr.Logger) error {
-	var errs []error
+func newDNSZoneKey(resourceGroup, zoneName string) dnsZoneKey {
+	return dnsZoneKey{
+		resourceGroup: strings.ToLower(resourceGroup),
+		zoneName:      strings.ToLower(zoneName),
+	}
+}
+
+// dnsZoneCleanupPlan aggregates all child resource deletions (A records and VNet links)
+// targeting the same Azure Private DNS zone (matched case-insensitively by resource group
+// and zone name) so every child delete completes before the zone is deleted once.
+// When siblingCheckCR is non-nil (single-CR deletion of a shared base-domain zone),
+// executeDNSZoneCleanup skips zone deletion if another live CR references the zone.
+type dnsZoneCleanupPlan struct {
+	resourceGroup  string
+	zoneName       string
+	childTasks     []func() error
+	siblingCheckCR *hyperv1.AzurePrivateLinkService
+}
+
+type dnsZoneCleanupRegistry struct {
+	byKey   map[dnsZoneKey]*dnsZoneCleanupPlan
+	ordered []*dnsZoneCleanupPlan
+}
+
+func newDNSZoneCleanupRegistry() *dnsZoneCleanupRegistry {
+	return &dnsZoneCleanupRegistry{
+		byKey: make(map[dnsZoneKey]*dnsZoneCleanupPlan),
+	}
+}
+
+func (reg *dnsZoneCleanupRegistry) getOrCreate(resourceGroup, zoneName string) *dnsZoneCleanupPlan {
+	key := newDNSZoneKey(resourceGroup, zoneName)
+	if plan, ok := reg.byKey[key]; ok {
+		return plan
+	}
+	plan := &dnsZoneCleanupPlan{
+		resourceGroup: resourceGroup,
+		zoneName:      zoneName,
+	}
+	reg.byKey[key] = plan
+	reg.ordered = append(reg.ordered, plan)
+	return plan
+}
+
+// internalDNSZoneName returns the CR's persisted internal Private DNS zone name,
+// falling back to "<clusterName>.hypershift.local" when clusterName is known.
+// This ensures HCP teardown still cleans up an internal zone that private-router
+// created before failing VNet link creation (and therefore before persisting status).
+func internalDNSZoneName(azPLS *hyperv1.AzurePrivateLinkService, clusterName string) string {
+	if azPLS.Status.DNSZoneName != "" {
+		return azPLS.Status.DNSZoneName
+	}
+	if clusterName != "" {
+		return fmt.Sprintf("%s.%s", clusterName, privateDNSZoneSuffix)
+	}
+	return ""
+}
+
+// runConcurrently executes all tasks in parallel, waits for every task to finish,
+// and returns an aggregate of any non-nil errors.
+func runConcurrently(tasks ...func() error) error {
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	for _, task := range tasks {
+		wg.Add(1)
+		go func(fn func() error) {
+			defer wg.Done()
+			if err := fn(); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}(task)
+	}
+	wg.Wait()
+	return utilerrors.NewAggregate(errs)
+}
+
+func wrapCleanupErr(crName string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("failed to clean up %s: %w", crName, err)
+}
+
+// cleanupAllAzureResources deletes all guest-side Azure resources across all CRs in the
+// namespace concurrently while preserving Azure's dependency ordering per Azure Private DNS
+// zone (matched case-insensitively by resource group and zone name):
+//   - Per-zone chains: all A record and VNet link deletes targeting the same zone run
+//     concurrently, followed by deleting that zone once after every link delete completes.
+//     Distinct zones (e.g., <cluster>.hypershift.local and <baseDomain>) run in parallel.
+//   - Private Endpoints: all CRs' Private Endpoints delete in parallel with DNS cleanup.
+func (r *AzurePrivateLinkServiceReconciler) cleanupAllAzureResources(ctx context.Context, clusterName string, items []hyperv1.AzurePrivateLinkService, log logr.Logger) error {
+	zones := newDNSZoneCleanupRegistry()
+	tasks := make([]func() error, 0, len(items)+2)
+	internalZoneScheduled := false
+	var (
+		fallbackRG           string
+		fallbackInternalZone string
+		fallbackFromStatus   bool
+	)
+
 	for i := range items {
 		pls := &items[i]
 		log.Info("Cleaning up Azure resources for AzurePrivateLinkService", "name", pls.Name)
-		if err := r.reconcileDelete(ctx, pls, log); err != nil {
-			errs = append(errs, fmt.Errorf("failed to clean up %s: %w", pls.Name, err))
+
+		dnsZoneName := internalDNSZoneName(pls, clusterName)
+		if pls.Name == privateRouterCRName {
+			if dnsZoneName == "" {
+				log.V(1).Info("DNSZoneName not set in status and cluster name unavailable, skipping internal DNS cleanup", "name", pls.Name)
+			} else {
+				internalZoneScheduled = true
+				plan := zones.getOrCreate(pls.Spec.ResourceGroupName, dnsZoneName)
+				plan.childTasks = append(plan.childTasks, func() error {
+					return wrapCleanupErr(pls.Name, r.deleteInternalDNSEntries(ctx, pls.Spec.ResourceGroupName, dnsZoneName, pls.Name, log))
+				})
+			}
+		} else if dnsZoneName != "" && pls.Spec.ResourceGroupName != "" && (fallbackInternalZone == "" || (!fallbackFromStatus && pls.Status.DNSZoneName != "")) {
+			fallbackRG = pls.Spec.ResourceGroupName
+			fallbackInternalZone = dnsZoneName
+			fallbackFromStatus = pls.Status.DNSZoneName != ""
+		}
+
+		if pls.Spec.BaseDomain != "" {
+			baseDomain := pls.Spec.BaseDomain
+			plan := zones.getOrCreate(pls.Spec.ResourceGroupName, baseDomain)
+			plan.childTasks = append(plan.childTasks, func() error {
+				return wrapCleanupErr(pls.Name, r.deleteBaseDomainCREntries(ctx, pls, pls.Spec.ResourceGroupName, baseDomain, dnsZoneName, log))
+			})
+		}
+
+		tasks = append(tasks, func() error {
+			return wrapCleanupErr(pls.Name, r.deletePrivateEndpoint(ctx, pls.Spec.ResourceGroupName, pls.Name, pls.Status.PrivateEndpointID, log))
+		})
+	}
+
+	// If private-router was already deleted before HCP teardown (e.g. after creating the
+	// internal zone but before persisting Status.DNSZoneName), still clean up the cluster's
+	// internal zone once during full HCP deletion using private-router's VNet link name.
+	if !internalZoneScheduled && fallbackInternalZone != "" {
+		plan := zones.getOrCreate(fallbackRG, fallbackInternalZone)
+		plan.childTasks = append(plan.childTasks, func() error {
+			return wrapCleanupErr(privateRouterCRName, r.deleteInternalDNSEntries(ctx, fallbackRG, fallbackInternalZone, privateRouterCRName, log))
+		})
+	}
+
+	for _, plan := range zones.ordered {
+		tasks = append(tasks, func() error {
+			return r.executeDNSZoneCleanup(ctx, plan, log)
+		})
+	}
+
+	return runConcurrently(tasks...)
+}
+
+// executeDNSZoneCleanup runs all child (A record and VNet link) deletes for a single
+// Azure Private DNS zone concurrently, then deletes the zone once after all child
+// deletes succeed (unless plan.siblingCheckCR is set and a live sibling CR still
+// references the zone during single-CR deletion).
+func (r *AzurePrivateLinkServiceReconciler) executeDNSZoneCleanup(ctx context.Context, plan *dnsZoneCleanupPlan, log logr.Logger) error {
+	if err := runConcurrently(plan.childTasks...); err != nil {
+		return err
+	}
+
+	if plan.siblingCheckCR != nil {
+		hasSiblings, err := r.hasSiblingCR(ctx, plan.siblingCheckCR)
+		if err != nil {
+			return fmt.Errorf("failed to check for sibling CRs during base domain zone cleanup: %w", err)
+		}
+		if hasSiblings {
+			log.Info("Skipping DNS zone deletion, other CRs still use it", "zone", plan.zoneName)
+			return nil
 		}
 	}
-	return utilerrors.NewAggregate(errs)
+
+	log.Info("Deleting Private DNS Zone after child cleanup", "zone", plan.zoneName, "resourceGroup", plan.resourceGroup)
+	if err := r.deleteDNSZone(ctx, plan.resourceGroup, plan.zoneName, log); err != nil {
+		return fmt.Errorf("failed to delete DNS zone %q: %w", plan.zoneName, err)
+	}
+	return nil
 }
 
 // removeAllCRFinalizers removes per-CR finalizers so the CRs can be deleted
@@ -584,7 +742,7 @@ func (r *AzurePrivateLinkServiceReconciler) reconcilePrivateEndpoint(ctx context
 		pollCtx, pollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 		defer pollCancel()
 
-		peResp, err := poller.PollUntilDone(pollCtx, nil)
+		peResp, err := poller.PollUntilDone(pollCtx, azureutil.PollUntilDoneOptions())
 		if err != nil {
 			return r.handleAzureError(ctx, azPLS, string(hyperv1.AzurePrivateEndpointAvailable), "PrivateEndpointCreationFailed", fmt.Errorf("failed to create Private Endpoint: %w", err), log)
 		}
@@ -726,7 +884,7 @@ func (r *AzurePrivateLinkServiceReconciler) reconcileDNSZone(ctx context.Context
 		zonePollCtx, zonePollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 		defer zonePollCancel()
 
-		zoneResp, err = zonePoller.PollUntilDone(zonePollCtx, nil)
+		zoneResp, err = zonePoller.PollUntilDone(zonePollCtx, azureutil.PollUntilDoneOptions())
 		if err != nil {
 			return r.handleAzureError(ctx, azPLS, string(hyperv1.AzurePrivateDNSAvailable), cfg.errorReasonPrefix+"DNSZoneCreationFailed",
 				fmt.Errorf("failed to create %sPrivate DNS Zone: %w", cfg.errMsgQualifier(), err), log)
@@ -776,7 +934,7 @@ func (r *AzurePrivateLinkServiceReconciler) reconcileDNSZone(ctx context.Context
 		linkPollCtx, linkPollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 		defer linkPollCancel()
 
-		if _, err := linkPoller.PollUntilDone(linkPollCtx, nil); err != nil {
+		if _, err := linkPoller.PollUntilDone(linkPollCtx, azureutil.PollUntilDoneOptions()); err != nil {
 			// Azure returns a Conflict error when the DNS zone is already linked to
 			// the same VNet via a different link name (e.g., created by a sibling
 			// AzurePrivateLinkService CR). This is expected in multi-CR PLS setups
@@ -924,17 +1082,22 @@ func (r *AzurePrivateLinkServiceReconciler) recordNamesForCR(ctx context.Context
 	return records, nil
 }
 
-// hasSiblingCR checks whether any other AzurePrivateLinkService CRs exist in the
-// same namespace with the same base domain. This is used to determine whether the
-// private-router CR should create the oauth base domain record or defer to a
-// dedicated OAuth CR.
+// hasSiblingCR checks whether any other non-deleting AzurePrivateLinkService CRs
+// exist in the same namespace with the same resource group and base domain (both
+// matched case-insensitively). This is used during creation to decide whether
+// private-router should create the oauth base-domain A record or defer to a
+// dedicated OAuth CR, and during single-CR deletion to decide whether to retain
+// the shared base-domain Private DNS zone.
 func (r *AzurePrivateLinkServiceReconciler) hasSiblingCR(ctx context.Context, azPLS *hyperv1.AzurePrivateLinkService) (bool, error) {
 	azPLSList := &hyperv1.AzurePrivateLinkServiceList{}
 	if err := r.List(ctx, azPLSList, client.InNamespace(azPLS.Namespace)); err != nil {
 		return false, fmt.Errorf("failed to list sibling AzurePrivateLinkService CRs: %w", err)
 	}
 	for _, sibling := range azPLSList.Items {
-		if sibling.Name != azPLS.Name && sibling.Spec.BaseDomain == azPLS.Spec.BaseDomain && sibling.DeletionTimestamp.IsZero() {
+		if sibling.Name != azPLS.Name &&
+			strings.EqualFold(sibling.Spec.ResourceGroupName, azPLS.Spec.ResourceGroupName) &&
+			strings.EqualFold(sibling.Spec.BaseDomain, azPLS.Spec.BaseDomain) &&
+			sibling.DeletionTimestamp.IsZero() {
 			return true, nil
 		}
 	}
@@ -1047,10 +1210,12 @@ func (r *AzurePrivateLinkServiceReconciler) handleAzureError(ctx context.Context
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
-// reconcileDelete cleans up all Azure resources created by this controller (CPO side).
-// Deletion order within this controller: A record -> VNet link -> DNS zone -> Private Endpoint.
-// The VNet link must be removed before the DNS zone can be deleted.
-// DNS deletion errors are returned to ensure the controller retries and does not orphan resources.
+// reconcileDelete cleans up all Azure resources created by this controller (CPO side) for
+// a single AzurePrivateLinkService CR. Independent resource chains (distinct Azure Private
+// DNS zones grouped case-insensitively by resource group and zone name, plus the Private
+// Endpoint) are deleted concurrently, while preserving Azure's dependency ordering
+// (A records -> VNet links -> DNS zone) within each zone. DNS deletion errors are returned
+// to ensure the controller retries and does not orphan resources.
 //
 // Cross-controller ordering: This function deletes the Private Endpoint BEFORE the HO
 // controller's finalizer deletes the Private Link Service (PLS). Azure rejects PLS
@@ -1064,22 +1229,45 @@ func (r *AzurePrivateLinkServiceReconciler) reconcileDelete(ctx context.Context,
 	// already be torn down or unavailable when the finalizer runs.
 	dnsZoneName := azPLS.Status.DNSZoneName
 
-	if dnsZoneName != "" {
-		if err := r.deleteDNSResources(ctx, resourceGroup, dnsZoneName, azPLS.Name, log); err != nil {
-			return err
+	zones := newDNSZoneCleanupRegistry()
+
+	if azPLS.Name == privateRouterCRName {
+		if dnsZoneName == "" {
+			log.V(1).Info("DNSZoneName not set in status, skipping DNS cleanup", "name", azPLS.Name)
+		} else {
+			plan := zones.getOrCreate(resourceGroup, dnsZoneName)
+			plan.childTasks = append(plan.childTasks, func() error {
+				return r.deleteInternalDNSEntries(ctx, resourceGroup, dnsZoneName, azPLS.Name, log)
+			})
 		}
-	} else {
-		log.V(1).Info("DNSZoneName not set in status, skipping DNS cleanup")
 	}
 
-	if err := r.deleteBaseDomainResources(ctx, azPLS, resourceGroup, dnsZoneName, log); err != nil {
-		return err
+	if azPLS.Spec.BaseDomain != "" {
+		baseDomain := azPLS.Spec.BaseDomain
+		plan := zones.getOrCreate(resourceGroup, baseDomain)
+		plan.childTasks = append(plan.childTasks, func() error {
+			return r.deleteBaseDomainCREntries(ctx, azPLS, resourceGroup, baseDomain, dnsZoneName, log)
+		})
+		plan.siblingCheckCR = azPLS
 	}
 
-	return r.deletePrivateEndpoint(ctx, resourceGroup, azPLS.Name, azPLS.Status.PrivateEndpointID, log)
+	tasks := make([]func() error, 0, len(zones.ordered)+1)
+	for _, plan := range zones.ordered {
+		tasks = append(tasks, func() error {
+			return r.executeDNSZoneCleanup(ctx, plan, log)
+		})
+	}
+	tasks = append(tasks, func() error {
+		return r.deletePrivateEndpoint(ctx, resourceGroup, azPLS.Name, azPLS.Status.PrivateEndpointID, log)
+	})
+
+	return runConcurrently(tasks...)
 }
 
-func (r *AzurePrivateLinkServiceReconciler) deleteDNSResources(ctx context.Context, resourceGroup, dnsZoneName, crName string, log logr.Logger) error {
+// deleteInternalDNSEntries deletes the internal <cluster>.hypershift.local A records
+// and VNet link owned by the private-router CR. Zone deletion is coordinated by
+// executeDNSZoneCleanup after all child deletes for that zone complete.
+func (r *AzurePrivateLinkServiceReconciler) deleteInternalDNSEntries(ctx context.Context, resourceGroup, dnsZoneName, crName string, log logr.Logger) error {
 	for _, recordName := range []string{kasARecordName, appsARecordName} {
 		log.Info("Deleting A record", "record", recordName, "zone", dnsZoneName)
 		deleteCtx, cancel := context.WithTimeout(ctx, azureAPITimeout)
@@ -1092,11 +1280,7 @@ func (r *AzurePrivateLinkServiceReconciler) deleteDNSResources(ctx context.Conte
 		cancel()
 	}
 
-	if err := r.deleteVNetLink(ctx, resourceGroup, dnsZoneName, vnetLinkName(crName), log); err != nil {
-		return err
-	}
-
-	return r.deleteDNSZone(ctx, resourceGroup, dnsZoneName, log)
+	return r.deleteVNetLink(ctx, resourceGroup, dnsZoneName, vnetLinkName(crName), log)
 }
 
 func (r *AzurePrivateLinkServiceReconciler) deleteVNetLink(ctx context.Context, resourceGroup, zoneName, linkName string, log logr.Logger) error {
@@ -1116,7 +1300,7 @@ func (r *AzurePrivateLinkServiceReconciler) deleteVNetLink(ctx context.Context, 
 	linkPollCtx, linkPollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 	defer linkPollCancel()
 
-	if _, err := linkPoller.PollUntilDone(linkPollCtx, nil); err != nil {
+	if _, err := linkPoller.PollUntilDone(linkPollCtx, azureutil.PollUntilDoneOptions()); err != nil {
 		if !azureutil.IsAzureNotFoundError(err) {
 			return fmt.Errorf("failed to delete VNet Link: %w", err)
 		}
@@ -1141,7 +1325,7 @@ func (r *AzurePrivateLinkServiceReconciler) deleteDNSZone(ctx context.Context, r
 	zonePollCtx, zonePollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 	defer zonePollCancel()
 
-	if _, err := zonePoller.PollUntilDone(zonePollCtx, nil); err != nil {
+	if _, err := zonePoller.PollUntilDone(zonePollCtx, azureutil.PollUntilDoneOptions()); err != nil {
 		if !azureutil.IsAzureNotFoundError(err) {
 			return fmt.Errorf("failed to delete Private DNS Zone: %w", err)
 		}
@@ -1149,34 +1333,12 @@ func (r *AzurePrivateLinkServiceReconciler) deleteDNSZone(ctx context.Context, r
 	return nil
 }
 
-func (r *AzurePrivateLinkServiceReconciler) deleteBaseDomainResources(ctx context.Context, azPLS *hyperv1.AzurePrivateLinkService, resourceGroup, dnsZoneName string, log logr.Logger) error {
-	baseDomain := azPLS.Spec.BaseDomain
-	if baseDomain == "" {
-		return nil
-	}
-
+func (r *AzurePrivateLinkServiceReconciler) deleteBaseDomainCREntries(ctx context.Context, azPLS *hyperv1.AzurePrivateLinkService, resourceGroup, baseDomain, dnsZoneName string, log logr.Logger) error {
 	if err := r.deleteBaseDomainARecords(ctx, azPLS, resourceGroup, baseDomain, dnsZoneName, log); err != nil {
 		return err
 	}
 
-	if err := r.deleteVNetLink(ctx, resourceGroup, baseDomain, baseDomainVNetLinkName(azPLS.Name), log); err != nil {
-		return err
-	}
-
-	// Only delete the base domain DNS zone if no other CRs share it.
-	// When multiple CRs (e.g., private-router and oauth-openshift) use the same
-	// base domain zone, the zone must not be deleted until the last CR is removed.
-	hasSiblings, err := r.hasSiblingCR(ctx, azPLS)
-	if err != nil {
-		return fmt.Errorf("failed to check for sibling CRs during base domain zone cleanup: %w", err)
-	}
-
-	if !hasSiblings {
-		log.Info("Deleting base domain Private DNS Zone (last CR using this zone)", "zone", baseDomain)
-		return r.deleteDNSZone(ctx, resourceGroup, baseDomain, log)
-	}
-	log.Info("Skipping base domain zone deletion, other CRs still use it", "zone", baseDomain)
-	return nil
+	return r.deleteVNetLink(ctx, resourceGroup, baseDomain, baseDomainVNetLinkName(azPLS.Name), log)
 }
 
 func (r *AzurePrivateLinkServiceReconciler) deleteBaseDomainARecords(ctx context.Context, azPLS *hyperv1.AzurePrivateLinkService, resourceGroup, baseDomain, dnsZoneName string, log logr.Logger) error {
@@ -1243,7 +1405,7 @@ func (r *AzurePrivateLinkServiceReconciler) deletePrivateEndpoint(ctx context.Co
 	pePollCtx, pePollCancel := context.WithTimeout(ctx, azureutil.PollTimeout)
 	defer pePollCancel()
 
-	if _, err := pePoller.PollUntilDone(pePollCtx, nil); err != nil {
+	if _, err := pePoller.PollUntilDone(pePollCtx, azureutil.PollUntilDoneOptions()); err != nil {
 		if !azureutil.IsAzureNotFoundError(err) {
 			return fmt.Errorf("failed to delete Private Endpoint: %w", err)
 		}
