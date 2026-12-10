@@ -63,6 +63,17 @@ func main() {
 
 	defer cancel()
 
+	// Install the SIGINT handler before plugin dispatch: once a plugin runs it
+	// owns the terminal and handles its own signals through the shared console
+	// (on Windows it runs as a child process, since the process cannot be
+	// replaced there), and hcp must survive Ctrl+C while it waits for the
+	// plugin's exit status instead of exiting and leaving the child running
+	// detached. The "Aborted" handler below is only started for built-in
+	// commands; while a plugin runs, nobody reads the channel, so hcp stays
+	// put and the plugin decides what Ctrl+C does.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT)
+
 	cmd.AddCommand(create.NewCommand())
 	cmd.AddCommand(destroy.NewCommand())
 	cmd.AddCommand(cliversion.NewVersionCommand())
@@ -77,8 +88,6 @@ func main() {
 		return
 	}
 
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT)
 	go func() {
 		<-sigs
 		_, _ = fmt.Fprintln(os.Stderr, "\nAborted...")
