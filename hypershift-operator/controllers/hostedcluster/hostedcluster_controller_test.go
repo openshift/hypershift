@@ -2667,7 +2667,36 @@ func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 		expectedResult                error
 		infraKubeVirtVersion          string
 		infraK8sVersion               string
+		guestReleaseVersion           string
 	}{
+		{
+			name: "Ingress disabled with Console enabled requires a verified guest release even when release validation is skipped",
+			hostedCluster: &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{hyperv1.SkipReleaseImageValidation: "true"}},
+				Spec: hyperv1.HostedClusterSpec{
+					Release:             hyperv1.Release{Image: "guest-release"},
+					ControlPlaneRelease: &hyperv1.Release{Image: "control-plane-release"},
+					PullSecret:          corev1.LocalObjectReference{Name: "guest-pull-secret"},
+					Capabilities:        &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.IngressCapability}},
+					Networking:          hyperv1.ClusterNetworking{ClusterNetwork: clusterNet},
+				},
+			},
+			other: []crclient.Object{&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "guest-pull-secret"},
+				Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+			}},
+			guestReleaseVersion: "4.20.0",
+			expectedResult:      errors.New(`guest release 4.20.0 (image "guest-release") is not verified to support Console with Ingress disabled; use a guest release that contains the fix, keep Ingress enabled, or disable both Ingress and Console`),
+		},
+		{
+			name: "Ingress and Console can both be disabled",
+			hostedCluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Capabilities: &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.IngressCapability, hyperv1.ConsoleCapability}},
+					Networking:   hyperv1.ClusterNetworking{ClusterNetwork: clusterNet},
+				},
+			},
+		},
 		{
 			name: "When cluster uses route but not supported it should return error",
 			hostedCluster: &hyperv1.HostedCluster{
@@ -2846,11 +2875,38 @@ func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 			}
 
 			r.KubevirtInfraClients = kvinfra.NewMockKubevirtInfraClientMap(r.Client, tc.infraKubeVirtVersion, tc.infraK8sVersion)
+			if tc.guestReleaseVersion != "" {
+				provider := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(gomock.NewController(t))
+				provider.EXPECT().Lookup(gomock.Any(), "guest-release", []byte(`{"auths":{}}`)).Return(testutils.InitReleaseImageOrDie(tc.guestReleaseVersion), nil)
+				r.RegistryProvider = fakeReleaseProvider{releaseProvider: provider}
+			}
 
 			ctx := t.Context()
 			actual := r.validateConfigAndClusterCapabilities(ctx, tc.hostedCluster)
 			if diff := cmp.Diff(actual, tc.expectedResult, equateErrorMessage); diff != "" {
 				t.Errorf("actual validation result differs from expected: %s", diff)
+			}
+		})
+	}
+}
+
+func TestSupportsConsoleWithoutIngress(t *testing.T) {
+	firstFixed := []semver.Version{semver.MustParse("4.20.10"), semver.MustParse("5.0.2")}
+	for _, tc := range []struct {
+		version string
+		want    bool
+	}{
+		{version: "4.20.9"},
+		{version: "4.20.10-0.ci"},
+		{version: "4.20.10", want: true},
+		{version: "4.20.11", want: true},
+		{version: "4.21.0"},
+		{version: "5.0.1"},
+		{version: "5.0.2", want: true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			if got := supportsConsoleWithoutIngress(semver.MustParse(tc.version), firstFixed); got != tc.want {
+				t.Errorf("supportsConsoleWithoutIngress(%s) = %t, want %t", tc.version, got, tc.want)
 			}
 		})
 	}
