@@ -20,6 +20,7 @@ a hosting-cluster kubeconfig for those workflows.
 
 | Requirement | Notes |
 |---|---|
+| `hcp-from-hub` binary | Shipped next to `hcp` in the CLI archives; `hcp from-hub` runs it as an [hcp plugin](hcp-cli-plugins.md) |
 | ACM / MCE hub cluster | The `hypershift-addon-operator` must be running |
 | `cluster-proxy` addon | Enabled on the hosting ManagedCluster |
 | Hub kubeconfig | `$KUBECONFIG`, `~/.kube/config`, or `--hub-kubeconfig` |
@@ -54,7 +55,14 @@ hcp from-hub create <aws|kubevirt> [flags]
 `--base-domain` is required. from-hub cannot infer it from the hub.
 
 AWS create also requires `--sts-creds` and `--role-arn`, same as
-`hcp create cluster aws`. Ambient AWS credentials (`AWS_PROFILE`, environment
+`hcp create cluster aws`. `--sts-creds` expects the JSON output of
+`aws sts get-session-token`, not an AWS credentials file:
+
+```bash
+aws sts get-session-token --output json > sts-creds.json
+```
+
+Ambient AWS credentials (`AWS_PROFILE`, environment
 keys, or `~/.aws/credentials`) are not used. It also requires
 `--oidc-storage-provider-s3-bucket-name` and
 `--oidc-storage-provider-s3-region`. Copy `name` and `region` from
@@ -121,6 +129,13 @@ HostedCluster, NodePools. The proxy also validates that the HostedCluster name
 is not already present on the hosting cluster. Render mode skips that check
 in core so it is not run against the hub.
 
+If the proxy creates the HostedCluster but a requested NodePool fails to
+create, it reports the created pools and warnings; `hcp from-hub create`
+prints the warnings, names the missing pools, and exits non-zero. When the
+POST outcome is unknown (for example a timeout), the CLI checks whether the
+HostedCluster was created and reports what it finds — it never tells you to
+destroy infrastructure while the outcome is unclear.
+
 ### Examples
 
 **AWS**
@@ -131,7 +146,7 @@ hcp from-hub create aws \
   --name my-cluster \
   --pull-secret ./pull-secret.json \
   --base-domain example.com \
-  --sts-creds ~/.aws/credentials \
+  --sts-creds ./sts-creds.json \
   --role-arn arn:aws:iam::123456789012:role/my-role \
   --region us-east-1 \
   --oidc-storage-provider-s3-bucket-name my-oidc-bucket \
@@ -164,7 +179,7 @@ hcp from-hub create aws \
   --base-domain example.com \
   --version-check \
   --release-stream 4-stable-multi \
-  --sts-creds ~/.aws/credentials \
+  --sts-creds ./sts-creds.json \
   --role-arn arn:aws:iam::123456789012:role/my-role \
   --region us-east-1 \
   --oidc-storage-provider-s3-bucket-name my-oidc-bucket \
@@ -246,6 +261,7 @@ Editor flags must look like `-w` or `--wait` (no file paths in `$EDITOR`).
 | File saved unchanged | Exits: `Edit canceled, no changes made.` |
 | Invalid YAML saved | Error is shown; editor re-opens with your edits |
 | Proxy returns HTTP 409 | Command exits, writes an unsaved draft, and asks you to merge against the latest object |
+| Proxy returns HTTP 5xx or 403 | Command exits, writes an unsaved draft (same as 409), and asks you to re-run `hcp from-hub edit` |
 | Other server rejection | Error is prepended in a comment; editor re-opens |
 | Valid change saved | PUT of changed HostedCluster and/or NodePools; prints `hostedcluster edited` and `nodepool/<name> edited` per object |
 
@@ -266,6 +282,20 @@ cluster, or the reverse) before adding a finalizer or tearing anything down.
 hosting-cluster mutation goes through the proxy. The CLI finalizer is
 `openshift.io/destroy-cluster`.
 
+Explicit AWS credentials are required: `--sts-creds` (the JSON output of
+`aws sts get-session-token`) and `--role-arn`, same as create. Ambient AWS
+credentials are not used, so teardown cannot run against an unrelated ambient
+profile.
+
+0. **Preflight** (read-only, before anything is modified): GET the
+   HostedCluster, resolve the infra id, region, and base domain from it
+   (unless flags override), resolve the AWS credentials and the account they
+   act as, and verify that account against the HostedCluster's platform role
+   ARNs. If the HostedCluster has no `spec.infraID` and `--infra-id` is not
+   set, delete aborts here with nothing deleted — once deletion starts, the
+   operator takes the deletion path before it defaults the infra ID, and the
+   HostedCluster would be left terminating with nobody left to clean up its
+   infrastructure.
 1. GET the HostedCluster.
 2. PATCH the HostedCluster finalizers subresource with `{"operation":"add"}`.
 3. DELETE the HostedCluster.
@@ -278,6 +308,10 @@ hosting-cluster mutation goes through the proxy. The CLI finalizer is
 6. PATCH the finalizers subresource with `{"operation":"remove"}` when the
    HostedCluster still exists. If the object is already gone (HTTP 404 on GET
    or PATCH), the CLI treats delete as complete and exits zero.
+
+Every step after the preflight pins the HostedCluster UID from the preflight
+GET: if the object is replaced (recreated under the same name) during the
+sequence, the CLI aborts instead of tearing down the replacement.
 
 ```
 PATCH /apis/hcp.ocm.io/v1alpha1/namespaces/{namespace}/hostedclusters/{name}/finalizers?hostingCluster={host}
