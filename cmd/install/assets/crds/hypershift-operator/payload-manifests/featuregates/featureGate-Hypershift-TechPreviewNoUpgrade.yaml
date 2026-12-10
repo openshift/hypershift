@@ -20,9 +20,6 @@
                         "name": "ExternalOIDC"
                     },
                     {
-                        "name": "HyperShiftOnlyDynamicResourceAllocation"
-                    },
-                    {
                         "name": "IngressComponentRouteLabels"
                     },
                     {

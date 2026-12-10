@@ -65,9 +65,6 @@
                         "name": "ExternalOIDCWithUpstreamParity"
                     },
                     {
-                        "name": "HyperShiftOnlyDynamicResourceAllocation"
-                    },
-                    {
                         "name": "NetworkDiagnosticsConfig"
                     },
                     {
