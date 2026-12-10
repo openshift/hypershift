@@ -153,7 +153,9 @@ type DataPlaneDiagnosticsReportFinding struct {
 // +kubebuilder:subresource:status
 
 // DataPlaneDiagnosticsReport configures and reports read-only checks for a hosted cluster's data plane.
-// The data-plane-diagnostics-report object lives in the hosted control plane namespace.
+// The diagnostics controller manages the data-plane-diagnostics-report object
+// in the hosted control plane namespace.
+// +openshift:enable:FeatureGate=ClusterDiagnostics
 type DataPlaneDiagnosticsReport struct {
 	metav1.TypeMeta `json:",inline"`
 
