@@ -14,14 +14,20 @@ import (
 )
 
 // Azure Marketplace annotations identify no-purchase-plan Gen2 images on Karpenter
-// userData Secrets. Each architecture has a complete publisher, offer, SKU, and
-// version group.
-const (
-	azureMarketplacePublisherAnnotation = "hypershift.openshift.io/azure-marketplace-publisher"
-	azureMarketplaceOfferAnnotation     = "hypershift.openshift.io/azure-marketplace-offer"
-	azureMarketplaceSKUAnnotation       = "hypershift.openshift.io/azure-marketplace-sku"
-	azureMarketplaceVersionAnnotation   = "hypershift.openshift.io/azure-marketplace-version"
-)
+// userData Secrets. Each architecture has one complete Marketplace image URN.
+
+const azureMarketplaceImageURNAnnotation = "azure-marketplace-image-urn.karpenter.hypershift.openshift.io"
+
+var legacyAzureMarketplaceAnnotationBases = []string{
+	"hypershift.openshift.io/azure-marketplace-publisher",
+	"hypershift.openshift.io/azure-marketplace-offer",
+	"hypershift.openshift.io/azure-marketplace-sku",
+	"hypershift.openshift.io/azure-marketplace-version",
+}
+
+func azureMarketplaceImageURNKey(arch string) string {
+	return fmt.Sprintf("%s/%s", azureMarketplaceImageURNAnnotation, arch)
+}
 
 func setKarpenterAMILabels(log logr.Logger, userDataSecret *corev1.Secret, region string, releaseImage *releaseinfo.ReleaseImage, rhelStream string) error {
 	supportedArchitectures, err := karpenterutil.SupportedArchitectures(hyperv1.AWSPlatform)
@@ -57,6 +63,7 @@ func setKarpenterAzureMarketplaceAnnotations(log logr.Logger, userDataSecret *co
 	}
 
 	resolvedAnnotations := make(map[string]string)
+	resolvedArchitectures := make(map[string]struct{})
 	for _, arch := range supportedArchitectures {
 		marketplace, err := getAzureMarketplaceMetadata(releaseImage, hyperv1.ArchAliases[arch], rhelStream)
 		if err != nil {
@@ -73,10 +80,14 @@ func setKarpenterAzureMarketplaceAnnotations(log logr.Logger, userDataSecret *co
 			log.Info("Skipping architecture with incomplete Azure Marketplace Gen2 image metadata", "architecture", arch)
 			continue
 		}
-		resolvedAnnotations[karpenterutil.ArchToImageMetadataKey(arch, azureMarketplacePublisherAnnotation)] = image.Publisher
-		resolvedAnnotations[karpenterutil.ArchToImageMetadataKey(arch, azureMarketplaceOfferAnnotation)] = image.Offer
-		resolvedAnnotations[karpenterutil.ArchToImageMetadataKey(arch, azureMarketplaceSKUAnnotation)] = image.SKU
-		resolvedAnnotations[karpenterutil.ArchToImageMetadataKey(arch, azureMarketplaceVersionAnnotation)] = image.Version
+		urn := fmt.Sprintf("%s:%s:%s:%s",
+			image.Publisher,
+			image.Offer,
+			image.SKU,
+			image.Version,
+		)
+		resolvedAnnotations[azureMarketplaceImageURNKey(arch)] = urn
+		resolvedArchitectures[arch] = struct{}{}
 	}
 	if len(resolvedAnnotations) == 0 {
 		return fmt.Errorf("no Azure Marketplace Gen2 images found for supported architectures: %v", supportedArchitectures)
@@ -84,6 +95,11 @@ func setKarpenterAzureMarketplaceAnnotations(log logr.Logger, userDataSecret *co
 
 	if userDataSecret.Annotations == nil {
 		userDataSecret.Annotations = make(map[string]string)
+	}
+	for arch := range resolvedArchitectures {
+		for _, baseKey := range legacyAzureMarketplaceAnnotationBases {
+			delete(userDataSecret.Annotations, karpenterutil.ArchToImageMetadataKey(arch, baseKey))
+		}
 	}
 	// Overwrite only complete resolved image groups, preserving existing annotations
 	// for unresolved architectures.
