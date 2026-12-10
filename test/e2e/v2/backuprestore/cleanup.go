@@ -132,19 +132,33 @@ func BreakHostedClusterPreservingMachines(testCtx *internal.TestContext, logger 
 	return nil
 }
 
-// BreakKubeVirtHostedCluster deletes the source guest through normal
-// reconciliation. Worker VMs belong to the source management cluster and must
-// be removed before the same HostedCluster is restored on another manager.
+// BreakKubeVirtHostedCluster deletes the HostedCluster through normal
+// reconciliation so teardown runs in a verified order (NodePool -> CAPI
+// machine -> VM), and waits until the HostedCluster and all worker VMs in
+// the control plane namespace are gone.
+//
+// BreakHostedClusterPreservingMachines is not used: its purpose is to keep
+// machine infra (e.g. AWS instances) alive beyond the break, but KubeVirt
+// worker VMs are namespaced objects with nothing to preserve or readopt
+// (boot volumes are not backed up), and force-deleting their namespace
+// races the virt/CDI controllers running outside it, which hold
+// VMI/DataVolume/PVC finalizers cooperatively. A graceful delete is no
+// weaker as a disaster simulation either: a real KubeVirt loss also ends
+// with "nothing left", and restore cannot tell how the objects vanished.
+//
+// The zero-VM wait is the guarantee restore depends on: worker kubelets
+// point at the retained guest API identity, so a surviving VM would rejoin
+// the restored cluster as an unmanaged phantom node.
 func BreakKubeVirtHostedCluster(testCtx *internal.TestContext) error {
 	hc, err := testCtx.GetHostedCluster()
 	if err != nil {
-		return fmt.Errorf("failed to get source HostedCluster: %w", err)
+		return fmt.Errorf("failed to get HostedCluster: %w", err)
 	}
 	if hc.Spec.Platform.Type != hyperv1.KubevirtPlatform {
 		return fmt.Errorf("cannot delete worker VMs for platform %s", hc.Spec.Platform.Type)
 	}
 	if err := testCtx.MgmtClient.Delete(testCtx.Context, hc); err != nil {
-		return fmt.Errorf("failed to delete source HostedCluster: %w", err)
+		return fmt.Errorf("failed to delete HostedCluster: %w", err)
 	}
 	return wait.PollUntilContextTimeout(testCtx.Context, PollInterval, 30*time.Minute, true, func(ctx context.Context) (bool, error) {
 		err := testCtx.MgmtClient.Get(ctx, crclient.ObjectKey{

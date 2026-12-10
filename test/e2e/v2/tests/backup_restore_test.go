@@ -274,8 +274,17 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:BackupRestore] Backu
 
 	Context(ContextBreakControlPlane, func() {
 		It("should break hosted cluster", func() {
-			err := backuprestore.BreakHostedClusterPreservingMachines(testCtx, GinkgoLogr.WithName("cleanup"))
-			Expect(err).NotTo(HaveOccurred())
+			hc, err := testCtx.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "hosted cluster should be available before break")
+			if hc.Spec.Platform.Type == hyperv1.KubevirtPlatform {
+				By("Breaking the KubeVirt HostedCluster and removing its worker VMs")
+				err = backuprestore.BreakKubeVirtHostedCluster(testCtx)
+				Expect(err).NotTo(HaveOccurred(), "KubeVirt HostedCluster and worker VMs should be removed")
+				return
+			}
+			By("Breaking the hosted cluster while preserving machines")
+			err = backuprestore.BreakHostedClusterPreservingMachines(testCtx, GinkgoLogr.WithName("cleanup"))
+			Expect(err).NotTo(HaveOccurred(), "hosted cluster resources should be removed while preserving machines")
 		})
 	})
 
@@ -795,21 +804,16 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:CrossClusterRestore]
 			Expect(err).NotTo(HaveOccurred(), "source ExternalDNS should stop before the HostedCluster is broken")
 		})
 
-		It("should break the source HostedCluster while preserving machines", func() {
-			if sourceHostedCluster.Spec.Platform.Type != hyperv1.AWSPlatform {
-				Skip("Preserving machines is specific to AWS")
+		It("should break the source HostedCluster", func() {
+			if sourceHostedCluster.Spec.Platform.Type == hyperv1.KubevirtPlatform {
+				By("Breaking the source KubeVirt HostedCluster and removing its worker VMs")
+				err := backuprestore.BreakKubeVirtHostedCluster(sourceCtx)
+				Expect(err).NotTo(HaveOccurred(), "source KubeVirt HostedCluster and worker VMs should be removed before target restore")
+				return
 			}
 			By("Breaking the source HostedCluster while preserving machines")
 			err := backuprestore.BreakHostedClusterPreservingMachines(sourceCtx, GinkgoLogr.WithName("cleanup"))
 			Expect(err).NotTo(HaveOccurred(), "source HostedCluster resources should be removed while preserving machines")
-		})
-
-		It("should remove the source KubeVirt HostedCluster and worker VMs", func() {
-			if sourceHostedCluster.Spec.Platform.Type != hyperv1.KubevirtPlatform {
-				Skip("KubeVirt worker VM cleanup is specific to KubeVirt")
-			}
-			err := backuprestore.BreakKubeVirtHostedCluster(sourceCtx)
-			Expect(err).NotTo(HaveOccurred(), "source KubeVirt HostedCluster and worker VMs should be removed before target restore")
 		})
 	})
 
