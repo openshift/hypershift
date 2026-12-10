@@ -144,7 +144,7 @@ func Check(opts Options) error {
 		r.pass("primary KAS Service has an address (exact IP not asserted)")
 	}
 
-	if err := checkOtherLBServices(opts.Context, opts.Client, opts.ControlPlaneNamespace, primary.Name, strategy.LoadBalancer); err != nil {
+	if err := CheckOtherLBServices(opts.Context, opts.Client, opts.ControlPlaneNamespace, primary.Name, strategy.LoadBalancer); err != nil {
 		r.fail("other LoadBalancer Services: %v", err)
 		return err
 	}
@@ -195,11 +195,17 @@ func requestedLBIPs(annotations map[string]string) []string {
 	}
 	var ips []string
 	for _, key := range keys {
-		for _, candidate := range strings.Split(annotations[key], ",") {
-			candidate = strings.TrimSpace(candidate)
-			if ip := net.ParseIP(candidate); ip != nil {
-				ips = append(ips, ip.String())
-			}
+		ips = append(ips, AnnotationIPs(annotations[key])...)
+	}
+	return ips
+}
+
+// AnnotationIPs returns the canonical IP addresses in a comma-separated annotation value.
+func AnnotationIPs(value string) []string {
+	var ips []string
+	for _, candidate := range strings.Split(value, ",") {
+		if ip := net.ParseIP(strings.TrimSpace(candidate)); ip != nil {
+			ips = append(ips, ip.String())
 		}
 	}
 	return ips
@@ -232,6 +238,27 @@ func checkConditions(ctx context.Context, client crclient.Client, hc *hyperv1.Ho
 	})
 }
 
+// CheckServiceConfiguration verifies that a Service matches the requested
+// LoadBalancer type, annotations, and class without waiting for allocation.
+func CheckServiceConfiguration(svc *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy) error {
+	if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
+		return fmt.Errorf("service %s has type %s, expected LoadBalancer", svc.Name, svc.Spec.Type)
+	}
+	for key, value := range lb.ServiceAnnotations {
+		if svc.Annotations[key] != value {
+			return fmt.Errorf("service %s does not have the requested annotation %s", svc.Name, key)
+		}
+	}
+	if lb.LoadBalancerClass == "" {
+		if svc.Spec.LoadBalancerClass != nil {
+			return fmt.Errorf("service %s has loadBalancerClass %q, expected none", svc.Name, ptr.Deref(svc.Spec.LoadBalancerClass, ""))
+		}
+	} else if svc.Spec.LoadBalancerClass == nil || *svc.Spec.LoadBalancerClass != lb.LoadBalancerClass {
+		return fmt.Errorf("service %s loadBalancerClass is %q, expected %q", svc.Name, ptr.Deref(svc.Spec.LoadBalancerClass, ""), lb.LoadBalancerClass)
+	}
+	return nil
+}
+
 func waitForPrimaryService(ctx context.Context, client crclient.Client, svcRef *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy, expectedIPs []string, timeout time.Duration) (*corev1.Service, error) {
 	var last *corev1.Service
 	var lastAddresses []string
@@ -244,20 +271,8 @@ func waitForPrimaryService(ctx context.Context, client crclient.Client, svcRef *
 			}
 			return false, err
 		}
-		if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
-			return false, fmt.Errorf("service %s has type %s, expected LoadBalancer", svc.Name, svc.Spec.Type)
-		}
-		for key, value := range lb.ServiceAnnotations {
-			if svc.Annotations[key] != value {
-				return false, fmt.Errorf("service %s does not have the requested annotation %s", svc.Name, key)
-			}
-		}
-		if lb.LoadBalancerClass == "" {
-			if svc.Spec.LoadBalancerClass != nil {
-				return false, fmt.Errorf("service %s has loadBalancerClass %q, expected none", svc.Name, ptr.Deref(svc.Spec.LoadBalancerClass, ""))
-			}
-		} else if svc.Spec.LoadBalancerClass == nil || *svc.Spec.LoadBalancerClass != lb.LoadBalancerClass {
-			return false, fmt.Errorf("service %s loadBalancerClass is %q, expected %q", svc.Name, ptr.Deref(svc.Spec.LoadBalancerClass, ""), lb.LoadBalancerClass)
+		if err := CheckServiceConfiguration(svc, lb); err != nil {
+			return false, err
 		}
 
 		last = svc
@@ -352,7 +367,8 @@ func resolveIngressAddresses(ctx context.Context, ingresses []corev1.LoadBalance
 	return addresses, nil
 }
 
-func checkOtherLBServices(ctx context.Context, client crclient.Client, controlPlaneNamespace, primaryName string, lb *hyperv1.LoadBalancerPublishingStrategy) error {
+// CheckOtherLBServices verifies that no other LoadBalancer Service has primary endpoint annotations.
+func CheckOtherLBServices(ctx context.Context, client crclient.Client, controlPlaneNamespace, primaryName string, lb *hyperv1.LoadBalancerPublishingStrategy) error {
 	services := &corev1.ServiceList{}
 	if err := client.List(ctx, services, crclient.InNamespace(controlPlaneNamespace)); err != nil {
 		return err

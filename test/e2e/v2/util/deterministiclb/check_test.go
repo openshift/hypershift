@@ -20,6 +20,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+func TestAnnotationIPs(t *testing.T) {
+	t.Run("When a provider annotation lists multiple addresses, it should return their canonical forms", func(t *testing.T) {
+		got := AnnotationIPs("192.0.2.10, ::ffff:192.0.2.11 , 2001:0db8::1")
+		if strings.Join(got, ",") != "192.0.2.10,192.0.2.11,2001:db8::1" {
+			t.Fatalf("unexpected canonical IPs: %v", got)
+		}
+	})
+}
+
 func TestStoredIngressAddresses(t *testing.T) {
 	tests := []struct {
 		name     string
