@@ -14768,10 +14768,15 @@ service.beta.kubernetes.io/aws-load-balancer-subnet,
 service.beta.kubernetes.io/aws-load-balancer-target-group,
 service.beta.kubernetes.io/azure-load-balancer-ipv,
 service.beta.kubernetes.io/azure-load-balancer-resource-group,
-networking.gke.io/, cis.f5.com/, lbipam.cilium.io/ and
-loadbalancer.openstack.org/. The networking.gke.io/load-balancer-type
-annotation is not allowed because it controls whether the load
-balancer is internal or external. Annotation keys are limited to 317
+networking.gke.io/, cis.f5.com/, lbipam.cilium.io/,
+loadbalancer.openstack.org/,
+service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-lb-name,
+service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-subnets and
+service.kubernetes.io/ibm-load-balancer-cloud-provider-zone.
+The networking.gke.io/load-balancer-type annotation is not allowed
+because it controls whether the load balancer is internal or external;
+for the same reason, the IBM Cloud ip-type annotation is not accepted.
+Annotation keys are limited to 317
 characters. The name segment must start and end with an alphanumeric
 character and is limited to 63 characters.
 Values are limited to 253 characters.

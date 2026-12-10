@@ -231,6 +231,7 @@ match what that controller expects.
 | F5 BIG-IP CIS | `f5.com/f5-bigip` | `cis.f5.com/ip: "10.2.2.50"` or `cis.f5.com/ipamLabel: "production"` |
 | Cilium | `io.cilium/bgp-control-plane` or `io.cilium/l2-announcer` | `lbipam.cilium.io/ips: "10.3.3.50"` |
 | OpenStack | Omit | `loadbalancer.openstack.org/floating-network-id: "<uuid>"` selects the floating IP network, not a specific address |
+| IBM Cloud VPC | Omit (IBM Cloud CCM) | `service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-lb-name: "my-kas-lb"` reuses or names the VPC load balancer; it does not pin an address |
 
 !!! note "AWS Elastic IPs"
 
@@ -308,9 +309,14 @@ HostedCluster is created.
     | `cis.f5.com/` | F5 BIG-IP CIS |
     | `lbipam.cilium.io/` | Cilium LB IPAM |
     | `loadbalancer.openstack.org/` | OpenStack |
+    | `service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-lb-name` | IBM Cloud VPC load balancer name |
+    | `service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-subnets` | IBM Cloud VPC subnets |
+    | `service.kubernetes.io/ibm-load-balancer-cloud-provider-zone` | IBM Cloud VPC zone |
 
 - `networking.gke.io/load-balancer-type` is explicitly rejected because it controls whether
-  the load balancer is internal or external.
+  the load balancer is internal or external. For the same reason, the IBM Cloud
+  `service.kubernetes.io/ibm-load-balancer-cloud-provider-ip-type` annotation is not in the
+  allowlist.
 - Keys must be valid qualified names: an optional DNS subdomain prefix, `/`, and a name
   segment that starts and ends with an alphanumeric character. Keys are limited to 317
   characters and the name segment to 63 characters.
