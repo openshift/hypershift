@@ -117,8 +117,8 @@ require (
 	k8s.io/kubectl v0.37.0
 	k8s.io/pod-security-admission v0.37.0
 	k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3
-	kubevirt.io/api v1.8.4
-	kubevirt.io/containerized-data-importer-api v1.65.0
+	kubevirt.io/api v1.10.0
+	kubevirt.io/containerized-data-importer-api v1.67.0
 	sigs.k8s.io/cluster-api v1.14.3
 	sigs.k8s.io/cluster-api-provider-aws/v2 v2.13.1
 	sigs.k8s.io/cluster-api-provider-azure v1.27.0
