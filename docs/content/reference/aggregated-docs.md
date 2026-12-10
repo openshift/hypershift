@@ -57625,6 +57625,29 @@ controller&rsquo;s certificate directly. That override takes precedence and the
 certificate referenced here is no longer served.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>disableDefaultIngressController</code></br>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>disableDefaultIngressController when true prevents HyperShift from creating
+the default catch-all IngressController in the hosted cluster.
+The Ingress capability must still be enabled for the guest ingress operator to run.
+This field only prevents creation; it does not delete an existing default IngressController.
+When unset or false, the default IngressController is deployed.</p>
+<p>The field is a creation-time decision for the platform that creates the
+HostedCluster: once the default IngressController has been deployed (field
+unset or false), the field cannot be set to true anymore, because the
+existing controller may already accept customer routes and its
+reconciliation (including the default certificate) must continue. It may
+only change from true to false (or be unset), which deploys the default
+IngressController if it does not exist yet.</p>
+</td>
+</tr>
 </tbody>
 </table>
 ###InstallationStage { #hypershift.openshift.io/v1beta1.InstallationStage }
