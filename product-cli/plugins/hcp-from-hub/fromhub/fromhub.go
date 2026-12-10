@@ -1,12 +1,19 @@
 // Package fromhub implements hcp from-hub (create, edit, delete via the HCP proxy).
 //
+// It is shipped as the standalone hcp-from-hub binary, which the hcp CLI
+// dispatches to as a plugin when a user runs "hcp from-hub ...".
+//
 // Implementation and tests for this feature belong in this directory only.
 // Do not change cmd/cluster/aws, product-cli/cmd/cluster/aws, or other shared
 // create paths; from-hub-specific behavior (for example AWS OIDC S3 flags) is
 // wired here via fromHubOIDCClientProvider and local flags.
 package fromhub
 
-import "github.com/spf13/cobra"
+import (
+	cliversion "github.com/openshift/hypershift/cmd/version"
+
+	"github.com/spf13/cobra"
+)
 
 // Options holds the shared flags for all hcp from-hub subcommands.
 type Options struct {
@@ -26,9 +33,14 @@ func NewCommand() *cobra.Command {
 	opts := &Options{Namespace: "clusters"}
 
 	cmd := &cobra.Command{
-		Use:          "from-hub",
+		Use:          "hcp-from-hub",
 		Short:        "Manage HostedClusters via the hub proxy API (hcp.ocm.io/v1alpha1)",
 		SilenceUsage: true,
+		Annotations: map[string]string{
+			// Invoked as "hcp from-hub" through the hcp plugin mechanism, so
+			// render help and usage with that command path.
+			cobra.CommandDisplayNameAnnotation: "hcp from-hub",
+		},
 		Run: func(cmd *cobra.Command, args []string) {
 			_ = cmd.Help()
 		},
@@ -48,6 +60,7 @@ func NewCommand() *cobra.Command {
 	cmd.AddCommand(newCreateCommand(opts))
 	cmd.AddCommand(newDeleteCommand(opts))
 	cmd.AddCommand(newEditCommand(opts))
+	cmd.AddCommand(cliversion.NewVersionCommand())
 
 	return cmd
 }
