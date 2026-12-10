@@ -20,7 +20,7 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 		return err
 	}
 
-	curveArgs, err := config.TLSCurveArgs(cpContext, profile)
+	curveArgs, err := config.TLSCurveArgs(cpContext, profile, nil)
 	if err != nil {
 		return err
 	}

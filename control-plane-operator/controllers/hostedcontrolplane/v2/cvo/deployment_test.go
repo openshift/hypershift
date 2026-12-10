@@ -427,8 +427,19 @@ func TestAdaptDeployment(t *testing.T) {
 		tlsGroupsDisabled         = `{"status":{"featureGates":[{"disabled":[{"name":"TLSGroupPreferences"}]}]}}`
 	)
 	defaultTLSGroups := "--tls-curve-preferences=4588,29,23,24"
+	allSupportedTLSGroups := "--tls-curve-preferences=25,23,24,29,4588,4587,4589"
 	if libgocrypto.IsFIPSEnabled() {
 		defaultTLSGroups = "--tls-curve-preferences=23,24"
+		allSupportedTLSGroups = "--tls-curve-preferences=25,23,24"
+	}
+	supportedGroups := []configv1.TLSGroup{
+		configv1.TLSGroupSecP521r1,
+		configv1.TLSGroupSecP256r1,
+		configv1.TLSGroupSecP384r1,
+		configv1.TLSGroupX25519,
+		configv1.TLSGroupX25519MLKEM768,
+		configv1.TLSGroupSecP256r1MLKEM768,
+		configv1.TLSGroupSecP384r1MLKEM1024,
 	}
 
 	defaultHCP := &hyperv1.HostedControlPlane{
@@ -684,6 +695,13 @@ func TestAdaptDeployment(t *testing.T) {
 				configv1.TLSGroupSecP384r1, configv1.TLSGroupSecP256r1,
 			}),
 			expectedTLSGroups: "--tls-curve-preferences=24,23",
+		},
+		{
+			name:                "When the control plane payload is 5.2, it should pass all supported configured groups",
+			releaseVersion:      "5.2.0",
+			featureGateManifest: tlsGroupsEnabled,
+			hcp:                 hcpWithCustomGroups(supportedGroups),
+			expectedTLSGroups:   allSupportedTLSGroups,
 		},
 		{
 			name:                "When TLS profile type is Modern, it should set min version to TLS 1.3 and not add cipher suites flag",

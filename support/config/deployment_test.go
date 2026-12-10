@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"strings"
 	"testing"
@@ -142,10 +143,11 @@ func TestTLSCurveArgs(t *testing.T) {
 	}
 
 	type testCase struct {
-		name          string
-		profile       *configv1.TLSSecurityProfile
-		expectedArgs  []string
-		expectedError string
+		name            string
+		profile         *configv1.TLSSecurityProfile
+		allowedCurveIDs []tls.CurveID
+		expectedArgs    []string
+		expectedError   string
 	}
 	tests := []testCase{
 		{
@@ -161,6 +163,31 @@ func TestTLSCurveArgs(t *testing.T) {
 				}},
 			},
 			expectedArgs: []string{"--tls-curve-preferences=24,23"},
+		},
+		{
+			name: "When the operand supports some resolved curves, it should keep them in profile order",
+			profile: &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileCustomType,
+				Custom: &configv1.CustomTLSProfile{TLSProfileSpec: configv1.TLSProfileSpec{
+					Groups: []configv1.TLSGroup{configv1.TLSGroupSecP384r1, configv1.TLSGroupSecP521r1, configv1.TLSGroupSecP256r1},
+				}},
+			},
+			allowedCurveIDs: []tls.CurveID{tls.CurveP256, tls.CurveP384},
+			expectedArgs:    []string{"--tls-curve-preferences=24,23"},
+		},
+		{
+			name: "When the operand supports none of the resolved curves, it should omit the curve argument",
+			profile: &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileCustomType,
+				Custom: &configv1.CustomTLSProfile{TLSProfileSpec: configv1.TLSProfileSpec{
+					Groups: []configv1.TLSGroup{configv1.TLSGroupSecP521r1},
+				}},
+			},
+			allowedCurveIDs: []tls.CurveID{tls.CurveP256},
+		},
+		{
+			name:            "When the operand allowlist is empty, it should omit the curve argument",
+			allowedCurveIDs: []tls.CurveID{},
 		},
 		{
 			name: "When a custom profile omits groups, it should omit the curve argument",
@@ -208,7 +235,7 @@ func TestTLSCurveArgs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
-			args, err := TLSCurveArgs(context.Background(), tc.profile)
+			args, err := TLSCurveArgs(context.Background(), tc.profile, tc.allowedCurveIDs)
 			if tc.expectedError != "" {
 				g.Expect(err).To(MatchError(ContainSubstring(tc.expectedError)))
 				g.Expect(args).To(BeNil())
