@@ -175,6 +175,15 @@ verify-codecov: ## Validate codecov.yml against Codecov's API.
 		--data-binary @codecov.yml https://codecov.io/validate \
 		| tee /dev/stderr | grep -q "^Valid!"
 
+.PHONY: verify-linter-baselines
+verify-linter-baselines: ## Verify hypershiftlinter baselines and allowlists only name existing tests and files.
+	@cd $(TOOLS_DIR) && $(GO) test ./hypershiftlinter/analyzers/testfuncstructure ./hypershiftlinter/analyzers/e2eutilallowlist \
+		-run '^(TestLegacyExceptions|TestAllowlist)$$' -count=1 || { \
+		echo "Remove the stale entries reported above from" \
+			"hack/tools/hypershiftlinter/analyzers/testfuncstructure/legacy.go or" \
+			"hack/tools/hypershiftlinter/analyzers/e2eutilallowlist/allowlist.go."; \
+		exit 1; }
+
 .PHONY: verify-crd-schema
 verify-crd-schema: $(CRD_SCHEMA_CHECK) ## Verify CRD schemas for breaking changes against base branch.
 	$(CRD_SCHEMA_CHECK) --comparison-base=$(PULL_BASE_SHA) \
@@ -185,7 +194,7 @@ verify-crd-schema: $(CRD_SCHEMA_CHECK) ## Verify CRD schemas for breaking change
 # Targets that conflict, such as deleting or mutating a directory another target
 # reads, must move to verify-serial-targets instead of running in parallel here.
 .PHONY: verify-parallel-targets
-verify-parallel-targets: verify-codespell verify-codecov verify-api-deps verify-crd-schema lint cpo-container-sync run-gitlint verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health
+verify-parallel-targets: verify-linter-baselines verify-codespell verify-codecov verify-api-deps verify-crd-schema lint cpo-container-sync run-gitlint verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health
 
 # Run target checks sequentially after preparation.
 .PHONY: verify-serial-targets
@@ -195,7 +204,7 @@ verify-serial-targets:
 	$(MAKE) verify-capi-decoupling
 
 .PHONY: verify-ci
-verify-ci: generate update staticcheck fmt vet verify-api-deps verify-crd-schema verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health ## Run the same checks as the GHA verify workflow.
+verify-ci: verify-linter-baselines generate update staticcheck fmt vet verify-api-deps verify-crd-schema verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health ## Run the same checks as the GHA verify workflow.
 	$(MAKE) verify-serial-targets
 	$(MAKE) lint
 	$(MAKE) verify-git-clean

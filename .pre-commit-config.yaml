@@ -50,6 +50,18 @@ repos:
         stages: [pre-commit]
         files: '\.go$'
         exclude: '^(api|pkg/capi)/'
+      - id: verify-linter-baselines
+        name: Verify linter baselines
+        description: >-
+          Runs `make verify-linter-baselines` to catch linter baseline and
+          allowlist entries for removed tests and files.
+        entry: make verify-linter-baselines
+        language: system
+        pass_filenames: false
+        # pre-commit never passes deleted files to hooks, so a file filter
+        # would miss a commit that only deletes tests.
+        always_run: true
+        stages: [pre-commit]
       - id: run-gitlint
         name: Run gitlint
         description: Runs `make run-gitlint` to validate commit messages.
