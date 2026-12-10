@@ -89,6 +89,13 @@ const (
 	// owner: @muraee
 	// alpha: v0.1.84
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
+
+	// EtcdVolumeExpansion lets an increase of the managed etcd persistent volume size reach
+	// the control plane of an existing HostedCluster. When disabled the HostedCluster accepts
+	// the new size, but the HostedControlPlane keeps the previous one.
+	// owner: @TomerKarniol
+	// alpha: v0.1.90
+	EtcdVolumeExpansion featuregate.Feature = "EtcdVolumeExpansion"
 )
 
 // Initialize new features here
@@ -106,6 +113,7 @@ var (
 	awsManagedDNSFeature           = featuregates.NewFeature(AWSManagedDNS, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	kubeletHAProxyRoutingFeature   = featuregates.NewFeature(KubeletHAProxyRouting, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	ignitionPayloadSystemFeature   = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	etcdVolumeExpansionFeature     = featuregates.NewFeature(EtcdVolumeExpansion, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -121,6 +129,7 @@ func init() {
 	allFeatures.AddFeature(awsManagedDNSFeature)
 	allFeatures.AddFeature(kubeletHAProxyRoutingFeature)
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
+	allFeatures.AddFeature(etcdVolumeExpansionFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
