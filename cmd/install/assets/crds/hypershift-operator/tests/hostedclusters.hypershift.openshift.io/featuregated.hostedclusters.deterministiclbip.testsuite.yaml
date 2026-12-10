@@ -539,6 +539,124 @@ tests:
             type: Route
             route: {}
 
+  - name: When serviceAnnotations uses the IBM Cloud VPC load balancer prefixes, it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: LoadBalancer
+            loadBalancer:
+              serviceAnnotations:
+                service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-lb-name: "kas-lb"
+                service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-subnets: "0717-aaaa,0727-bbbb"
+                service.kubernetes.io/ibm-load-balancer-cloud-provider-zone: "us-south-1"
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+
+  - name: When serviceAnnotations uses the IBM Cloud ip-type annotation, it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: LoadBalancer
+            loadBalancer:
+              serviceAnnotations:
+                service.kubernetes.io/ibm-load-balancer-cloud-provider-ip-type: "private"
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "serviceAnnotations keys must start with a known load balancer provider prefix"
+
+  - name: When serviceAnnotations uses the IBM Cloud enable-features annotation, it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: LoadBalancer
+            loadBalancer:
+              serviceAnnotations:
+                service.kubernetes.io/ibm-load-balancer-cloud-provider-enable-features: "proxy-protocol"
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "serviceAnnotations keys must start with a known load balancer provider prefix"
+
   - name: When serviceAnnotations uses an unknown provider prefix, it should fail
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
