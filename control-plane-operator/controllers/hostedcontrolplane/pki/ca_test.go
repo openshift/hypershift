@@ -1118,10 +1118,10 @@ func TestReconcileCASecretMirror(t *testing.T) {
 	}
 }
 
-// TestValidateCAMirrorSourceErrorsDoNotQuoteBundle pins the guarantee in
+// TestValidateCAMirrorSource pins the guarantee in
 // requireOnlyCertificates: a rejected bundle never leaks its contents into the
 // error, even when Go's X.509 parser would quote them.
-func TestValidateCAMirrorSourceErrorsDoNotQuoteBundle(t *testing.T) {
+func TestValidateCAMirrorSource(t *testing.T) {
 	const marker = "leak-marker"
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

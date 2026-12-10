@@ -368,67 +368,66 @@ func TestReconcilePKI(t *testing.T) {
 			}
 		})
 	}
-}
 
-// TestReconcilePKIRejectedCAMirrorSource covers a root CA bundle that the GMP
-// mirror refuses. The bundle carries the guest-observed ingress CA verbatim, so
-// a text preamble ahead of a valid certificate is rejected by the strict mirror
-// check even though every lenient PEM consumer accepts it. That rejection must
-// not stall issuance of the control plane certificates.
-func TestReconcilePKIRejectedCAMirrorSource(t *testing.T) {
-	t.Parallel()
-	g := NewWithT(t)
+	// The rejected-source scenario covers a root CA bundle that the GMP
+	// mirror refuses. The bundle carries the guest-observed ingress CA verbatim, so
+	// a text preamble ahead of a valid certificate is rejected by the strict mirror
+	// check even though every lenient PEM consumer accepts it. That rejection must
+	// not stall issuance of the control plane certificates.
+	t.Run("When the root CA mirror source is rejected, it should continue PKI reconciliation", func(t *testing.T) {
+		g := NewWithT(t)
 
-	hcp := newEtcdTestHCP(hyperv1.Managed)
-	hcp.Spec.Networking.ServiceNetwork = []hyperv1.ServiceNetworkEntry{{CIDR: *ipnet.MustParseCIDR("172.31.0.0/16")}}
-	hcp.Spec.DNS.BaseDomain = "example.com"
+		hcp := newEtcdTestHCP(hyperv1.Managed)
+		hcp.Spec.Networking.ServiceNetwork = []hyperv1.ServiceNetworkEntry{{CIDR: *ipnet.MustParseCIDR("172.31.0.0/16")}}
+		hcp.Spec.DNS.BaseDomain = "example.com"
 
-	// Any valid CA certificate will do as the ingress CA.
-	ingressSigner := manifests.RootCASecret("scratch")
-	g.Expect(pki.ReconcileRootCA(ingressSigner, config.OwnerRefFrom(hcp))).To(Succeed())
-	ingressCA := string(ingressSigner.Data[certs.CASignerCertMapKey])
-	g.Expect(ingressCA).NotTo(BeEmpty())
+		// Any valid CA certificate will do as the ingress CA.
+		ingressSigner := manifests.RootCASecret("scratch")
+		g.Expect(pki.ReconcileRootCA(ingressSigner, config.OwnerRefFrom(hcp))).To(Succeed())
+		ingressCA := string(ingressSigner.Data[certs.CASignerCertMapKey])
+		g.Expect(ingressCA).NotTo(BeEmpty())
 
-	observed := manifests.IngressObservedDefaultIngressCertCA(hcp.Namespace)
-	observed.Data = map[string]string{certs.CASignerCertMapKey: "# ingress CA exported by the guest\n" + ingressCA}
-	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(observed).Build()
+		observed := manifests.IngressObservedDefaultIngressCertCA(hcp.Namespace)
+		observed.Data = map[string]string{certs.CASignerCertMapKey: "# ingress CA exported by the guest\n" + ingressCA}
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(observed).Build()
 
-	var logs []string
-	logger := funcr.New(func(prefix, args string) { logs = append(logs, prefix+args) }, funcr.Options{})
-	r := &HostedControlPlaneReconciler{Client: c, Log: logger, EnableGMPMonitoring: true}
-	r.setup(upsert.New(false).CreateOrUpdate)
-	infraStatus := infra.InfrastructureStatus{APIHost: "api.test.example.com", OAuthHost: "oauth.test.example.com", KonnectivityHost: "konnectivity.test.example.com"}
+		var logs []string
+		logger := funcr.New(func(prefix, args string) { logs = append(logs, prefix+args) }, funcr.Options{})
+		r := &HostedControlPlaneReconciler{Client: c, Log: logger, EnableGMPMonitoring: true}
+		r.setup(upsert.New(false).CreateOrUpdate)
+		infraStatus := infra.InfrastructureStatus{APIHost: "api.test.example.com", OAuthHost: "oauth.test.example.com", KonnectivityHost: "konnectivity.test.example.com"}
 
-	g.Expect(r.reconcilePKI(t.Context(), hcp, infraStatus, r.createOrUpdate(hcp))).To(Succeed(), "a rejected mirror source must not fail the PKI reconcile")
+		g.Expect(r.reconcilePKI(t.Context(), hcp, infraStatus, r.createOrUpdate(hcp))).To(Succeed(), "a rejected mirror source must not fail the PKI reconcile")
 
-	rootCAConfigMap := manifests.RootCAConfigMap(hcp.Namespace)
-	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(rootCAConfigMap), rootCAConfigMap)).To(Succeed())
-	g.Expect(rootCAConfigMap.Data[certs.CASignerCertMapKey]).To(ContainSubstring("# ingress CA exported by the guest"))
+		rootCAConfigMap := manifests.RootCAConfigMap(hcp.Namespace)
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(rootCAConfigMap), rootCAConfigMap)).To(Succeed())
+		g.Expect(rootCAConfigMap.Data[certs.CASignerCertMapKey]).To(ContainSubstring("# ingress CA exported by the guest"))
 
-	rootMirror := manifests.RootCACertSecret(hcp.Namespace)
-	err := c.Get(t.Context(), client.ObjectKeyFromObject(rootMirror), rootMirror)
-	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the rejected bundle must not be mirrored")
-	g.Expect(logs).To(ContainElement(And(ContainSubstring("Skipping the GMP CA mirror"), ContainSubstring(client.ObjectKeyFromObject(rootCAConfigMap).String()))))
+		rootMirror := manifests.RootCACertSecret(hcp.Namespace)
+		err := c.Get(t.Context(), client.ObjectKeyFromObject(rootMirror), rootMirror)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the rejected bundle must not be mirrored")
+		g.Expect(logs).To(ContainElement(And(ContainSubstring("Skipping the GMP CA mirror"), ContainSubstring(client.ObjectKeyFromObject(rootCAConfigMap).String()))))
 
-	// The rest of the PKI still reconciles, including the independent etcd mirror.
-	for _, secret := range []*corev1.Secret{
-		manifests.EtcdCACertSecret(hcp.Namespace),
-		manifests.EtcdClientSecret(hcp.Namespace),
-		manifests.EtcdServerSecret(hcp.Namespace),
-		manifests.KASServerCertSecret(hcp.Namespace),
-		manifests.OpenShiftAPIServerCertSecret(hcp.Namespace),
-	} {
-		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(secret), secret)).To(Succeed(), "%s should still be reconciled", secret.Name)
-		g.Expect(secret.Data).NotTo(BeEmpty(), "%s should still be populated", secret.Name)
-	}
+		// The rest of the PKI still reconciles, including the independent etcd mirror.
+		for _, secret := range []*corev1.Secret{
+			manifests.EtcdCACertSecret(hcp.Namespace),
+			manifests.EtcdClientSecret(hcp.Namespace),
+			manifests.EtcdServerSecret(hcp.Namespace),
+			manifests.KASServerCertSecret(hcp.Namespace),
+			manifests.OpenShiftAPIServerCertSecret(hcp.Namespace),
+		} {
+			g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(secret), secret)).To(Succeed(), "%s should still be reconciled", secret.Name)
+			g.Expect(secret.Data).NotTo(BeEmpty(), "%s should still be populated", secret.Name)
+		}
 
-	// Once the guest content is clean, a later reconcile mirrors the bundle.
-	observed.Data = map[string]string{certs.CASignerCertMapKey: ingressCA}
-	g.Expect(c.Update(t.Context(), observed)).To(Succeed())
-	g.Expect(r.reconcilePKI(t.Context(), hcp, infraStatus, r.createOrUpdate(hcp))).To(Succeed())
-	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(rootCAConfigMap), rootCAConfigMap)).To(Succeed())
-	g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(rootMirror), rootMirror)).To(Succeed(), "the mirror should be retried once the source is valid")
-	g.Expect(rootMirror.Data).To(Equal(map[string][]byte{certs.CASignerCertMapKey: []byte(rootCAConfigMap.Data[certs.CASignerCertMapKey])}))
+		// Once the guest content is clean, a later reconcile mirrors the bundle.
+		observed.Data = map[string]string{certs.CASignerCertMapKey: ingressCA}
+		g.Expect(c.Update(t.Context(), observed)).To(Succeed())
+		g.Expect(r.reconcilePKI(t.Context(), hcp, infraStatus, r.createOrUpdate(hcp))).To(Succeed())
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(rootCAConfigMap), rootCAConfigMap)).To(Succeed())
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(rootMirror), rootMirror)).To(Succeed(), "the mirror should be retried once the source is valid")
+		g.Expect(rootMirror.Data).To(Equal(map[string][]byte{certs.CASignerCertMapKey: []byte(rootCAConfigMap.Data[certs.CASignerCertMapKey])}))
+	})
 }
 
 func assertGeneratedGMPTLSSecrets(t *testing.T, c client.Client, hcp *hyperv1.HostedControlPlane) {
