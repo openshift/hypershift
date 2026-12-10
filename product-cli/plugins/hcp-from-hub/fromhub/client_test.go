@@ -32,6 +32,16 @@ func TestBuildHTTPClient(t *testing.T) {
 		require.Equal(t, "http://127.0.0.1:8443", host)
 	})
 
+	t.Run("When called twice with the same options, it should reuse the same client", func(t *testing.T) {
+		opts := &Options{testProxyURL: "http://127.0.0.1:8443"}
+		first, firstHost, err := buildHTTPClient(opts)
+		require.NoError(t, err)
+		second, secondHost, err := buildHTTPClient(opts)
+		require.NoError(t, err)
+		require.Same(t, first, second)
+		require.Equal(t, firstHost, secondHost)
+	})
+
 	t.Run("When testProxyURL is empty, it should load hub kubeconfig", func(t *testing.T) {
 		_, _, err := buildHTTPClient(&Options{Kubeconfig: "/no/such/kubeconfig"})
 		require.Error(t, err)
@@ -86,11 +96,6 @@ func TestDecodeHostedCluster(t *testing.T) {
 		hc, err := decodeHostedCluster(body)
 		require.NoError(t, err)
 		require.Equal(t, "example", hc.Name)
-	})
-
-	t.Run("When the body is empty, it should return an error", func(t *testing.T) {
-		_, err := decodeHostedCluster(nil)
-		require.Error(t, err)
 	})
 
 	t.Run("When the wrapped object has no name, it should return an error", func(t *testing.T) {

@@ -488,7 +488,7 @@ func postToProxy(cmd *cobra.Command, opts *Options, req CreateRequest) error {
 		return fmt.Errorf("marshal request: %w", err)
 	}
 
-	httpReq, err := newRequestWithContext(cmd.Context(), http.MethodPost, url, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("build POST request: %w", err)
 	}

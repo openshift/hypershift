@@ -26,10 +26,11 @@ import (
 // versions. Tests replace it so resolution does not call the public release API.
 var releaseImageForStream = resolveReleaseImageForStream
 
-// lookupReleasePullSpec resolves a stream to a pull spec. Tests replace it so
-// resolveReleaseImageForStream does not call the public OpenShift release API.
+// releaseLookupTimeout bounds a single release stream lookup.
 const releaseLookupTimeout = 2 * time.Minute
 
+// lookupReleasePullSpec resolves a stream to a pull spec. Tests replace it so
+// resolveReleaseImageForStream does not call the public OpenShift release API.
 var lookupReleasePullSpec = func(ctx context.Context, stream string, c client.Client) (string, error) {
 	lookupCtx, cancel := context.WithTimeout(ctx, releaseLookupTimeout)
 	defer cancel()
@@ -87,7 +88,7 @@ func fetchHostingVersionMetadata(ctx context.Context, opts *Options) (hostingVer
 		return hostingVersionMetadata{}, err
 	}
 	url := versionMetadataURL(host, opts.Namespace, opts.HostingCluster)
-	req, err := newRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return hostingVersionMetadata{}, fmt.Errorf("build version metadata request: %w", err)
 	}

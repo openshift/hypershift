@@ -76,7 +76,7 @@ step (same idea as hcp destroy cluster kubevirt).`,
 		SilenceUsage: true,
 		Args:         cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDeleteKubevirt(cmd.Context(), hubOpts, args[0], clusterGracePeriod)
+			return runDeleteKubevirt(cmd.Context(), hubOpts, args[0], clusterGracePeriod, cmd.OutOrStdout())
 		},
 	}
 	cmd.Flags().DurationVar(&clusterGracePeriod, "cluster-grace-period", clusterGracePeriod,
@@ -84,18 +84,18 @@ step (same idea as hcp destroy cluster kubevirt).`,
 	return cmd
 }
 
-func runDeleteKubevirt(ctx context.Context, hubOpts *Options, name string, timeout time.Duration) error {
+func runDeleteKubevirt(ctx context.Context, hubOpts *Options, name string, timeout time.Duration, out io.Writer) error {
 	if hubOpts.HostingCluster == "" {
 		return fmt.Errorf("--hosting-cluster is required")
 	}
-	hc, err := deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, timeout, hypershiftv1beta1.KubevirtPlatform)
+	hc, err := deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, timeout, hypershiftv1beta1.KubevirtPlatform, out)
 	if err != nil {
 		return err
 	}
 	if err := removeHostingFinalizer(ctx, hubOpts, name, hc.UID); err != nil {
 		return err
 	}
-	fmt.Printf("HostedCluster %q deleted from %s\n", name, hubOpts.HostingCluster)
+	fmt.Fprintf(out, "HostedCluster %q deleted from %s\n", name, hubOpts.HostingCluster)
 	return nil
 }
 
@@ -150,7 +150,7 @@ func runDeleteAWS(ctx context.Context, cmd *cobra.Command, hubOpts *Options, des
 	if cmd.Flags().Changed("infra-id") && strings.TrimSpace(destroyOpts.InfraID) == "" {
 		return fmt.Errorf("--infra-id cannot be empty when set; omit the flag to use the HostedCluster spec.infraID")
 	}
-	hc, err := deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, destroyOpts.ClusterGracePeriod, hypershiftv1beta1.AWSPlatform)
+	hc, err := deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, destroyOpts.ClusterGracePeriod, hypershiftv1beta1.AWSPlatform, cmd.OutOrStdout())
 	if err != nil {
 		return err
 	}
@@ -165,7 +165,7 @@ func runDeleteAWS(ctx context.Context, cmd *cobra.Command, hubOpts *Options, des
 	if err := removeHostingFinalizer(ctx, hubOpts, name, hc.UID); err != nil {
 		return err
 	}
-	fmt.Printf("HostedCluster %q deleted from %s\n", name, hubOpts.HostingCluster)
+	fmt.Fprintf(cmd.OutOrStdout(), "HostedCluster %q deleted from %s\n", name, hubOpts.HostingCluster)
 	return nil
 }
 
@@ -188,7 +188,7 @@ func validateDeleteAWSCredentials(creds awsutil.AWSCredentialsOptions) error {
 // deleteHostedClusterForInfrastructureCleanup follows the hcp delete aws
 // hosting-cluster sequence through the proxy: add the CLI finalizer, start
 // deletion, and wait until that finalizer is the only one left.
-func deleteHostedClusterForInfrastructureCleanup(ctx context.Context, opts *Options, name string, timeout time.Duration, wantPlatform hypershiftv1beta1.PlatformType) (*hypershiftv1beta1.HostedCluster, error) {
+func deleteHostedClusterForInfrastructureCleanup(ctx context.Context, opts *Options, name string, timeout time.Duration, wantPlatform hypershiftv1beta1.PlatformType, out io.Writer) (*hypershiftv1beta1.HostedCluster, error) {
 	if opts.HostingCluster == "" {
 		return nil, fmt.Errorf("--hosting-cluster is required")
 	}
@@ -217,7 +217,7 @@ func deleteHostedClusterForInfrastructureCleanup(ctx context.Context, opts *Opti
 			return nil, err
 		}
 	}
-	if err := waitForCLIFinalizerOnly(ctx, opts, name, timeout); err != nil {
+	if err := waitForCLIFinalizerOnly(ctx, opts, name, timeout, out); err != nil {
 		return nil, err
 	}
 	hc, err = getHostedClusterFromProxy(ctx, opts, name)
@@ -310,19 +310,19 @@ func addCLIFinalizer(ctx context.Context, opts *Options, hc *hypershiftv1beta1.H
 	return nil
 }
 
-func waitForCLIFinalizerOnly(ctx context.Context, opts *Options, name string, timeout time.Duration) error {
+func waitForCLIFinalizerOnly(ctx context.Context, opts *Options, name string, timeout time.Duration, out io.Writer) error {
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
-	fmt.Printf(
+	fmt.Fprintf(out,
 		"Waiting for HostedCluster %q on %q: the HyperShift operator must finish on-cluster cleanup and remove %q.\n",
 		name, opts.HostingCluster, hostingClusterFinalizer,
 	)
-	fmt.Printf(
+	fmt.Fprintf(out,
 		"The CLI will continue once only %q remains (current poll every %s, timeout %s). Cloud teardown has not started yet—do not interrupt.\n",
 		cliDestroyFinalizer, finalizerPollInterval, timeout.Round(time.Second),
 	)
-	fmt.Printf("To allow more time, re-run with a longer --cluster-grace-period.\n")
+	fmt.Fprintf(out, "To allow more time, re-run with a longer --cluster-grace-period.\n")
 
 	var (
 		lastFinalizers string
@@ -341,7 +341,7 @@ func waitForCLIFinalizerOnly(ctx context.Context, opts *Options, name string, ti
 			report := strings.Join(hc.Finalizers, ", ")
 			now := time.Now()
 			if report != lastFinalizers || lastStatus.IsZero() || now.Sub(lastStatus) >= finalizerWaitStatusInterval {
-				fmt.Printf("  Waiting: finalizers on hosting cluster are [%s]\n", report)
+				fmt.Fprintf(out, "  Waiting: finalizers on hosting cluster are [%s]\n", report)
 				lastFinalizers = report
 				lastStatus = now
 			}
@@ -351,7 +351,7 @@ func waitForCLIFinalizerOnly(ctx context.Context, opts *Options, name string, ti
 	if err != nil {
 		return fmt.Errorf("hosted cluster %q was not finalized on %s, aborting delete: %w", name, opts.HostingCluster, err)
 	}
-	fmt.Printf("HostedCluster %q is ready for cloud teardown (only %q remains).\n", name, cliDestroyFinalizer)
+	fmt.Fprintf(out, "HostedCluster %q is ready for cloud teardown (only %q remains).\n", name, cliDestroyFinalizer)
 	return nil
 }
 
@@ -366,7 +366,7 @@ func runDelete(ctx context.Context, opts *Options, name string) error {
 	}
 
 	url := hostedClusterURL(host, opts.Namespace, name, opts.HostingCluster)
-	req, err := newRequestWithContext(ctx, http.MethodDelete, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}

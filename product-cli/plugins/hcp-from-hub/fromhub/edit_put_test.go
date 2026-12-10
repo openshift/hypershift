@@ -12,27 +12,74 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDeepMergeJSONMaps(t *testing.T) {
-	t.Run("When the overlay replaces a non-map value, it should overwrite the destination", func(t *testing.T) {
-		dst := map[string]any{"spec": map[string]any{"replicas": float64(1)}}
-		src := map[string]any{"spec": map[string]any{"replicas": float64(3)}}
-		deepMergeJSONMaps(dst, src)
-		spec := dst["spec"].(map[string]any)
-		require.Equal(t, float64(3), spec["replicas"])
+func TestApplyEditedJSONFields(t *testing.T) {
+	t.Run("When the edit changes a value, it should overwrite the base value", func(t *testing.T) {
+		base := map[string]any{"spec": map[string]any{"replicas": float64(1)}}
+		fetched := map[string]any{"spec": map[string]any{"replicas": float64(1)}}
+		edited := map[string]any{"spec": map[string]any{"replicas": float64(3)}}
+		applyEditedJSONFields(base, fetched, edited)
+		require.Equal(t, float64(3), base["spec"].(map[string]any)["replicas"])
 	})
 
-	t.Run("When the overlay adds a new key, it should appear in the destination", func(t *testing.T) {
-		dst := map[string]any{"a": "1"}
-		src := map[string]any{"b": "2"}
-		deepMergeJSONMaps(dst, src)
-		require.Equal(t, "2", dst["b"])
+	t.Run("When the edit adds a key, it should appear in the base", func(t *testing.T) {
+		base := map[string]any{"a": "1"}
+		fetched := map[string]any{"a": "1"}
+		edited := map[string]any{"a": "1", "b": "2"}
+		applyEditedJSONFields(base, fetched, edited)
+		require.Equal(t, "2", base["b"])
+	})
+
+	t.Run("When the edit deletes a key, it should be removed from the base", func(t *testing.T) {
+		base := map[string]any{"a": "1", "b": "2"}
+		fetched := map[string]any{"a": "1", "b": "2"}
+		edited := map[string]any{"a": "1"}
+		applyEditedJSONFields(base, fetched, edited)
+		require.NotContains(t, base, "b")
+	})
+
+	t.Run("When a nested value changes, sibling unknown fields should survive", func(t *testing.T) {
+		base := map[string]any{
+			"spec":   map[string]any{"replicas": float64(1), "unknownFuture": "keep"},
+			"status": map[string]any{"version": "4.19.0"},
+		}
+		fetched := map[string]any{
+			"spec":   map[string]any{"replicas": float64(1)},
+			"status": map[string]any{"version": "4.19.0"},
+		}
+		edited := map[string]any{
+			"spec":   map[string]any{"replicas": float64(3)},
+			"status": map[string]any{"version": "4.19.0"},
+		}
+		applyEditedJSONFields(base, fetched, edited)
+		spec := base["spec"].(map[string]any)
+		require.Equal(t, float64(3), spec["replicas"])
+		require.Equal(t, "keep", spec["unknownFuture"])
+		require.Equal(t, "4.19.0", base["status"].(map[string]any)["version"])
+	})
+
+	t.Run("When the edit deletes a nested key, only that key should be removed", func(t *testing.T) {
+		base := map[string]any{
+			"metadata": map[string]any{"labels": map[string]any{"team": "x", "keep": "y"}, "name": "example"},
+		}
+		fetched := map[string]any{
+			"metadata": map[string]any{"labels": map[string]any{"team": "x", "keep": "y"}, "name": "example"},
+		}
+		edited := map[string]any{
+			"metadata": map[string]any{"labels": map[string]any{"keep": "y"}, "name": "example"},
+		}
+		applyEditedJSONFields(base, fetched, edited)
+		labels := base["metadata"].(map[string]any)["labels"].(map[string]any)
+		require.NotContains(t, labels, "team")
+		require.Equal(t, "y", labels["keep"])
+		require.Equal(t, "example", base["metadata"].(map[string]any)["name"])
 	})
 }
 
-func TestMergeObjectJSON(t *testing.T) {
-	t.Run("When the original JSON has unknown fields, merge should keep them", func(t *testing.T) {
-		merged, err := mergeObjectJSON(
+func TestMergeEditedObjectJSON(t *testing.T) {
+	t.Run("When the fetched object has unknown fields, merge should keep them", func(t *testing.T) {
+		merged, err := mergeEditedObjectJSON(
 			[]byte(`{"spec":{"infraID":"old","unknownFuture":"keep"},"status":{"version":{"status":"Partial"}}}`),
+			[]byte(`{"spec":{"infraID":"old"}}`),
 			[]byte(`{"spec":{"infraID":"new"}}`),
 		)
 		require.NoError(t, err)
@@ -41,14 +88,36 @@ func TestMergeObjectJSON(t *testing.T) {
 		require.Contains(t, string(merged), `"status"`)
 	})
 
-	t.Run("When the original JSON is invalid, it should return an error", func(t *testing.T) {
-		_, err := mergeObjectJSON([]byte(`{`), []byte(`{}`))
+	t.Run("When the edit deletes a field, merge should remove it from the wire", func(t *testing.T) {
+		// The edited document is what marshaling the edited typed object
+		// produces: an emptied labels map is omitted entirely (omitempty), so
+		// the user's deletion shows up as a missing key, never as {}.
+		merged, err := mergeEditedObjectJSON(
+			[]byte(`{"metadata":{"labels":{"team":"x"}},"spec":{"infraID":"old","unknownFuture":"keep"}}`),
+			[]byte(`{"metadata":{"labels":{"team":"x"}},"spec":{"infraID":"old"}}`),
+			[]byte(`{"metadata":{},"spec":{"infraID":"new"}}`),
+		)
+		require.NoError(t, err)
+		require.NotContains(t, string(merged), `"team"`)
+		require.NotContains(t, string(merged), `"labels"`)
+		require.Contains(t, string(merged), `"infraID":"new"`)
+		require.Contains(t, string(merged), `"unknownFuture":"keep"`)
+	})
+
+	t.Run("When the base JSON is invalid, it should return an error", func(t *testing.T) {
+		_, err := mergeEditedObjectJSON([]byte(`{`), []byte(`{}`), []byte(`{}`))
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "decode original")
 	})
 
+	t.Run("When the fetched JSON is invalid, it should return an error", func(t *testing.T) {
+		_, err := mergeEditedObjectJSON([]byte(`{}`), []byte(`{`), []byte(`{}`))
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "decode fetched")
+	})
+
 	t.Run("When the edited JSON is invalid, it should return an error", func(t *testing.T) {
-		_, err := mergeObjectJSON([]byte(`{}`), []byte(`{`))
+		_, err := mergeEditedObjectJSON([]byte(`{}`), []byte(`{}`), []byte(`{`))
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "decode edited")
 	})
@@ -56,7 +125,20 @@ func TestMergeObjectJSON(t *testing.T) {
 
 func TestMergePutBundleFromSource(t *testing.T) {
 	t.Run("When the GET source has HostedCluster and NodePools, it should merge edited fields", func(t *testing.T) {
-		source := []byte(`{"hostedCluster":{"metadata":{"name":"example","resourceVersion":"1"},"spec":{"infraID":"old","unknown":"stay"}},"nodePools":[{"metadata":{"name":"workers","resourceVersion":"2"},"spec":{"replicas":1,"clusterName":"example"}}]}`)
+		fetched := &ResourceBundle{
+			HostedCluster: &hypershiftv1beta1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", ResourceVersion: "1"},
+				Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "old"},
+			},
+			NodePools: []hypershiftv1beta1.NodePool{{
+				ObjectMeta: metav1.ObjectMeta{Name: "workers", ResourceVersion: "2"},
+				Spec: hypershiftv1beta1.NodePoolSpec{
+					ClusterName: "example",
+					Replicas:    ptr.To(int32(1)),
+				},
+			}},
+			getSource: []byte(`{"hostedCluster":{"metadata":{"name":"example","resourceVersion":"1"},"spec":{"infraID":"old","unknown":"stay"}},"nodePools":[{"metadata":{"name":"workers","resourceVersion":"2"},"spec":{"replicas":1,"clusterName":"example"}}]}`),
+		}
 		put := &ResourceBundle{
 			HostedCluster: &hypershiftv1beta1.HostedCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "example", ResourceVersion: "1"},
@@ -71,7 +153,7 @@ func TestMergePutBundleFromSource(t *testing.T) {
 			}},
 		}
 		summary := editChangeSummary{hostedCluster: true, nodePools: []string{"workers"}}
-		require.NoError(t, mergePutBundleFromSource(source, put, summary))
+		require.NoError(t, mergePutBundleFromSource(fetched, put, summary))
 		require.Equal(t, "new", put.HostedCluster.Spec.InfraID)
 		require.Equal(t, int32(3), *put.NodePools[0].Spec.Replicas)
 		require.Equal(t, "example", put.HostedCluster.Name)
@@ -83,8 +165,38 @@ func TestMergePutBundleFromSource(t *testing.T) {
 		require.Contains(t, string(raw), `"unknown":"stay"`)
 	})
 
+	t.Run("When the edit deletes a field, it should stay deleted in the PUT wire", func(t *testing.T) {
+		fetched := &ResourceBundle{
+			HostedCluster: &hypershiftv1beta1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "example",
+					ResourceVersion: "1",
+					Labels:          map[string]string{"team": "x"},
+				},
+				Spec: hypershiftv1beta1.HostedClusterSpec{InfraID: "old"},
+			},
+			getSource: []byte(`{"hostedCluster":{"metadata":{"name":"example","resourceVersion":"1","labels":{"team":"x"}},"spec":{"infraID":"old","unknown":"stay"}}}`),
+		}
+		put := &ResourceBundle{
+			HostedCluster: &hypershiftv1beta1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", ResourceVersion: "1"},
+				Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "new"},
+			},
+		}
+		summary := editChangeSummary{hostedCluster: true}
+		require.NoError(t, mergePutBundleFromSource(fetched, put, summary))
+		require.Empty(t, put.HostedCluster.Labels)
+		require.NotContains(t, string(put.hostedClusterWire), `"team"`)
+		require.Contains(t, string(put.hostedClusterWire), `"infraID":"new"`)
+		require.Contains(t, string(put.hostedClusterWire), `"unknown":"stay"`)
+
+		raw, err := json.Marshal(put)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), `"team":"x"`)
+	})
+
 	t.Run("When the GET source JSON is invalid, it should return an error", func(t *testing.T) {
-		err := mergePutBundleFromSource([]byte(`{`), &ResourceBundle{}, editChangeSummary{hostedCluster: true})
+		err := mergePutBundleFromSource(&ResourceBundle{getSource: []byte(`{`)}, &ResourceBundle{}, editChangeSummary{hostedCluster: true})
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "decode GET source")
 	})

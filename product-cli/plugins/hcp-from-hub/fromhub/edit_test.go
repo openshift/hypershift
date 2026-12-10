@@ -663,6 +663,76 @@ func TestRunEdit(t *testing.T) {
 	t.Run("When the proxy PUT fails with 5xx, it should fail fast without re-GET retries", testRunEditPut5xxFailsFast)
 	t.Run("When the user closes the editor after a rejected PUT, it should return an error", testRunEditCloseAfterPUTRejection)
 	t.Run("When the edited file has no effective changes, it should stop", testRunEditNoEffectiveChanges)
+	t.Run("When the editor deletes a field, it should stay deleted in the PUT wire", testRunEditDeletedFieldStaysDeleted)
+}
+
+func testRunEditDeletedFieldStaysDeleted(t *testing.T) {
+	// The fetched HostedCluster has two labels; the user deletes "team" and
+	// keeps "keep". The PUT wire must drop "team", keep "keep", keep the
+	// resourceVersion, and still preserve the unknown-to-the-CLI field.
+	editedYAML := `apiVersion: hypershift.openshift.io/v1beta1
+kind: HostedCluster
+metadata:
+  name: example
+  namespace: clusters
+  labels:
+    keep: "yes"
+spec:
+  infraID: infra-1
+`
+	stubOpenInEditor(t, []byte(editedYAML), true)
+
+	var putHostedCluster string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isHostingVersionMetadataRequest(r) {
+			writeHostingVersionMetadataOK(w)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostedCluster": map[string]any{
+					"apiVersion": "hypershift.openshift.io/v1beta1",
+					"kind":       "HostedCluster",
+					"metadata": map[string]any{
+						"name":            "example",
+						"namespace":       "clusters",
+						"resourceVersion": "9",
+						"labels":          map[string]any{"team": "x", "keep": "yes"},
+					},
+					"spec": map[string]any{"infraID": "infra-1", "unknownFuture": "stay"},
+				},
+			})
+		case http.MethodPut:
+			var body map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			putHostedCluster = string(body["hostedCluster"])
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetOut(&out)
+	err := runEdit(cmd, &Options{
+		testProxyURL:   server.URL,
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, "example", true)
+	require.NoError(t, err)
+	require.NotEmpty(t, putHostedCluster)
+	require.NotContains(t, putHostedCluster, `"team"`)
+	require.Contains(t, putHostedCluster, `"keep":"yes"`)
+	require.Contains(t, putHostedCluster, `"unknownFuture":"stay"`)
+	require.Contains(t, putHostedCluster, `"resourceVersion":"9"`)
+	require.Contains(t, out.String(), "hostedcluster edited")
 }
 
 func readConflictDraftPath(t *testing.T, err error) string {
@@ -842,6 +912,11 @@ func testRunEditCloseAfterPUTRejection(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "rejected the last save")
 	require.Contains(t, err.Error(), "400")
+	require.Contains(t, err.Error(), "unsaved draft written to")
+	draftPath := strings.SplitN(err.Error(), "unsaved draft written to ", 2)[1]
+	t.Cleanup(func() {
+		_ = os.Remove(draftPath)
+	})
 }
 
 func testRunEditNoEffectiveChanges(t *testing.T) {

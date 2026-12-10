@@ -10,6 +10,8 @@
 package fromhub
 
 import (
+	"net/http"
+
 	cliversion "github.com/openshift/hypershift/cmd/version"
 
 	"github.com/spf13/cobra"
@@ -26,6 +28,13 @@ type Options struct {
 	// client instead of the hub kube-apiserver. Unit tests use this with
 	// httptest.Server.
 	testProxyURL string
+
+	// httpClient and proxyHost cache the built proxy client, so poll loops and
+	// edit retries reuse one connection pool instead of re-reading the
+	// kubeconfig and rebuilding the TLS transport (which re-runs exec
+	// credential plugins) on every request. Built lazily by buildHTTPClient.
+	httpClient *http.Client
+	proxyHost  string
 }
 
 // NewCommand returns the cobra.Command for 'hcp from-hub'.
