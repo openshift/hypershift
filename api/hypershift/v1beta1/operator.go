@@ -394,6 +394,23 @@ type IngressOperatorSpec struct {
 	//
 	// +optional
 	DefaultCertificate IngressDefaultCertificateReference `json:"defaultCertificate,omitzero"`
+
+	// disableDefaultIngressController when true prevents HyperShift from creating
+	// the default catch-all IngressController in the hosted cluster.
+	// The Ingress capability must still be enabled for the guest ingress operator to run.
+	// This field only prevents creation; it does not delete an existing default IngressController.
+	// When unset or false, the default IngressController is deployed.
+	//
+	// The field is a creation-time decision for the platform that creates the
+	// HostedCluster: once the default IngressController has been deployed (field
+	// unset or false), the field cannot be set to true anymore, because the
+	// existing controller may already accept customer routes and its
+	// reconciliation (including the default certificate) must continue. It may
+	// only change from true to false (or be unset), which deploys the default
+	// IngressController if it does not exist yet.
+	//
+	// +optional
+	DisableDefaultIngressController bool `json:"disableDefaultIngressController,omitempty"` // nolint:kubeapilinter
 }
 
 // IngressDefaultCertificateReference contains a reference to a TLS Secret
