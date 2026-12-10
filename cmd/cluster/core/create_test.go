@@ -266,6 +266,8 @@ func TestCreateCluster(t *testing.T) {
 
 	hostedCluster := &hyperv1.HostedCluster{}
 	g.Expect(createdObjects.Get(t.Context(), crclient.ObjectKey{Namespace: opts.Namespace, Name: opts.Name}, hostedCluster)).To(Succeed())
+
+	t.Run("management capability preflight", testCreateClusterCapabilityPreflight)
 }
 
 func TestValidatedCreateOptionsComplete(t *testing.T) {

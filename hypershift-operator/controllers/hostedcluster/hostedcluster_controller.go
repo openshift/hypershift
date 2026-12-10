@@ -5038,6 +5038,9 @@ func (r *HostedClusterReconciler) reconcileClusterPrometheusRBAC(ctx context.Con
 
 func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx context.Context, hc *hyperv1.HostedCluster) error {
 	var errs []error
+	if err := r.validateConsoleWithoutIngress(ctx, hc); err != nil {
+		errs = append(errs, err)
+	}
 	for _, svc := range hc.Spec.Services {
 		if svc.Type == hyperv1.Route && !r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute) {
 			errs = append(errs, fmt.Errorf("cluster does not support Routes, but service %q is exposed via a Route", svc.Service))
@@ -5093,6 +5096,47 @@ func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx conte
 	}
 
 	return utilerrors.NewAggregate(errs)
+}
+
+// consoleWithoutIngressFixedReleases lists the first verified guest payload
+// version in each release stream. Add entries after verifying payloads that
+// include the fix in openshift/console-operator#1263.
+var consoleWithoutIngressFixedReleases = []semver.Version{
+	semver.MustParse("5.2.0-0"), // TEST ONLY
+}
+
+func (r *HostedClusterReconciler) validateConsoleWithoutIngress(ctx context.Context, hc *hyperv1.HostedCluster) error {
+	caps := hc.Spec.Capabilities
+	if capabilities.IsIngressCapabilityEnabled(caps) || slices.Contains(caps.Disabled, hyperv1.ConsoleCapability) {
+		return nil
+	}
+
+	pullSecret, err := hyperutil.GetPullSecretBytes(ctx, r.Client, hc)
+	if err != nil {
+		return fmt.Errorf("checking whether the guest release supports Console with Ingress disabled: %w", err)
+	}
+	image := hc.Spec.Release.Image
+	release, err := r.RegistryProvider.GetReleaseProvider().Lookup(ctx, image, pullSecret)
+	if err != nil {
+		return fmt.Errorf("looking up guest release image %q for Console compatibility: %w", image, err)
+	}
+	version, err := semver.Parse(release.Version())
+	if err != nil {
+		return fmt.Errorf("parsing guest release version %q for Console compatibility: %w", release.Version(), err)
+	}
+	if !supportsConsoleWithoutIngress(version, consoleWithoutIngressFixedReleases) {
+		return fmt.Errorf("guest release %s (image %q) is not verified to support Console with Ingress disabled; use a guest release that contains the fix, keep Ingress enabled, or disable both Ingress and Console", version, image)
+	}
+	return nil
+}
+
+func supportsConsoleWithoutIngress(version semver.Version, firstFixedReleases []semver.Version) bool {
+	for _, firstFixed := range firstFixedReleases {
+		if version.Major == firstFixed.Major && version.Minor == firstFixed.Minor && version.GTE(firstFixed) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateLabels(hc *hyperv1.HostedCluster) []error {

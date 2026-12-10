@@ -1119,6 +1119,9 @@ func CreateCluster(ctx context.Context, rawOpts *RawCreateOptions, rawPlatform P
 	if err != nil {
 		return err
 	}
+	if err := opts.validateManagementClusterCapabilities(ctx, clientProvider); err != nil {
+		return err
+	}
 
 	platform, err := completer.Complete(ctx, opts)
 	if err != nil {
