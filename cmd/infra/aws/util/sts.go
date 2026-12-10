@@ -15,6 +15,16 @@ import (
 	"github.com/aws/smithy-go/middleware"
 )
 
+// defaultSTSRegion is the region used for the AssumeRole request when no region is passed and
+// none is configured in the environment or shared config.
+const defaultSTSRegion = "us-east-1"
+
+// NewSTSSession assumes roleArn with assumeRoleCreds and returns a config that uses the assumed
+// role credentials and the HyperShift user agent for agent.
+//
+// The AssumeRole request is sent to region when it is set, else to the region configured in the
+// environment or shared config, else to defaultSTSRegion. The returned config uses region when it
+// is set, else the region configured in the environment or shared config, which may be empty.
 func NewSTSSession(ctx context.Context, agent, roleArn, region string, assumeRoleCreds *aws.Credentials) (*aws.Config, error) {
 	if assumeRoleCreds == nil {
 		return nil, fmt.Errorf("assumeRoleCreds cannot be nil")
@@ -26,18 +36,24 @@ func NewSTSSession(ctx context.Context, agent, roleArn, region string, assumeRol
 		return nil, fmt.Errorf("agent cannot be empty")
 	}
 
-	cfg, err := config.LoadDefaultConfig(ctx,
+	// The STS client cannot resolve an endpoint without a region.
+	assumeRoleOptions := []func(*config.LoadOptions) error{
 		config.WithCredentialsProvider(credentials.StaticCredentialsProvider{
 			Value: *assumeRoleCreds,
 		}),
-	)
+		config.WithDefaultRegion(defaultSTSRegion),
+	}
+	if region != "" {
+		assumeRoleOptions = append(assumeRoleOptions, config.WithRegion(region))
+	}
+	cfg, err := config.LoadDefaultConfig(ctx, assumeRoleOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config: %w", err)
 	}
 
 	assumedCreds, err := supportawsutil.AssumeRole(ctx, cfg, agent, roleArn)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("STS region %s: %w", cfg.Region, err)
 	}
 
 	var loadOptions []func(*config.LoadOptions) error
