@@ -9871,10 +9871,15 @@ spec:
                                 service.beta.kubernetes.io/aws-load-balancer-target-group,
                                 service.beta.kubernetes.io/azure-load-balancer-ipv,
                                 service.beta.kubernetes.io/azure-load-balancer-resource-group,
-                                networking.gke.io/, cis.f5.com/, lbipam.cilium.io/ and
-                                loadbalancer.openstack.org/. The networking.gke.io/load-balancer-type
-                                annotation is not allowed because it controls whether the load
-                                balancer is internal or external. Annotation keys are limited to 317
+                                networking.gke.io/, cis.f5.com/, lbipam.cilium.io/,
+                                loadbalancer.openstack.org/,
+                                service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-lb-name,
+                                service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-subnets and
+                                service.kubernetes.io/ibm-load-balancer-cloud-provider-zone.
+                                The networking.gke.io/load-balancer-type annotation is not allowed
+                                because it controls whether the load balancer is internal or external;
+                                for the same reason, the IBM Cloud ip-type annotation is not accepted.
+                                Annotation keys are limited to 317
                                 characters. The name segment must start and end with an alphanumeric
                                 character and is limited to 63 characters.
                                 Values are limited to 253 characters.
@@ -9897,7 +9902,10 @@ spec:
                                   || k.startsWith('service.beta.kubernetes.io/azure-load-balancer-resource-group')
                                   || (k.startsWith('networking.gke.io/') && k != 'networking.gke.io/load-balancer-type')
                                   || k.startsWith('cis.f5.com/') || k.startsWith('lbipam.cilium.io/')
-                                  || k.startsWith('loadbalancer.openstack.org/'))
+                                  || k.startsWith('loadbalancer.openstack.org/') ||
+                                  k.startsWith('service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-lb-name')
+                                  || k.startsWith('service.kubernetes.io/ibm-load-balancer-cloud-provider-vpc-subnets')
+                                  || k.startsWith('service.kubernetes.io/ibm-load-balancer-cloud-provider-zone'))
                               - message: annotation keys must be at most 317 characters
                                 rule: self.all(k, size(k) <= 317)
                               - message: 'annotation keys must be valid qualified
