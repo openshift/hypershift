@@ -122,6 +122,16 @@ func TestUpdateRunsAWSIdentityCheckDuringDeletion(t *testing.T) {
 
 }
 
+func webIdentityError(code, message string) error {
+	return &smithy.OperationError{
+		ServiceID: "EC2", OperationName: "DescribeVpcEndpoints",
+		Err: fmt.Errorf("failed to retrieve credentials: %w", &smithy.OperationError{
+			ServiceID: "STS", OperationName: "AssumeRoleWithWebIdentity",
+			Err: &smithy.GenericAPIError{Code: code, Message: message},
+		}),
+	}
+}
+
 func TestClassifyIdentityProviderError(t *testing.T) {
 	testCases := []struct {
 		name            string
@@ -132,41 +142,43 @@ func TestClassifyIdentityProviderError(t *testing.T) {
 		expectedMessage string
 	}{
 		{
-			name: "When error wraps STS AccessDenied without roleARN, it should return False with InvalidIdentityProvider",
-			err: fmt.Errorf("operation error EC2: DescribeVpcEndpoints, %w",
-				fmt.Errorf("failed to retrieve credentials, %w",
-					&smithy.GenericAPIError{Code: "AccessDenied", Message: "Not authorized"})),
+			name:            "When error wraps STS AccessDenied without roleARN, it should return False with InvalidIdentityProvider",
+			err:             webIdentityError("AccessDenied", "Not authorized"),
 			expectedStatus:  metav1.ConditionFalse,
 			expectedReason:  hyperv1.InvalidIdentityProvider,
 			expectedMessage: "AWS identity provider validation failed: AccessDenied: Not authorized",
 		},
 		{
-			name: "When error wraps STS AccessDenied with roleARN, it should include control plane operator role context",
-			err: fmt.Errorf("operation error EC2: DescribeVpcEndpoints, %w",
-				fmt.Errorf("failed to retrieve credentials, %w",
-					&smithy.GenericAPIError{Code: "AccessDenied", Message: "Not authorized"})),
+			name:            "When error wraps STS AccessDenied with roleARN, it should include control plane operator role context",
+			err:             webIdentityError("AccessDenied", "Not authorized"),
 			roleARN:         "arn:aws:iam::123456789012:role/my-cpo-role",
 			expectedStatus:  metav1.ConditionFalse,
 			expectedReason:  hyperv1.InvalidIdentityProvider,
 			expectedMessage: "AWS identity provider validation failed for control plane operator role arn:aws:iam::123456789012:role/my-cpo-role: AccessDenied: Not authorized",
 		},
 		{
-			name: "When error wraps STS IDPRejectedClaim, it should return False with InvalidIdentityProvider",
-			err: fmt.Errorf("operation error EC2: DescribeVpcEndpoints, %w",
-				fmt.Errorf("failed to retrieve credentials, %w",
-					&smithy.GenericAPIError{Code: "IDPRejectedClaim", Message: "claim rejected"})),
+			name:            "When error wraps STS IDPRejectedClaim, it should return False with InvalidIdentityProvider",
+			err:             webIdentityError("IDPRejectedClaim", "claim rejected"),
 			expectedStatus:  metav1.ConditionFalse,
 			expectedReason:  hyperv1.InvalidIdentityProvider,
 			expectedMessage: "AWS identity provider validation failed: IDPRejectedClaim: claim rejected",
 		},
 		{
-			name: "When error wraps STS ExpiredTokenException, it should return False with InvalidIdentityProvider",
-			err: fmt.Errorf("operation error EC2: DescribeVpcEndpoints, %w",
-				fmt.Errorf("failed to retrieve credentials, %w",
-					&smithy.GenericAPIError{Code: "ExpiredTokenException", Message: "token expired"})),
-			expectedStatus:  metav1.ConditionFalse,
-			expectedReason:  hyperv1.InvalidIdentityProvider,
-			expectedMessage: "AWS identity provider validation failed: ExpiredTokenException: token expired",
+			name:            "When the STS token has expired, it should return Unknown so cleanup can retry",
+			err:             webIdentityError("ExpiredTokenException", "token expired"),
+			expectedStatus:  metav1.ConditionUnknown,
+			expectedReason:  hyperv1.AWSErrorReason,
+			expectedMessage: "Cannot validate AWS identity provider: ExpiredTokenException: token expired",
+		},
+		{
+			name: "When EC2 itself returns AccessDenied, it should not classify the identity provider as invalid",
+			err: &smithy.OperationError{
+				ServiceID: "EC2", OperationName: "DescribeVpcEndpoints",
+				Err: &smithy.GenericAPIError{Code: "AccessDenied", Message: "Not authorized"},
+			},
+			expectedStatus:  metav1.ConditionUnknown,
+			expectedReason:  hyperv1.AWSErrorReason,
+			expectedMessage: "Cannot validate AWS identity provider: AccessDenied: Not authorized",
 		},
 		{
 			name: "When error wraps InvalidIdentityToken, it should return Unknown with AWSErrorReason",
@@ -245,12 +257,10 @@ func TestClassifyIdentityProviderError(t *testing.T) {
 // the core property that prevents the controller from churning the condition
 // on every reconcile loop.
 func TestClassifyIdentityProviderErrorMessageStability(t *testing.T) {
-	// Simulate the real SDK error chain: OperationError → ResponseError → GenericAPIError.
-	// ResponseError.Error() embeds the RequestID, but errors.As finds the inner
-	// GenericAPIError whose ErrorCode()/ErrorMessage() are stable.
+	// Simulate per-request metadata wrapping the SDK credential exchange error.
 	makeError := func(requestID string) error {
-		inner := &smithy.GenericAPIError{Code: "AccessDenied", Message: "Not authorized to perform sts:AssumeRoleWithWebIdentity"}
-		return fmt.Errorf("operation error EC2: DescribeVpcEndpoints, https response error StatusCode: 403, RequestID: %s, %w", requestID, inner)
+		return fmt.Errorf("https response error StatusCode: 403, RequestID: %s: %w", requestID,
+			webIdentityError("AccessDenied", "Not authorized to perform sts:AssumeRoleWithWebIdentity"))
 	}
 
 	_, _, msg1 := classifyIdentityProviderError(makeError("aaaaaaaa-1111-1111-1111-aaaaaaaaaaaa"), "")
@@ -294,7 +304,7 @@ func TestAWSHealthCheckIdentityProviderWithMockEC2(t *testing.T) {
 		},
 		{
 			name:             "When DescribeVpcEndpoints returns STS AccessDenied, it should set condition False with InvalidIdentityProvider",
-			describeErr:      &smithy.GenericAPIError{Code: "AccessDenied", Message: "Not authorized"},
+			describeErr:      webIdentityError("AccessDenied", "Not authorized"),
 			expectedStatus:   metav1.ConditionFalse,
 			expectedReason:   hyperv1.InvalidIdentityProvider,
 			expectedErrNil:   false,
@@ -302,7 +312,7 @@ func TestAWSHealthCheckIdentityProviderWithMockEC2(t *testing.T) {
 		},
 		{
 			name:        "When DescribeVpcEndpoints returns STS AccessDenied with RolesRef, it should include role ARN in message",
-			describeErr: &smithy.GenericAPIError{Code: "AccessDenied", Message: "Not authorized"},
+			describeErr: webIdentityError("AccessDenied", "Not authorized"),
 			hcpSpec: hyperv1.HostedControlPlaneSpec{
 				Platform: hyperv1.PlatformSpec{
 					Type: hyperv1.AWSPlatform,
@@ -319,10 +329,10 @@ func TestAWSHealthCheckIdentityProviderWithMockEC2(t *testing.T) {
 			messageSubstring: "for control plane operator role arn:aws:iam::111111111111:role/test-cpo-role:",
 		},
 		{
-			name:             "When DescribeVpcEndpoints returns STS ExpiredTokenException, it should set condition False with InvalidIdentityProvider",
-			describeErr:      &smithy.GenericAPIError{Code: "ExpiredTokenException", Message: "token expired"},
-			expectedStatus:   metav1.ConditionFalse,
-			expectedReason:   hyperv1.InvalidIdentityProvider,
+			name:             "When DescribeVpcEndpoints returns STS ExpiredTokenException, it should set condition Unknown",
+			describeErr:      webIdentityError("ExpiredTokenException", "token expired"),
+			expectedStatus:   metav1.ConditionUnknown,
+			expectedReason:   hyperv1.AWSErrorReason,
 			expectedErrNil:   false,
 			messageSubstring: "ExpiredTokenException",
 		},

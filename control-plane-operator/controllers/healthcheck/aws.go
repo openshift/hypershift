@@ -11,6 +11,7 @@ import (
 	supportawsutil "github.com/openshift/hypershift/support/awsutil"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -73,9 +74,9 @@ func awsHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedCont
 //     discovery keys due to network/firewall/latency).
 //   - IDPCommunicationError: STS could not reach the identity provider; often
 //     a transient network condition per AWS documentation.
+//   - ExpiredTokenException: the service account token can be refreshed.
 var stsAuthErrorCodes = sets.New[string](
 	supportawsutil.AccessDenied,
-	supportawsutil.ExpiredTokenException,
 	supportawsutil.IDPRejectedClaim,
 )
 
@@ -103,7 +104,7 @@ func classifyIdentityProviderError(err error, roleARN string) (metav1.ConditionS
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
 		code := apiErr.ErrorCode()
-		if stsAuthErrorCodes.Has(code) {
+		if stsAuthErrorCodes.Has(code) && isWebIdentityRoleAssumptionError(err) {
 			msg := fmt.Sprintf("AWS identity provider validation failed: %s: %s", code, apiErr.ErrorMessage())
 			if roleARN != "" {
 				msg = fmt.Sprintf("AWS identity provider validation failed for control plane operator role %s: %s: %s", roleARN, code, apiErr.ErrorMessage())
@@ -120,4 +121,16 @@ func classifyIdentityProviderError(err error, roleARN string) (metav1.ConditionS
 	// blip, etc. Sanitize defensively to strip any request IDs.
 	return metav1.ConditionUnknown, hyperv1.StatusUnknownReason,
 		fmt.Sprintf("Cannot validate AWS identity provider: %s", requestIDPattern.ReplaceAllString(err.Error(), ""))
+}
+
+func isWebIdentityRoleAssumptionError(err error) bool {
+	// An EC2 operation can wrap an STS operation when retrieving credentials fails.
+	var opErr *smithy.OperationError
+	for errors.As(err, &opErr) {
+		if opErr.Service() == sts.ServiceID && opErr.Operation() == "AssumeRoleWithWebIdentity" {
+			return true
+		}
+		err = opErr.Unwrap()
+	}
+	return false
 }

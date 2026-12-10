@@ -445,7 +445,27 @@ func (r *HostedControlPlaneReconciler) reconcileDeletion(ctx context.Context, ho
 	condition := metav1.Condition{
 		Type: string(hyperv1.AWSDefaultSecurityGroupDeleted),
 	}
-	if shouldCleanupCloudResources(r.Log, hostedControlPlane) {
+	cleanupRequested := hostedControlPlane.Annotations[hyperv1.CleanupCloudResourcesAnnotation] == "true"
+	if cleanupRequested && hasInvalidAWSIdentityProvider(hostedControlPlane) {
+		const message = "Skipping AWS cloud resource cleanup because the identity provider is invalid; AWS resource deletion remains unverified"
+		if err := statuspatching.PatchStatus(ctx, r.Client, hostedControlPlane, func() error {
+			if hasInvalidAWSIdentityProvider(hostedControlPlane) && !meta.IsStatusConditionTrue(hostedControlPlane.Status.Conditions, condition.Type) {
+				meta.SetStatusCondition(&hostedControlPlane.Status.Conditions, metav1.Condition{
+					Type:    condition.Type,
+					Status:  metav1.ConditionFalse,
+					Reason:  hyperv1.CloudResourcesCleanupSkippedReason,
+					Message: message,
+				})
+			}
+			return nil
+		}); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to record skipped AWS cloud resource cleanup: %w", err)
+		}
+		if !hasInvalidAWSIdentityProvider(hostedControlPlane) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		r.Log.Info(message)
+	} else if cleanupRequested {
 		if code, destroyErr := r.destroyAWSDefaultSecurityGroup(ctx, hostedControlPlane); destroyErr != nil {
 			condition.Message = "failed to delete AWS default security group"
 			if code == supportawsutil.DependencyViolation {
@@ -2984,14 +3004,6 @@ func (r *HostedControlPlaneReconciler) etcdStatefulSetCondition(ctx context.Cont
 	}, nil
 }
 
-func shouldCleanupCloudResources(log logr.Logger, hcp *hyperv1.HostedControlPlane) bool {
-	if msg, isValid := hasValidCloudCredentials(hcp); !isValid {
-		log.Info("Skipping hosted cluster cloud resources cleanup", "reason", msg)
-		return false
-	}
-	return hcp.Annotations[hyperv1.CleanupCloudResourcesAnnotation] == "true"
-}
-
 func (r *HostedControlPlaneReconciler) removeCloudResources(ctx context.Context, hcp *hyperv1.HostedControlPlane) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
 	log.Info("Removing cloud resources")
@@ -3096,8 +3108,7 @@ func (r *HostedControlPlaneReconciler) deleteAWSEndpointServices(ctx context.Con
 
 	// The hypershift-operator gates its cleanup on GetCredentialStatus, which needs both
 	// ValidOIDCConfiguration and ValidAWSIdentityProvider. We only have ValidAWSIdentityProvider on
-	// the HCP (ValidOIDCConfiguration is a HostedCluster-level condition), so we key off that alone,
-	// like the other HCP credential checks here (hasValidCloudCredentials, security group creation).
+	// the HCP (ValidOIDCConfiguration is a HostedCluster-level condition), so we key off that alone.
 	// Skip only when it is explicitly False; Unknown or missing still tries, since cleanup is best effort.
 	if cond := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidAWSIdentityProvider)); cond != nil && cond.Status == metav1.ConditionFalse {
 		log.Info("Skipping AWSEndpointService cleanup because the AWS identity provider is invalid", "reason", cond.Reason)
@@ -3631,15 +3642,9 @@ func (r *HostedControlPlaneReconciler) destroyAWSDefaultSecurityGroup(ctx contex
 	return "", nil
 }
 
-func hasValidCloudCredentials(hcp *hyperv1.HostedControlPlane) (string, bool) {
-	if hcp.Spec.Platform.Type != hyperv1.AWSPlatform {
-		return "", true
-	}
-	validIdentityProvider := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidAWSIdentityProvider))
-	if validIdentityProvider != nil && validIdentityProvider.Status != metav1.ConditionTrue {
-		return "Invalid AWS identity provider", false
-	}
-	return "", true
+func hasInvalidAWSIdentityProvider(hcp *hyperv1.HostedControlPlane) bool {
+	return hcp.Spec.Platform.Type == hyperv1.AWSPlatform &&
+		meta.IsStatusConditionFalse(hcp.Status.Conditions, string(hyperv1.ValidAWSIdentityProvider))
 }
 
 func (r *HostedControlPlaneReconciler) defaultGetGuestToken(ctx context.Context, hcp *hyperv1.HostedControlPlane) (string, error) {
