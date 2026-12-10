@@ -5578,9 +5578,31 @@ func TestReconcileDeletion(t *testing.T) {
 	tests := []struct {
 		name           string
 		setupEC2Mock   func(*gomock.Controller) *awsapi.MockEC2API
+		identityStatus metav1.ConditionStatus
 		wantErr        bool
 		wantCondStatus metav1.ConditionStatus
+		wantCondReason string
 	}{
+		{
+			name:           "When AWS identity is invalid, it should record skipped cloud cleanup and remove the finalizer",
+			identityStatus: metav1.ConditionFalse,
+			setupEC2Mock:   awsapi.NewMockEC2API,
+			wantCondStatus: metav1.ConditionFalse,
+			wantCondReason: hyperv1.CloudResourcesCleanupSkippedReason,
+		},
+		{
+			name:           "When AWS identity is unknown and AWS is temporarily unavailable, it should retry cleanup",
+			identityStatus: metav1.ConditionUnknown,
+			setupEC2Mock: func(mockCtrl *gomock.Controller) *awsapi.MockEC2API {
+				m := awsapi.NewMockEC2API(mockCtrl)
+				m.EXPECT().DescribeSecurityGroups(gomock.Any(), gomock.Any()).Return(nil,
+					&smithy.GenericAPIError{Code: "IDPCommunicationError", Message: "temporarily unavailable"})
+				return m
+			},
+			wantErr:        true,
+			wantCondStatus: metav1.ConditionFalse,
+			wantCondReason: hyperv1.AWSErrorReason,
+		},
 		{
 			name: "When destroyAWSDefaultSecurityGroup returns UnauthorizedOperation, it should skip gracefully and not return error",
 			setupEC2Mock: func(mockCtrl *gomock.Controller) *awsapi.MockEC2API {
@@ -5668,10 +5690,13 @@ func TestReconcileDeletion(t *testing.T) {
 			mockCtrl := gomock.NewController(t)
 			mockEC2 := tt.setupEC2Mock(mockCtrl)
 
+			now := metav1.Now()
 			hcp := &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-hcp",
-					Namespace: "test-ns",
+					Name:              "test-hcp",
+					Namespace:         "test-ns",
+					DeletionTimestamp: &now,
+					Finalizers:        []string{finalizer, "test.example.com/keep-object"},
 					Annotations: map[string]string{
 						hyperv1.CleanupCloudResourcesAnnotation: "true",
 					},
@@ -5692,6 +5717,13 @@ func TestReconcileDeletion(t *testing.T) {
 						},
 					},
 				},
+			}
+			if tt.identityStatus != "" {
+				hcp.Status.Conditions = []metav1.Condition{{
+					Type:   string(hyperv1.ValidAWSIdentityProvider),
+					Status: tt.identityStatus,
+					Reason: "TestIdentityStatus",
+				}}
 			}
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(api.Scheme).
@@ -5723,6 +5755,14 @@ func TestReconcileDeletion(t *testing.T) {
 			cond := meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.AWSDefaultSecurityGroupDeleted))
 			g.Expect(cond).ToNot(BeNil())
 			g.Expect(cond.Status).To(Equal(tt.wantCondStatus))
+			if tt.wantCondReason != "" {
+				g.Expect(cond.Reason).To(Equal(tt.wantCondReason))
+			}
+			if tt.wantErr {
+				g.Expect(updated.Finalizers).To(ContainElement(finalizer))
+			} else {
+				g.Expect(updated.Finalizers).To(Equal([]string{"test.example.com/keep-object"}))
+			}
 		})
 	}
 

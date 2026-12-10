@@ -74,7 +74,7 @@ func (hcu *HealthCheckUpdater) update(ctx context.Context) error {
 	// NOTE: generic health checks (if added in the future) should be gated
 	// behind hostedControlPlane.DeletionTimestamp.IsZero(). Platform-specific
 	// credential checks below must keep running during deletion so that
-	// shouldCleanupCloudResources() sees an up-to-date ValidAWSIdentityProvider
+	// the deletion reconciler sees an up-to-date ValidAWSIdentityProvider
 	// condition.
 	if hostedControlPlane.Spec.Platform.Type == hyperv1.AWSPlatform {
 		// This is the best effort ping to the identity provider
