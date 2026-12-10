@@ -63,22 +63,37 @@ func main() {
 
 	defer cancel()
 
+	// Install the SIGINT handler before plugin dispatch: once a plugin runs it
+	// owns the terminal and handles its own signals through the shared console
+	// (on Windows it runs as a child process, since the process cannot be
+	// replaced there), and hcp must survive Ctrl+C while it waits for the
+	// plugin's exit status instead of exiting and leaving the child running
+	// detached. The "Aborted" handler below is only started for built-in
+	// commands; while a plugin runs, nobody reads the channel, so hcp stays
+	// put and the plugin decides what Ctrl+C does.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT)
+
 	cmd.AddCommand(create.NewCommand())
 	cmd.AddCommand(destroy.NewCommand())
 	cmd.AddCommand(cliversion.NewVersionCommand())
 
 	// Commands that are not built in are dispatched to hcp-<name> plugin
-	// executables, for example "hcp from-hub" runs hcp-from-hub.
-	if found, err := plugin.HandleCommand(cmd, plugin.NewDefaultHandler(), os.Args[1:]); found {
+	// executables, for example "hcp from-hub" runs hcp-from-hub. Resolution
+	// errors (an invalid plugin name) are reported here too; only a plugin
+	// that is simply missing falls through to cobra's unknown-command error.
+	if found, err := plugin.HandleCommand(cmd, plugin.NewDefaultHandler(), os.Args[1:]); found || err != nil {
 		if err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "failed to run plugin %q: %v\n", plugin.Prefix+os.Args[1], err)
+			if found {
+				_, _ = fmt.Fprintf(os.Stderr, "failed to run plugin %q: %v\n", plugin.Prefix+os.Args[1], err)
+			} else {
+				_, _ = fmt.Fprintf(os.Stderr, "%v\n", err)
+			}
 			os.Exit(1)
 		}
 		return
 	}
 
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT)
 	go func() {
 		<-sigs
 		_, _ = fmt.Fprintln(os.Stderr, "\nAborted...")

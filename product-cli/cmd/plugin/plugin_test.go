@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,15 +16,21 @@ import (
 type fakeHandler struct {
 	plugins      map[string]string
 	executeErr   error
+	lookupErr    error
 	executedPath string
 	executedArgs []string
 	lookedUp     []string
 }
 
-func (f *fakeHandler) Lookup(name string) (string, bool) {
+func (f *fakeHandler) Lookup(name string) (string, error) {
 	f.lookedUp = append(f.lookedUp, name)
-	path, ok := f.plugins[name]
-	return path, ok
+	if path, ok := f.plugins[name]; ok {
+		return path, nil
+	}
+	if f.lookupErr != nil {
+		return "", f.lookupErr
+	}
+	return "", ErrNotFound
 }
 
 func (f *fakeHandler) Execute(executablePath string, args, _ []string) error {
@@ -47,6 +54,7 @@ func TestHandleCommand(t *testing.T) {
 		name             string
 		args             []string
 		executeErr       error
+		lookupErr        error
 		expectFound      bool
 		expectErr        bool
 		expectLookup     bool
@@ -93,6 +101,13 @@ func TestHandleCommand(t *testing.T) {
 			args:         []string{"not-installed"},
 			expectLookup: true,
 		},
+		{
+			name:         "When plugin resolution fails, it should return the error and not run the plugin",
+			args:         []string{"../evil"},
+			lookupErr:    fmt.Errorf("invalid plugin name %q", "../evil"),
+			expectErr:    true,
+			expectLookup: true,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -101,6 +116,7 @@ func TestHandleCommand(t *testing.T) {
 			handler := &fakeHandler{
 				plugins:    map[string]string{"from-hub": fromHubPath},
 				executeErr: tc.executeErr,
+				lookupErr:  tc.lookupErr,
 			}
 
 			found, err := HandleCommand(newTestRoot(), handler, tc.args)
@@ -145,9 +161,9 @@ func TestDefaultHandler_Lookup(t *testing.T) {
 		expected := writeExecutable(t, pathDir, "hcp-from-hub")
 		t.Setenv("PATH", pathDir)
 
-		path, found := (&DefaultHandler{searchDirs: []string{t.TempDir()}}).Lookup("from-hub")
+		path, err := (&DefaultHandler{searchDirs: []string{t.TempDir()}}).Lookup("from-hub")
 
-		g.Expect(found).To(BeTrue())
+		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(path).To(Equal(expected))
 	})
 
@@ -158,9 +174,9 @@ func TestDefaultHandler_Lookup(t *testing.T) {
 		expected := writeExecutable(t, selfDir, "hcp-from-hub")
 		t.Setenv("PATH", pathDir)
 
-		path, found := (&DefaultHandler{searchDirs: []string{selfDir}}).Lookup("from-hub")
+		path, err := (&DefaultHandler{searchDirs: []string{selfDir}}).Lookup("from-hub")
 
-		g.Expect(found).To(BeTrue())
+		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(path).To(Equal(expected))
 	})
 
@@ -173,21 +189,21 @@ func TestDefaultHandler_Lookup(t *testing.T) {
 		g.Expect(os.WriteFile(filepath.Join(pathDir, "hcp-from-hub"), []byte("data"), 0o644)).To(Succeed())
 		t.Setenv("PATH", pathDir)
 
-		_, found := (&DefaultHandler{}).Lookup("from-hub")
+		_, err := (&DefaultHandler{}).Lookup("from-hub")
 
-		g.Expect(found).To(BeFalse())
+		g.Expect(err).To(MatchError(ErrNotFound))
 	})
 
 	t.Run("When the plugin is not installed, it should not be found", func(t *testing.T) {
 		g := NewWithT(t)
 		t.Setenv("PATH", t.TempDir())
 
-		_, found := (&DefaultHandler{searchDirs: []string{t.TempDir()}}).Lookup("from-hub")
+		_, err := (&DefaultHandler{searchDirs: []string{t.TempDir()}}).Lookup("from-hub")
 
-		g.Expect(found).To(BeFalse())
+		g.Expect(err).To(MatchError(ErrNotFound))
 	})
 
-	t.Run("When the name would escape the search directories, it should not be found", func(t *testing.T) {
+	t.Run("When the name would escape the search directories, it should fail resolution with an invalid-name error", func(t *testing.T) {
 		g := NewWithT(t)
 		base := t.TempDir()
 		selfDir := filepath.Join(base, "bin")
@@ -198,8 +214,10 @@ func TestDefaultHandler_Lookup(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 
 		for _, name := range []string{"../evil", "/evil", "-evil", ""} {
-			_, found := (&DefaultHandler{searchDirs: []string{selfDir}}).Lookup(name)
-			g.Expect(found).To(BeFalse(), "name %q", name)
+			_, err := (&DefaultHandler{searchDirs: []string{selfDir}}).Lookup(name)
+			g.Expect(err).To(HaveOccurred(), "name %q", name)
+			g.Expect(err).ToNot(MatchError(ErrNotFound), "name %q", name)
+			g.Expect(err.Error()).To(ContainSubstring("invalid plugin name"), "name %q", name)
 		}
 	})
 }
