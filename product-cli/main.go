@@ -25,6 +25,7 @@ import (
 	"github.com/openshift/hypershift/product-cli/cmd/create"
 	"github.com/openshift/hypershift/product-cli/cmd/destroy"
 	"github.com/openshift/hypershift/product-cli/cmd/fromhub"
+	"github.com/openshift/hypershift/product-cli/cmd/plugin"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -46,7 +47,10 @@ func main() {
 	ctrl.SetLogger(newLogger())
 
 	cmd := &cobra.Command{
-		Use:              "hcp",
+		Use: "hcp",
+		Long: "hcp manages the lifecycle of HostedClusters.\n\n" +
+			"Commands that are not built in are run as plugins: \"hcp <name>\" executes an\n" +
+			"\"" + plugin.Prefix + "<name>\" binary found next to hcp or in $PATH (for example hcp-from-hub).",
 		SilenceUsage:     true,
 		TraverseChildren: true,
 
@@ -64,6 +68,16 @@ func main() {
 	cmd.AddCommand(destroy.NewCommand())
 	cmd.AddCommand(cliversion.NewVersionCommand())
 	cmd.AddCommand(fromhub.NewCommand())
+
+	// Commands that are not built in are dispatched to hcp-<name> plugin
+	// executables, for example "hcp from-hub" runs hcp-from-hub.
+	if found, err := plugin.HandleCommand(cmd, plugin.NewDefaultHandler(), os.Args[1:]); found {
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "failed to run plugin %q: %v\n", plugin.Prefix+os.Args[1], err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT)
