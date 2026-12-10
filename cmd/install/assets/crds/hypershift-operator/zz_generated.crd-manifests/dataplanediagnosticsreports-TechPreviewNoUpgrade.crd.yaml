@@ -2,7 +2,10 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    feature-gate.release.openshift.io/: "true"
+    api.openshift.io/merged-by-featuregates: "true"
+    include.release.openshift.io/ibm-cloud-managed: "true"
+    include.release.openshift.io/self-managed-high-availability: "true"
+    release.openshift.io/feature-set: TechPreviewNoUpgrade
   name: dataplanediagnosticsreports.hypershift.openshift.io
 spec:
   group: hypershift.openshift.io
@@ -18,7 +21,8 @@ spec:
       openAPIV3Schema:
         description: |-
           DataPlaneDiagnosticsReport configures and reports read-only checks for a hosted cluster's data plane.
-          The data-plane-diagnostics-report object lives in the hosted control plane namespace.
+          The diagnostics controller manages the data-plane-diagnostics-report object
+          in the hosted control plane namespace.
         properties:
           apiVersion:
             description: |-
