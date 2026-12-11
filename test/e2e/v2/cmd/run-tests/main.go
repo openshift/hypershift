@@ -24,8 +24,40 @@ const (
 
 // testResult captures the outcome of a single test group execution.
 type testResult struct {
-	name string
-	err  error
+	name    string
+	variant string
+	err     error
+}
+
+// computeVariantResults aggregates group-level outcomes into per-variant
+// pass/fail status. A variant passes only if every scheduled group/step for
+// that variant ran and succeeded.
+func computeVariantResults(matrix lifecycle.TestMatrix, results []testResult) *lifecycle.TestResults {
+	expected := make(map[string]int)
+	for _, g := range matrix.Parallel {
+		expected[g.Variant]++
+	}
+	for _, sg := range matrix.Sequential {
+		for _, step := range sg.Steps {
+			expected[step.Variant]++
+		}
+	}
+
+	passed := make(map[string]int, len(expected))
+	failed := make(map[string]bool, len(expected))
+	for _, r := range results {
+		if r.err != nil {
+			failed[r.variant] = true
+		} else {
+			passed[r.variant]++
+		}
+	}
+
+	variants := make(map[string]bool, len(expected))
+	for variant, want := range expected {
+		variants[variant] = !failed[variant] && passed[variant] == want
+	}
+	return &lifecycle.TestResults{Variants: variants}
 }
 
 func resolveTestBinary() string {
@@ -98,7 +130,7 @@ func main() {
 			err := runTestBinary(testBinary, entry.Name, entry.Namespace, g.LabelFilter, g.Skip,
 				filepath.Join(artifactDir, g.JUnitFile()))
 			mu.Lock()
-			results = append(results, testResult{name: g.Name, err: err})
+			results = append(results, testResult{name: g.Name, variant: g.Variant, err: err})
 			mu.Unlock()
 			if err != nil {
 				log.Printf("%s tests FAILED: %v", g.Name, err)
@@ -121,7 +153,7 @@ func main() {
 				err := runTestBinary(testBinary, entry.Name, entry.Namespace, step.LabelFilter, step.Skip,
 					filepath.Join(artifactDir, step.JUnitFile()))
 				mu.Lock()
-				results = append(results, testResult{name: step.Name, err: err})
+				results = append(results, testResult{name: step.Name, variant: step.Variant, err: err})
 				mu.Unlock()
 				if err != nil {
 					log.Printf("%s tests FAILED: %v — skipping remaining steps in %s", step.Name, err, sg.Name)
@@ -137,6 +169,13 @@ func main() {
 
 	log.Println("Waiting for all test suites to complete...")
 	wg.Wait()
+
+	variantResults := computeVariantResults(plan.TestMatrix, results)
+	if err := lifecycle.WriteTestResults(sharedDir, variantResults); err != nil {
+		log.Printf("WARNING: Failed to write test results to %s: %v", sharedDir, err)
+	} else {
+		log.Printf("Wrote per-variant test results to %s/%s", sharedDir, lifecycle.TestResultsFileName)
+	}
 
 	// Summarize and exit.
 	failed := 0

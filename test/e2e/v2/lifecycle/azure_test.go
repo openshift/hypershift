@@ -60,6 +60,11 @@ func TestAzurePlatformConfigClusterSpecs(t *testing.T) {
 			want:    2,
 		},
 		{
+			name:    "When public-rollouts Azure variant is configured, it should request one initial replica",
+			variant: "public-rollouts",
+			want:    1,
+		},
+		{
 			name:    "When the Azure performance variant is configured, it should request two initial replicas",
 			variant: AzurePerformanceVariant,
 			want:    2,
