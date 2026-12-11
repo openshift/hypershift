@@ -484,6 +484,18 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 						Variant:     "upgrade",
 						LabelFilter: "control-plane-upgrade",
 					},
+					// Runs straight after the upgrade, before the steps below
+					// perturb the control plane, because the upgrade
+					// compatibility specs assert that nothing rolls the
+					// kube-apiserver once the upgrade has settled. The variant
+					// is HighlyAvailable, so selecting the event TTL specs here
+					// as well covers the rollout behaviour the public variant
+					// only covers for SingleReplica.
+					{
+						Name:        "post-upgrade-event-ttl",
+						Variant:     "upgrade",
+						LabelFilter: "hosted-cluster-event-ttl-upgrade || hosted-cluster-event-ttl",
+					},
 					{
 						Name:        "post-upgrade-health",
 						Variant:     "upgrade",
