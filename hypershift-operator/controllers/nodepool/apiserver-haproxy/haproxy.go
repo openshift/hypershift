@@ -146,6 +146,24 @@ func (r *HAProxy) staticPodCPOImage(hcluster *hyperv1.HostedCluster, controlPlan
 	return controlPlaneOperatorImage
 }
 
+// ReadKubeConfigServerHost reads hcluster.Status.KubeConfig and returns the
+// server URL (restConfig.Host) from its kubeconfig data.
+func ReadKubeConfigServerHost(ctx context.Context, c crclient.Client, hcluster *hyperv1.HostedCluster) (string, error) {
+	var kubeconfig corev1.Secret
+	if err := c.Get(ctx, crclient.ObjectKey{Namespace: hcluster.Namespace, Name: hcluster.Status.KubeConfig.Name}, &kubeconfig); err != nil {
+		return "", fmt.Errorf("failed to get kubeconfig: %w", err)
+	}
+	kubeconfigBytes, found := kubeconfig.Data["kubeconfig"]
+	if !found {
+		return "", fmt.Errorf("kubeconfig secret %s has no 'kubeconfig' key", crclient.ObjectKeyFromObject(&kubeconfig))
+	}
+	restConfig, err := clientcmd.RESTConfigFromKubeConfig(kubeconfigBytes)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse kubeconfig from secret %s: %w", crclient.ObjectKeyFromObject(&kubeconfig), err)
+	}
+	return restConfig.Host, nil
+}
+
 func (r *HAProxy) reconcileHAProxyIgnitionConfig(ctx context.Context, hcluster *hyperv1.HostedCluster, controlPlaneOperatorImage string) (cfg string, err error) {
 	controlPlaneOperatorImage = r.staticPodCPOImage(hcluster, controlPlaneOperatorImage)
 
@@ -156,31 +174,32 @@ func (r *HAProxy) reconcileHAProxyIgnitionConfig(ctx context.Context, hcluster *
 	if netutil.IsPrivateHC(hcluster) {
 		apiServerExternalAddress = fmt.Sprintf("api.%s.hypershift.local", hcluster.Name)
 		apiServerExternalPort = netutil.APIPortForLocalZone(netutil.IsLBKASByHC(hcluster))
-	} else {
-		if hcluster.Status.KubeConfig == nil {
-			return "", fmt.Errorf("waiting on hcluster.Status.KubeConfig to be set")
+	} else if netutil.UseSharedIngressHC(hcluster) {
+		// This is true for ARO in CI while swift is not available.
+		if r.SharedIngressWorkerAPIEndpoint.Host == "" {
+			return "", fmt.Errorf("missing shared ingress worker API endpoint")
 		}
-		var kubeconfig corev1.Secret
-		if err := r.Get(ctx, crclient.ObjectKey{Namespace: hcluster.Namespace, Name: hcluster.Status.KubeConfig.Name}, &kubeconfig); err != nil {
-			return "", fmt.Errorf("failed to get kubeconfig: %w", err)
-		}
-		kubeconfigBytes, found := kubeconfig.Data["kubeconfig"]
-		if !found {
-			return "", fmt.Errorf("kubeconfig secret %s has no 'kubeconfig' key", crclient.ObjectKeyFromObject(&kubeconfig))
-		}
-		restConfig, err := clientcmd.RESTConfigFromKubeConfig(kubeconfigBytes)
+		apiServerExternalAddress = r.SharedIngressWorkerAPIEndpoint.Host
+		apiServerExternalPort = r.SharedIngressWorkerAPIEndpoint.Port
+	} else if hcluster.Status.KubeConfig != nil {
+		serverHost, err := ReadKubeConfigServerHost(ctx, r.Client, hcluster)
 		if err != nil {
-			return "", fmt.Errorf("failed to parse kubeconfig from secret %s: %w", crclient.ObjectKeyFromObject(&kubeconfig), err)
+			return "", err
 		}
-		hostURL, err := url.Parse(restConfig.Host)
+		hostURL, err := url.Parse(serverHost)
 		if err != nil {
-			return "", fmt.Errorf("failed to parse host in kubeconfig from secret %s as url: %w", crclient.ObjectKeyFromObject(&kubeconfig), err)
+			return "", fmt.Errorf("failed to parse host in kubeconfig from secret %s/%s as url: %w", hcluster.Namespace, hcluster.Status.KubeConfig.Name, err)
 		}
 		apiServerExternalPort, err = urlPort(hostURL)
 		if err != nil {
 			return "", fmt.Errorf("cannot determine api server external port: %w", err)
 		}
 		apiServerExternalAddress = hostURL.Hostname()
+	} else if hcluster.Status.ControlPlaneEndpoint.Host != "" && hcluster.Status.ControlPlaneEndpoint.Port != 0 {
+		apiServerExternalAddress = strings.Trim(hcluster.Status.ControlPlaneEndpoint.Host, "[]")
+		apiServerExternalPort = hcluster.Status.ControlPlaneEndpoint.Port
+	} else {
+		return "", fmt.Errorf("waiting on hcluster.Status.ControlPlaneEndpoint or hcluster.Status.KubeConfig to be set")
 	}
 
 	// This provides support for HTTP Proxy on IPv6 scenarios
@@ -224,15 +243,6 @@ func (r *HAProxy) reconcileHAProxyIgnitionConfig(ctx context.Context, hcluster *
 	}
 	if len(hcluster.Spec.Networking.ClusterNetwork) > 0 {
 		clusterNetworkCIDR = hcluster.Spec.Networking.ClusterNetwork[0].CIDR.String()
-	}
-
-	// This is true for ARO in CI while swift is not available.
-	if netutil.UseSharedIngressHC(hcluster) && !netutil.IsPrivateHC(hcluster) {
-		if r.SharedIngressWorkerAPIEndpoint.Host == "" {
-			return "", fmt.Errorf("missing shared ingress worker API endpoint")
-		}
-		apiServerExternalAddress = r.SharedIngressWorkerAPIEndpoint.Host
-		apiServerExternalPort = r.SharedIngressWorkerAPIEndpoint.Port
 	}
 
 	useProxyProtocol := netutil.UseSharedIngressHC(hcluster) && !netutil.IsPrivateHC(hcluster)

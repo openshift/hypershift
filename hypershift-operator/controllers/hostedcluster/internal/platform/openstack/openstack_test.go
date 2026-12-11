@@ -347,6 +347,7 @@ func buildDeploymentSpec(managerArgs []string, additionalContainers ...corev1.Co
 							Secret: &corev1.SecretVolumeSource{
 								DefaultMode: ptr.To[int32](0o640),
 								SecretName:  "service-network-admin-kubeconfig",
+								Optional:    ptr.To(true),
 							},
 						},
 					},

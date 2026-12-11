@@ -6657,7 +6657,7 @@ func TestHostedClusterReconciler_ReconcileOperatorDeployments(t *testing.T) {
 			g.Expect(r.reconcileOperatorDeployments(t.Context(), upsert.New(false).CreateOrUpdate,
 				hcluster, hcp, controlPlaneNamespace, p,
 				"quay.io/openshift/origin-hypershift:4.18.0", "quay.io/openshift/origin-hypershift:4.18.0",
-				true, false, time.Hour, releaseImage, releaseVersion, releaseProvider)).To(Succeed())
+				true, false, false, time.Hour, releaseImage, releaseVersion, releaseProvider)).To(Succeed())
 
 			getPodSpec := func(name string) corev1.PodSpec {
 				deployment := &appsv1.Deployment{}
@@ -6694,7 +6694,7 @@ func nativeSidecarsOnlyCapabilityChecker(supported bool) capabilities.CapabiltyC
 }
 
 // expectCloudTokenMinter asserts how the cloud token minter is wired into a rendered pod spec. A native minter must be a
-// restartable init container that starts after the availability prober and gates the main containers on the token file;
+// restartable init container that gates the main containers on the token file;
 // otherwise it must be a regular sidecar container. It also checks that every volume mount resolves to a declared volume
 // and that no container mounts the same path twice.
 func expectCloudTokenMinter(t *testing.T, podSpec corev1.PodSpec, native bool) {
@@ -6732,7 +6732,7 @@ func expectCloudTokenMinter(t *testing.T, podSpec corev1.PodSpec, native bool) {
 
 	if native {
 		g.Expect(regularMinter).To(BeNil(), "the cloud token minter should not be a regular container")
-		g.Expect(initNames).To(Equal([]string{"availability-prober", "cloud-token-minter"}))
+		g.Expect(initNames).To(Equal([]string{"cloud-token-minter"}))
 		g.Expect(nativeMinter.RestartPolicy).To(HaveValue(Equal(corev1.ContainerRestartPolicyAlways)))
 		g.Expect(nativeMinter.StartupProbe).ToNot(BeNil())
 		g.Expect(nativeMinter.StartupProbe.Exec).ToNot(BeNil())
@@ -12955,6 +12955,45 @@ func TestEffectiveGMPMonitoring(t *testing.T) {
 			} else {
 				g.Expect(logged).To(BeEmpty())
 			}
+		})
+	}
+}
+
+func TestTokenMinterSupportsOfflineBootstrap(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		labels   map[string]string
+		expected bool
+	}{
+		{
+			name:     "When label is set to true, it should return true",
+			labels:   map[string]string{tokenMinterSupportsOfflineBootstrapLabel: "true"},
+			expected: true,
+		},
+		{
+			name:     "When label is set to false, it should return false",
+			labels:   map[string]string{tokenMinterSupportsOfflineBootstrapLabel: "false"},
+			expected: false,
+		},
+		{
+			name:     "When label is absent, it should return false",
+			labels:   map[string]string{"io.openshift.release.operator": "true"},
+			expected: false,
+		},
+		{
+			name:     "When labels map is nil, it should return false",
+			labels:   nil,
+			expected: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			g.Expect(tokenMinterSupportsOfflineBootstrap(tc.labels)).To(Equal(tc.expected))
 		})
 	}
 }
