@@ -90,9 +90,11 @@ const (
 	// alpha: v0.1.84
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
 
-	// EtcdVolumeExpansion lets an increase of the managed etcd persistent volume size reach
-	// the control plane of an existing HostedCluster. When disabled the HostedCluster accepts
-	// the new size, but the HostedControlPlane keeps the previous one.
+	// EtcdVolumeExpansion lets the managed etcd persistent volume size of an existing
+	// HostedCluster be increased. When disabled the CRD rejects a size change. Should a
+	// larger size still reach the operator, the HostedControlPlane keeps the previous one.
+	// The CRD rule is switched off by EtcdVolumeSizeImmutable, an API-only inverse gate in
+	// api/hypershift/v1beta1/featuregates that must be disabled when this gate becomes default.
 	// owner: @TomerKarniol
 	// alpha: v0.1.90
 	EtcdVolumeExpansion featuregate.Feature = "EtcdVolumeExpansion"

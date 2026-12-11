@@ -27730,9 +27730,8 @@ PersistentVolumeClaims (PVCs).
 
 - The `EtcdVolumeExpansion` feature gate is enabled on the HyperShift Operator.
   It is part of the `TechPreviewNoUpgrade` feature set of the management cluster
-  (`hypershift install --tech-preview-no-upgrade`). Without it the
-  `HostedCluster` accepts a larger size, but it is not applied. See
-  Feature gates.
+  (`hypershift install --tech-preview-no-upgrade`). Without it the size cannot
+  be changed, and a `persistentVolume` added after creation must use `8Gi`. See Feature gates.
 - `spec.etcd.managementType` is `Managed` and etcd uses persistent volumes.
 - The StorageClass of the etcd PVCs has `allowVolumeExpansion: true`, and its
   CSI driver supports expansion. Check this on the management cluster:
@@ -51662,8 +51661,8 @@ recovery job was triggered.</p>
 <td></td>
 </tr><tr><td><p>&#34;EtcdVolumeSizeUpToDate&#34;</p></td>
 <td><p>EtcdVolumeSizeUpToDate bubbles up the same condition from HCP. It signals if every etcd
-volume has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
-True (AsExpected): every etcd volume has at least the requested size.
+PersistentVolumeClaim has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
+True (AsExpected): every etcd PersistentVolumeClaim has at least the requested size. EmptyDir shards are not resized.
 False (Resizing): the new size has not reached the control plane yet, or the expansion is in progress.
 False (ResizeFailed): a resize was rejected or failed, for example because the StorageClass does not allow volume expansion.
 False (UnsupportedControlPlaneOperator): the control plane operator image cannot expand etcd volumes, so the previous size is kept.
@@ -59951,7 +59950,8 @@ With this implementation, a PersistentVolume will be allocated for every
 etcd member (either 1 or 3 depending on the HostedCluster control plane
 availability configuration).
 persistentVolume cannot be removed once set. When it is added after creation,
-size must be at least 8Gi and storageClassName cannot be set. When omitted,
+size must be 8Gi, or at least 8Gi when the EtcdVolumeExpansion feature gate
+is enabled, and storageClassName cannot be set. When omitted,
 each etcd member gets an 8Gi volume from the default StorageClass of the
 management cluster.</p>
 </td>
@@ -62589,13 +62589,12 @@ k8s.io/apimachinery/pkg/api/resource.Quantity
 <em>(Optional)</em>
 <p>size is the minimum size of the data volume for each etcd member.
 Default is 8Gi.
-This field can be increased but cannot be decreased. Increasing it expands
-the existing etcd volumes, which requires a StorageClass that allows volume
-expansion. It does not change the etcd backend quota. A resize cannot be
-reverted, even when the storage cannot provide the new size. Progress and
-failures are reported by the EtcdVolumeSizeUpToDate condition. An increase on
-an existing HostedCluster is only applied when the HyperShift Operator has the
-EtcdVolumeExpansion feature gate enabled.</p>
+This field is immutable unless the EtcdVolumeExpansion feature gate is
+enabled. With the gate it can be increased but not decreased. Increasing it
+expands the existing etcd PersistentVolumeClaims, which requires a StorageClass
+that allows volume expansion. It does not change the etcd backend quota. A
+resize cannot be reverted, even when the storage cannot provide the new size.
+Progress and failures are reported by the EtcdVolumeSizeUpToDate condition.</p>
 </td>
 </tr>
 </tbody>

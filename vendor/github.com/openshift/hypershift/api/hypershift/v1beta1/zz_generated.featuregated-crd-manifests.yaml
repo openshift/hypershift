@@ -209,6 +209,7 @@ hostedclusters.hypershift.openshift.io:
   - ClusterVersionOperatorConfiguration
   - DeterministicLBIP
   - EtcdSharding
+  - EtcdVolumeSizeImmutable
   - ExternalOIDC
   - ExternalOIDCExternalClaimsSourcing
   - ExternalOIDCWithUIDAndExtraClaimMappings
@@ -290,6 +291,7 @@ hostedcontrolplanes.hypershift.openshift.io:
   - ClusterVersionOperatorConfiguration
   - DeterministicLBIP
   - EtcdSharding
+  - EtcdVolumeSizeImmutable
   - ExternalOIDC
   - ExternalOIDCExternalClaimsSourcing
   - ExternalOIDCWithUIDAndExtraClaimMappings

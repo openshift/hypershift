@@ -2213,6 +2213,7 @@ var DefaultPersistentVolumeEtcdStorageSize resource.Quantity = resource.MustPars
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistentVolume) || has(self.persistentVolume)",message="persistentVolume cannot be removed once set"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.size) || quantity(string(self.persistentVolume.size)).compareTo(quantity('8Gi')) >= 0",message="persistentVolume.size must be at least 8Gi when persistentVolume is added after creation"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.storageClassName)",message="persistentVolume.storageClassName cannot be set when persistentVolume is added after creation"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdVolumeSizeImmutable,rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.size) || quantity(string(self.persistentVolume.size)).compareTo(quantity('8Gi')) == 0",message="persistentVolume.size must be 8Gi when persistentVolume is added after creation"
 type ManagedEtcdStorageSpec struct {
 	// type is the kind of persistent storage implementation to use for etcd.
 	// Only PersistentVolume is supported at the moment.
@@ -2226,7 +2227,8 @@ type ManagedEtcdStorageSpec struct {
 	// etcd member (either 1 or 3 depending on the HostedCluster control plane
 	// availability configuration).
 	// persistentVolume cannot be removed once set. When it is added after creation,
-	// size must be at least 8Gi and storageClassName cannot be set. When omitted,
+	// size must be 8Gi, or at least 8Gi when the EtcdVolumeExpansion feature gate
+	// is enabled, and storageClassName cannot be set. When omitted,
 	// each etcd member gets an 8Gi volume from the default StorageClass of the
 	// management cluster.
 	//
@@ -2268,15 +2270,15 @@ type PersistentVolumeEtcdStorageSpec struct {
 
 	// size is the minimum size of the data volume for each etcd member.
 	// Default is 8Gi.
-	// This field can be increased but cannot be decreased. Increasing it expands
-	// the existing etcd volumes, which requires a StorageClass that allows volume
-	// expansion. It does not change the etcd backend quota. A resize cannot be
-	// reverted, even when the storage cannot provide the new size. Progress and
-	// failures are reported by the EtcdVolumeSizeUpToDate condition. An increase on
-	// an existing HostedCluster is only applied when the HyperShift Operator has the
-	// EtcdVolumeExpansion feature gate enabled.
+	// This field is immutable unless the EtcdVolumeExpansion feature gate is
+	// enabled. With the gate it can be increased but not decreased. Increasing it
+	// expands the existing etcd PersistentVolumeClaims, which requires a StorageClass
+	// that allows volume expansion. It does not change the etcd backend quota. A
+	// resize cannot be reverted, even when the storage cannot provide the new size.
+	// Progress and failures are reported by the EtcdVolumeSizeUpToDate condition.
 	// +optional
 	// +kubebuilder:default="8Gi"
+	// +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdVolumeSizeImmutable,rule="quantity(string(self)).compareTo(quantity(string(oldSelf))) == 0",message="Etcd PV storage size is immutable"
 	// +kubebuilder:validation:XValidation:rule="quantity(string(self)).compareTo(quantity(string(oldSelf))) >= 0",message="etcd persistentVolume size cannot be decreased"
 	Size *resource.Quantity `json:"size,omitempty"`
 }

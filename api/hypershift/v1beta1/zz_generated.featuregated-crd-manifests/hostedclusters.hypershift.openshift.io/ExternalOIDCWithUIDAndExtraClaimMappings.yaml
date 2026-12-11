@@ -3254,7 +3254,8 @@ spec:
                               etcd member (either 1 or 3 depending on the HostedCluster control plane
                               availability configuration).
                               persistentVolume cannot be removed once set. When it is added after creation,
-                              size must be at least 8Gi and storageClassName cannot be set. When omitted,
+                              size must be 8Gi, or at least 8Gi when the EtcdVolumeExpansion feature gate
+                              is enabled, and storageClassName cannot be set. When omitted,
                               each etcd member gets an 8Gi volume from the default StorageClass of the
                               management cluster.
                             properties:
@@ -3266,13 +3267,12 @@ spec:
                                 description: |-
                                   size is the minimum size of the data volume for each etcd member.
                                   Default is 8Gi.
-                                  This field can be increased but cannot be decreased. Increasing it expands
-                                  the existing etcd volumes, which requires a StorageClass that allows volume
-                                  expansion. It does not change the etcd backend quota. A resize cannot be
-                                  reverted, even when the storage cannot provide the new size. Progress and
-                                  failures are reported by the EtcdVolumeSizeUpToDate condition. An increase on
-                                  an existing HostedCluster is only applied when the HyperShift Operator has the
-                                  EtcdVolumeExpansion feature gate enabled.
+                                  This field is immutable unless the EtcdVolumeExpansion feature gate is
+                                  enabled. With the gate it can be increased but not decreased. Increasing it
+                                  expands the existing etcd PersistentVolumeClaims, which requires a StorageClass
+                                  that allows volume expansion. It does not change the etcd backend quota. A
+                                  resize cannot be reverted, even when the storage cannot provide the new size.
+                                  Progress and failures are reported by the EtcdVolumeSizeUpToDate condition.
                                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                                 x-kubernetes-int-or-string: true
                                 x-kubernetes-validations:

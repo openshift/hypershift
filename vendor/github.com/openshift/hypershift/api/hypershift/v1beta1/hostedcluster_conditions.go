@@ -31,8 +31,8 @@ const (
 	// A failure here often means a software bug or a non-stable cluster.
 	EtcdAvailable ConditionType = "EtcdAvailable"
 	// EtcdVolumeSizeUpToDate bubbles up the same condition from HCP. It signals if every etcd
-	// volume has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
-	// True (AsExpected): every etcd volume has at least the requested size.
+	// PersistentVolumeClaim has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
+	// True (AsExpected): every etcd PersistentVolumeClaim has at least the requested size. EmptyDir shards are not resized.
 	// False (Resizing): the new size has not reached the control plane yet, or the expansion is in progress.
 	// False (ResizeFailed): a resize was rejected or failed, for example because the StorageClass does not allow volume expansion.
 	// False (UnsupportedControlPlaneOperator): the control plane operator image cannot expand etcd volumes, so the previous size is kept.

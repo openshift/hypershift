@@ -12,9 +12,8 @@ PersistentVolumeClaims (PVCs).
 
 - The `EtcdVolumeExpansion` feature gate is enabled on the HyperShift Operator.
   It is part of the `TechPreviewNoUpgrade` feature set of the management cluster
-  (`hypershift install --tech-preview-no-upgrade`). Without it the
-  `HostedCluster` accepts a larger size, but it is not applied. See
-  [Feature gates](feature-gates.md).
+  (`hypershift install --tech-preview-no-upgrade`). Without it the size cannot
+  be changed, and a `persistentVolume` added after creation must use `8Gi`. See [Feature gates](feature-gates.md).
 - `spec.etcd.managementType` is `Managed` and etcd uses persistent volumes.
 - The StorageClass of the etcd PVCs has `allowVolumeExpansion: true`, and its
   CSI driver supports expansion. Check this on the management cluster:
