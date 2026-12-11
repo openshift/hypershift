@@ -45,6 +45,11 @@ type TokenMinterContainerOptions struct {
 
 	// OneShot, if true, will cause the token-minter container to exit after minting the token.
 	OneShot bool
+
+	// EnableOfflineBootstrap, if true and supported by the token-minter image (via
+	// ControlPlaneContext.TokenMinterOfflineBootstrapEnabled), configures the cloud token-minter
+	// to mint offline bootstrap JWTs from the sa-signing-key secret until the guest KAS is ready.
+	EnableOfflineBootstrap bool
 }
 
 func (opts TokenMinterContainerOptions) injectTokenMinterContainer(cpContext ControlPlaneContext, podSpec *corev1.PodSpec) {
@@ -60,7 +65,7 @@ func (opts TokenMinterContainerOptions) injectTokenMinterContainer(cpContext Con
 		tokenVolume := opts.buildVolume(string(CloudToken))
 		podSpec.Volumes = append(podSpec.Volumes, tokenVolume)
 
-		container := opts.buildContainer(cpContext.HCP, CloudToken, image, tokenVolume)
+		container := opts.buildContainer(cpContext.HCP, CloudToken, image, tokenVolume, cpContext.TokenMinterOfflineBootstrapEnabled)
 		opts.injectContainer(cpContext.NativeSidecarContainersEnabled, podSpec, container, config.CloudTokenMountPath, tokenVolume.Name)
 	}
 
@@ -68,7 +73,7 @@ func (opts TokenMinterContainerOptions) injectTokenMinterContainer(cpContext Con
 		tokenVolume := opts.buildVolume(string(KubeAPIServerToken))
 		podSpec.Volumes = append(podSpec.Volumes, tokenVolume)
 
-		container := opts.buildContainer(cpContext.HCP, KubeAPIServerToken, image, tokenVolume)
+		container := opts.buildContainer(cpContext.HCP, KubeAPIServerToken, image, tokenVolume, false)
 		opts.injectContainer(cpContext.NativeSidecarContainersEnabled, podSpec, container, kubeAPITokenFileMountPath, tokenVolume.Name)
 	}
 }
@@ -110,7 +115,7 @@ func (opts TokenMinterContainerOptions) injectContainer(nativeSidecarsEnabled bo
 	})
 }
 
-func (opts TokenMinterContainerOptions) buildContainer(hcp *hyperv1.HostedControlPlane, tokenType TokenType, image string, tokenVolume corev1.Volume) corev1.Container {
+func (opts TokenMinterContainerOptions) buildContainer(hcp *hyperv1.HostedControlPlane, tokenType TokenType, image string, tokenVolume corev1.Volume, offlineBootstrapSupported bool) corev1.Container {
 	tokenFileMountPath := config.CloudTokenMountPath
 
 	var audience string
@@ -128,6 +133,9 @@ func (opts TokenMinterContainerOptions) buildContainer(hcp *hyperv1.HostedContro
 	}
 	if opts.OneShot {
 		args = append(args, "--oneshot")
+	}
+	if opts.EnableOfflineBootstrap && offlineBootstrapSupported && tokenType == CloudToken {
+		args = append(args, TokenMinterOfflineBootstrapArgs(hcp)...)
 	}
 
 	container := corev1.Container{
@@ -176,5 +184,19 @@ func (opts TokenMinterContainerOptions) buildVolume(namePrefix string) corev1.Vo
 		VolumeSource: corev1.VolumeSource{
 			EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
 		},
+	}
+}
+
+// TokenMinterOfflineBootstrapArgs returns the CLI flags that enable offline
+// bootstrap JWT signing in token-minter using the HCP's sa-signing-key Secret.
+// Returns nil if the HCP has no OIDC IssuerURL configured.
+func TokenMinterOfflineBootstrapArgs(hcp *hyperv1.HostedControlPlane) []string {
+	if hcp.Spec.IssuerURL == "" {
+		return nil
+	}
+	return []string{
+		"--bootstrap-signing-key-secret-name=sa-signing-key",
+		fmt.Sprintf("--bootstrap-signing-key-secret-namespace=%s", hcp.Namespace),
+		fmt.Sprintf("--bootstrap-issuer-url=%s", hcp.Spec.IssuerURL),
 	}
 }

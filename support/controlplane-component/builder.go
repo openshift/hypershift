@@ -95,6 +95,15 @@ func (b *controlPlaneWorkloadBuilder[T]) WithDependencies(dependencies ...string
 	return b
 }
 
+// WithUpgradeOnlyDependencies registers dependencies that are enforced once
+// this component has completed its initial rollout (Status.Version != ""),
+// preserving strict upgrade ordering while allowing initial cluster install to
+// proceed in parallel with the listed components.
+func (b *controlPlaneWorkloadBuilder[T]) WithUpgradeOnlyDependencies(dependencies ...string) *controlPlaneWorkloadBuilder[T] {
+	b.workload.upgradeOnlyDependencies = append(b.workload.upgradeOnlyDependencies, dependencies...)
+	return b
+}
+
 func (b *controlPlaneWorkloadBuilder[T]) InjectKonnectivityContainer(opts KonnectivityContainerOptions) *controlPlaneWorkloadBuilder[T] {
 	b.workload.konnectivityContainerOpts = &opts
 	return b
@@ -116,6 +125,25 @@ func (b *controlPlaneWorkloadBuilder[T]) InjectTokenMinterContainer(opts TokenMi
 // and the volume mounts for that secret within the given mountPath.
 func (b *controlPlaneWorkloadBuilder[T]) InjectServiceAccountKubeConfig(opts ServiceAccountKubeConfigOpts) *controlPlaneWorkloadBuilder[T] {
 	b.workload.serviceAccountKubeConfigOpts = &opts
+	return b
+}
+
+// WithExcludedSecretsFromHash excludes the named Secret volumes from the
+// component.hypershift.openshift.io/config-hash pod template annotation.
+// Use this only for Secrets that the workload hot-reloads from disk so their
+// creation or rotation does not trigger unnecessary pod rollouts.
+func (b *controlPlaneWorkloadBuilder[T]) WithExcludedSecretsFromHash(secretNames ...string) *controlPlaneWorkloadBuilder[T] {
+	b.workload.excludedSecretsFromHash = append(b.workload.excludedSecretsFromHash, secretNames...)
+	return b
+}
+
+// WithPrePullContainerImages registers workload container names whose images
+// should be pre-pulled by lightweight init containers placed before
+// availability-prober and other init containers. This overlaps container image
+// pulls with API/CRD readiness waits so the image is already cached on the node
+// when the workload starts.
+func (b *controlPlaneWorkloadBuilder[T]) WithPrePullContainerImages(containerNames ...string) *controlPlaneWorkloadBuilder[T] {
+	b.workload.prePullContainerImages = append(b.workload.prePullContainerImages, containerNames...)
 	return b
 }
 

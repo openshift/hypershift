@@ -10,6 +10,7 @@ import (
 	"github.com/openshift/hypershift/support/config"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestInjectContainer(t *testing.T) {
@@ -260,6 +261,86 @@ func TestInjectTokenMinterContainer(t *testing.T) {
 		g.Expect(podSpec.InitContainers).To(HaveLen(1))
 		g.Expect(podSpec.InitContainers[0].Name).To(Equal("apiserver-token-minter"))
 		g.Expect(podSpec.Containers).To(HaveLen(1), "cloud token should not be injected for non-cloud platform")
+	})
+
+	t.Run("When EnableOfflineBootstrap and TokenMinterOfflineBootstrapEnabled are true for CloudToken with IssuerURL, it should pass bootstrap args", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		cloudOpts := TokenMinterContainerOptions{
+			TokenType:               CloudToken,
+			ServiceAccountName:      "capi-gcp-controller-manager",
+			ServiceAccountNameSpace: "kube-system",
+			KubeconfigSecretName:    "service-network-admin-kubeconfig",
+			EnableOfflineBootstrap:  true,
+		}
+
+		podSpec := &corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main"},
+			},
+		}
+
+		cpContext := ControlPlaneContext{
+			HCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					IssuerURL: "https://oidc.example.com/cluster-123",
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.GCPPlatform,
+					},
+				},
+			},
+			ReleaseImageProvider:               fakeImageProvider,
+			TokenMinterOfflineBootstrapEnabled: true,
+		}
+
+		cloudOpts.injectTokenMinterContainer(cpContext, podSpec)
+
+		g.Expect(podSpec.Containers).To(HaveLen(2))
+		minterContainer := podSpec.Containers[1]
+		g.Expect(minterContainer.Args).To(ContainElements(
+			"--bootstrap-signing-key-secret-name=sa-signing-key",
+			"--bootstrap-signing-key-secret-namespace=clusters-test",
+			"--bootstrap-issuer-url=https://oidc.example.com/cluster-123",
+		))
+	})
+
+	t.Run("When TokenMinterOfflineBootstrapEnabled is false, it should not pass bootstrap args even if EnableOfflineBootstrap is true", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		cloudOpts := TokenMinterContainerOptions{
+			TokenType:               CloudToken,
+			ServiceAccountName:      "capi-gcp-controller-manager",
+			ServiceAccountNameSpace: "kube-system",
+			KubeconfigSecretName:    "service-network-admin-kubeconfig",
+			EnableOfflineBootstrap:  true,
+		}
+
+		podSpec := &corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main"},
+			},
+		}
+
+		cpContext := ControlPlaneContext{
+			HCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					IssuerURL: "https://oidc.example.com/cluster-123",
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.GCPPlatform,
+					},
+				},
+			},
+			ReleaseImageProvider:               fakeImageProvider,
+			TokenMinterOfflineBootstrapEnabled: false,
+		}
+
+		cloudOpts.injectTokenMinterContainer(cpContext, podSpec)
+
+		g.Expect(podSpec.Containers).To(HaveLen(2))
+		minterContainer := podSpec.Containers[1]
+		g.Expect(minterContainer.Args).NotTo(ContainElement(HavePrefix("--bootstrap-")))
 	})
 }
 

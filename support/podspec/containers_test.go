@@ -765,3 +765,54 @@ func TestKASReadinessCheckContainer(t *testing.T) {
 		g.Expect(probeCommand).To(ContainElement(kasLivezURL))
 	})
 }
+
+func TestAvailabilityProber(t *testing.T) {
+	t.Parallel()
+
+	t.Run("When InsertAfter matches an existing initContainer, it should place availability-prober immediately after it idempotently", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		podSpec := &corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "prepare-payload", Image: "cli"},
+				{Name: "other-init", Image: "cli"},
+			},
+		}
+
+		opts := WithOptions(&AvailabilityProberOpts{
+			KubeconfigVolumeName: "kubeconfig",
+			InsertAfter:          "prepare-payload",
+		})
+		AvailabilityProber("https://kube-apiserver:6443", "cpo-image", podSpec, opts)
+		g.Expect(podSpec.InitContainers).To(HaveLen(3))
+		g.Expect(podSpec.InitContainers[0].Name).To(Equal("prepare-payload"))
+		g.Expect(podSpec.InitContainers[1].Name).To(Equal("availability-prober"))
+		g.Expect(podSpec.InitContainers[2].Name).To(Equal("other-init"))
+
+		// Calling again must be idempotent and not duplicate availability-prober.
+		AvailabilityProber("https://kube-apiserver:6443", "cpo-image", podSpec, opts)
+		g.Expect(podSpec.InitContainers).To(HaveLen(3))
+		g.Expect(podSpec.InitContainers[0].Name).To(Equal("prepare-payload"))
+		g.Expect(podSpec.InitContainers[1].Name).To(Equal("availability-prober"))
+		g.Expect(podSpec.InitContainers[2].Name).To(Equal("other-init"))
+	})
+
+	t.Run("When InsertAfter does not match any initContainer, it should place availability-prober at index 0", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		podSpec := &corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "other-init", Image: "cli"},
+			},
+		}
+
+		AvailabilityProber("https://kube-apiserver:6443", "cpo-image", podSpec, WithOptions(&AvailabilityProberOpts{
+			InsertAfter: "missing-init",
+		}))
+		g.Expect(podSpec.InitContainers).To(HaveLen(2))
+		g.Expect(podSpec.InitContainers[0].Name).To(Equal("availability-prober"))
+		g.Expect(podSpec.InitContainers[1].Name).To(Equal("other-init"))
+	})
+}

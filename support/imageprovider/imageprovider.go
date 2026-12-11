@@ -2,6 +2,8 @@ package imageprovider
 
 import (
 	"maps"
+	"slices"
+	"sync"
 
 	"github.com/openshift/hypershift/support/releaseinfo"
 	"github.com/openshift/hypershift/support/util/registryoverride"
@@ -20,6 +22,7 @@ var _ ReleaseImageProvider = &SimpleReleaseImageProvider{}
 
 // SimpleReleaseImageProvider is a simple implementation of ReleaseImageProvider.
 type SimpleReleaseImageProvider struct {
+	mu               sync.Mutex
 	missingImages    []string
 	componentsImages map[string]string
 
@@ -43,7 +46,9 @@ func NewFromImages(componentsImages map[string]string) *SimpleReleaseImageProvid
 func (p *SimpleReleaseImageProvider) GetImage(key string) string {
 	image, exist := p.componentsImages[key]
 	if !exist || image == "" {
+		p.mu.Lock()
 		p.missingImages = append(p.missingImages, key)
+		p.mu.Unlock()
 	}
 
 	return image
@@ -51,7 +56,9 @@ func (p *SimpleReleaseImageProvider) GetImage(key string) string {
 
 // GetMissingImages returns the list of images that were requested but not found.
 func (p *SimpleReleaseImageProvider) GetMissingImages() []string {
-	return p.missingImages
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.missingImages)
 }
 
 // ImageExist checks if an image exists for the given key.

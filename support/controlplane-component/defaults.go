@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/imageprovider"
@@ -171,6 +172,10 @@ func (c *controlPlaneWorkload[T]) setDefaultOptions(cpContext ControlPlaneContex
 			kas.InClusterKASReadyURL(hcp.Spec.Platform.Type), availabilityProberImage,
 			&podTemplateSpec.Spec,
 			podspec.WithOptions(c.availabilityProberOpts))
+	}
+
+	if len(c.prePullContainerImages) > 0 {
+		injectPrePullContainerImages(&podTemplateSpec.Spec, c.prePullContainerImages)
 	}
 
 	enforceTerminationMessagePolicy(podTemplateSpec.Spec.InitContainers)
@@ -581,7 +586,7 @@ func podConfigMapNames(spec *corev1.PodSpec, excludeNames []string) []string {
 	return sets.List(names)
 }
 
-func podSecretNames(spec *corev1.PodSpec) []string {
+func podSecretNames(spec *corev1.PodSpec, excludeNames []string) []string {
 	names := sets.New[string]()
 	for _, v := range spec.Volumes {
 		switch {
@@ -595,11 +600,24 @@ func podSecretNames(spec *corev1.PodSpec) []string {
 			}
 		}
 	}
+	for _, name := range excludeNames {
+		names.Delete(name)
+	}
 	return sets.List(names)
 }
 
-func fetchResource[T client.Object](ctx context.Context, obj T, namespace string, c client.Client) func(string) (T, error) {
+func fetchResource[T client.Object](ctx context.Context, obj T, namespace string, c client.Client, overlay map[string]T, sharedOverlay *sync.Map) func(string) (T, error) {
 	return func(name string) (T, error) {
+		if cached, ok := overlay[name]; ok {
+			return cached, nil
+		}
+		if sharedOverlay != nil {
+			if raw, ok := sharedOverlay.Load(name); ok {
+				if cached, ok := raw.(T); ok {
+					return cached, nil
+				}
+			}
+		}
 		resource := obj.DeepCopyObject().(client.Object)
 		resource.SetName(name)
 		resource.SetNamespace(namespace)
@@ -612,12 +630,12 @@ func fetchResource[T client.Object](ctx context.Context, obj T, namespace string
 
 func (c *controlPlaneWorkload[T]) applyWatchedResourcesAnnotation(cpContext ControlPlaneContext, podTemplate *corev1.PodTemplateSpec) error {
 	// remove duplicate entries if any.
-	secretNames := podSecretNames(&podTemplate.Spec)
+	secretNames := podSecretNames(&podTemplate.Spec, c.excludedSecretsFromHash)
 	configMapNames := podConfigMapNames(&podTemplate.Spec, configMapsToExcludeFromHash)
 
 	hashString, err := computeResourceHash(secretNames, configMapNames,
-		fetchResource(cpContext, &corev1.Secret{}, cpContext.HCP.Namespace, cpContext.Client),
-		fetchResource(cpContext, &corev1.ConfigMap{}, cpContext.HCP.Namespace, cpContext.Client))
+		fetchResource(cpContext, &corev1.Secret{}, cpContext.HCP.Namespace, cpContext.Client, cpContext.reconciledSecrets, cpContext.SharedReconciledSecrets),
+		fetchResource(cpContext, &corev1.ConfigMap{}, cpContext.HCP.Namespace, cpContext.Client, cpContext.reconciledConfigMaps, cpContext.SharedReconciledConfigMaps))
 	if err != nil {
 		return err
 	}
@@ -627,6 +645,41 @@ func (c *controlPlaneWorkload[T]) applyWatchedResourcesAnnotation(cpContext Cont
 	}
 	podTemplate.Annotations["component.hypershift.openshift.io/config-hash"] = hashString
 	return nil
+}
+
+// injectPrePullContainerImages prepends lightweight init containers ahead of
+// availability-prober and all other init containers so the named containers'
+// images begin pulling immediately upon pod scheduling, overlapping image pulls
+// with API/CRD readiness waits.
+func injectPrePullContainerImages(podSpec *corev1.PodSpec, containerNames []string) {
+	imageByContainer := make(map[string]string, len(podSpec.Containers))
+	for _, container := range podSpec.Containers {
+		imageByContainer[container.Name] = container.Image
+	}
+
+	seen := make(map[string]struct{}, len(containerNames))
+	var prePullContainers []corev1.Container
+	for _, name := range containerNames {
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		image := imageByContainer[name]
+		if image == "" {
+			continue
+		}
+		seen[name] = struct{}{}
+		prePullContainers = append(prePullContainers, corev1.Container{
+			Name:            fmt.Sprintf("pre-pull-image-%s", name),
+			Image:           image,
+			ImagePullPolicy: corev1.PullIfNotPresent,
+			Command:         []string{"/bin/sh", "-c", fmt.Sprintf("echo 'Image for %s pre-pulled: %s'; exit 0", name, image)},
+		})
+	}
+	if len(prePullContainers) == 0 {
+		return
+	}
+
+	podSpec.InitContainers = append(prePullContainers, podSpec.InitContainers...)
 }
 
 func computeResourceHash(secretNames, configMapNames []string,

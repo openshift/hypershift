@@ -204,6 +204,7 @@ func TestPodSecretNames(t *testing.T) {
 	tests := []struct {
 		name    string
 		podSpec corev1.PodSpec
+		exclude []string
 		expect  []string
 	}{
 		{
@@ -240,12 +241,22 @@ func TestPodSecretNames(t *testing.T) {
 			},
 			expect: []string{"s1", "s2", "ps3", "ps4"},
 		},
+		{
+			name: "with exclusions",
+			podSpec: corev1.PodSpec{
+				Volumes: []corev1.Volume{secretVolume("s1"), secretVolume("s2"),
+					projectedVolume("pss").withSecrets("ps3", "ps4").volume(),
+				},
+			},
+			exclude: []string{"s1", "ps3"},
+			expect:  []string{"s2", "ps4"},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			g := NewGomegaWithT(t)
-			result := podSecretNames(&test.podSpec)
+			result := podSecretNames(&test.podSpec, test.exclude)
 			sort.StringSlice(result).Sort()
 			sort.StringSlice(test.expect).Sort()
 			g.Expect(result).To(Equal(test.expect))
@@ -341,6 +352,61 @@ func TestApplyWatchedResourcesAnnotation(t *testing.T) {
 			g.Expect(after).To(Equal(singleVolumeTemplate.Annotations["component.hypershift.openshift.io/config-hash"]), "client and CA volumes must not hash the same Secret twice")
 		})
 	}
+
+	t.Run("When a Secret was reconciled in the same pass before the informer cache catches up, it should hash the reconciled object", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+
+		scheme := runtime.NewScheme()
+		g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
+
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test", Name: "ingress-operator-service-account-kubeconfig"},
+			Data:       map[string][]byte{"kubeconfig": []byte("fresh-kubeconfig-bytes")},
+		}
+
+		workload := &controlPlaneWorkload[*appsv1.Deployment]{
+			name:             "ingress-operator",
+			workloadProvider: &deploymentProvider{},
+			ComponentOptions: &testComponent{},
+		}
+
+		makeTemplate := func() *corev1.PodTemplateSpec {
+			return &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Volumes: []corev1.Volume{secretVolume(secret.Name)},
+				},
+			}
+		}
+
+		// Simulate first reconcile where the Secret was just created via ApplyManifest
+		// and is present in reconciledSecrets but not yet visible in the cached client.
+		staleClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+		staleCtx := ControlPlaneContext{
+			Context:           t.Context(),
+			HCP:               &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"}},
+			Client:            staleClient,
+			reconciledSecrets: map[string]*corev1.Secret{secret.Name: secret},
+		}
+		firstTemplate := makeTemplate()
+		g.Expect(workload.applyWatchedResourcesAnnotation(staleCtx, firstTemplate)).To(Succeed())
+
+		// Simulate subsequent reconcile where the informer cache has caught up and
+		// reconciledSecrets is empty.
+		syncedClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+		syncedCtx := ControlPlaneContext{
+			Context: t.Context(),
+			HCP:     &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test"}},
+			Client:  syncedClient,
+		}
+		secondTemplate := makeTemplate()
+		g.Expect(workload.applyWatchedResourcesAnnotation(syncedCtx, secondTemplate)).To(Succeed())
+
+		g.Expect(firstTemplate.Annotations["component.hypershift.openshift.io/config-hash"]).To(
+			Equal(secondTemplate.Annotations["component.hypershift.openshift.io/config-hash"]),
+			"config-hash must match between initial reconcile and subsequent cached reconcile to avoid ReplicaSet churn",
+		)
+	})
 }
 
 func TestEnforceVolumesDefaultMode(t *testing.T) {
@@ -1249,4 +1315,57 @@ func TestSetDefaultOptions(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("When prePullContainerImages is configured, it should prepend deduplicated pre-pull init containers before availability-prober", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+
+		scheme := runtime.NewScheme()
+		g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
+
+		releaseProvider := imageprovider.NewFromImages(map[string]string{
+			"cluster-network-operator":          "quay.io/test/cluster-network-operator@sha256:aaa",
+			podspec.AvailabilityProberImageName: "quay.io/test/control-plane-operator@sha256:bbb",
+			"cli":                               "quay.io/test/cli@sha256:ccc",
+		})
+
+		workload := &controlPlaneWorkload[*appsv1.Deployment]{
+			name:                   "cluster-network-operator",
+			workloadProvider:       &deploymentProvider{},
+			ComponentOptions:       &testComponent{},
+			availabilityProberOpts: &podspec.AvailabilityProberOpts{},
+			prePullContainerImages: []string{"cluster-network-operator", "cluster-network-operator", "missing-container"},
+		}
+
+		deployment := &appsv1.Deployment{
+			Spec: appsv1.DeploymentSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{Name: "cluster-network-operator", Image: "cluster-network-operator"},
+						},
+						InitContainers: []corev1.Container{
+							{Name: "rewrite-config", Image: "cli"},
+						},
+					},
+				},
+			},
+		}
+
+		err := workload.setDefaultOptions(ControlPlaneContext{
+			HCP:                  &hyperv1.HostedControlPlane{},
+			Client:               fake.NewClientBuilder().WithScheme(scheme).Build(),
+			ReleaseImageProvider: releaseProvider,
+		}, deployment, nil)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		initContainers := deployment.Spec.Template.Spec.InitContainers
+		g.Expect(initContainers).To(HaveLen(3))
+		g.Expect(initContainers[0].Name).To(Equal("pre-pull-image-cluster-network-operator"))
+		g.Expect(initContainers[0].Image).To(Equal("quay.io/test/cluster-network-operator@sha256:aaa"))
+		g.Expect(initContainers[0].ImagePullPolicy).To(Equal(corev1.PullIfNotPresent))
+		g.Expect(initContainers[0].TerminationMessagePolicy).To(Equal(corev1.TerminationMessageFallbackToLogsOnError))
+		g.Expect(initContainers[1].Name).To(Equal("availability-prober"))
+		g.Expect(initContainers[2].Name).To(Equal("rewrite-config"))
+	})
 }
