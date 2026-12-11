@@ -1218,20 +1218,13 @@ func TestReconcileUserDataSecret(t *testing.T) {
 		image.Version = "420.9.20250701"
 	}
 	azureAnnotations := map[string]string{
-		"hypershift.openshift.io/azure-marketplace-publisher":       "azureopenshift",
-		"hypershift.openshift.io/azure-marketplace-offer":           "aro4",
-		"hypershift.openshift.io/azure-marketplace-sku":             "420-v2",
-		"hypershift.openshift.io/azure-marketplace-version":         "420.9.20250701",
-		"hypershift.openshift.io/azure-marketplace-publisher-arm64": "azureopenshift",
-		"hypershift.openshift.io/azure-marketplace-offer-arm64":     "aro4",
-		"hypershift.openshift.io/azure-marketplace-sku-arm64":       "420-arm",
-		"hypershift.openshift.io/azure-marketplace-version-arm64":   "420.9.20250701",
+		"azure-marketplace-image-urn.karpenter.hypershift.openshift.io/amd64": "azureopenshift:aro4:420-v2:420.9.20250701",
+		"azure-marketplace-image-urn.karpenter.hypershift.openshift.io/arm64": "azureopenshift:aro4:420-arm:420.9.20250701",
 	}
-	namedStreamAnnotations := maps.Clone(azureAnnotations)
-	namedStreamAnnotations["hypershift.openshift.io/azure-marketplace-sku"] = "aro_rhel9_420-v2"
-	namedStreamAnnotations["hypershift.openshift.io/azure-marketplace-version"] = "420.9.20250801"
-	namedStreamAnnotations["hypershift.openshift.io/azure-marketplace-sku-arm64"] = "aro_rhel9_420-arm"
-	namedStreamAnnotations["hypershift.openshift.io/azure-marketplace-version-arm64"] = "420.9.20250801"
+	namedStreamAnnotations := map[string]string{
+		"azure-marketplace-image-urn.karpenter.hypershift.openshift.io/amd64": "azureopenshift:aro4:aro_rhel9_420-v2:420.9.20250801",
+		"azure-marketplace-image-urn.karpenter.hypershift.openshift.io/arm64": "azureopenshift:aro4:aro_rhel9_420-arm:420.9.20250801",
+	}
 	karpenterLabels := map[string]string{karpenterutil.ManagedByKarpenterLabel: "true"}
 
 	testCases := map[string]struct {
