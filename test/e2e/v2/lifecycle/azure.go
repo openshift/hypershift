@@ -335,9 +335,14 @@ func (a *AzurePlatformConfig) TestMatrix() TestMatrix {
 				Name: "public",
 				Steps: []TestGroup{
 					{
-						Name:        "public",
-						Variant:     "public",
-						LabelFilter: "azure-machine-diagnostics || self-managed-azure-public || hosted-cluster-node-communication || hosted-cluster-cpo || nodepool-arm64 || secret-encryption || control-plane-workloads || hosted-cluster-security || nodepool-osimagestream || hosted-cluster-ingress || etcd-encryption-reencryption || installation-diagnostics",
+						Name:    "public",
+						Variant: "public",
+						// hosted-cluster-event-ttl runs here as well as on AWS because this
+						// lane installs the operator with the Default feature set, which is
+						// where KubeAPIServerEventTTL now lives. The specs only read the
+						// rendered kube-apiserver configuration and the hosted cluster's own
+						// events, so they are platform-agnostic.
+						LabelFilter: "azure-machine-diagnostics || self-managed-azure-public || hosted-cluster-node-communication || hosted-cluster-cpo || nodepool-arm64 || secret-encryption || control-plane-workloads || hosted-cluster-security || nodepool-osimagestream || hosted-cluster-ingress || etcd-encryption-reencryption || hosted-cluster-event-ttl || installation-diagnostics",
 						Skip:        "KAS allowed CIDRs",
 					},
 					{
