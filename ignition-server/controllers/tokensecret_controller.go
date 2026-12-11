@@ -50,6 +50,13 @@ const (
 	// while the expired ones get eventually garbageCollected.
 	// https://github.com/kubernetes-sigs/controller-runtime/blob/1e4d87c9f9e15e4a58bb81909dd787f30ede7693/pkg/cache/cache.go#L118
 	ttl = time.Hour * 11
+
+	// bootstrapDependencyRequeueInterval bounds retry latency when waiting for
+	// control-plane bootstrap objects (bootstrap-kubeconfig, machine-config-server,
+	// or cloud provider ConfigMaps) that are not yet created at t=0. Returning a
+	// fixed requeue instead of an error avoids controller-runtime exponential
+	// backoff sleeping 1-3+ minutes past dependency readiness.
+	bootstrapDependencyRequeueInterval = 2 * time.Second
 )
 
 var (
@@ -301,25 +308,7 @@ func (r *TokenSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return payload, err
 	}()
 	if err != nil {
-		// This patch could flood the API server, so we should only do it when the reason or message is different from the current one.
-		// More info here: https://issues.redhat.com/browse/OCPBUGS-42320.
-		errWithFullMsg := fmt.Errorf("failed to generate payload: %w", err)
-		reason := InvalidConfigReason
-		if strings.Contains(err.Error(), "hash mismatch") {
-			reason = CloudConfigPendingReason
-		}
-		if hasSameReasonAndMessage(tokenSecret, reason, errWithFullMsg) {
-			return ctrl.Result{}, errWithFullMsg
-		}
-
-		patch := tokenSecret.DeepCopy()
-		patch.Data[TokenSecretReasonKey] = []byte(reason)
-		patch.Data[TokenSecretMessageKey] = []byte(errWithFullMsg.Error())
-		if err := r.Client.Patch(ctx, patch, client.MergeFrom(tokenSecret)); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to patch tokenSecret with payload content: %w", err)
-		}
-
-		return ctrl.Result{}, err
+		return r.handlePayloadGenerationError(ctx, log, tokenSecret, err)
 	}
 
 	log.Info("IgnitionProvider generated payload")
@@ -355,6 +344,33 @@ func (r *TokenSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	return ctrl.Result{RequeueAfter: ttl/2 - durationDeref(timeLived)}, nil
+}
+
+func (r *TokenSecretReconciler) handlePayloadGenerationError(ctx context.Context, log logr.Logger, tokenSecret *corev1.Secret, err error) (ctrl.Result, error) {
+	// This patch could flood the API server, so we should only do it when the reason or message is different from the current one.
+	// More info here: https://issues.redhat.com/browse/OCPBUGS-42320.
+	errWithFullMsg := fmt.Errorf("failed to generate payload: %w", err)
+	reason := InvalidConfigReason
+	if strings.Contains(err.Error(), "hash mismatch") {
+		reason = CloudConfigPendingReason
+	}
+	if !hasSameReasonAndMessage(tokenSecret, reason, errWithFullMsg) {
+		patch := tokenSecret.DeepCopy()
+		patch.Data[TokenSecretReasonKey] = []byte(reason)
+		patch.Data[TokenSecretMessageKey] = []byte(errWithFullMsg.Error())
+		if patchErr := r.Client.Patch(ctx, patch, client.MergeFrom(tokenSecret)); patchErr != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to patch tokenSecret with payload content: %w", patchErr)
+		}
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+	}
+
+	if apierrors.IsNotFound(err) {
+		log.Info("Waiting for bootstrap dependency before generating ignition payload", "error", err.Error(), "requeueAfter", bootstrapDependencyRequeueInterval)
+		return ctrl.Result{RequeueAfter: bootstrapDependencyRequeueInterval}, nil
+	}
+	return ctrl.Result{}, errWithFullMsg
 }
 
 func hasSameReasonAndMessage(tokenSecret *corev1.Secret, reason string, message error) bool {

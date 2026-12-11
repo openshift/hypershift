@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -26,6 +27,8 @@ import (
 	"github.com/openshift/hypershift/support/releaseinfo"
 	"github.com/openshift/hypershift/support/releaseinfo/registryclient"
 	"github.com/openshift/hypershift/support/util"
+
+	configv1 "github.com/openshift/api/config/v1"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -74,6 +77,11 @@ type LocalIgnitionProvider struct {
 	// This must be copied into the MCC directory as it is required
 	// to render the ignition payload.
 	FeatureGateManifest string
+
+	// FeatureGateYAML is an inline rendered feature gate manifest YAML used when
+	// FeatureGateManifest is empty, eliminating the need for a separate
+	// fetch-feature-gate init container.
+	FeatureGateYAML string
 
 	// ImageMetaDataProvider is used to get the image metadata for the images
 	// used in the ignition payload.
@@ -271,7 +279,34 @@ func (p *LocalIgnitionProvider) fetchAndValidateMCSConfig(ctx context.Context, h
 		}
 	}
 
+	if rawInfra, exists := mcsConfig.Data["cluster-infrastructure-02-config.yaml"]; exists {
+		infra := &configv1.Infrastructure{}
+		if err := yaml.Unmarshal([]byte(rawInfra), infra); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal cluster-infrastructure-02-config.yaml: %w", err)
+		}
+		if err := validateMCSAPIServerURL("apiServerURL", infra.Status.APIServerURL); err != nil {
+			return nil, err
+		}
+		if err := validateMCSAPIServerURL("apiServerInternalURL", infra.Status.APIServerInternalURL); err != nil {
+			return nil, err
+		}
+	}
+
 	return mcsConfig, nil
+}
+
+func validateMCSAPIServerURL(field, rawURL string) error {
+	if rawURL == "" {
+		return fmt.Errorf("machine-config-server cluster-infrastructure-02-config.yaml has empty %s, waiting for control plane endpoint", field)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("machine-config-server cluster-infrastructure-02-config.yaml has invalid %s %q: %w", field, rawURL, err)
+	}
+	if u.Hostname() == "" || u.Port() == "0" {
+		return fmt.Errorf("machine-config-server cluster-infrastructure-02-config.yaml has uninitialized %s %q, waiting for control plane endpoint", field, rawURL)
+	}
+	return nil
 }
 
 func (p *LocalIgnitionProvider) resolveMCOImage(ctx context.Context, imageProvider *imageprovider.SimpleReleaseImageProvider, pullSecret []byte) (string, error) {
@@ -354,44 +389,73 @@ func (p *LocalIgnitionProvider) extractImageReferences(ctx context.Context, rele
 		log.Info("using mirrored release image", "releaseImage", releaseImage)
 	}
 
-	if err := registryclient.ExtractImageFilesToDir(ctx, releaseImage, pullSecret, "release-manifests/image-references", configDir); err != nil {
-		return "", fmt.Errorf("failed to extract image-references: %w", err)
+	if p.ImageFileCache != nil {
+		dstPath := filepath.Join(configDir, "release-manifests", "image-references")
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0755); err != nil {
+			return "", fmt.Errorf("failed to create image-references dir: %w", err)
+		}
+		dstFile, err := os.Create(dstPath)
+		if err != nil {
+			return "", fmt.Errorf("failed to create image-references file: %w", err)
+		}
+		extractErr := p.ImageFileCache.extractImageFile(ctx, releaseImage, pullSecret, "release-manifests/image-references", dstFile)
+		closeErr := dstFile.Close()
+		if extractErr != nil {
+			return "", fmt.Errorf("failed to extract image-references: %w", extractErr)
+		}
+		if closeErr != nil {
+			return "", fmt.Errorf("failed to close image-references file: %w", closeErr)
+		}
+	} else {
+		if err := registryclient.ExtractImageFilesToDir(ctx, releaseImage, pullSecret, "release-manifests/image-references", configDir); err != nil {
+			return "", fmt.Errorf("failed to extract image-references: %w", err)
+		}
 	}
 	log.Info("extracted image-references", "time", time.Since(start).Round(time.Second).String())
 	return releaseImage, nil
 }
 
 // For Azure and OpenStack, extract the cloud provider config file as MCO input.
+// fetchCloudProviderConfig reads and validates the platform cloud-config ConfigMap
+// (Azure or OpenStack) before image extraction begins so missing/pending ConfigMaps
+// fail fast without repeatedly pulling image layers.
 // When cloudConfigHash is non-empty, the ConfigMap content is verified against the hash
-// before writing to ensure the ignition server does not serve stale cloud config.
-func (p *LocalIgnitionProvider) writeCloudProviderConfig(ctx context.Context, mcoDir, cloudConfigHash string) error {
+// to ensure the ignition server does not serve stale cloud config.
+func (p *LocalIgnitionProvider) fetchCloudProviderConfig(ctx context.Context, cloudConfigHash string) (*corev1.ConfigMap, error) {
 	if p.CloudProvider != hyperv1.AzurePlatform && p.CloudProvider != hyperv1.OpenStackPlatform {
-		return nil
+		return nil, nil
 	}
 	cloudConfigMap := &corev1.ConfigMap{}
 	switch p.CloudProvider {
 	case hyperv1.AzurePlatform:
 		if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: manifests.AzureProviderConfig("").Name}, cloudConfigMap); err != nil {
-			return fmt.Errorf("failed to get cloud provider configmap: %w", err)
+			return nil, fmt.Errorf("failed to get cloud provider configmap: %w", err)
 		}
 	case hyperv1.OpenStackPlatform:
 		if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: manifests.OpenStackProviderConfig("").Name}, cloudConfigMap); err != nil {
-			return fmt.Errorf("failed to get cloud provider configmap: %w", err)
+			return nil, fmt.Errorf("failed to get cloud provider configmap: %w", err)
 		}
 	}
 	if cloudConfigHash != "" {
 		actualHash := util.HashConfigMapData(cloudConfigMap.Data)
 		if actualHash != cloudConfigHash {
-			return fmt.Errorf("cloud config %s/%s hash mismatch (expected %s, got %s), waiting for update",
+			return nil, fmt.Errorf("cloud config %s/%s hash mismatch (expected %s, got %s), waiting for update",
 				cloudConfigMap.Namespace, cloudConfigMap.Name, cloudConfigHash, actualHash)
 		}
+	}
+	return cloudConfigMap, nil
+}
+
+func writeCloudProviderConfigMap(mcoDir string, cloudConfigMap *corev1.ConfigMap) error {
+	if cloudConfigMap == nil {
+		return nil
 	}
 	cloudConfYaml, err := yaml.Marshal(cloudConfigMap)
 	if err != nil {
 		return fmt.Errorf("failed to marshal cloud config: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(mcoDir, "cloud.conf.configmap.yaml"), cloudConfYaml, 0644); err != nil {
-		return fmt.Errorf("failed to write bootstrap kubeconfig: %w", err)
+		return fmt.Errorf("failed to write cloud provider config: %w", err)
 	}
 	return nil
 }
@@ -685,12 +749,14 @@ func (p *LocalIgnitionProvider) runMCSAndFetchPayload(ctx context.Context, dirs 
 	return payload, nil
 }
 
-func (p *LocalIgnitionProvider) GetPayload(ctx context.Context, releaseImage, customConfig, pullSecretHash, additionalTrustBundleHash, hcConfigurationHash, osStream, cloudConfigHash string) ([]byte, error) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
+type bootstrapInputs struct {
+	pullSecret          []byte
+	bootstrapKubeConfig []byte
+	mcsConfig           *corev1.ConfigMap
+	cloudConfigMap      *corev1.ConfigMap
+}
 
-	log := ctrl.Log.WithName("get-payload")
-
+func (p *LocalIgnitionProvider) fetchBootstrapInputs(ctx context.Context, pullSecretHash, additionalTrustBundleHash, hcConfigurationHash, cloudConfigHash string) (*bootstrapInputs, error) {
 	pullSecret, err := p.fetchPullSecret(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get pull secret: %w", err)
@@ -722,13 +788,37 @@ func (p *LocalIgnitionProvider) GetPayload(ctx context.Context, releaseImage, cu
 		return nil, err
 	}
 
-	img, err := p.ReleaseProvider.Lookup(ctx, releaseImage, pullSecret)
+	cloudConfigMap, err := p.fetchCloudProviderConfig(ctx, cloudConfigHash)
+	if err != nil {
+		return nil, err
+	}
+
+	return &bootstrapInputs{
+		pullSecret:          pullSecret,
+		bootstrapKubeConfig: bootstrapKubeConfig,
+		mcsConfig:           mcsConfig,
+		cloudConfigMap:      cloudConfigMap,
+	}, nil
+}
+
+func (p *LocalIgnitionProvider) GetPayload(ctx context.Context, releaseImage, customConfig, pullSecretHash, additionalTrustBundleHash, hcConfigurationHash, osStream, cloudConfigHash string) ([]byte, error) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	log := ctrl.Log.WithName("get-payload")
+
+	inputs, err := p.fetchBootstrapInputs(ctx, pullSecretHash, additionalTrustBundleHash, hcConfigurationHash, cloudConfigHash)
+	if err != nil {
+		return nil, err
+	}
+
+	img, err := p.ReleaseProvider.Lookup(ctx, releaseImage, inputs.pullSecret)
 	if err != nil {
 		return nil, fmt.Errorf("failed to look up release image metadata: %w", err)
 	}
 	imageProvider := imageprovider.New(img)
 
-	mcoImage, err := p.resolveMCOImage(ctx, imageProvider, pullSecret)
+	mcoImage, err := p.resolveMCOImage(ctx, imageProvider, inputs.pullSecret)
 	if err != nil {
 		return nil, err
 	}
@@ -751,24 +841,13 @@ func (p *LocalIgnitionProvider) GetPayload(ctx context.Context, releaseImage, cu
 		return nil, err
 	}
 
-	if err := p.writeInitialFiles(dirs, customConfig, bootstrapKubeConfig, mcsConfig); err != nil {
+	if err := p.writeInitialFiles(dirs, customConfig, inputs.bootstrapKubeConfig, inputs.mcsConfig); err != nil {
 		return nil, err
 	}
 
-	releaseImage, err = p.extractImageReferences(ctx, releaseImage, pullSecret, dirs.configDir)
-	if err != nil {
-		return nil, fmt.Errorf("failed to extract image-references from image: %w", err)
-	}
-
-	if err := p.writeCloudProviderConfig(ctx, dirs.mcoDir, cloudConfigHash); err != nil {
+	if err := writeCloudProviderConfigMap(dirs.mcoDir, inputs.cloudConfigMap); err != nil {
 		return nil, err
 	}
-
-	templateStart := time.Now()
-	if err := registryclient.ExtractImageFilesToDir(ctx, mcoImage, pullSecret, "etc/mcc/templates/*", dirs.mccDir); err != nil {
-		return nil, fmt.Errorf("failed to extract mcc templates from image: %w", err)
-	}
-	log.Info("extracted templates", "time", time.Since(templateStart).Round(time.Second).String())
 
 	payloadVersion, err := semver.Parse(imageProvider.Version())
 	if err != nil {
@@ -786,15 +865,54 @@ func (p *LocalIgnitionProvider) GetPayload(ctx context.Context, releaseImage, cu
 		clusterConfigFile = "usr/bin/cluster-config-operator"
 	}
 
-	if err := p.extractMCOBinaries(ctx, "/usr/lib/os-release", mcoImage, pullSecret, dirs.binDir); err != nil {
-		return nil, fmt.Errorf("failed to download MCO binaries: %w", err)
+	// Extract image-references (releaseImage), MCO templates + binaries (mcoImage,
+	// single-pass multi-target extraction), and cluster-config-api binary in parallel.
+	var (
+		wg                   sync.WaitGroup
+		resolvedReleaseImage string
+		imgRefErr            error
+		mcoExtractErr        error
+		ccaExtractErr        error
+	)
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		resolvedReleaseImage, imgRefErr = p.extractImageReferences(ctx, releaseImage, inputs.pullSecret, dirs.configDir)
+	}()
+	go func() {
+		defer wg.Done()
+		templateStart := time.Now()
+		candidateFiles := mcoCandidateFiles("/usr/lib/os-release")
+		if err := p.ImageFileCache.extractImageFilesAndDir(ctx, mcoImage, inputs.pullSecret, candidateFiles, "etc/mcc/templates/*", dirs.mccDir); err != nil {
+			mcoExtractErr = fmt.Errorf("failed to extract mcc templates and binaries from image: %w", err)
+			return
+		}
+		log.Info("extracted templates", "time", time.Since(templateStart).Round(time.Second).String())
+		if err := p.extractMCOBinaries(ctx, "/usr/lib/os-release", mcoImage, inputs.pullSecret, dirs.binDir); err != nil {
+			mcoExtractErr = fmt.Errorf("failed to download MCO binaries: %w", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if err := p.extractClusterConfigBinary(ctx, imageProvider, inputs.pullSecret, dirs.binDir, clusterConfigComponent, clusterConfigFile); err != nil {
+			ccaExtractErr = fmt.Errorf("failed to download binaries: %w", err)
+		}
+	}()
+	wg.Wait()
+
+	if imgRefErr != nil {
+		return nil, fmt.Errorf("failed to extract image-references from image: %w", imgRefErr)
+	}
+	releaseImage = resolvedReleaseImage
+	if mcoExtractErr != nil {
+		return nil, mcoExtractErr
+	}
+	if ccaExtractErr != nil {
+		return nil, ccaExtractErr
 	}
 
-	if err := p.extractClusterConfigBinary(ctx, imageProvider, pullSecret, dirs.binDir, clusterConfigComponent, clusterConfigFile); err != nil {
-		return nil, fmt.Errorf("failed to download binaries: %w", err)
-	}
-
-	featureGateBytes, err := os.ReadFile(p.FeatureGateManifest)
+	featureGateBytes, err := p.readFeatureGateManifest()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read feature gate: %w", err)
 	}
@@ -804,7 +922,7 @@ func (p *LocalIgnitionProvider) GetPayload(ctx context.Context, releaseImage, cu
 	}
 
 	// First, run the MCO using templates and image refs as input. This generates output for the MCC.
-	if err := p.runMCO(ctx, dirs, releaseImage, pullSecret, mcsConfig, imageProvider, payloadVersion); err != nil {
+	if err := p.runMCO(ctx, dirs, releaseImage, inputs.pullSecret, inputs.mcsConfig, imageProvider, payloadVersion); err != nil {
 		return nil, fmt.Errorf("failed to execute machine-config-operator: %w", err)
 	}
 
@@ -1005,6 +1123,44 @@ func buildMCOVersionArgs(payloadVersion semver.Version, payloadVersionStr string
 		)
 	}
 	return args
+}
+
+func (p *LocalIgnitionProvider) readFeatureGateManifest() ([]byte, error) {
+	if p.FeatureGateManifest != "" {
+		return os.ReadFile(p.FeatureGateManifest)
+	}
+	if p.FeatureGateYAML != "" {
+		return []byte(p.FeatureGateYAML), nil
+	}
+	if envYAML := os.Getenv("FEATURE_GATE_YAML"); envYAML != "" {
+		return []byte(envYAML), nil
+	}
+	return nil, fmt.Errorf("neither feature-gate-manifest path nor FEATURE_GATE_YAML is configured")
+}
+
+func mcoCandidateFiles(cpoOSReleaseFile string) []string {
+	files := []string{
+		"usr/lib/os-release",
+		"usr/bin/machine-config-operator",
+		"usr/bin/machine-config-controller",
+		"usr/bin/machine-config-server",
+	}
+	if cpoOSRelease, err := os.ReadFile(cpoOSReleaseFile); err == nil {
+		for _, line := range strings.Split(string(cpoOSRelease), "\n") {
+			if strings.HasPrefix(line, "VERSION_ID=") {
+				major := strings.Split(strings.TrimSuffix(strings.TrimPrefix(line, "VERSION_ID=\""), "\""), ".")[0]
+				if major == "9" {
+					files = append(files,
+						"usr/bin/machine-config-operator.rhel9",
+						"usr/bin/machine-config-controller.rhel9",
+						"usr/bin/machine-config-server.rhel9",
+					)
+				}
+				break
+			}
+		}
+	}
+	return files
 }
 
 func (p *LocalIgnitionProvider) extractMCOBinaries(ctx context.Context, cpoOSReleaseFile string, mcoImage string, pullSecret []byte, binDir string) error {
