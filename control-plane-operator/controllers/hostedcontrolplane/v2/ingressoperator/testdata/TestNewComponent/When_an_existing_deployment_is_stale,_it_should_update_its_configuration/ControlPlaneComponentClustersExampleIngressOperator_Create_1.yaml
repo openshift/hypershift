@@ -1,0 +1,34 @@
+action: Create
+body:
+  apiVersion: hypershift.openshift.io/v1beta1
+  kind: ControlPlaneComponent
+  metadata:
+    name: ingress-operator
+    namespace: clusters-example
+  spec: {}
+  status:
+    conditions:
+    - message: ingress-operator Deployment Available condition not found
+      reason: NotFound
+      status: "False"
+      type: Available
+    - message: 'Waiting for deployment ingress-operator rollout to finish: 0 out of
+        1 new replicas have been updated'
+      reason: WaitingForRolloutComplete
+      status: "False"
+      type: RolloutComplete
+    resources:
+    - group: monitoring.coreos.com
+      kind: PodMonitor
+      name: ingress-operator
+    - group: ""
+      kind: Secret
+      name: ingress-operator-service-account-kubeconfig
+controllerInstanceName: ingress-operator
+generateName: ""
+name: ingress-operator
+namespace: clusters-example
+resourceType:
+  Group: hypershift.openshift.io
+  Resource: controlplanecomponents
+  Version: v1beta1

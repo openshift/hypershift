@@ -1,0 +1,29 @@
+action: PatchStatus
+body:
+  status:
+    conditions:
+    - message: Deployment ingress-operator is available
+      reason: AsExpected
+      status: "True"
+      type: Available
+    - message: Deployment ingress-operator successfully rolled out
+      reason: AsExpected
+      status: "True"
+      type: RolloutComplete
+    resources:
+    - group: monitoring.coreos.com
+      kind: PodMonitor
+      name: ingress-operator
+    - group: ""
+      kind: Secret
+      name: ingress-operator-service-account-kubeconfig
+    version: 4.21.0
+controllerInstanceName: ingress-operator
+generateName: ""
+name: ingress-operator
+namespace: clusters-example
+patchType: application/merge-patch+json
+resourceType:
+  Group: hypershift.openshift.io
+  Resource: controlplanecomponents
+  Version: v1beta1
