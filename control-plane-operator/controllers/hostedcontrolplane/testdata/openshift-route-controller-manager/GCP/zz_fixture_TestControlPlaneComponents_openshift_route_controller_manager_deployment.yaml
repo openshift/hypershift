@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 59b93b2b95d25cbba9ed8aa19beb35d4e7d8b3b246e48ffc4abff8d82b4095bd
+    hypershift.openshift.io/desired-state-hash: 3821d99c219f81a527c728099816767fa5d56e9e041be84550c5aafcffd2a263
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: openshift-route-controller-manager
@@ -118,7 +118,7 @@ spec:
             path: /healthz
             port: 8443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -144,6 +144,44 @@ spec:
           name: serving-cert
         - mountPath: /tmp
           name: tmp-dir
+      initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for openshift-route-controller-manager pre-pulled: route-controller-manager'';
+          exit 0'
+        image: route-controller-manager
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-openshift-route-controller-manager
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:6443/readyz
+        - --kubeconfig=/var/kubeconfig/kubeconfig
+        - --required-api=route.openshift.io,v1,Route
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/kubeconfig
+          name: kubeconfig
       priorityClassName: hypershift-control-plane
       restartPolicy: Always
       schedulerName: default-scheduler

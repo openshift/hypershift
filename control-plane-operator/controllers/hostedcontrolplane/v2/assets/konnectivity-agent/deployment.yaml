@@ -64,7 +64,7 @@ spec:
             path: readyz
             port: 2041
             scheme: HTTP
-          periodSeconds: 30
+          periodSeconds: 5
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -72,12 +72,12 @@ spec:
             cpu: 40m
             memory: 50Mi
         startupProbe:
-          failureThreshold: 60
+          failureThreshold: 100
           httpGet:
             path: healthz
             port: 2041
             scheme: HTTP
-          periodSeconds: 5
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         volumeMounts:

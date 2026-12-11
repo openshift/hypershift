@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 1056523e91d0070bc4d814ec13640e7b83ee4c3ef8dede3640b21c3c66ad6818
+    hypershift.openshift.io/desired-state-hash: 04fa48c0714e767f3e239682294b5a06d487071a24c47ca1b07b930ee490c2fb
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: openshift-apiserver
@@ -114,12 +114,12 @@ spec:
           name: https
           protocol: TCP
         readinessProbe:
-          failureThreshold: 10
+          failureThreshold: 50
           httpGet:
             path: readyz?exclude=etcd&exclude=etcd-readiness
             port: 8443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 1
         resources:
@@ -134,12 +134,12 @@ spec:
           readOnlyRootFilesystem: true
           runAsNonRoot: true
         startupProbe:
-          failureThreshold: 30
+          failureThreshold: 75
           httpGet:
             path: livez
             port: 8443
             scheme: HTTPS
-          periodSeconds: 5
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 10
         terminationMessagePolicy: FallbackToLogsOnError
@@ -273,22 +273,6 @@ spec:
           name: tmp-dir
       initContainers:
       - command:
-        - /usr/bin/control-plane-operator
-        - availability-prober
-        - --target
-        - https://kube-apiserver:6443/readyz
-        image: availability-prober
-        imagePullPolicy: IfNotPresent
-        name: availability-prober
-        resources: {}
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-          runAsNonRoot: true
-        terminationMessagePolicy: FallbackToLogsOnError
-      - command:
         - /bin/bash
         - -c
         - |2
@@ -326,6 +310,22 @@ spec:
         volumeMounts:
         - mountPath: /run/ca-trust-generated
           name: oas-trust-anchor
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:6443/readyz
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
       - args:
         - -c
         - |

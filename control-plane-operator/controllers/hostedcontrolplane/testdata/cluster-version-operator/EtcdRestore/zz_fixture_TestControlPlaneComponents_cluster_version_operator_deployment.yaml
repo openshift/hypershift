@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: bef87e8b309b78e3e42baaf0753326ea8de6e2d5dc5aef07a9a2a1e1bf7869cd
+    hypershift.openshift.io/desired-state-hash: 8f4a632f6637cb0e2b92c4c123ebfe03aba15d5eed422c168337d9ab04a04c79
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-version-operator
@@ -120,20 +120,6 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
-      - command:
-        - /usr/bin/control-plane-operator
-        - availability-prober
-        - --target
-        - https://kube-apiserver:6443/readyz
-        - --kubeconfig=/var/kubeconfig/kubeconfig
-        image: availability-prober
-        imagePullPolicy: IfNotPresent
-        name: availability-prober
-        resources: {}
-        terminationMessagePolicy: FallbackToLogsOnError
-        volumeMounts:
-        - mountPath: /var/kubeconfig
-          name: kubeconfig
       - args:
         - -c
         - |-
@@ -147,12 +133,12 @@ spec:
                   cp "$crd" /var/payload/manifests/
               fi
           done
-          for file in $(find /var/payload/manifests/ -name "*.yaml"); do
-              IFS=',' read -ra feature_sets <<< "$(cat $file | grep "release.openshift.io/feature-set:" | awk '{print $2}')"
+          while IFS= read -r file; do
+              IFS=',' read -ra feature_sets <<< "$(grep "release.openshift.io/feature-set:" "$file" | awk '{print $2}')"
               if [[ "${#feature_sets[@]}" -gt 0 ]] && ! [[ " ${feature_sets[*]} " =~ "Default" ]]; then
-                  rm -vf $file
+                  rm -vf "$file"
               fi
-          done
+          done < <(grep -rl --include="*.yaml" "release.openshift.io/feature-set:" /var/payload/manifests/ || true)
           rm -f /var/payload/release-manifests/0000_50_olm_00-pprof-config.yaml
           rm -f /var/payload/release-manifests/0000_50_olm_00-pprof-rbac.yaml
           rm -f /var/payload/release-manifests/0000_50_olm_00-pprof-secret.yaml
@@ -200,6 +186,50 @@ spec:
           rm -f /var/payload/release-manifests/0000_50_cluster-kube-storage-version-migrator-operator_07_deployment-ibm-cloud-managed.yaml
           rm -f /var/payload/release-manifests/0000_50_cluster-kube-storage-version-migrator-operator_09_clusteroperator.yaml
           rm -f /var/payload/release-manifests/0000_03_marketplace-operator_02_operatorhub.cr.yaml
+          for manifest in /var/payload/release-manifests/0000_50_console-operator_*operator*.yaml; do
+              if [[ -f "$manifest" ]] && grep -qE 'secretName:[[:space:]]*"?serving-cert"?' "$manifest"; then
+                  awk '
+          function flush_item(text) {
+              if (item == "") {
+                  return
+              }
+              text = item
+              if (text ~ /secretName:[[:space:]]*"?serving-cert"?/) {
+                  sub(/optional:[[:space:]]*true/, "optional: false", text)
+              }
+              printf "%s", text
+              item = ""
+          }
+          {
+              if (in_volumes) {
+                  match($0, /^[[:space:]]*/)
+                  indent = RLENGTH
+                  if ($0 !~ /^[[:space:]]*(#|$)/ && (indent < vol_indent || (indent == vol_indent && $0 !~ /^[[:space:]]*-[[:space:]]/))) {
+                      flush_item()
+                      in_volumes = 0
+                  } else if ($0 ~ /^[[:space:]]*-[[:space:]]/ && (list_indent == -1 || indent == list_indent)) {
+                      flush_item()
+                      list_indent = indent
+                      item = $0 "\n"
+                      next
+                  } else {
+                      item = sprintf("%s%s\n", item, $0)
+                      next
+                  }
+              }
+              if ($0 ~ /^[[:space:]]*volumes:[[:space:]]*$/) {
+                  match($0, /^[[:space:]]*/)
+                  vol_indent = RLENGTH
+                  list_indent = -1
+                  in_volumes = 1
+              }
+              print
+          }
+          END {
+              flush_item()
+          }' "$manifest" > "$manifest.tmp" && mv "$manifest.tmp" "$manifest"
+              fi
+          done
           cat > /var/payload/release-manifests/0000_01_cleanup.yaml <<EOF
           ---
           apiVersion: policy/v1
@@ -356,6 +386,20 @@ spec:
         volumeMounts:
         - mountPath: /var/payload
           name: payload
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:6443/readyz
+        - --kubeconfig=/var/kubeconfig/kubeconfig
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/kubeconfig
+          name: kubeconfig
       - args:
         - -c
         - |

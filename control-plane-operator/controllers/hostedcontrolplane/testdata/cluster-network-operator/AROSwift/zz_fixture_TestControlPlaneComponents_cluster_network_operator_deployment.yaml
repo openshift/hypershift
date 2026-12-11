@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 0fd0f57367178ac6a1de87fafef8654db714a92eeba55562ddc5e2721224058e
+    hypershift.openshift.io/desired-state-hash: 3fa74c50becf4a1f66623612c98c51f14e560bf53d7607bb276f9d619664adea
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-network-operator
@@ -239,6 +239,16 @@ spec:
       dnsPolicy: ClusterFirst
       initContainers:
       - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for cluster-network-operator pre-pulled: cluster-network-operator'';
+          exit 0'
+        image: cluster-network-operator
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-cluster-network-operator
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+      - command:
         - /usr/bin/control-plane-operator
         - availability-prober
         - --target
@@ -256,26 +266,6 @@ spec:
         terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
         - mountPath: /var/kubeconfig
-          name: hosted-etc-kube
-      - args:
-        - --kubeconfig=/etc/hosted-kubernetes/kubeconfig
-        - -n=openshift-network-operator
-        - delete
-        - --ignore-not-found=true
-        - deployment
-        - network-operator
-        command:
-        - /usr/bin/kubectl
-        image: cli
-        imagePullPolicy: IfNotPresent
-        name: remove-old-cno
-        resources:
-          requests:
-            cpu: 10m
-            memory: 50Mi
-        terminationMessagePolicy: FallbackToLogsOnError
-        volumeMounts:
-        - mountPath: /etc/hosted-kubernetes
           name: hosted-etc-kube
       - args:
         - --service-account-namespace
@@ -310,31 +300,60 @@ spec:
         - |
           #!/bin/bash
           set -xeuo pipefail
+          umask 077
 
-          kc=/configs/management
+          kubectl --kubeconfig=/etc/hosted-kubernetes/kubeconfig -n=openshift-network-operator delete --ignore-not-found=true deployment network-operator
+
+          configs_dir="${CONFIGS_DIR:-/configs}"
           # Use brackets only for IPv6 addresses (contain colons), not for IPv4 or hostnames
           # This is required for CVE-2025-47912 compliance: Go's net/url rejects IPv4 in brackets
           case "${KUBERNETES_SERVICE_HOST}" in
             *:*) server="https://[${KUBERNETES_SERVICE_HOST}]:${KUBERNETES_SERVICE_PORT}" ;;
             *)   server="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}" ;;
           esac
-          kubectl --kubeconfig $kc config set clusters.default.server "$server"
-          kubectl --kubeconfig $kc config set clusters.default.certificate-authority /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
-          kubectl --kubeconfig $kc config set users.admin.tokenFile /var/run/secrets/kubernetes.io/serviceaccount/token
-          kubectl --kubeconfig $kc config set contexts.default.cluster default
-          kubectl --kubeconfig $kc config set contexts.default.user admin
-          kubectl --kubeconfig $kc config set contexts.default.namespace $(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
-          kubectl --kubeconfig $kc config use-context default
+          namespace="$(cat "${SA_NAMESPACE_FILE:-/var/run/secrets/kubernetes.io/serviceaccount/namespace}")"
 
+          cat <<EOF > "${configs_dir}/management"
+          apiVersion: v1
+          kind: Config
+          clusters:
+          - name: default
+            cluster:
+              certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+              server: "${server}"
+          contexts:
+          - name: default
+            context:
+              cluster: default
+              namespace: "${namespace}"
+              user: admin
+          current-context: default
+          users:
+          - name: admin
+            user:
+              tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+          EOF
 
-          kc=/configs/hosted
-          kubectl --kubeconfig $kc config set clusters.default.server "https://kube-apiserver:${KUBE_APISERVER_SERVICE_PORT}"
-          kubectl --kubeconfig $kc config set clusters.default.certificate-authority /etc/certificate/ca/ca.crt
-          kubectl --kubeconfig $kc config set users.admin.tokenFile /var/run/secrets/kubernetes.io/hosted/token
-          kubectl --kubeconfig $kc config set contexts.default.cluster default
-          kubectl --kubeconfig $kc config set contexts.default.user admin
-          kubectl --kubeconfig $kc config set contexts.default.namespace openshift-network-operator
-          kubectl --kubeconfig $kc config use-context default
+          cat <<EOF > "${configs_dir}/hosted"
+          apiVersion: v1
+          kind: Config
+          clusters:
+          - name: default
+            cluster:
+              certificate-authority: /etc/certificate/ca/ca.crt
+              server: "https://kube-apiserver:${KUBE_APISERVER_SERVICE_PORT}"
+          contexts:
+          - name: default
+            context:
+              cluster: default
+              namespace: openshift-network-operator
+              user: admin
+          current-context: default
+          users:
+          - name: admin
+            user:
+              tokenFile: /var/run/secrets/kubernetes.io/hosted/token
+          EOF
         command:
         - /bin/bash
         image: cli

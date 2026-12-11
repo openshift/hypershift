@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 7d7ed74e024d78cf330290ffc12685592029b59478f27869e9b32f5db8c5d4b9
+    hypershift.openshift.io/desired-state-hash: c06a5a4e00a5d0764d8af46d5417a801e8579f23ffd34c5d8a84d281437d60d7
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: ingress-operator
@@ -161,6 +161,22 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for ingress-operator pre-pulled: cluster-ingress-operator'';
+          exit 0'
+        image: cluster-ingress-operator
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-ingress-operator
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
       - command:
         - /usr/bin/control-plane-operator
         - availability-prober

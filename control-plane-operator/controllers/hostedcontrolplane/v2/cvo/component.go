@@ -4,6 +4,8 @@ import (
 	"os"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/fg"
+	kasv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/kas"
 	oapiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/oapi"
 	"github.com/openshift/hypershift/support/awsutil"
 	component "github.com/openshift/hypershift/support/controlplane-component"
@@ -64,9 +66,11 @@ func NewComponent(enableCVOManagementClusterMetricsAccess bool) component.Contro
 			"rolebinding.yaml",
 			component.WithPredicate(cvo.isManagementClusterMetricsAccessEnabled),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithDependencies(fg.ComponentName).
+		WithUpgradeOnlyDependencies(kasv2.ComponentName, oapiv2.ComponentName).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
 			KubeconfigVolumeName: "kubeconfig",
+			InsertAfter:          "prepare-payload",
 		}).
 		Build()
 }

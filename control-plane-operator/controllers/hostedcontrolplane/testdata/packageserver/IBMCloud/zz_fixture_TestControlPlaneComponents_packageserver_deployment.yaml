@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 2fa3ef3daee8669e99edc97488be942923f07cad31c57a03c4f0c831a8ee713e
+    hypershift.openshift.io/desired-state-hash: 036c479a663cd6204dbedfbe54ccdcdef989e829c4d0952e07017a3d20055de2
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: packageserver
@@ -124,7 +124,7 @@ spec:
             path: /healthz
             port: 5443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 1
         resources:

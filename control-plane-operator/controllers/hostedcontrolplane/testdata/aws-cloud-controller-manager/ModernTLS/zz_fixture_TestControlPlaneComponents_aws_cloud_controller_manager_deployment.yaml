@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: dea84d62e2c43227de14fd378fe250982d06563474ba8633b3f6cc017e0e8903
+    hypershift.openshift.io/desired-state-hash: a8cf069f95cf3412eef2d9cc8332e2f0d57a50fe432d0c5c964ba56e6b8cd5b0
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: aws-cloud-controller-manager
@@ -70,7 +70,7 @@ spec:
         - --leader-elect=true
         - --leader-elect-lease-duration=137s
         - --leader-elect-renew-deadline=107s
-        - --leader-elect-retry-period=26s
+        - --leader-elect-retry-period=5s
         - --leader-elect-resource-namespace=openshift-cloud-controller-manager
         - --authentication-kubeconfig=/etc/kubernetes/kubeconfig/kubeconfig
         - --authorization-kubeconfig=/etc/kubernetes/kubeconfig/kubeconfig
@@ -108,6 +108,26 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for cloud-controller-manager pre-pulled: aws-cloud-controller-manager'';
+          exit 0'
+        image: aws-cloud-controller-manager
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-cloud-controller-manager
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:6443/readyz
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
       - args:
         - --token-audience=openshift
         - --service-account-namespace=kube-system

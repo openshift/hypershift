@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: afc23d4e222f9a264fc6a739c1f280ede8137374762350229b97b861dde75ec1
+    hypershift.openshift.io/desired-state-hash: ae503a3c705feb0dedb946c0cac18c72bcdd36c09a7a3c4cdfc805656657aa4b
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: openshift-route-controller-manager
@@ -118,7 +118,7 @@ spec:
             path: /healthz
             port: 8443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -139,6 +139,32 @@ spec:
           name: serving-cert
         - mountPath: /tmp
           name: tmp-dir
+      initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for openshift-route-controller-manager pre-pulled: route-controller-manager'';
+          exit 0'
+        image: route-controller-manager
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-openshift-route-controller-manager
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:6443/readyz
+        - --kubeconfig=/var/kubeconfig/kubeconfig
+        - --required-api=route.openshift.io,v1,Route
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/kubeconfig
+          name: kubeconfig
       priorityClassName: hypershift-control-plane
       restartPolicy: Always
       schedulerName: default-scheduler

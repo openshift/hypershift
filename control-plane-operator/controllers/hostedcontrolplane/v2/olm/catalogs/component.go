@@ -47,17 +47,17 @@ func NewCatalogComponents(capabilityImageStream bool) []component.ControlPlaneCo
 				component.WithAdaptFunction(adaptImageStream),
 				component.WithPredicate(catalog.imageStreamPredicate),
 			).
-			WithDependencies(oapiv2.ComponentName).
+			WithUpgradeOnlyDependencies(oapiv2.ComponentName).
 			Build(),
 		component.NewDeploymentComponent(communityOperatorsCatalogComponentName, catalog).
 			WithAdaptFunction(catalog.adaptCatalogDeployment).
 			WithPredicate(catalogsPredicate).
-			WithDependencies(oapiv2.ComponentName).
+			WithUpgradeOnlyDependencies(oapiv2.ComponentName).
 			Build(),
 		component.NewDeploymentComponent(certifiedOperatorsCatalogComponentName, catalog).
 			WithAdaptFunction(catalog.adaptCatalogDeployment).
 			WithPredicate(catalogsPredicate).
-			WithDependencies(oapiv2.ComponentName).
+			WithUpgradeOnlyDependencies(oapiv2.ComponentName).
 			Build(),
 	}
 }

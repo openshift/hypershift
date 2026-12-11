@@ -1,6 +1,7 @@
 package azure
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -9,12 +10,20 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	assets "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	"github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/api"
+	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/testutil"
+	"github.com/openshift/hypershift/support/upsert"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 func TestConfig(t *testing.T) {
@@ -193,4 +202,101 @@ func TestConfigErrorStates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconcileCloudConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("When platform is Azure and azure-cloud-config does not exist, it should seed an identical ConfigMap", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+
+		hcp := newTestHCP(nil)
+		hcp.Name = "test-hcp"
+		hcp.Namespace = "test-ns"
+		hcp.UID = "hcp-uid"
+
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				gvk := obj.GetObjectKind().GroupVersionKind()
+				defer obj.GetObjectKind().SetGroupVersionKind(gvk)
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+		applyProvider := upsert.NewApplyProvider(true)
+		cpContext := component.ControlPlaneContext{
+			Context:       t.Context(),
+			Client:        fakeClient,
+			HCP:           hcp,
+			ApplyProvider: applyProvider,
+		}
+
+		g.Expect(ReconcileCloudConfig(cpContext)).To(Succeed())
+
+		seeded := &corev1.ConfigMap{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: "test-ns", Name: "azure-cloud-config"}, seeded)).To(Succeed())
+		g.Expect(seeded.Data[ConfigKey]).To(ContainSubstring(`"subscriptionId": "my-subscription-id"`))
+		g.Expect(seeded.Annotations).To(HaveKey(upsert.DesiredStateHashAnnotation))
+
+		// Subsequent component ApplyManifest must be a no-op.
+		cm := &corev1.ConfigMap{}
+		_, _, err := assets.LoadManifestInto(ComponentName, "config.yaml", cm)
+		g.Expect(err).NotTo(HaveOccurred())
+		cm.SetNamespace("test-ns")
+		config.OwnerRefFrom(hcp).ApplyTo(cm)
+		g.Expect(adaptConfig(component.WorkloadContext{Context: t.Context(), Client: fakeClient, HCP: hcp}, cm)).To(Succeed())
+
+		res, err := applyProvider.ApplyManifest(t.Context(), fakeClient, cm)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(res).To(Equal(controllerutil.OperationResultNone))
+		g.Expect(applyProvider.ValidateUpdateEvents(0)).To(Succeed())
+	})
+
+	t.Run("When azure-cloud-config already exists, it should leave it untouched", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+
+		hcp := newTestHCP(nil)
+		hcp.Namespace = "test-ns"
+		existing := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "azure-cloud-config", Namespace: "test-ns"},
+			Data:       map[string]string{ConfigKey: "existing-config"},
+		}
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(existing).Build()
+		cpContext := component.ControlPlaneContext{
+			Context:       t.Context(),
+			Client:        fakeClient,
+			HCP:           hcp,
+			ApplyProvider: upsert.NewApplyProvider(false),
+		}
+
+		g.Expect(ReconcileCloudConfig(cpContext)).To(Succeed())
+
+		got := &corev1.ConfigMap{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: "test-ns", Name: "azure-cloud-config"}, got)).To(Succeed())
+		g.Expect(got.Data[ConfigKey]).To(Equal("existing-config"))
+	})
+
+	t.Run("When platform is not Azure, it should do nothing", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Name: "aws-hcp", Namespace: "test-ns"},
+			Spec:       hyperv1.HostedControlPlaneSpec{Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform}},
+		}
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		cpContext := component.ControlPlaneContext{
+			Context:       t.Context(),
+			Client:        fakeClient,
+			HCP:           hcp,
+			ApplyProvider: upsert.NewApplyProvider(false),
+		}
+
+		g.Expect(ReconcileCloudConfig(cpContext)).To(Succeed())
+
+		got := &corev1.ConfigMap{}
+		err := fakeClient.Get(t.Context(), client.ObjectKey{Namespace: "test-ns", Name: "azure-cloud-config"}, got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
 }

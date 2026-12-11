@@ -45,7 +45,8 @@ func NewComponent() component.ControlPlaneComponent {
 			"controller-config.yaml",
 			component.WithAdaptFunction(component.NewGenericControllerConfigAdapter("0.0.0.0:8443", "")),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
 			KubeconfigVolumeName: "guest-kubeconfig",
 			RequiredAPIs: []schema.GroupVersionKind{

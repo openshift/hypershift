@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 6b4e5b226e5460288f4e3f65c1063652ac186e8394e24144e8d5ccf38c67efe3
+    hypershift.openshift.io/desired-state-hash: 9ce458a72ac939176902b4ba968630b915d9bcd7d4f89d3e407938892224b7dc
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-storage-operator
@@ -198,6 +198,16 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for cluster-storage-operator pre-pulled: cluster-storage-operator'';
+          exit 0'
+        image: cluster-storage-operator
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-cluster-storage-operator
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
       - command:
         - /usr/bin/control-plane-operator
         - availability-prober

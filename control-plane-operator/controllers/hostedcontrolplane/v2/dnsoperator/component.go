@@ -1,6 +1,7 @@
 package dnsoperator
 
 import (
+	kasv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/kas"
 	oapiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/oapi"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
@@ -40,7 +41,8 @@ func NewComponent() component.ControlPlaneComponent {
 			Namespace: "openshift-dns-operator",
 			MountPath: "/etc/kubernetes",
 		}).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(kasv2.ComponentName, oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
 			KubeconfigVolumeName: component.ServiceAccountKubeconfigVolumeName,
 			RequiredAPIs: []schema.GroupVersionKind{

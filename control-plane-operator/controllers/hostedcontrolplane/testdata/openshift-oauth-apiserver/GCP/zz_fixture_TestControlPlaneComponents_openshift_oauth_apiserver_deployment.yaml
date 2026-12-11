@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 16f1b941744f6e2b26c1c0f6e610a716a61603a1fa038f6907d1df51dcbb8da4
+    hypershift.openshift.io/desired-state-hash: c24147e1f3ce01ddf1b292c963a481bb15a00bbdbf38e6227953861f0719548a
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: openshift-oauth-apiserver
@@ -131,12 +131,12 @@ spec:
           timeoutSeconds: 1
         name: openshift-oauth-apiserver
         readinessProbe:
-          failureThreshold: 10
+          failureThreshold: 50
           httpGet:
             path: readyz
             port: 8443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 1
         resources:
@@ -275,6 +275,22 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for openshift-oauth-apiserver pre-pulled: oauth-apiserver'';
+          exit 0'
+        image: oauth-apiserver
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-openshift-oauth-apiserver
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
       - command:
         - /usr/bin/control-plane-operator
         - availability-prober

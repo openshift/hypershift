@@ -4,8 +4,11 @@ import (
 	"fmt"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/fg"
+	kasv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/kas"
 	"github.com/openshift/hypershift/support/azureutil"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -56,6 +59,10 @@ func NewComponent() component.ControlPlaneComponent {
 			component.WithAdaptFunction(adaptSecretProvider),
 			component.WithPredicate(isAroHCP),
 		).
+		WithDependencies(fg.ComponentName).
+		WithUpgradeOnlyDependencies(kasv2.ComponentName).
+		WithPrePullContainerImages("cloud-controller-manager").
+		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{}).
 		InjectTokenMinterContainer(component.TokenMinterContainerOptions{
 			TokenType:               component.CloudToken,
 			ServiceAccountNameSpace: "kube-system",

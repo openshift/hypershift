@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 28ffd1a95517596f9a5a3a6513a37ca124eaf6e6e88ea35f46c78f952b378f37
+    hypershift.openshift.io/desired-state-hash: 44b71c6e26b0e0e1fbae878b3676ffa4bbfabaccd703cc260c49b7f28c6f9bee
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: kube-apiserver
@@ -110,12 +110,12 @@ spec:
           name: client
           protocol: TCP
         readinessProbe:
-          failureThreshold: 6
+          failureThreshold: 30
           httpGet:
             path: readyz
             port: client
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 10
         resources:
@@ -125,12 +125,12 @@ spec:
         securityContext:
           readOnlyRootFilesystem: true
         startupProbe:
-          failureThreshold: 36
+          failureThreshold: 180
           httpGet:
             path: readyz
             port: client
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           timeoutSeconds: 10
         terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
@@ -257,12 +257,12 @@ spec:
           timeoutSeconds: 30
         name: konnectivity-server
         readinessProbe:
-          failureThreshold: 3
+          failureThreshold: 15
           httpGet:
             path: healthz
             port: 2041
             scheme: HTTP
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -474,8 +474,9 @@ spec:
       - args:
         - -c
         - |
-          #!/bin/sh
-          while ! nslookup etcd-client.$(POD_NAMESPACE).svc; do sleep 1; done
+          #!/bin/bash
+          etcd_host="etcd-client.$(POD_NAMESPACE).svc"
+          until nslookup "${etcd_host}" >/dev/null 2>&1 && timeout 2 bash -c "exec 3<>/dev/tcp/${etcd_host}/2379" 2>/dev/null; do sleep 1; done
         command:
         - /bin/bash
         env:

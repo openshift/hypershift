@@ -4,6 +4,7 @@ import (
 	oapiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/oapi"
 	"github.com/openshift/hypershift/support/capabilities"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
 )
 
 const (
@@ -38,7 +39,11 @@ func NewComponent() component.ControlPlaneComponent {
 			"servicemonitor.yaml",
 			component.WithAdaptFunction(adaptServiceMonitor),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
+		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
+			KubeconfigVolumeName: "hosted-kubeconfig",
+		}).
 		Build()
 }
 

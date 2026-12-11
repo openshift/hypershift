@@ -2,6 +2,8 @@ package gcp
 
 import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/fg"
+	kasv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/kas"
 	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
@@ -45,6 +47,10 @@ func NewComponent() component.ControlPlaneComponent {
 			"config.yaml",
 			component.WithAdaptFunction(adaptConfig),
 		).
+		WithDependencies(fg.ComponentName).
+		WithUpgradeOnlyDependencies(kasv2.ComponentName).
+		WithPrePullContainerImages("cloud-controller-manager").
+		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{}).
 		InjectTokenMinterContainer(component.TokenMinterContainerOptions{
 			TokenType:               component.CloudToken,
 			ServiceAccountNameSpace: "kube-system",

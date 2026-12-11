@@ -69,6 +69,7 @@ func NewComponent(options *ControlPlaneOperatorOptions) component.ControlPlaneCo
 			ServiceAccountName:      "control-plane-operator",
 			ServiceAccountNameSpace: "kube-system",
 			KubeconfigSecretName:    "service-network-admin-kubeconfig",
+			EnableOfflineBootstrap:  true,
 		}).
 		Build()
 }
