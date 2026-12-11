@@ -72,6 +72,14 @@
                     },
                     {
                         "name": "HCPUserFacingOperatorLogs"
+                    },
+                    # Enabled in Default so the field stays in the Default CRDs. ARO-HCP installs the
+                    # HyperShift Operator without --tech-preview-no-upgrade, so only Default CRDs are
+                    # applied (cmd/install/install.go); gating outboundType off in Default would remove
+                    # it from the installed schema and every UserDefinedRouting cluster create would
+                    # silently lose the field. The gate still names the feature and can be switched off.
+                    {
+                        "name": "AzureOutboundType"
                     }
                 ],
                 "version": ""

@@ -211,16 +211,18 @@ func TestNewPublicIPAddress(t *testing.T) {
 
 func TestNewLoadBalancer(t *testing.T) {
 	tests := map[string]struct {
-		location         string
-		infraID          string
-		idPrefix         string
-		loadBalancerName string
+		location              string
+		infraID               string
+		idPrefix              string
+		loadBalancerName      string
+		expectedOutboundRules int
 	}{
 		"When standard configuration is provided it should create load balancer with correct settings": {
-			location:         "eastus",
-			infraID:          "test-infra-id",
-			idPrefix:         "subscriptions/sub123/resourceGroups/test-rg/providers/Microsoft.Network/loadBalancers",
-			loadBalancerName: "test-infra-id",
+			location:              "eastus",
+			infraID:               "test-infra-id",
+			idPrefix:              "subscriptions/sub123/resourceGroups/test-rg/providers/Microsoft.Network/loadBalancers",
+			loadBalancerName:      "test-infra-id",
+			expectedOutboundRules: 1,
 		},
 	}
 
@@ -254,9 +256,12 @@ func TestNewLoadBalancer(t *testing.T) {
 			g.Expect(*lb.Properties.Probes[0].Properties.Port).To(Equal(int32(30595)))
 			g.Expect(*lb.Properties.Probes[0].Properties.RequestPath).To(Equal("/healthz"))
 
-			// Check outbound rule
-			g.Expect(lb.Properties.OutboundRules).To(HaveLen(1))
-			g.Expect(*lb.Properties.OutboundRules[0].Name).To(Equal(test.infraID))
+			// Check outbound rule. Under UserDefinedRouting the cluster owner provides egress, so
+			// the Load Balancer must not carry one.
+			g.Expect(lb.Properties.OutboundRules).To(HaveLen(test.expectedOutboundRules))
+			if test.expectedOutboundRules > 0 {
+				g.Expect(*lb.Properties.OutboundRules[0].Name).To(Equal(test.infraID))
+			}
 		})
 	}
 }

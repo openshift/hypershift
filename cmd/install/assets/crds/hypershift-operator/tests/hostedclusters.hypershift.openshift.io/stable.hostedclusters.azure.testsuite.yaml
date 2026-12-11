@@ -1896,8 +1896,6 @@ tests:
             route: {}
     expectedError: "must be a user-assigned managed identity ARM resource ID in the format"
 
-
-
   onUpdate:
   # --- Azure subnet UUID ratcheting ---
   - name: When an invalid Azure HostedCluster subnetID changes it should fail
