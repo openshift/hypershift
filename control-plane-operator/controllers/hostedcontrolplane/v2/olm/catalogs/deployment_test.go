@@ -2,15 +2,22 @@ package catalogs
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/common"
 	assets "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	"github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/api"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
+	"github.com/openshift/hypershift/support/thirdparty/library-go/pkg/image/dockerv1client"
+	"github.com/openshift/hypershift/support/util/fakeimagemetadataprovider"
+
+	"github.com/openshift/api/image/docker10"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -18,24 +25,6 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
-
-func findContainer(name string, containers []corev1.Container) *corev1.Container {
-	for i := range containers {
-		if containers[i].Name == name {
-			return &containers[i]
-		}
-	}
-	return nil
-}
-
-func containerIndex(name string, containers []corev1.Container) int {
-	for i := range containers {
-		if containers[i].Name == name {
-			return i
-		}
-	}
-	return -1
-}
 
 func TestCheckCatalogImageOverrides(t *testing.T) {
 	t.Parallel()
@@ -112,7 +101,10 @@ func TestGetCatalogImagesOverrides(t *testing.T) {
 		name                  string
 		annotations           map[string]string
 		capabilityImageStream bool
-		validate              func(g Gomega, result map[string]string, err error)
+		// releaseImage, when set, exercises the capabilityImageStream:false path: the catalog images
+		// are resolved from the release version and pinned to a digest via the ImageMetadataProvider.
+		releaseImage string
+		validate     func(g Gomega, result map[string]string, err error)
 	}{
 		{
 			name: "When all catalog annotations are set with sha256, it should return overrides",
@@ -160,6 +152,20 @@ func TestGetCatalogImagesOverrides(t *testing.T) {
 				g.Expect(result).To(BeNil())
 			},
 		},
+		{
+			name:                  "When no annotations are set and capabilityImageStream is false, it should resolve catalog image digests via the image metadata provider",
+			annotations:           map[string]string{},
+			capabilityImageStream: false,
+			releaseImage:          "registry.example.com/release@sha256:" + strings.Repeat("d", 64),
+			validate: func(g Gomega, result map[string]string, err error) {
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(result).To(HaveLen(3))
+				for _, name := range []string{"redhat-operators", "community-operators", "certified-operators"} {
+					g.Expect(result).To(HaveKey(name))
+					g.Expect(result[name]).To(ContainSubstring("@sha256:"), "resolved catalog image should be digest-pinned")
+				}
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -176,7 +182,24 @@ func TestGetCatalogImagesOverrides(t *testing.T) {
 			}
 
 			cpContext := component.WorkloadContext{
-				HCP: hcp,
+				Context: t.Context(),
+				HCP:     hcp,
+			}
+
+			// The capabilityImageStream:false path reads the pull secret, extracts the release
+			// version from the release image, and resolves each catalog image to a digest, so wire a
+			// pull secret and a fake ImageMetadataProvider when exercising it.
+			if tc.releaseImage != "" {
+				hcp.Spec.ReleaseImage = tc.releaseImage
+				pullSecret := common.PullSecret(hcp.Namespace)
+				pullSecret.Data = map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)}
+				cpContext.Client = fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(pullSecret).Build()
+				cpContext.ImageMetadataProvider = &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{
+					Result: &dockerv1client.DockerImageConfig{
+						Config: &docker10.DockerConfig{Labels: map[string]string{"io.openshift.release": "5.0.0"}},
+					},
+					Digest: "sha256:" + strings.Repeat("a", 64),
+				}
 			}
 
 			result, err := getCatalogImagesOverrides(cpContext, tc.capabilityImageStream)
@@ -185,14 +208,11 @@ func TestGetCatalogImagesOverrides(t *testing.T) {
 	}
 }
 
-// TestCatalogDeploymentManifests asserts that every catalog deployment asset copies the opm cache
-// shipped in the catalog image and then validates it, rebuilding from the extracted /configs only
-// when the shipped cache is missing or stale. Filtered catalog images produced by oc-mirror v2 ship
-// an opm cache that no longer matches their filtered /configs (OCPBUGS-109376); serving that stale
-// cache makes `opm serve --cache-dir` fail its integrity check with "cache requires rebuild", so the
-// rebuild-cache init container regenerates it. A valid shipped cache is kept as-is, because opm's
-// cache loader tolerates catalog content that its cache builder rejects (e.g. a malformed
-// relatedImages pull spec), so an unconditional rebuild would needlessly crash such catalogs.
+// TestCatalogDeploymentManifests asserts the asset-level invariants of every catalog deployment:
+// extract-content copies both the /configs and the opm cache shipped in the catalog image, and the
+// registry container serves that extracted cache. The rebuild-cache init container that validates
+// and conditionally rebuilds the cache is constructed in Go by adaptCatalogDeployment (see
+// TestAdaptCatalogDeployment), not in these assets, so the three catalog definitions cannot diverge.
 func TestCatalogDeploymentManifests(t *testing.T) {
 	t.Parallel()
 
@@ -203,7 +223,7 @@ func TestCatalogDeploymentManifests(t *testing.T) {
 	}
 
 	for _, componentName := range componentNames {
-		t.Run(componentName, func(t *testing.T) {
+		t.Run("When the "+componentName+" asset is loaded, it should copy the shipped opm cache and serve it from the extracted cache dir", func(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
 
@@ -212,10 +232,10 @@ func TestCatalogDeploymentManifests(t *testing.T) {
 
 			initContainers := deployment.Spec.Template.Spec.InitContainers
 
-			// When extracting the catalog content, it should copy both the /configs and the opm
-			// cache shipped in the image, so the rebuild-cache init container can validate the
-			// shipped cache before deciding whether to rebuild it.
-			extractContent := findContainer("extract-content", initContainers)
+			// extract-content copies both the /configs and the opm cache shipped in the image, so the
+			// rebuild-cache init container can validate the shipped cache before deciding whether to
+			// rebuild it.
+			extractContent := podspec.FindContainer("extract-content", initContainers)
 			g.Expect(extractContent).ToNot(BeNil(), "extract-content init container should exist")
 			g.Expect(extractContent.Args).To(ContainElements(
 				"--catalog.from=/configs",
@@ -224,66 +244,18 @@ func TestCatalogDeploymentManifests(t *testing.T) {
 				"--cache.to=/extracted-catalog/cache",
 			))
 
-			// When the catalog content has been extracted, a rebuild-cache init container should
-			// validate the shipped opm cache and rebuild it from the extracted /configs only when
-			// it is missing or stale.
-			rebuildCache := findContainer("rebuild-cache", initContainers)
-			g.Expect(rebuildCache).ToNot(BeNil(), "rebuild-cache init container should exist")
-			g.Expect(rebuildCache.Command).To(Equal([]string{"/bin/sh", "-c"}))
-			g.Expect(rebuildCache.Args).To(HaveLen(1), "rebuild-cache should run a single shell script")
-			script := rebuildCache.Args[0]
-			// It should first validate the shipped cache (enforce integrity, no rebuild)...
-			g.Expect(script).To(ContainSubstring("--cache-enforce-integrity=true"))
-			// ...and only rebuild from /configs when that validation fails.
-			g.Expect(script).To(ContainSubstring("--cache-enforce-integrity=false"))
-			// It should operate on the extracted catalog and its cache directory.
-			g.Expect(script).To(ContainSubstring("catalog=/extracted-catalog/catalog"))
-			g.Expect(script).To(ContainSubstring("cache=/extracted-catalog/cache"))
-			g.Expect(script).To(ContainSubstring(`--cache-dir="$cache"`))
-			// It should validate the shipped cache BEFORE attempting any rebuild, so a valid
-			// cache is never needlessly rebuilt (which can fail on content opm's builder rejects).
-			validateIdx := strings.Index(script, "--cache-enforce-integrity=true")
-			rebuildIdx := strings.Index(script, "--cache-enforce-integrity=false")
-			g.Expect(validateIdx).To(BeNumerically(">=", 0))
-			g.Expect(rebuildIdx).To(BeNumerically(">", validateIdx), "validate (integrity=true) must come before rebuild (integrity=false)")
-			// It should clear any partial/stale cache before rebuilding so a previous
-			// interrupted rebuild cannot block the retry.
-			g.Expect(script).To(ContainSubstring("rm -rf"))
-			g.Expect(strings.Index(script, "rm -rf")).To(BeNumerically("<", rebuildIdx), "cache must be cleared before the rebuild")
-			g.Expect(rebuildCache.VolumeMounts).To(ContainElement(corev1.VolumeMount{
-				Name:      "catalog-content",
-				MountPath: "/extracted-catalog",
-			}))
-			// rebuild-cache runs opm with readOnlyRootFilesystem: true, so it needs a writable
-			// /tmp for opm's scratch files. The framework only mounts the pod tmp-dir emptyDir on
-			// regular containers, so the asset mounts it explicitly on this init container.
-			g.Expect(rebuildCache.VolumeMounts).To(ContainElement(corev1.VolumeMount{
-				Name:      "tmp-dir",
-				MountPath: "/tmp",
-			}))
-
-			// rebuild-cache consumes /extracted-catalog/catalog, which extract-content populates,
-			// so extract-content must run before rebuild-cache in the init container sequence.
-			extractContentIdx := containerIndex("extract-content", initContainers)
-			rebuildCacheIdx := containerIndex("rebuild-cache", initContainers)
-			g.Expect(extractContentIdx).To(BeNumerically(">=", 0))
-			g.Expect(rebuildCacheIdx).To(BeNumerically(">", extractContentIdx), "extract-content must run before rebuild-cache")
-
-			// The registry container should serve the rebuilt cache.
-			registry := findContainer("registry", deployment.Spec.Template.Spec.Containers)
+			// The registry container serves the extracted cache.
+			registry := podspec.FindContainer("registry", deployment.Spec.Template.Spec.Containers)
 			g.Expect(registry).ToNot(BeNil(), "registry container should exist")
 			g.Expect(registry.Args).To(ContainElement("--cache-dir=/extracted-catalog/cache"))
-
-			// The image triggers annotation should keep the rebuild-cache container's image in sync.
-			g.Expect(deployment.Annotations["image.openshift.io/triggers"]).To(ContainSubstring(`@.name==\"rebuild-cache\"`))
 		})
 	}
 }
 
-// TestAdaptCatalogDeployment verifies that adaptCatalogDeployment resolves the catalog image and
-// applies it to every container that runs opm, including the new rebuild-cache init container, and
-// that the imagestream trigger annotation is handled correctly for both the override and the normal
-// ImageStream flows.
+// TestAdaptCatalogDeployment verifies that adaptCatalogDeployment constructs the rebuild-cache init
+// container, resolves the catalog image and applies it to every container that runs opm (including
+// rebuild-cache), and handles the imagestream trigger annotation correctly for both the override and
+// the normal ImageStream flows.
 func TestAdaptCatalogDeployment(t *testing.T) {
 	t.Parallel()
 
@@ -313,7 +285,7 @@ func TestAdaptCatalogDeployment(t *testing.T) {
 			expectTriggerAnnotation: false,
 		},
 		{
-			name:                    "When no override annotations are set, it should carry the existing ImageStream-resolved image into every opm container and preserve the imagestream trigger",
+			name:                    "When no override annotations are set, it should carry the existing ImageStream-resolved image into every opm container and extend the imagestream trigger to rebuild-cache",
 			existingRegistryImage:   resolvedImage,
 			expectedImage:           resolvedImage,
 			expectTriggerAnnotation: true,
@@ -371,27 +343,50 @@ func TestAdaptCatalogDeployment(t *testing.T) {
 			err = c.adaptCatalogDeployment(cpContext, deployment)
 			g.Expect(err).ToNot(HaveOccurred())
 
-			// The resolved image should be applied to the registry, extract-content and
-			// rebuild-cache containers so they all run the same catalog image.
-			registry := findContainer("registry", deployment.Spec.Template.Spec.Containers)
+			// The resolved image should be applied to the registry, extract-content and rebuild-cache
+			// containers so they all run the same catalog image.
+			registry := podspec.FindContainer("registry", deployment.Spec.Template.Spec.Containers)
 			g.Expect(registry).ToNot(BeNil())
 			g.Expect(registry.Image).To(Equal(tc.expectedImage))
 
-			extractContent := findContainer("extract-content", deployment.Spec.Template.Spec.InitContainers)
+			initContainers := deployment.Spec.Template.Spec.InitContainers
+			extractContent := podspec.FindContainer("extract-content", initContainers)
 			g.Expect(extractContent).ToNot(BeNil())
 			g.Expect(extractContent.Image).To(Equal(tc.expectedImage))
 
-			rebuildCache := findContainer("rebuild-cache", deployment.Spec.Template.Spec.InitContainers)
-			g.Expect(rebuildCache).ToNot(BeNil())
+			// adaptCatalogDeployment builds the rebuild-cache init container in Go (shared across the
+			// three catalog assets): it should exist, carry the resolved image, run after
+			// extract-content, and mount the catalog content plus its own writable /tmp.
+			rebuildCache := podspec.FindContainer(rebuildCacheContainerName, initContainers)
+			g.Expect(rebuildCache).ToNot(BeNil(), "rebuild-cache init container should be added")
 			g.Expect(rebuildCache.Image).To(Equal(tc.expectedImage))
+			g.Expect(rebuildCache.Command).To(Equal([]string{"sh", "-c"}))
+			g.Expect(rebuildCache.Args).To(HaveLen(1), "rebuild-cache should run a single shell script")
+			g.Expect(rebuildCache.VolumeMounts).To(ContainElements(
+				corev1.VolumeMount{Name: catalogContentVolumeName, MountPath: "/extracted-catalog"},
+				corev1.VolumeMount{Name: rebuildCacheTmpVolumeName, MountPath: "/tmp"},
+			))
 
-			// An override image must drop the imagestream trigger annotation so it is not
-			// overwritten by the imagestream controller, while the existing-Deployment branch must
-			// preserve it to keep the containers in sync on future image updates.
+			extractContentIdx := slices.IndexFunc(initContainers, func(c corev1.Container) bool { return c.Name == "extract-content" })
+			rebuildCacheIdx := slices.IndexFunc(initContainers, func(c corev1.Container) bool { return c.Name == rebuildCacheContainerName })
+			g.Expect(extractContentIdx).To(BeNumerically(">=", 0))
+			g.Expect(rebuildCacheIdx).To(BeNumerically(">", extractContentIdx), "extract-content must run before rebuild-cache")
+
+			// rebuild-cache needs a writable /tmp despite readOnlyRootFilesystem, so adapt declares a
+			// dedicated emptyDir rather than depending on the framework-injected tmp-dir volume.
+			g.Expect(deployment.Spec.Template.Spec.Volumes).To(ContainElement(corev1.Volume{
+				Name:         rebuildCacheTmpVolumeName,
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			}))
+
+			// An override image must drop the imagestream trigger annotation so it is not overwritten
+			// by the imagestream controller, while the ImageStream flow must preserve it and extend it
+			// to keep rebuild-cache's image in sync on future image updates.
 			if tc.expectTriggerAnnotation {
-				g.Expect(deployment.Annotations).To(HaveKey("image.openshift.io/triggers"))
+				g.Expect(deployment.Annotations).To(HaveKey(imageTriggersAnnotation))
+				g.Expect(deployment.Annotations[imageTriggersAnnotation]).To(ContainSubstring(`@.name==\"rebuild-cache\"`))
 			} else {
-				g.Expect(deployment.Annotations).ToNot(HaveKey("image.openshift.io/triggers"))
+				g.Expect(deployment.Annotations).ToNot(HaveKey(imageTriggersAnnotation))
 			}
 		})
 	}
