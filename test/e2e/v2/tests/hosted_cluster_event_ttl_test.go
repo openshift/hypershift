@@ -306,8 +306,13 @@ func waitForRenderedEventTTL(tc *internal.TestContext, want string) {
 // supersededConfigHash is the hash observed before the change. Pass an empty string only when
 // there is no previous configuration to leave behind, because the deployment reaches a fully
 // available state on the old pod template long before the control plane operator replaces it.
-func waitForKASRolloutComplete(tc *internal.TestContext, supersededConfigHash string) {
+//
+// It returns the deployment snapshot the final, successful poll checked. Callers that need the
+// settled generation must use that snapshot rather than reading the deployment again: a rollout
+// starting between the wait and a separate read would be silently adopted as the baseline.
+func waitForKASRolloutComplete(tc *internal.TestContext, supersededConfigHash string) *appsv1.Deployment {
 	GinkgoHelper()
+	var rolledOut *appsv1.Deployment
 	Eventually(func(g Gomega) {
 		deployment, err := kasDeployment(tc)
 		g.Expect(err).NotTo(HaveOccurred(), "failed to read the %s deployment", kasDeploymentName)
@@ -335,8 +340,12 @@ func waitForKASRolloutComplete(tc *internal.TestContext, supersededConfigHash st
 		// nil where the cluster does not track terminating replicas, which reads as none.
 		g.Expect(ptr.Deref(deployment.Status.TerminatingReplicas, 0)).To(BeZero(),
 			"%s pods from the previous rollout should have finished terminating", kasDeploymentName)
+
+		// Assigned last so that only a snapshot every check above accepted is handed back.
+		rolledOut = deployment
 	}).WithContext(tc.Context).WithTimeout(15*time.Minute).WithPolling(10*time.Second).Should(Succeed(),
 		"the %s deployment should roll out and stay available on the new event-ttl", kasDeploymentName)
+	return rolledOut
 }
 
 // supersededKASConfigHash returns the configuration hash the kube-apiserver is about to leave
