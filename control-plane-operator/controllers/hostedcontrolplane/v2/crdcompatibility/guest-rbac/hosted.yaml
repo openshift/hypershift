@@ -1,0 +1,149 @@
+# Reference RBAC for HyperShift to reconcile directly in the guest.
+# Do not add these objects to the CVO payload.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: compatibility-requirements-hosted
+  namespace: openshift-compatibility-requirements-operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:openshift:compatibility-requirements-hosted
+rules:
+- apiGroups: [apiextensions.k8s.io]
+  resources: [customresourcedefinitions]
+  verbs: [get, list, watch]
+- apiGroups: [apiextensions.openshift.io]
+  resources: [compatibilityrequirements]
+  verbs: [get, list, watch, patch, update]
+- apiGroups: [apiextensions.openshift.io]
+  resources: [compatibilityrequirements/finalizers, compatibilityrequirements/status]
+  verbs: [get, patch, update]
+- apiGroups: [admissionregistration.k8s.io]
+  resources: [validatingwebhookconfigurations, mutatingwebhookconfigurations]
+  verbs: [get, list, watch, create, update, patch, delete]
+- apiGroups: [config.openshift.io]
+  resources: [apiservers]
+  verbs: [get, list, watch]
+# Handoff permissions. Keep them only while upgrades can bring a guest checker.
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [clusterrolebindings]
+  resourceNames:
+  - system:openshift:openshift-compatibility-requirements-operator:compatibility-requirements-controllers
+  - system:openshift:openshift-compatibility-requirements-operator:compatibility-requirements-operator
+  verbs: [delete]
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [clusterroles]
+  resourceNames:
+  - system:openshift:openshift-compatibility-requirements-operator:compatibility-requirements-controllers
+  - system:openshift:openshift-compatibility-requirements-operator:compatibility-requirements-operator
+  verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system:openshift:compatibility-requirements-hosted
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:compatibility-requirements-hosted
+subjects:
+- kind: ServiceAccount
+  name: compatibility-requirements-hosted
+  namespace: openshift-compatibility-requirements-operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: compatibility-requirements-hosted
+  namespace: openshift-compatibility-requirements-operator
+rules:
+# Handoff only.
+- apiGroups: [apps]
+  resources: [deployments]
+  resourceNames: [compatibility-requirements-operator, compatibility-requirements-controllers]
+  verbs: [get]
+- apiGroups: [policy]
+  resources: [poddisruptionbudgets]
+  resourceNames: [compatibility-requirements-controllers-pdb]
+  verbs: [delete]
+- apiGroups: [""]
+  resources: [services]
+  resourceNames:
+  - compatibility-requirements-controllers-webhook-service
+  - compatibility-requirements-controllers-metrics
+  - compatibility-requirements-operator-metrics
+  verbs: [delete]
+- apiGroups: [""]
+  resources: [secrets]
+  resourceNames:
+  - compatibility-requirements-controllers-token
+  - compatibility-requirements-controllers-webhook-service-cert
+  - compatibility-requirements-controllers-metrics-tls
+  - compatibility-requirements-operator-metrics-tls
+  verbs: [delete]
+- apiGroups: [networking.k8s.io]
+  resources: [networkpolicies]
+  resourceNames: [allow-egress-compatibility-requirements-controllers, allow-ingress-to-webhook]
+  verbs: [delete]
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [rolebindings, roles]
+  resourceNames: [compatibility-requirements-operator, compatibility-requirements-controllers]
+  verbs: [delete]
+- apiGroups: [""]
+  resources: [serviceaccounts]
+  resourceNames: [compatibility-requirements-operator, compatibility-requirements-controllers]
+  verbs: [delete]
+- apiGroups: [coordination.k8s.io]
+  resources: [leases]
+  verbs: [create]
+- apiGroups: [coordination.k8s.io]
+  resources: [leases]
+  resourceNames: [crd-compatibility-checker-leader]
+  verbs: [get, update]
+- apiGroups: [""]
+  resources: [events]
+  verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: compatibility-requirements-hosted
+  namespace: openshift-compatibility-requirements-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: compatibility-requirements-hosted
+subjects:
+- kind: ServiceAccount
+  name: compatibility-requirements-hosted
+  namespace: openshift-compatibility-requirements-operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: compatibility-requirements-hosted
+  namespace: default
+rules:
+- apiGroups: [""]
+  resources: [events]
+  verbs: [create, patch]
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [rolebindings]
+  resourceNames: ["system:openshift:compatibility-requirements-events"]
+  verbs: [delete] # Handoff only. Do not delete the shared event ClusterRole.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: compatibility-requirements-hosted
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: compatibility-requirements-hosted
+subjects:
+- kind: ServiceAccount
+  name: compatibility-requirements-hosted
+  namespace: openshift-compatibility-requirements-operator
