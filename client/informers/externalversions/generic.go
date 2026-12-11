@@ -70,6 +70,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Hypershift().V1beta1().AzurePrivateLinkServices().Informer()}, nil
 	case v1beta1.SchemeGroupVersion.WithResource("certificatesigningrequestapprovals"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Hypershift().V1beta1().CertificateSigningRequestApprovals().Informer()}, nil
+	case v1beta1.SchemeGroupVersion.WithResource("dataplanediagnosticsreports"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Hypershift().V1beta1().DataPlaneDiagnosticsReports().Informer()}, nil
 	case v1beta1.SchemeGroupVersion.WithResource("gcpprivateserviceconnects"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Hypershift().V1beta1().GCPPrivateServiceConnects().Informer()}, nil
 	case v1beta1.SchemeGroupVersion.WithResource("hcpetcdbackups"):

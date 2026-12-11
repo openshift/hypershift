@@ -191,6 +191,16 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &hypershiftv1beta1.CPUOptionsApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("CSIDriverOperatorSpec"):
 		return &hypershiftv1beta1.CSIDriverOperatorSpecApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReport"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReportCheck"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportCheckApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReportFinding"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportFindingApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReportSpec"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportSpecApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneDiagnosticsReportStatus"):
+		return &hypershiftv1beta1.DataPlaneDiagnosticsReportStatusApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("DataPlaneManagedIdentities"):
 		return &hypershiftv1beta1.DataPlaneManagedIdentitiesApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("Diagnostics"):
