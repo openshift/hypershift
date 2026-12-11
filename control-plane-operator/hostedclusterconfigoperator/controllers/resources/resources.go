@@ -1585,6 +1585,7 @@ func (r *reconciler) reconcileKASConnectionChecker(ctx context.Context, hcp *hyp
 ENDPOINT=%s
 CONFIGMAP_NAME=%s
 NAMESPACE=%s
+SUCCEEDED=0
 while true; do
   TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
   CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
@@ -1593,14 +1594,18 @@ while true; do
     "https://kubernetes.default.svc${ENDPOINT}" 2>/dev/null)
   if [ "$HTTP_CODE" = "200" ]; then
     NOW=$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ)
-    curl --cacert ${CACERT} -s -o /dev/null \
+    curl --cacert ${CACERT} -s -o /dev/null -f \
       -X PATCH \
       -H "Authorization: Bearer ${TOKEN}" \
       -H "Content-Type: application/strategic-merge-patch+json" \
       --data "{\"data\":{\"lastSucceeded\":\"${NOW}\"}}" \
-      "https://kubernetes.default.svc/api/v1/namespaces/${NAMESPACE}/configmaps/${CONFIGMAP_NAME}" 2>/dev/null
+      "https://kubernetes.default.svc/api/v1/namespaces/${NAMESPACE}/configmaps/${CONFIGMAP_NAME}" 2>/dev/null && SUCCEEDED=1
   fi
-  sleep 60
+  if [ "$SUCCEEDED" = "1" ]; then
+    sleep 60
+  else
+    sleep 5
+  fi
 done`, endpoint, manifests.KASConnectionCheckerConfigMapName, manifests.KASConnectionCheckerNamespace)
 
 	var replicas int32 = 3

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -92,6 +93,7 @@ import (
 	karpenterutil "github.com/openshift/hypershift/support/karpenter"
 	"github.com/openshift/hypershift/support/metrics"
 	"github.com/openshift/hypershift/support/netutil"
+	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/pullsecret"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
 	"github.com/openshift/hypershift/support/releaseinfo"
@@ -121,6 +123,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1453,6 +1456,10 @@ func (r *HostedControlPlaneReconciler) update(ctx context.Context, hostedControl
 	userReleaseImageProvider := imageprovider.New(userReleaseImage)
 	releaseImageProvider := imageprovider.NewWithRegistryOverrides(releaseImage, r.ReleaseProvider.GetRegistryOverrides())
 
+	if err := r.reconcileOVNImagePrePullJob(ctx, hostedControlPlane, releaseImageProvider); err != nil {
+		r.Log.Error(err, "Failed to reconcile OVN image pre-pull job")
+	}
+
 	if !infraStatus.IsReady() {
 		r.Log.Info("Infrastructure not ready yet; bootstrapping infrastructure-independent components")
 		r.reconcilePreInfraBootstrap(ctx, hostedControlPlane, infraStatus, releaseImageProvider, userReleaseImageProvider, createOrUpdate)
@@ -1572,6 +1579,203 @@ func (r *HostedControlPlaneReconciler) reconcilePreInfraBootstrap(
 			r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile component", "component_name", c.Name())
 		}
 	}
+}
+
+const (
+	ovnImagePrePullJobName       = "ovn-image-prepull"
+	ovnKubeControlPlaneName      = "ovnkube-control-plane"
+	ovnPrePullColocationLabelKey = "hypershift.openshift.io/hosted-control-plane"
+)
+
+// reconcileOVNImagePrePullJob launches a non-blocking, colocation-affine Job
+// during initial control plane bootstrap to pull the large ovn-kubernetes
+// control-plane image onto the HCP's colocated node while etcd, KAS, and CNO
+// are still starting. It runs regardless of whether InfrastructureStatus is
+// already ready, and becomes a fast no-op once the control plane is available
+// or CNO has already created the ovnkube-control-plane Deployment so TTL
+// cleanup never recreates the Job on steady-state clusters.
+func (r *HostedControlPlaneReconciler) reconcileOVNImagePrePullJob(
+	ctx context.Context,
+	hcp *hyperv1.HostedControlPlane,
+	releaseImageProvider imageprovider.ReleaseImageProvider,
+) error {
+	if !hcp.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	if meta.IsStatusConditionTrue(hcp.Status.Conditions, string(hyperv1.HostedControlPlaneAvailable)) {
+		return nil
+	}
+	if hcp.Spec.Networking.NetworkType != "" && hcp.Spec.Networking.NetworkType != hyperv1.OVNKubernetes {
+		return nil
+	}
+	ovnImage := releaseImageProvider.GetImage("ovn-kubernetes")
+	if ovnImage == "" {
+		return nil
+	}
+
+	// Skip once CNO has already deployed ovnkube-control-plane so we never
+	// recreate the pre-pull Job after TTL expiry.
+	ovnDeployment := &appsv1.Deployment{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: hcp.Namespace, Name: ovnKubeControlPlaneName}, ovnDeployment); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get %s deployment: %w", ovnKubeControlPlaneName, err)
+	}
+
+	existing := &batchv1.Job{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: hcp.Namespace, Name: ovnImagePrePullJobName}, existing); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get %s job: %w", ovnImagePrePullJobName, err)
+	}
+
+	job := r.buildOVNImagePrePullJob(hcp, ovnImage)
+	if err := r.Client.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("failed to create %s job: %w", ovnImagePrePullJobName, err)
+	}
+	return nil
+}
+
+func (r *HostedControlPlaneReconciler) buildOVNImagePrePullJob(hcp *hyperv1.HostedControlPlane, ovnImage string) *batchv1.Job {
+	priorityClass := config.DefaultPriorityClass
+	if override := hcp.Annotations[hyperv1.ControlPlanePriorityClass]; override != "" {
+		priorityClass = override
+	}
+
+	podLabels := map[string]string{
+		"app":                              ovnImagePrePullJobName,
+		hyperv1.ControlPlaneComponentLabel: ovnImagePrePullJobName,
+		ovnPrePullColocationLabelKey:       hcp.Namespace,
+	}
+	maps.Copy(podLabels, hcp.Spec.Labels)
+
+	tolerations := component.ControlPlaneIsolationTolerations(hcp.Namespace)
+	if len(hcp.Spec.Tolerations) > 0 {
+		tolerations = append(tolerations, hcp.Spec.Tolerations...)
+	}
+
+	podSpec := corev1.PodSpec{
+		RestartPolicy:                corev1.RestartPolicyNever,
+		AutomountServiceAccountToken: ptr.To(false),
+		PriorityClassName:            priorityClass,
+		NodeSelector:                 hcp.Spec.NodeSelector,
+		Tolerations:                  tolerations,
+		ImagePullSecrets: []corev1.LocalObjectReference{
+			{Name: common.PullSecret(hcp.Namespace).Name},
+		},
+		Affinity: &corev1.Affinity{
+			NodeAffinity: &corev1.NodeAffinity{
+				PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{
+					{
+						Weight: 50,
+						Preference: corev1.NodeSelectorTerm{
+							MatchExpressions: []corev1.NodeSelectorRequirement{
+								{
+									Key:      "hypershift.openshift.io/control-plane",
+									Operator: corev1.NodeSelectorOpIn,
+									Values:   []string{"true"},
+								},
+							},
+						},
+					},
+					{
+						Weight: 100,
+						Preference: corev1.NodeSelectorTerm{
+							MatchExpressions: []corev1.NodeSelectorRequirement{
+								{
+									Key:      hyperv1.HostedClusterLabel,
+									Operator: corev1.NodeSelectorOpIn,
+									Values:   []string{hcp.Namespace},
+								},
+							},
+						},
+					},
+				},
+			},
+			PodAffinity: &corev1.PodAffinity{
+				PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{
+					{
+						Weight: 100,
+						PodAffinityTerm: corev1.PodAffinityTerm{
+							LabelSelector: &metav1.LabelSelector{
+								MatchLabels: map[string]string{
+									ovnPrePullColocationLabelKey: hcp.Namespace,
+								},
+							},
+							TopologyKey: corev1.LabelHostname,
+						},
+					},
+				},
+			},
+		},
+		Containers: []corev1.Container{
+			{
+				Name:                     "prepull",
+				Image:                    ovnImage,
+				ImagePullPolicy:          corev1.PullIfNotPresent,
+				Command:                  []string{"/bin/sh", "-c", "exit 0"},
+				TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+				SecurityContext: &corev1.SecurityContext{
+					ReadOnlyRootFilesystem: ptr.To(true),
+				},
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("10m"),
+						corev1.ResourceMemory: resource.MustParse("16Mi"),
+					},
+				},
+				VolumeMounts: []corev1.VolumeMount{
+					{
+						Name:      podspec.PodTmpDirMountName,
+						MountPath: podspec.PodTmpDirMountPath,
+					},
+				},
+			},
+		},
+		Volumes: []corev1.Volume{
+			{
+				Name: podspec.PodTmpDirMountName,
+				VolumeSource: corev1.VolumeSource{
+					EmptyDir: &corev1.EmptyDirVolumeSource{},
+				},
+			},
+		},
+	}
+
+	if r.SetDefaultSecurityContext {
+		podSpec.SecurityContext = &corev1.PodSecurityContext{
+			RunAsUser: ptr.To(r.DefaultSecurityContextUID),
+		}
+	}
+	if hcp.Spec.Platform.Type == hyperv1.GCPPlatform {
+		_ = podspec.EnforceRestrictedSecurityContextToContainers(&podSpec)
+	}
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      ovnImagePrePullJobName,
+			Namespace: hcp.Namespace,
+			Labels: map[string]string{
+				component.ManagedByLabel: "control-plane-operator",
+			},
+		},
+		Spec: batchv1.JobSpec{
+			BackoffLimit:            ptr.To(int32(1)),
+			ActiveDeadlineSeconds:   ptr.To(int64(600)),
+			TTLSecondsAfterFinished: ptr.To(int32(1800)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: podLabels,
+					Annotations: map[string]string{
+						config.PodSafeToEvictLocalVolumesKey: podspec.PodTmpDirMountName,
+					},
+				},
+				Spec: podSpec,
+			},
+		},
+	}
+	config.OwnerRefFrom(hcp).ApplyTo(job)
+	return job
 }
 
 func (r *HostedControlPlaneReconciler) buildControlPlaneContext(
