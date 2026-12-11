@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	hypershiftclient "github.com/openshift/hypershift/client/clientset/clientset"
 	"github.com/openshift/hypershift/karpenter-operator/controllers/karpenter"
@@ -18,6 +19,7 @@ import (
 	awskarpenterv1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -129,16 +131,7 @@ func run(ctx context.Context) error {
 		}
 	}
 
-	managerOptions := ctrl.Options{
-		Scheme:         scheme,
-		LeaderElection: false,
-		Client: client.Options{
-			Cache: &client.CacheOptions{
-				// Reuse the controller's informer for unstructured NodeClass reads.
-				Unstructured: true,
-			},
-		},
-	}
+	managerOptions := newManagerOptions(scheme, managementKubeconfig, namespace, standaloneAdapter)
 	if standaloneAdapter {
 		// TODO(linkvt): Both the standalone operator and the adapter expose metrics on :8080, check if adapter metrics are needed
 		managerOptions.Metrics = metricsserver.Options{BindAddress: "0"}
@@ -242,6 +235,33 @@ func run(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func newManagerOptions(scheme *runtime.Scheme, managementKubeconfig *rest.Config, namespace string, standaloneAdapter bool) ctrl.Options {
+	leaseDuration := time.Second * 60
+	renewDeadline := time.Second * 40
+	retryPeriod := time.Second * 15
+
+	// Both operator implementations use the same management-cluster Lease.
+	// The adapter runs alongside the standalone operator and must not compete for it.
+	return ctrl.Options{
+		Scheme:                        scheme,
+		LeaderElection:                !standaloneAdapter,
+		LeaderElectionResourceLock:    "leases",
+		LeaderElectionConfig:          managementKubeconfig,
+		LeaderElectionNamespace:       namespace,
+		LeaderElectionID:              karpenterutil.KarpenterOperatorLeaderElectionID,
+		LeaderElectionReleaseOnCancel: true,
+		LeaseDuration:                 &leaseDuration,
+		RenewDeadline:                 &renewDeadline,
+		RetryPeriod:                   &retryPeriod,
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				// Reuse the controller's informer for unstructured NodeClass reads.
+				Unstructured: true,
+			},
+		},
+	}
 }
 
 func kubeconfigFromFile(path string) (*rest.Config, error) {

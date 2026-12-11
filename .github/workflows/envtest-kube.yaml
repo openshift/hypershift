@@ -6,6 +6,8 @@ on:
       - main
       - release-4.22
       - release-5.0
+      - release-5.1
+      - release-5.2
   workflow_dispatch: {}
 
 jobs:

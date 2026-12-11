@@ -210,5 +210,5 @@ Explain why existing facilities are insufficient, consider alternatives and
 cross-platform effects, and reference the agreement in the PR.
 
 If no established pattern fits a new test area, consult
-`#wg-hypershift-e2e-v2` before establishing a convention and update this guide
+`#forum-ocp-hypershift` before establishing a convention and update this guide
 after agreement.

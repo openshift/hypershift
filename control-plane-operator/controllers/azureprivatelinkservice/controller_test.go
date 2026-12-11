@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,7 +82,24 @@ func newErrorPoller[T any](t *testing.T, err error) *azruntime.Poller[T] {
 
 // --- Mock implementations ---
 
+type deletedZoneTarget struct {
+	resourceGroup string
+	zoneName      string
+}
+
+type deletedDNSChildTarget struct {
+	resourceGroup string
+	zoneName      string
+	name          string
+}
+
+type deletedPETarget struct {
+	resourceGroup string
+	name          string
+}
+
 type mockPrivateEndpoints struct {
+	mu               sync.Mutex
 	createErr        error
 	deleteErr        error
 	getResponse      armnetwork.PrivateEndpointsClientGetResponse
@@ -91,98 +111,179 @@ type mockPrivateEndpoints struct {
 	lastCreateName   string
 	lastCreateRG     string
 	lastDeleteName   string
+	deletedPENames   []string
+	deletedPEs       []deletedPETarget
 	// createPoller, if set, is returned from BeginCreateOrUpdate instead of nil.
 	createPoller *azruntime.Poller[armnetwork.PrivateEndpointsClientCreateOrUpdateResponse]
 	// deletePoller, if set, is returned from BeginDelete instead of nil.
 	deletePoller *azruntime.Poller[armnetwork.PrivateEndpointsClientDeleteResponse]
+	// onBeginDelete, if set, is invoked outside the mutex before returning from BeginDelete.
+	onBeginDelete func(ctx context.Context, privateEndpointName string) error
 }
 
 func (m *mockPrivateEndpoints) BeginCreateOrUpdate(_ context.Context, resourceGroupName string, privateEndpointName string, parameters armnetwork.PrivateEndpoint, _ *armnetwork.PrivateEndpointsClientBeginCreateOrUpdateOptions) (*azruntime.Poller[armnetwork.PrivateEndpointsClientCreateOrUpdateResponse], error) {
+	m.mu.Lock()
 	m.createCalled = true
 	m.lastCreateParams = parameters
 	m.lastCreateName = privateEndpointName
 	m.lastCreateRG = resourceGroupName
-	if m.createErr != nil {
-		return nil, m.createErr
+	createErr := m.createErr
+	poller := m.createPoller
+	m.mu.Unlock()
+	if createErr != nil {
+		return nil, createErr
 	}
-	return m.createPoller, nil
+	return poller, nil
 }
 
-func (m *mockPrivateEndpoints) BeginDelete(_ context.Context, resourceGroupName string, privateEndpointName string, _ *armnetwork.PrivateEndpointsClientBeginDeleteOptions) (*azruntime.Poller[armnetwork.PrivateEndpointsClientDeleteResponse], error) {
+func (m *mockPrivateEndpoints) BeginDelete(ctx context.Context, resourceGroupName string, privateEndpointName string, _ *armnetwork.PrivateEndpointsClientBeginDeleteOptions) (*azruntime.Poller[armnetwork.PrivateEndpointsClientDeleteResponse], error) {
+	m.mu.Lock()
 	m.deleteCalled = true
 	m.lastDeleteName = privateEndpointName
-	if m.deleteErr != nil {
-		return nil, m.deleteErr
+	m.deletedPENames = append(m.deletedPENames, privateEndpointName)
+	m.deletedPEs = append(m.deletedPEs, deletedPETarget{resourceGroup: resourceGroupName, name: privateEndpointName})
+	deleteErr := m.deleteErr
+	poller := m.deletePoller
+	hook := m.onBeginDelete
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, privateEndpointName); err != nil {
+			return nil, err
+		}
 	}
-	return m.deletePoller, nil
+	if deleteErr != nil {
+		return nil, deleteErr
+	}
+	return poller, nil
 }
 
 func (m *mockPrivateEndpoints) Get(_ context.Context, resourceGroupName string, privateEndpointName string, _ *armnetwork.PrivateEndpointsClientGetOptions) (armnetwork.PrivateEndpointsClientGetResponse, error) {
+	m.mu.Lock()
 	m.getCalled = true
-	return m.getResponse, m.getErr
+	resp := m.getResponse
+	err := m.getErr
+	m.mu.Unlock()
+	return resp, err
 }
 
 type mockPrivateDNSZones struct {
+	mu               sync.Mutex
 	createErr        error
 	deleteErr        error
+	deleteErrZone    string // if set, deleteErr only applies to this zone name (case-insensitive)
 	createCalled     bool
 	deleteCalled     bool
 	lastZoneName     string
 	deletedZoneNames []string
+	deletedZones     []deletedZoneTarget
 	createPoller     *azruntime.Poller[armprivatedns.PrivateZonesClientCreateOrUpdateResponse]
 	deletePoller     *azruntime.Poller[armprivatedns.PrivateZonesClientDeleteResponse]
+	newDeletePoller  func() (*azruntime.Poller[armprivatedns.PrivateZonesClientDeleteResponse], error)
+	onBeginDelete    func(ctx context.Context, privateZoneName string) error
 }
 
 func (m *mockPrivateDNSZones) BeginCreateOrUpdate(_ context.Context, _ string, privateZoneName string, _ armprivatedns.PrivateZone, _ *armprivatedns.PrivateZonesClientBeginCreateOrUpdateOptions) (*azruntime.Poller[armprivatedns.PrivateZonesClientCreateOrUpdateResponse], error) {
+	m.mu.Lock()
 	m.createCalled = true
 	m.lastZoneName = privateZoneName
-	if m.createErr != nil {
-		return nil, m.createErr
+	createErr := m.createErr
+	poller := m.createPoller
+	m.mu.Unlock()
+	if createErr != nil {
+		return nil, createErr
 	}
-	return m.createPoller, nil
+	return poller, nil
 }
 
-func (m *mockPrivateDNSZones) BeginDelete(_ context.Context, _ string, privateZoneName string, _ *armprivatedns.PrivateZonesClientBeginDeleteOptions) (*azruntime.Poller[armprivatedns.PrivateZonesClientDeleteResponse], error) {
+func (m *mockPrivateDNSZones) BeginDelete(ctx context.Context, resourceGroupName string, privateZoneName string, _ *armprivatedns.PrivateZonesClientBeginDeleteOptions) (*azruntime.Poller[armprivatedns.PrivateZonesClientDeleteResponse], error) {
+	m.mu.Lock()
+	hook := m.onBeginDelete
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, privateZoneName); err != nil {
+			return nil, err
+		}
+	}
+	m.mu.Lock()
 	m.deleteCalled = true
 	m.lastZoneName = privateZoneName
 	m.deletedZoneNames = append(m.deletedZoneNames, privateZoneName)
-	if m.deleteErr != nil {
-		return nil, m.deleteErr
+	m.deletedZones = append(m.deletedZones, deletedZoneTarget{resourceGroup: resourceGroupName, zoneName: privateZoneName})
+	deleteErr := m.deleteErr
+	deleteErrZone := m.deleteErrZone
+	poller := m.deletePoller
+	newPoller := m.newDeletePoller
+	m.mu.Unlock()
+	if deleteErr != nil && (deleteErrZone == "" || strings.EqualFold(deleteErrZone, privateZoneName)) {
+		return nil, deleteErr
 	}
-	return m.deletePoller, nil
+	if newPoller != nil {
+		return newPoller()
+	}
+	return poller, nil
 }
 
 type mockVirtualNetworkLinks struct {
+	mu               sync.Mutex
 	createErr        error
 	deleteErr        error
+	deleteErrLink    string // if set, deleteErr only applies to this link name
 	createCalled     bool
 	deleteCalled     bool
 	lastLinkName     string
 	deletedLinkNames []string
+	deletedLinks     []deletedDNSChildTarget
 	createPoller     *azruntime.Poller[armprivatedns.VirtualNetworkLinksClientCreateOrUpdateResponse]
 	deletePoller     *azruntime.Poller[armprivatedns.VirtualNetworkLinksClientDeleteResponse]
+	newDeletePoller  func() (*azruntime.Poller[armprivatedns.VirtualNetworkLinksClientDeleteResponse], error)
+	onBeginDelete    func(ctx context.Context, privateZoneName, virtualNetworkLinkName string) error
 }
 
 func (m *mockVirtualNetworkLinks) BeginCreateOrUpdate(_ context.Context, _ string, _ string, virtualNetworkLinkName string, _ armprivatedns.VirtualNetworkLink, _ *armprivatedns.VirtualNetworkLinksClientBeginCreateOrUpdateOptions) (*azruntime.Poller[armprivatedns.VirtualNetworkLinksClientCreateOrUpdateResponse], error) {
+	m.mu.Lock()
 	m.createCalled = true
 	m.lastLinkName = virtualNetworkLinkName
-	if m.createErr != nil {
-		return nil, m.createErr
+	createErr := m.createErr
+	poller := m.createPoller
+	m.mu.Unlock()
+	if createErr != nil {
+		return nil, createErr
 	}
-	return m.createPoller, nil
+	return poller, nil
 }
 
-func (m *mockVirtualNetworkLinks) BeginDelete(_ context.Context, _ string, _ string, virtualNetworkLinkName string, _ *armprivatedns.VirtualNetworkLinksClientBeginDeleteOptions) (*azruntime.Poller[armprivatedns.VirtualNetworkLinksClientDeleteResponse], error) {
+func (m *mockVirtualNetworkLinks) BeginDelete(ctx context.Context, resourceGroupName string, privateZoneName string, virtualNetworkLinkName string, _ *armprivatedns.VirtualNetworkLinksClientBeginDeleteOptions) (*azruntime.Poller[armprivatedns.VirtualNetworkLinksClientDeleteResponse], error) {
+	m.mu.Lock()
 	m.deleteCalled = true
 	m.lastLinkName = virtualNetworkLinkName
 	m.deletedLinkNames = append(m.deletedLinkNames, virtualNetworkLinkName)
-	if m.deleteErr != nil {
-		return nil, m.deleteErr
+	m.deletedLinks = append(m.deletedLinks, deletedDNSChildTarget{
+		resourceGroup: resourceGroupName,
+		zoneName:      privateZoneName,
+		name:          virtualNetworkLinkName,
+	})
+	deleteErr := m.deleteErr
+	deleteErrLink := m.deleteErrLink
+	poller := m.deletePoller
+	newPoller := m.newDeletePoller
+	hook := m.onBeginDelete
+	m.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, privateZoneName, virtualNetworkLinkName); err != nil {
+			return nil, err
+		}
 	}
-	return m.deletePoller, nil
+	if deleteErr != nil && (deleteErrLink == "" || deleteErrLink == virtualNetworkLinkName) {
+		return nil, deleteErr
+	}
+	if newPoller != nil {
+		return newPoller()
+	}
+	return poller, nil
 }
 
 type mockRecordSets struct {
+	mu                 sync.Mutex
 	createErr          error
 	deleteErr          error
 	deleteErrZone      string // if set, deleteErr only applies to this zone
@@ -192,29 +293,42 @@ type mockRecordSets struct {
 	deleteCallCount    int
 	createdRecordNames []string
 	deletedRecordNames []string
+	deletedRecords     []deletedDNSChildTarget
 	lastRecordSetName  string
 	lastRecordType     armprivatedns.RecordType
 	lastRecordParams   armprivatedns.RecordSet
 }
 
 func (m *mockRecordSets) CreateOrUpdate(_ context.Context, _ string, _ string, recordType armprivatedns.RecordType, relativeRecordSetName string, parameters armprivatedns.RecordSet, _ *armprivatedns.RecordSetsClientCreateOrUpdateOptions) (armprivatedns.RecordSetsClientCreateOrUpdateResponse, error) {
+	m.mu.Lock()
 	m.createCalled = true
 	m.createCallCount++
 	m.createdRecordNames = append(m.createdRecordNames, relativeRecordSetName)
 	m.lastRecordSetName = relativeRecordSetName
 	m.lastRecordType = recordType
 	m.lastRecordParams = parameters
-	return armprivatedns.RecordSetsClientCreateOrUpdateResponse{}, m.createErr
+	err := m.createErr
+	m.mu.Unlock()
+	return armprivatedns.RecordSetsClientCreateOrUpdateResponse{}, err
 }
 
-func (m *mockRecordSets) Delete(_ context.Context, _ string, privateDnsZoneName string, recordType armprivatedns.RecordType, relativeRecordSetName string, _ *armprivatedns.RecordSetsClientDeleteOptions) (armprivatedns.RecordSetsClientDeleteResponse, error) {
+func (m *mockRecordSets) Delete(_ context.Context, resourceGroupName string, privateDnsZoneName string, recordType armprivatedns.RecordType, relativeRecordSetName string, _ *armprivatedns.RecordSetsClientDeleteOptions) (armprivatedns.RecordSetsClientDeleteResponse, error) {
+	m.mu.Lock()
 	m.deleteCalled = true
 	m.deleteCallCount++
 	m.deletedRecordNames = append(m.deletedRecordNames, relativeRecordSetName)
+	m.deletedRecords = append(m.deletedRecords, deletedDNSChildTarget{
+		resourceGroup: resourceGroupName,
+		zoneName:      privateDnsZoneName,
+		name:          relativeRecordSetName,
+	})
 	m.lastRecordSetName = relativeRecordSetName
 	m.lastRecordType = recordType
-	if m.deleteErr != nil && (m.deleteErrZone == "" || m.deleteErrZone == privateDnsZoneName) {
-		return armprivatedns.RecordSetsClientDeleteResponse{}, m.deleteErr
+	deleteErr := m.deleteErr
+	deleteErrZone := m.deleteErrZone
+	m.mu.Unlock()
+	if deleteErr != nil && (deleteErrZone == "" || deleteErrZone == privateDnsZoneName) {
+		return armprivatedns.RecordSetsClientDeleteResponse{}, deleteErr
 	}
 	return armprivatedns.RecordSetsClientDeleteResponse{}, nil
 }
@@ -558,9 +672,9 @@ func TestReconcile_WhenCRIsDeleted_ItShouldCleanUpPEAndDNS(t *testing.T) {
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Finalizers = []string{azurePrivateLinkServiceFinalizer}
-	azPLS.Status.PrivateEndpointID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateEndpoints/test-pls-pe"
+	azPLS.Status.PrivateEndpointID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateEndpoints/private-router-pe"
 	azPLS.Status.PrivateEndpointIP = "10.0.1.5"
 	azPLS.Status.PrivateDNSZoneID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateDnsZones/test-hcp.hypershift.local"
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
@@ -600,7 +714,7 @@ func TestReconcile_WhenCRIsDeleted_ItShouldCleanUpPEAndDNS(t *testing.T) {
 	g.Expect(mockLinks.deleteCalled).To(BeTrue(), "should attempt to delete VNet Link")
 	g.Expect(mockDNS.deleteCalled).To(BeTrue(), "should attempt to delete Private DNS Zone")
 	g.Expect(mockPE.deleteCalled).To(BeTrue(), "should attempt to delete Private Endpoint")
-	g.Expect(mockPE.lastDeleteName).To(Equal("test-pls-pe"))
+	g.Expect(mockPE.lastDeleteName).To(Equal("private-router-pe"))
 }
 
 func TestReconcile_WhenAllResourcesAreCreated_ItShouldSetAvailableCondition(t *testing.T) {
@@ -1166,10 +1280,10 @@ func TestReconcileHCPDeletion_WhenHCPIsBeingDeleted_ItShouldCleanUpAndRemoveFina
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Finalizers = []string{azurePrivateLinkServiceFinalizer}
 	azPLS.Status.PrivateLinkServiceAlias = "test-pls-alias.guid.eastus.azure.privatelinkservice"
-	azPLS.Status.PrivateEndpointID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateEndpoints/test-pls-pe"
+	azPLS.Status.PrivateEndpointID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateEndpoints/private-router-pe"
 	azPLS.Status.PrivateEndpointIP = "10.0.1.5"
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 	azPLS.Status.PrivateDNSZoneID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateDnsZones/test-hcp.hypershift.local"
@@ -1268,10 +1382,10 @@ func TestReconcileHCPDeletion_WhenAzureCleanupFails_ItShouldReturnErrorAndPreser
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Finalizers = []string{azurePrivateLinkServiceFinalizer}
 	azPLS.Status.PrivateLinkServiceAlias = "test-pls-alias.guid.eastus.azure.privatelinkservice"
-	azPLS.Status.PrivateEndpointID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateEndpoints/test-pls-pe"
+	azPLS.Status.PrivateEndpointID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateEndpoints/private-router-pe"
 	azPLS.Status.PrivateEndpointIP = "10.0.1.5"
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 	azPLS.Status.PrivateDNSZoneID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateDnsZones/test-hcp.hypershift.local"
@@ -1315,10 +1429,10 @@ func TestReconcile_WhenHCPIsBeingDeleted_ItShouldTriggerCleanupInsteadOfCreation
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Finalizers = []string{azurePrivateLinkServiceFinalizer}
 	azPLS.Status.PrivateLinkServiceAlias = "test-pls-alias.guid.eastus.azure.privatelinkservice"
-	azPLS.Status.PrivateEndpointID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateEndpoints/test-pls-pe"
+	azPLS.Status.PrivateEndpointID = "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/privateEndpoints/private-router-pe"
 	azPLS.Status.PrivateEndpointIP = "10.0.1.5"
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
@@ -1349,7 +1463,7 @@ func TestReconcile_WhenHCPIsBeingDeleted_ItShouldTriggerCleanupInsteadOfCreation
 	}
 
 	result, err := r.Reconcile(log.IntoContext(t.Context(), testr.New(t)), ctrl.Request{
-		NamespacedName: types.NamespacedName{Name: "test-pls", Namespace: "test-ns"},
+		NamespacedName: types.NamespacedName{Name: privateRouterCRName, Namespace: "test-ns"},
 	})
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(result.IsZero()).To(BeTrue())
@@ -1419,12 +1533,10 @@ func TestReconcileHCPDeletion_WhenMultipleCRsExist_ItShouldRemoveAllPerCRFinaliz
 	g.Expect(err).ToNot(HaveOccurred(), "failed to reconcile HCP deletion with multiple AzurePrivateLinkService CRs")
 	g.Expect(result.IsZero()).To(BeTrue(), "expected zero requeue result after successful multi-CR HCP deletion cleanup")
 
-	// Neither CR has BaseDomain set, so deleteBaseDomainDNSZone should be a no-op.
-	// Only the internal hypershift.local zones should be deleted (one per CR).
-	for _, zoneName := range mockDNS.deletedZoneNames {
-		g.Expect(zoneName).To(Equal("test-hcp.hypershift.local"),
-			"only internal DNS zones should be deleted when no BaseDomain is set")
-	}
+	// Neither CR has BaseDomain set, so only the internal hypershift.local zone
+	// should be deleted (once, by private-router; oauth-openshift does not own it).
+	g.Expect(mockDNS.deletedZoneNames).To(Equal([]string{"test-hcp.hypershift.local"}),
+		"internal DNS zone should be deleted once by private-router when no BaseDomain is set")
 
 	// Both CRs should have per-CR finalizer removed
 	updated1 := &hyperv1.AzurePrivateLinkService{}
@@ -1486,10 +1598,209 @@ func TestReconcileHCPDeletion_WhenMultipleCRsShareBaseDomain_ItShouldDeleteBaseD
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(result.IsZero()).To(BeTrue())
 
-	// The base domain zone should be explicitly deleted by deleteBaseDomainDNSZone,
-	// even though hasSiblingCR prevented each CR's reconcileDelete from doing it.
-	g.Expect(mockDNS.deletedZoneNames).To(ContainElement("example.com"),
-		"base domain DNS zone should be deleted during HCP deletion with multiple CRs")
+	// Each zone should be deleted exactly once (internal zone by private-router,
+	// base domain zone once after all CRs' base-domain VNet links are removed).
+	g.Expect(mockDNS.deletedZoneNames).To(ConsistOf("test-hcp.hypershift.local", "example.com"),
+		"internal and base domain DNS zones should each be deleted once during multi-CR HCP deletion")
+
+	t.Run("When private-router DNSZoneName status is empty during HCP deletion, it should delete the internal zone derived from HCP before clearing finalizers", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+		scheme := newTestScheme(t, g)
+
+		routerCR := newTestAzurePLS(t, privateRouterCRName, "test-ns")
+		routerCR.Finalizers = []string{azurePrivateLinkServiceFinalizer}
+		// Status.DNSZoneName intentionally empty: simulates private-router creating the internal zone
+		// and failing VNet link creation before status was persisted.
+		routerCR.Spec.BaseDomain = "example.com"
+
+		oauthCR := newTestAzurePLS(t, "oauth-openshift", "test-ns")
+		oauthCR.Finalizers = []string{azurePrivateLinkServiceFinalizer}
+		oauthCR.Status.DNSZoneName = "test-hcp.hypershift.local"
+		oauthCR.Spec.BaseDomain = "example.com"
+
+		now := metav1.Now()
+		hcp := newTestHCP(t, "test-hcp", "test-ns", "api.test.example.com")
+		hcp.DeletionTimestamp = &now
+		hcp.Finalizers = []string{hcpAzurePLSFinalizerName}
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(routerCR, oauthCR, hcp).
+			WithStatusSubresource(routerCR, oauthCR).
+			Build()
+
+		var (
+			orderMu                 sync.Mutex
+			finalizersPresentAtZone bool
+		)
+		mockDNS := &mockPrivateDNSZones{
+			onBeginDelete: func(ctx context.Context, zoneName string) error {
+				if zoneName != "test-hcp.hypershift.local" {
+					return nil
+				}
+				curRouter := &hyperv1.AzurePrivateLinkService{}
+				curOAuth := &hyperv1.AzurePrivateLinkService{}
+				curHCP := &hyperv1.HostedControlPlane{}
+				rErr := fakeClient.Get(ctx, types.NamespacedName{Name: privateRouterCRName, Namespace: "test-ns"}, curRouter)
+				oErr := fakeClient.Get(ctx, types.NamespacedName{Name: "oauth-openshift", Namespace: "test-ns"}, curOAuth)
+				hErr := fakeClient.Get(ctx, types.NamespacedName{Name: "test-hcp", Namespace: "test-ns"}, curHCP)
+				if rErr == nil && oErr == nil && hErr == nil &&
+					slices.Contains(curRouter.Finalizers, azurePrivateLinkServiceFinalizer) &&
+					slices.Contains(curOAuth.Finalizers, azurePrivateLinkServiceFinalizer) &&
+					slices.Contains(curHCP.Finalizers, hcpAzurePLSFinalizerName) {
+					orderMu.Lock()
+					finalizersPresentAtZone = true
+					orderMu.Unlock()
+				}
+				return nil
+			},
+		}
+		mockLinks := &mockVirtualNetworkLinks{}
+		mockRecords := &mockRecordSets{}
+		mockPE := &mockPrivateEndpoints{}
+
+		r := newTestReconciler(fakeClient)
+		r.PrivateDNSZones = mockDNS
+		r.VirtualNetworkLinks = mockLinks
+		r.RecordSets = mockRecords
+		r.PrivateEndpoints = mockPE
+
+		result, err := r.reconcileHCPDeletion(t.Context(), routerCR, hcp, testr.New(t))
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(result.IsZero()).To(BeTrue())
+
+		g.Expect(finalizersPresentAtZone).To(BeTrue(),
+			"internal DNS zone derived from HCP should be deleted before any cleanup finalizer is removed")
+		g.Expect(mockDNS.deletedZones).To(ConsistOf(
+			deletedZoneTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local"},
+			deletedZoneTarget{resourceGroup: "test-rg", zoneName: "example.com"},
+		))
+		g.Expect(mockLinks.deletedLinks).To(ConsistOf(
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "private-router-vnet-link"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "private-router-basedomain-vnet-link"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "oauth-openshift-basedomain-vnet-link"},
+		))
+		g.Expect(mockRecords.deletedRecords).To(ConsistOf(
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "api"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "*.apps"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "api-test-hcp"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "oauth-test-hcp"},
+		))
+
+		updatedRouter := &hyperv1.AzurePrivateLinkService{}
+		g.Expect(fakeClient.Get(t.Context(), types.NamespacedName{Name: privateRouterCRName, Namespace: "test-ns"}, updatedRouter)).To(Succeed())
+		g.Expect(updatedRouter.Finalizers).ToNot(ContainElement(azurePrivateLinkServiceFinalizer))
+
+		updatedOAuth := &hyperv1.AzurePrivateLinkService{}
+		g.Expect(fakeClient.Get(t.Context(), types.NamespacedName{Name: "oauth-openshift", Namespace: "test-ns"}, updatedOAuth)).To(Succeed())
+		g.Expect(updatedOAuth.Finalizers).ToNot(ContainElement(azurePrivateLinkServiceFinalizer))
+
+		updatedHCP := &hyperv1.HostedControlPlane{}
+		err = fakeClient.Get(t.Context(), types.NamespacedName{Name: "test-hcp", Namespace: "test-ns"}, updatedHCP)
+		if !apierrors.IsNotFound(err) {
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(updatedHCP.Finalizers).ToNot(ContainElement(hcpAzurePLSFinalizerName))
+		}
+	})
+
+	t.Run("When only oauth-openshift remains during HCP deletion, it should still clean up the internal zone before clearing finalizers", testReconcileHCPDeletionOAuthOnly)
+}
+
+func testReconcileHCPDeletionOAuthOnly(t *testing.T) {
+	t.Parallel()
+	g := NewGomegaWithT(t)
+	scheme := newTestScheme(t, g)
+
+	oauthCR := newTestAzurePLS(t, "oauth-openshift", "test-ns")
+	oauthCR.Finalizers = []string{azurePrivateLinkServiceFinalizer}
+	oauthCR.Status.DNSZoneName = "test-hcp.hypershift.local"
+	oauthCR.Spec.BaseDomain = "example.com"
+
+	now := metav1.Now()
+	hcp := newTestHCP(t, "test-hcp", "test-ns", "api.test.example.com")
+	hcp.DeletionTimestamp = &now
+	hcp.Finalizers = []string{hcpAzurePLSFinalizerName}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(oauthCR, hcp).
+		WithStatusSubresource(oauthCR).
+		Build()
+
+	var (
+		orderMu                 sync.Mutex
+		finalizersPresentAtZone bool
+	)
+	mockDNS := &mockPrivateDNSZones{
+		onBeginDelete: func(ctx context.Context, zoneName string) error {
+			if zoneName != "test-hcp.hypershift.local" {
+				return nil
+			}
+			curOAuth := &hyperv1.AzurePrivateLinkService{}
+			curHCP := &hyperv1.HostedControlPlane{}
+			oErr := fakeClient.Get(ctx, types.NamespacedName{Name: "oauth-openshift", Namespace: "test-ns"}, curOAuth)
+			hErr := fakeClient.Get(ctx, types.NamespacedName{Name: "test-hcp", Namespace: "test-ns"}, curHCP)
+			if oErr == nil && hErr == nil &&
+				slices.Contains(curOAuth.Finalizers, azurePrivateLinkServiceFinalizer) &&
+				slices.Contains(curHCP.Finalizers, hcpAzurePLSFinalizerName) {
+				orderMu.Lock()
+				finalizersPresentAtZone = true
+				orderMu.Unlock()
+			}
+			return nil
+		},
+	}
+	mockLinks := &mockVirtualNetworkLinks{
+		onBeginDelete: func(_ context.Context, _, linkName string) error {
+			if linkName == "private-router-vnet-link" {
+				return &azcore.ResponseError{StatusCode: http.StatusNotFound}
+			}
+			return nil
+		},
+	}
+	mockRecords := &mockRecordSets{}
+	mockPE := &mockPrivateEndpoints{}
+
+	r := newTestReconciler(fakeClient)
+	r.PrivateDNSZones = mockDNS
+	r.VirtualNetworkLinks = mockLinks
+	r.RecordSets = mockRecords
+	r.PrivateEndpoints = mockPE
+
+	result, err := r.reconcileHCPDeletion(t.Context(), oauthCR, hcp, testr.New(t))
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(result.IsZero()).To(BeTrue())
+
+	g.Expect(finalizersPresentAtZone).To(BeTrue(),
+		"internal DNS zone should be deleted before clearing oauth-openshift and HCP finalizers")
+	g.Expect(mockDNS.deletedZones).To(ConsistOf(
+		deletedZoneTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local"},
+		deletedZoneTarget{resourceGroup: "test-rg", zoneName: "example.com"},
+	))
+	g.Expect(mockLinks.deletedLinks).To(ConsistOf(
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "private-router-vnet-link"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "oauth-openshift-basedomain-vnet-link"},
+	))
+	g.Expect(mockRecords.deletedRecords).To(ConsistOf(
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "api"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "*.apps"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "oauth-test-hcp"},
+	))
+	g.Expect(mockPE.deletedPEs).To(ConsistOf(
+		deletedPETarget{resourceGroup: "test-rg", name: "oauth-openshift-pe"},
+	))
+
+	updatedOAuth := &hyperv1.AzurePrivateLinkService{}
+	g.Expect(fakeClient.Get(t.Context(), types.NamespacedName{Name: "oauth-openshift", Namespace: "test-ns"}, updatedOAuth)).To(Succeed())
+	g.Expect(updatedOAuth.Finalizers).ToNot(ContainElement(azurePrivateLinkServiceFinalizer))
+
+	updatedHCP := &hyperv1.HostedControlPlane{}
+	err = fakeClient.Get(t.Context(), types.NamespacedName{Name: "test-hcp", Namespace: "test-ns"}, updatedHCP)
+	if !apierrors.IsNotFound(err) {
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(updatedHCP.Finalizers).ToNot(ContainElement(hcpAzurePLSFinalizerName))
+	}
 }
 
 func TestReconcileHCPDeletion_WhenSingleCRHasBaseDomain_ItShouldDeleteBaseDomainZoneIdempotently(t *testing.T) {
@@ -1497,8 +1808,6 @@ func TestReconcileHCPDeletion_WhenSingleCRHasBaseDomain_ItShouldDeleteBaseDomain
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	// Single CR with BaseDomain: reconcileDelete already deletes the zone (hasSiblingCR
-	// returns false), then deleteBaseDomainDNSZone tries again and gets NotFound (no-op).
 	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Finalizers = []string{azurePrivateLinkServiceFinalizer}
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
@@ -1523,11 +1832,9 @@ func TestReconcileHCPDeletion_WhenSingleCRHasBaseDomain_ItShouldDeleteBaseDomain
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(result.IsZero()).To(BeTrue())
 
-	// The base domain zone should appear in deletedZoneNames (called by both
-	// deleteBaseDomainResources and deleteBaseDomainDNSZone). The second call
-	// is idempotent: in production Azure returns NotFound, in the mock it succeeds.
-	g.Expect(mockDNS.deletedZoneNames).To(ContainElement("example.com"),
-		"base domain DNS zone should be deleted for single-CR HCP deletion")
+	// Each zone should be deleted exactly once (no redundant second delete call).
+	g.Expect(mockDNS.deletedZoneNames).To(ConsistOf("test-hcp.hypershift.local", "example.com"),
+		"internal and base domain DNS zones should each be deleted once for single-CR HCP deletion")
 }
 
 func TestReconcileHCPDeletion_WhenBaseDomainZoneDeletionFails_ItShouldPreserveFinalizers(t *testing.T) {
@@ -1556,19 +1863,37 @@ func TestReconcileHCPDeletion_WhenBaseDomainZoneDeletionFails_ItShouldPreserveFi
 		WithStatusSubresource(azPLS1, azPLS2).
 		Build()
 
-	// deleteDNSZone fails only for the base domain zone (called by deleteBaseDomainDNSZone).
-	// The internal zones and per-CR cleanup succeed because the error is scoped.
+	// Scope the failure strictly to the shared base domain zone (example.com) so
+	// internal zone cleanup succeeds and only the shared-zone error drives preservation.
 	mockDNS := &mockPrivateDNSZones{
-		deleteErr: fmt.Errorf("simulated zone deletion failure"),
+		deleteErr:     fmt.Errorf("simulated base domain zone deletion failure"),
+		deleteErrZone: "example.com",
 	}
 	r := newTestReconciler(fakeClient)
 	r.PrivateDNSZones = mockDNS
 
 	_, err := r.reconcileHCPDeletion(t.Context(), azPLS1, hcp, testr.New(t))
+	g.Expect(err).To(HaveOccurred(), "expected error when shared base domain DNS zone deletion fails")
+	g.Expect(err).To(MatchError(ContainSubstring("simulated base domain zone deletion failure")))
 
-	// The error may come from cleanupAllAzureResources (internal zone deletion)
-	// or deleteBaseDomainDNSZone. Either way, the HCP finalizer must be preserved.
-	g.Expect(err).To(HaveOccurred(), "expected error when DNS zone deletion fails")
+	// Internal zone deletion should still have succeeded while example.com failed.
+	g.Expect(mockDNS.deletedZones).To(ConsistOf(
+		deletedZoneTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local"},
+		deletedZoneTarget{resourceGroup: "test-rg", zoneName: "example.com"},
+	))
+
+	// All three cleanup finalizers (both per-CR and shared HCP) must remain preserved.
+	updated1 := &hyperv1.AzurePrivateLinkService{}
+	err = fakeClient.Get(t.Context(), types.NamespacedName{Name: privateRouterCRName, Namespace: "test-ns"}, updated1)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(updated1.Finalizers).To(ContainElement(azurePrivateLinkServiceFinalizer),
+		"private-router per-CR finalizer should be preserved when base domain zone deletion fails")
+
+	updated2 := &hyperv1.AzurePrivateLinkService{}
+	err = fakeClient.Get(t.Context(), types.NamespacedName{Name: "oauth-openshift", Namespace: "test-ns"}, updated2)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(updated2.Finalizers).To(ContainElement(azurePrivateLinkServiceFinalizer),
+		"oauth-openshift per-CR finalizer should be preserved when base domain zone deletion fails")
 
 	updatedHCP := &hyperv1.HostedControlPlane{}
 	err = fakeClient.Get(t.Context(), types.NamespacedName{Name: "test-hcp", Namespace: "test-ns"}, updatedHCP)
@@ -1987,6 +2312,54 @@ func TestReconcileDelete_WhenSiblingCRsExist_ItShouldNotDeleteBaseDomainZone(t *
 
 	// PE should still be cleaned up
 	g.Expect(mockPE.deleteCalled).To(BeTrue(), "should still delete Private Endpoint")
+
+	t.Run("When base domain overlaps internal zone and a sibling CR exists, it should preserve the shared zone", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+		scheme := newTestScheme(t, g)
+
+		routerCR := newTestAzurePLS(t, privateRouterCRName, "test-ns")
+		routerCR.Finalizers = []string{azurePrivateLinkServiceFinalizer}
+		routerCR.Status.DNSZoneName = "demo.hypershift.local"
+		routerCR.Spec.BaseDomain = "DEMO.hypershift.local"
+
+		oauthCR := newTestAzurePLS(t, "oauth-openshift", "test-ns")
+		oauthCR.Spec.BaseDomain = "demo.hypershift.local"
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(routerCR, oauthCR).
+			WithStatusSubresource(routerCR).
+			Build()
+
+		mockPE := &mockPrivateEndpoints{}
+		mockDNS := &mockPrivateDNSZones{}
+		mockLinks := &mockVirtualNetworkLinks{}
+		mockRecords := &mockRecordSets{}
+
+		r := &AzurePrivateLinkServiceReconciler{
+			Client:              fakeClient,
+			PrivateEndpoints:    mockPE,
+			PrivateDNSZones:     mockDNS,
+			VirtualNetworkLinks: mockLinks,
+			RecordSets:          mockRecords,
+		}
+
+		err := r.reconcileDelete(t.Context(), routerCR, testr.New(t))
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(mockDNS.deletedZones).To(BeEmpty(),
+			"overlapping zone must not be deleted while a live sibling CR still references it")
+		g.Expect(mockLinks.deletedLinks).To(ConsistOf(
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "demo.hypershift.local", name: "private-router-vnet-link"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "DEMO.hypershift.local", name: "private-router-basedomain-vnet-link"},
+		))
+		g.Expect(mockRecords.deletedRecords).To(ConsistOf(
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "demo.hypershift.local", name: "api"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "demo.hypershift.local", name: "*.apps"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "DEMO.hypershift.local", name: "api-demo"},
+		))
+		g.Expect(mockPE.deletedPEs).To(ConsistOf(deletedPETarget{resourceGroup: "test-rg", name: "private-router-pe"}))
+	})
 }
 
 func TestReconcileDelete_WhenNoSiblingCRs_ItShouldDeleteBaseDomainZone(t *testing.T) {
@@ -2037,6 +2410,224 @@ func TestReconcileDelete_WhenNoSiblingCRs_ItShouldDeleteBaseDomainZone(t *testin
 	// Both VNet links should be deleted
 	g.Expect(mockLinks.deletedLinkNames).To(ConsistOf("private-router-vnet-link", "private-router-basedomain-vnet-link"),
 		"should delete both VNet links when the last CR goes away")
+
+	t.Run("When private router has a base domain, it should delete independent chains concurrently", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+		scheme := newTestScheme(t, g)
+
+		azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
+		azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
+		azPLS.Spec.BaseDomain = "example.com"
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(azPLS).
+			Build()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		started := make(chan string, 3)
+		release := make(chan struct{})
+
+		mockLinks := &mockVirtualNetworkLinks{
+			onBeginDelete: func(callCtx context.Context, _, linkName string) error {
+				select {
+				case started <- "link:" + linkName:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+				select {
+				case <-release:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+				return nil
+			},
+		}
+		mockPE := &mockPrivateEndpoints{
+			onBeginDelete: func(callCtx context.Context, peName string) error {
+				select {
+				case started <- "pe:" + peName:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+				select {
+				case <-release:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+				return nil
+			},
+		}
+		mockDNS := &mockPrivateDNSZones{}
+
+		r := &AzurePrivateLinkServiceReconciler{
+			Client:              fakeClient,
+			PrivateEndpoints:    mockPE,
+			PrivateDNSZones:     mockDNS,
+			VirtualNetworkLinks: mockLinks,
+			RecordSets:          &mockRecordSets{},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- r.reconcileDelete(ctx, azPLS, testr.New(t))
+		}()
+
+		var firstWave []string
+		for range 3 {
+			select {
+			case op := <-started:
+				firstWave = append(firstWave, op)
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for concurrent single-CR deletions to start; started so far: %v", firstWave)
+			}
+		}
+
+		g.Expect(firstWave).To(ConsistOf(
+			"link:private-router-vnet-link",
+			"link:private-router-basedomain-vnet-link",
+			"pe:private-router-pe",
+		), "internal DNS, base-domain DNS, and PE chains should start concurrently")
+
+		close(release)
+		select {
+		case err := <-done:
+			g.Expect(err).ToNot(HaveOccurred())
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for reconcileDelete to complete: %v", ctx.Err())
+		}
+		g.Expect(mockDNS.deletedZoneNames).To(ConsistOf("test-hcp.hypershift.local", "example.com"))
+	})
+
+	t.Run("When base domain overlaps internal zone in single-CR deletion, it should wait for all VNet links before deleting the zone once", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+		scheme := newTestScheme(t, g)
+
+		routerCR := newTestAzurePLS(t, privateRouterCRName, "test-ns")
+		routerCR.Status.DNSZoneName = "demo.hypershift.local"
+		routerCR.Spec.BaseDomain = "DEMO.hypershift.local"
+
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(routerCR).
+			Build()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		routerLinkStarted := make(chan struct{}, 1)
+		baseDomainLinkDone := make(chan struct{}, 1)
+		releaseRouterLink := make(chan struct{})
+		zoneDeleteStarted := make(chan struct{}, 1)
+
+		var (
+			stateMu          sync.Mutex
+			routerLinkDone   bool
+			zoneOrderFailure string
+		)
+
+		notFoundErr := &azcore.ResponseError{StatusCode: http.StatusNotFound}
+		mockLinks := &mockVirtualNetworkLinks{
+			onBeginDelete: func(callCtx context.Context, _, linkName string) error {
+				if linkName == "private-router-basedomain-vnet-link" {
+					select {
+					case baseDomainLinkDone <- struct{}{}:
+					default:
+					}
+					return notFoundErr
+				}
+				select {
+				case routerLinkStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseRouterLink:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+				stateMu.Lock()
+				routerLinkDone = true
+				stateMu.Unlock()
+				return nil
+			},
+		}
+		mockDNS := &mockPrivateDNSZones{
+			onBeginDelete: func(_ context.Context, _ string) error {
+				stateMu.Lock()
+				if !routerLinkDone {
+					zoneOrderFailure = "overlapping zone deletion started before private-router-vnet-link completed"
+				}
+				stateMu.Unlock()
+				select {
+				case zoneDeleteStarted <- struct{}{}:
+				default:
+				}
+				return nil
+			},
+		}
+		mockRecords := &mockRecordSets{}
+		mockPE := &mockPrivateEndpoints{}
+
+		r := &AzurePrivateLinkServiceReconciler{
+			Client:              fakeClient,
+			PrivateEndpoints:    mockPE,
+			PrivateDNSZones:     mockDNS,
+			VirtualNetworkLinks: mockLinks,
+			RecordSets:          mockRecords,
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- r.reconcileDelete(ctx, routerCR, testr.New(t))
+		}()
+
+		select {
+		case <-routerLinkStarted:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for private-router-vnet-link delete to start: %v", ctx.Err())
+		}
+		select {
+		case <-baseDomainLinkDone:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for private-router-basedomain-vnet-link 404: %v", ctx.Err())
+		}
+
+		waitTimer := time.NewTimer(50 * time.Millisecond)
+		defer waitTimer.Stop()
+		select {
+		case <-zoneDeleteStarted:
+			t.Fatal("overlapping zone began deletion while private-router-vnet-link was still attached")
+		case <-waitTimer.C:
+		case <-ctx.Done():
+			t.Fatalf("context canceled while verifying overlapping zone waits for all VNet links: %v", ctx.Err())
+		}
+
+		close(releaseRouterLink)
+		select {
+		case err := <-done:
+			g.Expect(err).ToNot(HaveOccurred())
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for reconcileDelete to complete: %v", ctx.Err())
+		}
+
+		g.Expect(zoneOrderFailure).To(BeEmpty())
+		g.Expect(mockDNS.deletedZones).To(ConsistOf(deletedZoneTarget{resourceGroup: "test-rg", zoneName: "demo.hypershift.local"}),
+			"overlapping zone should be deleted exactly once")
+		g.Expect(mockLinks.deletedLinks).To(ConsistOf(
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "demo.hypershift.local", name: "private-router-vnet-link"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "DEMO.hypershift.local", name: "private-router-basedomain-vnet-link"},
+		))
+		g.Expect(mockRecords.deletedRecords).To(ConsistOf(
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "demo.hypershift.local", name: "api"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "demo.hypershift.local", name: "*.apps"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "DEMO.hypershift.local", name: "api-demo"},
+			deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "DEMO.hypershift.local", name: "oauth-demo"},
+		))
+	})
 }
 
 func TestBaseDomainVNetLinkName(t *testing.T) {
@@ -2604,7 +3195,7 @@ func TestReconcileDelete_WhenARecordDeleteReturnsNon404Error_ItShouldReturnError
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
 	fakeClient := fake.NewClientBuilder().
@@ -2630,7 +3221,7 @@ func TestReconcileDelete_WhenVNetLinkDeleteReturnsNon404Error_ItShouldReturnErro
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
 	fakeClient := fake.NewClientBuilder().
@@ -2656,7 +3247,7 @@ func TestReconcileDelete_WhenDNSZoneDeleteReturnsNon404Error_ItShouldReturnError
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
 	fakeClient := fake.NewClientBuilder().
@@ -2708,7 +3299,7 @@ func TestReconcileDelete_WhenAllDeletesReturn404_ItShouldCompleteSuccessfully(t 
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
 	fakeClient := fake.NewClientBuilder().
@@ -2744,22 +3335,30 @@ func TestReconcileDelete_WhenNonPrivateRouterWithBaseDomain_ItShouldDeleteOAuthR
 		Build()
 
 	mockRecords := &mockRecordSets{}
+	mockLinks := &mockVirtualNetworkLinks{}
+	mockDNS := &mockPrivateDNSZones{}
+	mockPE := &mockPrivateEndpoints{}
 
 	r := &AzurePrivateLinkServiceReconciler{
 		Client:              fakeClient,
-		PrivateEndpoints:    &mockPrivateEndpoints{},
-		PrivateDNSZones:     &mockPrivateDNSZones{},
-		VirtualNetworkLinks: &mockVirtualNetworkLinks{},
+		PrivateEndpoints:    mockPE,
+		PrivateDNSZones:     mockDNS,
+		VirtualNetworkLinks: mockLinks,
 		RecordSets:          mockRecords,
 	}
 
 	err := r.reconcileDelete(t.Context(), azPLS, testr.New(t))
 	g.Expect(err).ToNot(HaveOccurred())
 
-	// Should delete hypershift.local records (api, *.apps) + only oauth base domain record
-	g.Expect(mockRecords.deletedRecordNames).To(ContainElement("oauth-test-hcp"))
-	g.Expect(mockRecords.deletedRecordNames).ToNot(ContainElement("api-test-hcp"),
-		"non-private-router CR should not delete the api base domain record")
+	// Non-private-router CRs do not own <cluster>.hypershift.local; they should only
+	// clean up their own base-domain record/link/zone (when last CR) and PE.
+	g.Expect(mockRecords.deletedRecordNames).To(Equal([]string{"oauth-test-hcp"}),
+		"non-private-router CR should only delete its oauth base domain record, not internal or api records")
+	g.Expect(mockLinks.deletedLinkNames).To(Equal([]string{"oauth-openshift-basedomain-vnet-link"}),
+		"non-private-router CR should not attempt to delete an internal hypershift.local VNet link")
+	g.Expect(mockDNS.deletedZoneNames).To(Equal([]string{"example.com"}),
+		"non-private-router CR should not attempt to delete the internal hypershift.local DNS zone")
+	g.Expect(mockPE.deletedPENames).To(Equal([]string{"oauth-openshift-pe"}))
 }
 
 func TestReconcileDelete_WhenBaseDomainButClusterNameCannotBeDerived_ItShouldSkipRecordDeletion(t *testing.T) {
@@ -3238,7 +3837,7 @@ func TestReconcileDelete_WhenPollersSucceed_ItShouldDeleteAllResources(t *testin
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
 	fakeClient := fake.NewClientBuilder().
@@ -3276,7 +3875,7 @@ func TestReconcileDelete_WhenVNetLinkPollerFails_ItShouldReturnError(t *testing.
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
 	fakeClient := fake.NewClientBuilder().
@@ -3304,7 +3903,7 @@ func TestReconcileDelete_WhenDNSZonePollerFails_ItShouldReturnError(t *testing.T
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
 	fakeClient := fake.NewClientBuilder().
@@ -3356,7 +3955,7 @@ func TestReconcileDelete_WhenDeletePollersReturn404_ItShouldSucceed(t *testing.T
 	g := NewGomegaWithT(t)
 	scheme := newTestScheme(t, g)
 
-	azPLS := newTestAzurePLS(t, "test-pls", "test-ns")
+	azPLS := newTestAzurePLS(t, privateRouterCRName, "test-ns")
 	azPLS.Status.DNSZoneName = "test-hcp.hypershift.local"
 
 	fakeClient := fake.NewClientBuilder().
@@ -3392,10 +3991,18 @@ func TestReconcileDelete_WhenBaseDomainPollersSucceed_ItShouldDeleteAllBaseDomai
 		Build()
 
 	mockLinks := &mockVirtualNetworkLinks{
-		deletePoller: newDonePoller(t, armprivatedns.VirtualNetworkLinksClientDeleteResponse{}),
+		newDeletePoller: func() (*azruntime.Poller[armprivatedns.VirtualNetworkLinksClientDeleteResponse], error) {
+			return azruntime.NewPoller(nil, azruntime.Pipeline{}, &azruntime.NewPollerOptions[armprivatedns.VirtualNetworkLinksClientDeleteResponse]{
+				Handler: &donePollingHandler[armprivatedns.VirtualNetworkLinksClientDeleteResponse]{},
+			})
+		},
 	}
 	mockDNS := &mockPrivateDNSZones{
-		deletePoller: newDonePoller(t, armprivatedns.PrivateZonesClientDeleteResponse{}),
+		newDeletePoller: func() (*azruntime.Poller[armprivatedns.PrivateZonesClientDeleteResponse], error) {
+			return azruntime.NewPoller(nil, azruntime.Pipeline{}, &azruntime.NewPollerOptions[armprivatedns.PrivateZonesClientDeleteResponse]{
+				Handler: &donePollingHandler[armprivatedns.PrivateZonesClientDeleteResponse]{},
+			})
+		},
 	}
 	mockRecords := &mockRecordSets{}
 
@@ -4476,4 +5083,406 @@ func TestReconcileExternalServices_WhenPrivateWithNoExternalNames_ItShouldNotCre
 	svcList := &corev1.ServiceList{}
 	g.Expect(fakeClient.List(t.Context(), svcList, client.InNamespace("test-ns"), client.HasLabels{externalPrivateServiceLabelAzure})).To(Succeed())
 	g.Expect(svcList.Items).To(BeEmpty(), "no ExternalPrivateService should be created when no Route hostnames configured")
+}
+
+// --- Parallel deletion and ordering tests ---
+
+func TestAzurePrivateLinkServiceReconciler_CleanupAllAzureResources(t *testing.T) {
+	t.Parallel()
+
+	t.Run("When multiple CRs share a base domain, it should delete independent resources concurrently", testCleanupAllAzureResourcesConcurrent)
+	t.Run("When a base-domain VNet link fails to delete, it should skip the base-domain zone and complete independent cleanup", testCleanupAllAzureResourcesLinkFailure)
+	t.Run("When base domain overlaps internal zone with differing case, it should delete all VNet links before deleting the shared zone once", testCleanupAllAzureResourcesOverlappingZone)
+}
+
+func testCleanupAllAzureResourcesConcurrent(t *testing.T) {
+	t.Parallel()
+	g := NewGomegaWithT(t)
+	scheme := newTestScheme(t, g)
+
+	azPLS1 := newTestAzurePLS(t, privateRouterCRName, "test-ns")
+	azPLS1.Finalizers = []string{azurePrivateLinkServiceFinalizer}
+	azPLS1.Status.DNSZoneName = "test-hcp.hypershift.local"
+	azPLS1.Spec.BaseDomain = "example.com"
+
+	azPLS2 := newTestAzurePLS(t, "oauth-openshift", "test-ns")
+	azPLS2.Finalizers = []string{azurePrivateLinkServiceFinalizer}
+	azPLS2.Status.DNSZoneName = "test-hcp.hypershift.local"
+	azPLS2.Spec.BaseDomain = "example.com"
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(azPLS1, azPLS2).
+		WithStatusSubresource(azPLS1, azPLS2).
+		Build()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// All 5 first-wave LROs (3 VNet links + 2 PEs) must start concurrently before any
+	// completes, and neither DNS zone may begin deletion until all of its VNet links complete.
+	started := make(chan string, 5)
+	releaseRouterBaseLink := make(chan struct{})
+	routerBaseLinkDone := make(chan struct{})
+	releaseOAuthBaseLink := make(chan struct{})
+	releaseOther := make(chan struct{})
+	baseDomainZoneStarted := make(chan struct{}, 1)
+
+	var (
+		completedMu        sync.Mutex
+		completedLinks     = make(map[string]bool)
+		zoneOrderErrs      []string
+		routerBaseLinkOnce sync.Once
+	)
+
+	mockLinks := &mockVirtualNetworkLinks{
+		onBeginDelete: func(callCtx context.Context, _, linkName string) error {
+			select {
+			case started <- "link:" + linkName:
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+			var gate <-chan struct{}
+			switch linkName {
+			case "private-router-basedomain-vnet-link":
+				gate = releaseRouterBaseLink
+			case "oauth-openshift-basedomain-vnet-link":
+				gate = releaseOAuthBaseLink
+			default:
+				gate = releaseOther
+			}
+			select {
+			case <-gate:
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+			completedMu.Lock()
+			completedLinks[linkName] = true
+			completedMu.Unlock()
+			if linkName == "private-router-basedomain-vnet-link" {
+				routerBaseLinkOnce.Do(func() {
+					close(routerBaseLinkDone)
+				})
+			}
+			return nil
+		},
+	}
+	mockPE := &mockPrivateEndpoints{
+		onBeginDelete: func(callCtx context.Context, peName string) error {
+			select {
+			case started <- "pe:" + peName:
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+			select {
+			case <-releaseOther:
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+			return nil
+		},
+	}
+	mockDNS := &mockPrivateDNSZones{
+		onBeginDelete: func(_ context.Context, zoneName string) error {
+			completedMu.Lock()
+			defer completedMu.Unlock()
+			switch zoneName {
+			case "test-hcp.hypershift.local":
+				if !completedLinks["private-router-vnet-link"] {
+					zoneOrderErrs = append(zoneOrderErrs, "internal zone deleted before private-router-vnet-link")
+				}
+			case "example.com":
+				if !completedLinks["private-router-basedomain-vnet-link"] || !completedLinks["oauth-openshift-basedomain-vnet-link"] {
+					zoneOrderErrs = append(zoneOrderErrs, "base domain zone deleted before all base-domain VNet links completed")
+				}
+				select {
+				case baseDomainZoneStarted <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		},
+	}
+	mockRecords := &mockRecordSets{}
+
+	r := &AzurePrivateLinkServiceReconciler{
+		Client:              fakeClient,
+		PrivateEndpoints:    mockPE,
+		PrivateDNSZones:     mockDNS,
+		VirtualNetworkLinks: mockLinks,
+		RecordSets:          mockRecords,
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- r.cleanupAllAzureResources(ctx, "test-hcp", []hyperv1.AzurePrivateLinkService{*azPLS1, *azPLS2}, testr.New(t))
+	}()
+
+	// All 5 independent first-wave operations must arrive while all release gates are still blocked.
+	var firstWave []string
+	for range 5 {
+		select {
+		case op := <-started:
+			firstWave = append(firstWave, op)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for concurrent deletions to start; started so far: %v", firstWave)
+		}
+	}
+
+	g.Expect(firstWave).To(ConsistOf(
+		"link:private-router-vnet-link",
+		"link:private-router-basedomain-vnet-link",
+		"link:oauth-openshift-basedomain-vnet-link",
+		"pe:private-router-pe",
+		"pe:oauth-openshift-pe",
+	), "all 5 first-wave LROs should run concurrently")
+
+	mockDNS.mu.Lock()
+	deletedZonesBeforeRelease := len(mockDNS.deletedZoneNames)
+	mockDNS.mu.Unlock()
+	g.Expect(deletedZonesBeforeRelease).To(BeZero(), "no DNS zone should be deleted before its VNet links complete")
+
+	// Release only the router base-domain link first and verify the base-domain zone
+	// does not begin deletion while the OAuth base-domain link is still pending.
+	close(releaseRouterBaseLink)
+	select {
+	case <-routerBaseLinkDone:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for private-router-basedomain-vnet-link to complete: %v", ctx.Err())
+	}
+
+	waitTimer := time.NewTimer(50 * time.Millisecond)
+	defer waitTimer.Stop()
+	select {
+	case <-baseDomainZoneStarted:
+		t.Fatal("base domain DNS zone started deleting while oauth-openshift-basedomain-vnet-link was still pending")
+	case <-waitTimer.C:
+	case <-ctx.Done():
+		t.Fatalf("context canceled while verifying base domain zone waits for all base-domain VNet links: %v", ctx.Err())
+	}
+
+	close(releaseOAuthBaseLink)
+	close(releaseOther)
+
+	select {
+	case err := <-done:
+		g.Expect(err).ToNot(HaveOccurred())
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for cleanupAllAzureResources to complete: %v", ctx.Err())
+	}
+
+	g.Expect(zoneOrderErrs).To(BeEmpty())
+	g.Expect(mockDNS.deletedZones).To(ConsistOf(
+		deletedZoneTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local"},
+		deletedZoneTarget{resourceGroup: "test-rg", zoneName: "example.com"},
+	), "internal and base domain DNS zones should each be deleted exactly once from the expected resource group")
+	g.Expect(mockLinks.deletedLinks).To(ConsistOf(
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "private-router-vnet-link"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "private-router-basedomain-vnet-link"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "oauth-openshift-basedomain-vnet-link"},
+	), "each VNet link should be deleted from its owning zone and resource group")
+	g.Expect(mockRecords.deletedRecords).To(ConsistOf(
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "api"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local", name: "*.apps"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "api-test-hcp"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "example.com", name: "oauth-test-hcp"},
+	), "each A record should be deleted from its owning zone and resource group")
+	g.Expect(mockPE.deletedPEs).To(ConsistOf(
+		deletedPETarget{resourceGroup: "test-rg", name: "private-router-pe"},
+		deletedPETarget{resourceGroup: "test-rg", name: "oauth-openshift-pe"},
+	))
+}
+
+func testCleanupAllAzureResourcesLinkFailure(t *testing.T) {
+	t.Parallel()
+	g := NewGomegaWithT(t)
+	scheme := newTestScheme(t, g)
+
+	azPLS1 := newTestAzurePLS(t, privateRouterCRName, "test-ns")
+	azPLS1.Finalizers = []string{azurePrivateLinkServiceFinalizer}
+	azPLS1.Status.DNSZoneName = "test-hcp.hypershift.local"
+	azPLS1.Spec.BaseDomain = "example.com"
+
+	azPLS2 := newTestAzurePLS(t, "oauth-openshift", "test-ns")
+	azPLS2.Finalizers = []string{azurePrivateLinkServiceFinalizer}
+	azPLS2.Status.DNSZoneName = "test-hcp.hypershift.local"
+	azPLS2.Spec.BaseDomain = "example.com"
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(azPLS1, azPLS2).
+		WithStatusSubresource(azPLS1, azPLS2).
+		Build()
+
+	mockPE := &mockPrivateEndpoints{}
+	mockDNS := &mockPrivateDNSZones{}
+	mockLinks := &mockVirtualNetworkLinks{
+		deleteErr:     fmt.Errorf("simulated link delete failure"),
+		deleteErrLink: "oauth-openshift-basedomain-vnet-link",
+	}
+
+	r := &AzurePrivateLinkServiceReconciler{
+		Client:              fakeClient,
+		PrivateEndpoints:    mockPE,
+		PrivateDNSZones:     mockDNS,
+		VirtualNetworkLinks: mockLinks,
+		RecordSets:          &mockRecordSets{},
+	}
+
+	err := r.cleanupAllAzureResources(t.Context(), "test-hcp", []hyperv1.AzurePrivateLinkService{*azPLS1, *azPLS2}, testr.New(t))
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(err).To(MatchError(ContainSubstring("simulated link delete failure")))
+
+	// Independent resources (internal DNS zone and both PEs) should still complete cleanup,
+	// while the base domain zone must NOT be deleted because one of its VNet links failed.
+	g.Expect(mockDNS.deletedZones).To(ConsistOf(
+		deletedZoneTarget{resourceGroup: "test-rg", zoneName: "test-hcp.hypershift.local"},
+	), "base domain DNS zone should not be deleted while a base-domain VNet link failed to delete")
+	g.Expect(mockPE.deletedPEs).To(ConsistOf(
+		deletedPETarget{resourceGroup: "test-rg", name: "private-router-pe"},
+		deletedPETarget{resourceGroup: "test-rg", name: "oauth-openshift-pe"},
+	))
+}
+
+func testCleanupAllAzureResourcesOverlappingZone(t *testing.T) {
+	t.Parallel()
+	g := NewGomegaWithT(t)
+	scheme := newTestScheme(t, g)
+
+	azPLS1 := newTestAzurePLS(t, privateRouterCRName, "test-ns")
+	azPLS1.Spec.ResourceGroupName = "Test-RG"
+	azPLS1.Status.DNSZoneName = "demo.hypershift.local"
+	azPLS1.Spec.BaseDomain = "DEMO.hypershift.local"
+
+	azPLS2 := newTestAzurePLS(t, "oauth-openshift", "test-ns")
+	azPLS2.Spec.ResourceGroupName = "test-rg"
+	azPLS2.Status.DNSZoneName = "demo.hypershift.local"
+	azPLS2.Spec.BaseDomain = "Demo.HyperShift.Local"
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(azPLS1, azPLS2).
+		WithStatusSubresource(azPLS1, azPLS2).
+		Build()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	routerLinkStarted := make(chan struct{}, 1)
+	baseDomainLinksDone := make(chan string, 2)
+	releaseRouterLink := make(chan struct{})
+	zoneDeleteStarted := make(chan struct{}, 1)
+
+	var (
+		stateMu          sync.Mutex
+		routerLinkDone   bool
+		zoneOrderFailure string
+	)
+
+	notFoundErr := &azcore.ResponseError{StatusCode: http.StatusNotFound}
+	mockLinks := &mockVirtualNetworkLinks{
+		onBeginDelete: func(callCtx context.Context, _, linkName string) error {
+			if linkName != "private-router-vnet-link" {
+				select {
+				case baseDomainLinksDone <- linkName:
+				case <-callCtx.Done():
+					return callCtx.Err()
+				}
+				return notFoundErr
+			}
+			select {
+			case routerLinkStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseRouterLink:
+			case <-callCtx.Done():
+				return callCtx.Err()
+			}
+			stateMu.Lock()
+			routerLinkDone = true
+			stateMu.Unlock()
+			return nil
+		},
+	}
+	mockDNS := &mockPrivateDNSZones{
+		onBeginDelete: func(_ context.Context, _ string) error {
+			stateMu.Lock()
+			if !routerLinkDone {
+				zoneOrderFailure = "overlapping zone deletion started before private-router-vnet-link completed"
+			}
+			stateMu.Unlock()
+			select {
+			case zoneDeleteStarted <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+	}
+	mockRecords := &mockRecordSets{}
+	mockPE := &mockPrivateEndpoints{}
+
+	r := &AzurePrivateLinkServiceReconciler{
+		Client:              fakeClient,
+		PrivateEndpoints:    mockPE,
+		PrivateDNSZones:     mockDNS,
+		VirtualNetworkLinks: mockLinks,
+		RecordSets:          mockRecords,
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- r.cleanupAllAzureResources(ctx, "demo", []hyperv1.AzurePrivateLinkService{*azPLS1, *azPLS2}, testr.New(t))
+	}()
+
+	select {
+	case <-routerLinkStarted:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for private-router-vnet-link delete to start: %v", ctx.Err())
+	}
+
+	var finishedBaseLinks []string
+	for range 2 {
+		select {
+		case link := <-baseDomainLinksDone:
+			finishedBaseLinks = append(finishedBaseLinks, link)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for base-domain link 404s; completed so far: %v", finishedBaseLinks)
+		}
+	}
+	g.Expect(finishedBaseLinks).To(ConsistOf("private-router-basedomain-vnet-link", "oauth-openshift-basedomain-vnet-link"))
+
+	waitTimer := time.NewTimer(50 * time.Millisecond)
+	defer waitTimer.Stop()
+	select {
+	case <-zoneDeleteStarted:
+		t.Fatal("overlapping DNS zone started deleting while private-router-vnet-link was still attached")
+	case <-waitTimer.C:
+	case <-ctx.Done():
+		t.Fatalf("context canceled while verifying overlapping zone waits for all VNet links: %v", ctx.Err())
+	}
+
+	close(releaseRouterLink)
+	select {
+	case err := <-done:
+		g.Expect(err).ToNot(HaveOccurred())
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for cleanupAllAzureResources to complete: %v", ctx.Err())
+	}
+
+	g.Expect(zoneOrderFailure).To(BeEmpty())
+	g.Expect(mockDNS.deletedZones).To(ConsistOf(
+		deletedZoneTarget{resourceGroup: "Test-RG", zoneName: "demo.hypershift.local"},
+	), "overlapping zone should be deleted exactly once after all VNet links finish")
+	g.Expect(mockLinks.deletedLinks).To(ConsistOf(
+		deletedDNSChildTarget{resourceGroup: "Test-RG", zoneName: "demo.hypershift.local", name: "private-router-vnet-link"},
+		deletedDNSChildTarget{resourceGroup: "Test-RG", zoneName: "DEMO.hypershift.local", name: "private-router-basedomain-vnet-link"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "Demo.HyperShift.Local", name: "oauth-openshift-basedomain-vnet-link"},
+	))
+	g.Expect(mockRecords.deletedRecords).To(ConsistOf(
+		deletedDNSChildTarget{resourceGroup: "Test-RG", zoneName: "demo.hypershift.local", name: "api"},
+		deletedDNSChildTarget{resourceGroup: "Test-RG", zoneName: "demo.hypershift.local", name: "*.apps"},
+		deletedDNSChildTarget{resourceGroup: "Test-RG", zoneName: "DEMO.hypershift.local", name: "api-demo"},
+		deletedDNSChildTarget{resourceGroup: "test-rg", zoneName: "Demo.HyperShift.Local", name: "oauth-demo"},
+	))
 }

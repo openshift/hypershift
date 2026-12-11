@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/podspec"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
@@ -69,21 +70,30 @@ func (f *PortForwarder) GetPorts() ([]portforward.ForwardedPort, error) {
 	return f.fw.GetPorts()
 }
 
+// GetRunningKubeAPIServerPod returns a kube-apiserver pod in the control plane namespace to port-forward to.
+// Terminating pods and pods that are not in the Running phase are never returned, because a rollout can leave
+// them listed while they shut down. The first pod that reports Ready is preferred; when no pod is Ready, the
+// first remaining Running pod is returned so that diagnostics can still reach a degraded control plane.
 func GetRunningKubeAPIServerPod(ctx context.Context, kbClient crclient.Client, cpNamespace string) (*corev1.Pod, error) {
 	kubeAPIServerPodList := &corev1.PodList{}
 	if err := kbClient.List(ctx, kubeAPIServerPodList, crclient.InNamespace(cpNamespace), crclient.MatchingLabels{"app": "kube-apiserver", hyperv1.ControlPlaneComponentLabel: "kube-apiserver"}); err != nil {
 		return nil, fmt.Errorf("failed to list kube-apiserver pods in control plane namespace: %w", err)
 	}
-	var podToForward *corev1.Pod
+	var firstRunningPod *corev1.Pod
 	for i := range kubeAPIServerPodList.Items {
 		pod := &kubeAPIServerPodList.Items[i]
-		if pod.Status.Phase == corev1.PodRunning {
-			podToForward = pod
-			break
+		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		if podspec.IsPodReady(pod) {
+			return pod, nil
+		}
+		if firstRunningPod == nil {
+			firstRunningPod = pod
 		}
 	}
-	if podToForward == nil {
+	if firstRunningPod == nil {
 		return nil, fmt.Errorf("did not find running kube-apiserver pod for guest cluster")
 	}
-	return podToForward, nil
+	return firstRunningPod, nil
 }
