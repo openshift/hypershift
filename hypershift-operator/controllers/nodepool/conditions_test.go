@@ -123,6 +123,7 @@ func TestIgnitionEndpointAvailableCondition(t *testing.T) {
 			expectResolverCall:      false,
 			expectedConditionReason: hyperv1.IgnitionEndpointMissingReason,
 			expectedMessagePart:     "Ignition endpoint not available",
+			expectedRequeueAfter:    2 * time.Second,
 		},
 	}
 

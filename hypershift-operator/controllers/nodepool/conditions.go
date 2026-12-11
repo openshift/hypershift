@@ -294,7 +294,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 			ObservedGeneration: nodePool.Generation,
 		})
 		log.Info("Ignition endpoint not available, waiting")
-		return &ctrl.Result{}, nil
+		return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	// Gate on AzurePlatform (not just ARO HCP) because Azure DNS API throttling
 	// (429s) can delay any Azure DNS zone, not only ARO-managed ones.
@@ -334,7 +334,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 				ObservedGeneration: nodePool.Generation,
 			})
 			log.Info("Ignition endpoint not available, waiting")
-			return &ctrl.Result{}, nil
+			return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		} else {
 			return &ctrl.Result{}, fmt.Errorf("failed to get ignition CA Secret: %w", err)
 		}
@@ -351,7 +351,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 			ObservedGeneration: nodePool.Generation,
 		})
 		log.Info("CA Secret is missing tls.crt key")
-		return &ctrl.Result{}, nil
+		return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 
 	}
 	removeStatusCondition(&nodePool.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable))
