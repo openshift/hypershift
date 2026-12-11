@@ -3887,11 +3887,11 @@ spec:
                   allocateNodeCIDRs:
                     description: |-
                       allocateNodeCIDRs controls whether the kube-controller-manager manages node CIDR allocation.
-                      When using networkType=Other, it is recommended to set this field to "Enabled"
-                      if Flannel is used as the CNI, as it relies on this behavior.
+                      When networkType is "Other", it is recommended to set this field to "Enabled" if Flannel is
+                      used as the CNI, as it relies on this behavior.
                       Default is "Disabled".
-                      This field can only be set to "Enabled" when NetworkType is "Other". Setting it to "Enabled"
-                      with any other NetworkType will result in a validation error during cluster creation.
+                      This field can only be set to "Enabled" when networkType is "Other". Setting it to "Enabled"
+                      with any other networkType will result in a validation error during cluster creation.
                     enum:
                     - Enabled
                     - Disabled
@@ -4022,7 +4022,17 @@ spec:
                   networkType:
                     default: OVNKubernetes
                     description: |-
-                      networkType specifies the SDN provider used for cluster networking.
+                      networkType specifies the network provider used for cluster networking.
+                      HyperShift recognizes exactly "OVNKubernetes" and "OpenShiftSDN" as built-in providers.
+                      OpenShiftSDN is deprecated; new clusters can use it only on the PowerVS platform, and
+                      clusters using it cannot be upgraded to a new minor version.
+                      "Calico" and "Other" name third-party CNIs that HyperShift does not deploy; the cluster
+                      administrator is responsible for installing one. "Other" is currently required when
+                      allocateNodeCIDRs is "Enabled" or when
+                      spec.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork is true.
+                      This field is authoritative for the cluster network type. Setting networkType within
+                      spec.configuration.network has no effect; this field alone determines the network type
+                      propagated to the cluster-network-operator.
                       Defaults to OVNKubernetes.
                       This field is required and immutable.
                     enum:

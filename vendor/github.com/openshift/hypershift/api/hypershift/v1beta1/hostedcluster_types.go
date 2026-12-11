@@ -1329,7 +1329,17 @@ type ClusterNetworking struct {
 	// +kubebuilder:default:={{cidr: "172.31.0.0/16"}}
 	ServiceNetwork []ServiceNetworkEntry `json:"serviceNetwork,omitempty"`
 
-	// networkType specifies the SDN provider used for cluster networking.
+	// networkType specifies the network provider used for cluster networking.
+	// HyperShift recognizes exactly "OVNKubernetes" and "OpenShiftSDN" as built-in providers.
+	// OpenShiftSDN is deprecated; new clusters can use it only on the PowerVS platform, and
+	// clusters using it cannot be upgraded to a new minor version.
+	// "Calico" and "Other" name third-party CNIs that HyperShift does not deploy; the cluster
+	// administrator is responsible for installing one. "Other" is currently required when
+	// allocateNodeCIDRs is "Enabled" or when
+	// spec.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork is true.
+	// This field is authoritative for the cluster network type. Setting networkType within
+	// spec.configuration.network has no effect; this field alone determines the network type
+	// propagated to the cluster-network-operator.
 	// Defaults to OVNKubernetes.
 	// This field is required and immutable.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="networkType is immutable"
@@ -1345,11 +1355,11 @@ type ClusterNetworking struct {
 	APIServer *APIServerNetworking `json:"apiServer,omitempty"`
 
 	// allocateNodeCIDRs controls whether the kube-controller-manager manages node CIDR allocation.
-	// When using networkType=Other, it is recommended to set this field to "Enabled"
-	// if Flannel is used as the CNI, as it relies on this behavior.
+	// When networkType is "Other", it is recommended to set this field to "Enabled" if Flannel is
+	// used as the CNI, as it relies on this behavior.
 	// Default is "Disabled".
-	// This field can only be set to "Enabled" when NetworkType is "Other". Setting it to "Enabled"
-	// with any other NetworkType will result in a validation error during cluster creation.
+	// This field can only be set to "Enabled" when networkType is "Other". Setting it to "Enabled"
+	// with any other networkType will result in a validation error during cluster creation.
 	//
 	// +optional
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="allocateNodeCIDRs is immutable and cannot be modified once set."
@@ -1423,22 +1433,29 @@ type APIServerNetworking struct {
 	AllowedCIDRBlocks []CIDRBlock `json:"allowedCIDRBlocks,omitempty"`
 }
 
-// NetworkType specifies the SDN provider used for cluster networking.
+// NetworkType specifies the network provider used for cluster networking.
+// OVNKubernetes and OpenShiftSDN are the built-in providers recognized by HyperShift.
+// Calico and Other name third-party CNIs that HyperShift does not deploy; the cluster
+// administrator is responsible for installing one.
 //
 // +kubebuilder:validation:Enum=OpenShiftSDN;Calico;OVNKubernetes;Other
 type NetworkType string
 
 const (
-	// OpenShiftSDN specifies OpenShiftSDN as the SDN provider
+	// OpenShiftSDN specifies OpenShiftSDN as the network provider.
+	// OpenShiftSDN is a deprecated built-in provider. New clusters can only use it on the PowerVS platform, and clusters using it cannot be upgraded to a new minor version.
 	OpenShiftSDN NetworkType = "OpenShiftSDN"
 
-	// Calico specifies Calico as the SDN provider
+	// Calico specifies Calico as the network provider. Calico receives no special handling from
+	// HyperShift; a HostedCluster created with this value behaves identically to "Other", a
+	// third-party CNI that HyperShift does not deploy.
 	Calico NetworkType = "Calico"
 
-	// OVNKubernetes specifies OVN as the SDN provider
+	// OVNKubernetes specifies OVN as the network provider. This is the supported built-in provider.
 	OVNKubernetes NetworkType = "OVNKubernetes"
 
-	// Other specifies an undefined SDN provider
+	// Other specifies a third-party (bring-your-own) network provider. When set, HyperShift skips
+	// deploying a default CNI and the cluster administrator is responsible for installing one.
 	Other NetworkType = "Other"
 )
 
