@@ -311,9 +311,17 @@ hypershift:
 hypershift-no-cgo:
 	$(GO_CLI_RECIPE) -o $(OUT_DIR)/hypershift-no-cgo .
 
+# hcp plugins: each product-cli/plugins/hcp-<name> directory builds an
+# hcp-<name> binary that hcp runs for "hcp <name>" (for example hcp-from-hub).
+PRODUCT_CLI_PLUGINS := $(notdir $(wildcard product-cli/plugins/hcp-*))
+
 .PHONY: product-cli
 product-cli:
 	$(GO_CLI_RECIPE) -o $(OUT_DIR)/hcp ./product-cli
+	@for PLUGIN in $(PRODUCT_CLI_PLUGINS); do \
+		echo "# Building $${PLUGIN}"; \
+		$(GO_CLI_RECIPE) -o $(OUT_DIR)/$${PLUGIN} ./product-cli/plugins/$${PLUGIN} || exit 1; \
+	done
 
 .PHONY: product-cli-release
 product-cli-release:
@@ -321,12 +329,23 @@ product-cli-release:
 		echo "# Building $${OS}/$${ARCH}/hcp"; \
 		GOOS=$${OS} GOARCH=$${ARCH} $(GO_CLI_RECIPE) -o $(OUT_DIR)/$${OS}/$${ARCH}/hcp ./product-cli \
 			|| exit 1; \
+		for PLUGIN in $(PRODUCT_CLI_PLUGINS); do \
+			echo "# Building $${OS}/$${ARCH}/$${PLUGIN}"; \
+			GOOS=$${OS} GOARCH=$${ARCH} $(GO_CLI_RECIPE) -o $(OUT_DIR)/$${OS}/$${ARCH}/$${PLUGIN} ./product-cli/plugins/$${PLUGIN} \
+				|| exit 1; \
+		done; \
 		done; \
 	done
 	@for OS in darwin windows; do for ARCH in amd64 arm64; do \
 		echo "# Building $${OS}/$${ARCH}/hcp"; \
 		GOOS=$${OS} GOARCH=$${ARCH} $(GO_CLI_RECIPE) -o $(OUT_DIR)/$${OS}/$${ARCH}/hcp ./product-cli \
 			|| exit 1; \
+		EXT=; if [ "$${OS}" = windows ]; then EXT=.exe; fi; \
+		for PLUGIN in $(PRODUCT_CLI_PLUGINS); do \
+			echo "# Building $${OS}/$${ARCH}/$${PLUGIN}$${EXT}"; \
+			GOOS=$${OS} GOARCH=$${ARCH} $(GO_CLI_RECIPE) -o $(OUT_DIR)/$${OS}/$${ARCH}/$${PLUGIN}$${EXT} ./product-cli/plugins/$${PLUGIN} \
+				|| exit 1; \
+		done; \
 		done; \
 	done
 

@@ -24,6 +24,7 @@ import (
 	cliversion "github.com/openshift/hypershift/cmd/version"
 	"github.com/openshift/hypershift/product-cli/cmd/create"
 	"github.com/openshift/hypershift/product-cli/cmd/destroy"
+	"github.com/openshift/hypershift/product-cli/cmd/plugin"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -45,7 +46,10 @@ func main() {
 	ctrl.SetLogger(newLogger())
 
 	cmd := &cobra.Command{
-		Use:              "hcp",
+		Use: "hcp",
+		Long: "hcp manages the lifecycle of HostedClusters.\n\n" +
+			"Commands that are not built in are run as plugins: \"hcp <name>\" executes an\n" +
+			"\"" + plugin.Prefix + "<name>\" binary found next to hcp or in $PATH (for example hcp-from-hub).",
 		SilenceUsage:     true,
 		TraverseChildren: true,
 
@@ -59,12 +63,31 @@ func main() {
 
 	defer cancel()
 
+	// Install the SIGINT handler before plugin dispatch: once a plugin runs it
+	// owns the terminal and handles its own signals through the shared console
+	// (on Windows it runs as a child process, since the process cannot be
+	// replaced there), and hcp must survive Ctrl+C while it waits for the
+	// plugin's exit status instead of exiting and leaving the child running
+	// detached. The "Aborted" handler below is only started for built-in
+	// commands; while a plugin runs, nobody reads the channel, so hcp stays
+	// put and the plugin decides what Ctrl+C does.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT)
+
 	cmd.AddCommand(create.NewCommand())
 	cmd.AddCommand(destroy.NewCommand())
 	cmd.AddCommand(cliversion.NewVersionCommand())
 
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT)
+	// Commands that are not built in are dispatched to hcp-<name> plugin
+	// executables, for example "hcp from-hub" runs hcp-from-hub.
+	if found, err := plugin.HandleCommand(cmd, plugin.NewDefaultHandler(), os.Args[1:]); found {
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "failed to run plugin %q: %v\n", plugin.Prefix+os.Args[1], err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	go func() {
 		<-sigs
 		_, _ = fmt.Fprintln(os.Stderr, "\nAborted...")
