@@ -694,6 +694,10 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:EtcdSnapshot] Sharde
 			// the backup (the source cluster is already destroyed).
 			Expect(e.sourceEncryptionKey).NotTo(BeEmpty(), "source encryption key should have been captured during the backup")
 			Expect(os.WriteFile(filepath.Join(e.testCtx.ArtifactDir, "target-cluster-rendered.yaml"), rendered, 0644)).To(Succeed())
+
+			By("Verifying the API rejects restoring a subset of the shards")
+			expectPartialShardRestoreRejected(e.testCtx, rendered, defaultURL, shardedE2EShardName)
+
 			applyRestoredShardedCluster(e.testCtx, rendered, defaultURL, namedURL, shardedE2EShardName, e.sourceEncryptionKey)
 
 			By("Waiting for EtcdSnapshotRestored=True on the target control plane")
@@ -737,6 +741,60 @@ func parseS3URL(url string) (bucket, key string) {
 	rest := strings.TrimPrefix(url, "s3://")
 	bucket, key, _ = strings.Cut(rest, "/")
 	return bucket, key
+}
+
+// expectPartialShardRestoreRejected proves the all-or-nothing restore contract
+// against the management cluster's API server: a cluster whose default shard
+// has a restore URL while a non-default persistent shard does not is rejected at
+// admission, so a control plane can never boot with only part of its data. The
+// shard here inherits PersistentVolume storage from the parent (the shape
+// `hypershift create cluster --etcd-shard` renders), which must not exempt it.
+func expectPartialShardRestoreRejected(testCtx *internal.TestContext, rendered []byte, defaultURL, shardName string) {
+	var hc *unstructured.Unstructured
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(rendered), 4096)
+	for {
+		var raw map[string]interface{}
+		if err := decoder.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			Expect(err).NotTo(HaveOccurred(), "failed to decode rendered manifests")
+		}
+		if raw == nil {
+			continue
+		}
+		obj := &unstructured.Unstructured{Object: raw}
+		if obj.GetKind() == "HostedCluster" {
+			hc = obj
+			break
+		}
+	}
+	Expect(hc).NotTo(BeNil(), "rendered manifests should contain a HostedCluster")
+
+	// Restore the default shard only: the rendered shards keep the storage they
+	// get from the parent and lose any restore URL.
+	shards, found, err := unstructured.NestedSlice(hc.Object, "spec", "etcd", "managed", "shards")
+	Expect(err).NotTo(HaveOccurred())
+	Expect(found).To(BeTrue(), "rendered HostedCluster should have shards")
+	var seed bool
+	for i, raw := range shards {
+		shard, ok := raw.(map[string]interface{})
+		Expect(ok).To(BeTrue())
+		delete(shard, "restoreSnapshotURL")
+		if shard["name"] == shardName {
+			seed = true
+		}
+		shards[i] = shard
+	}
+	Expect(seed).To(BeTrue(), "rendered HostedCluster should contain the %s shard", shardName)
+	Expect(unstructured.SetNestedSlice(hc.Object, shards, "spec", "etcd", "managed", "shards")).To(Succeed())
+	Expect(unstructured.SetNestedStringSlice(hc.Object, []string{defaultURL}, "spec", "etcd", "managed", "storage", "restoreSnapshotURL")).To(Succeed())
+
+	err = testCtx.MgmtClient.Create(testCtx.Context, hc)
+	Expect(err).To(HaveOccurred(), "a restore mapping that omits the %s shard must be rejected at admission", shardName)
+	Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error from the CRD validation rules, got: %v", err)
+	Expect(err.Error()).To(ContainSubstring("restoreSnapshotURL must be set on every persistent shard"),
+		"expected the all-or-nothing restore mapping message, got: %v", err)
 }
 
 // applyRestoredShardedCluster splits the rendered multi-document YAML, injects
