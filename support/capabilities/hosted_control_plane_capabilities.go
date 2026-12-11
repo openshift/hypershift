@@ -27,6 +27,19 @@ func IsNodeTuningCapabilityEnabled(capabilities *hyperv1.Capabilities) bool {
 	return true
 }
 
+// IsConsoleCapabilityEnabled returns true if the Console capability is enabled, or false if disabled.
+func IsConsoleCapabilityEnabled(capabilities *hyperv1.Capabilities) bool {
+	if capabilities == nil {
+		return true
+	}
+	for _, disabledCap := range capabilities.Disabled {
+		if disabledCap == hyperv1.ConsoleCapability {
+			return false
+		}
+	}
+	return true
+}
+
 // IsIngressCapabilityEnabled returns true if the Ingress capability is enabled, or false if disabled.
 func IsIngressCapabilityEnabled(capabilities *hyperv1.Capabilities) bool {
 	if capabilities == nil {

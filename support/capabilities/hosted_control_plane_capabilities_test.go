@@ -58,6 +58,64 @@ func TestIsImageRegistryCapabilityEnabled(t *testing.T) {
 	}
 }
 
+func TestIsConsoleCapabilityEnabled(t *testing.T) {
+	tests := []struct {
+		name                      string
+		capabilities              *hyperv1.Capabilities
+		expectConsoleCapabilityOn bool
+	}{
+		{
+			name:                      "returns true when capabilities is nil",
+			capabilities:              nil,
+			expectConsoleCapabilityOn: true,
+		},
+		{
+			name:                      "returns true when no capability is disabled",
+			capabilities:              &hyperv1.Capabilities{},
+			expectConsoleCapabilityOn: true,
+		},
+		{
+			name: "returns true when other capabilities are disabled",
+			capabilities: &hyperv1.Capabilities{
+				Disabled: []hyperv1.OptionalCapability{
+					hyperv1.NodeTuningCapability,
+					hyperv1.ImageRegistryCapability,
+				},
+			},
+			expectConsoleCapabilityOn: true,
+		},
+		{
+			name: "returns false when console capability is disabled",
+			capabilities: &hyperv1.Capabilities{
+				Disabled: []hyperv1.OptionalCapability{hyperv1.ConsoleCapability},
+			},
+			expectConsoleCapabilityOn: false,
+		},
+		{
+			name: "returns false when console capability is disabled with other capabilities",
+			capabilities: &hyperv1.Capabilities{
+				Disabled: []hyperv1.OptionalCapability{
+					hyperv1.ConsoleCapability,
+					hyperv1.NodeTuningCapability,
+				},
+			},
+			expectConsoleCapabilityOn: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			enabled := IsConsoleCapabilityEnabled(test.capabilities)
+			if test.expectConsoleCapabilityOn && !enabled {
+				t.Fatal("expected the console capability to be enabled, but it wasn't")
+			}
+			if !test.expectConsoleCapabilityOn && enabled {
+				t.Fatal("expected the console capability to not be enabled, but it was")
+			}
+		})
+	}
+}
+
 func TestSupportsCompatibilityRequirements(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

@@ -1,0 +1,53 @@
+apiVersion: v1
+data:
+  scheduling: |
+    customRoutes:
+      downloadsName: downloads-custom
+      labels:
+        hypershift.openshift.io/hosted-control-plane: hcp-namespace
+        hypershift.openshift.io/internal-route: "true"
+        hypershift.openshift.io/route-visibility: private
+      name: console-custom
+      tlsTermination: passthrough
+    konnectivitySidecar:
+      command: /usr/bin/control-plane-operator konnectivity-socks5-proxy --konnectivity-hostname=konnectivity-server-local
+        --konnectivity-port=8090 --serving-port=8090
+      image: controlplane-operator
+      kubeconfigSecret: service-network-admin-kubeconfig
+      proxyCAConfigMap: konnectivity-ca-bundle
+      proxyCertSecret: konnectivity-client
+    kubeAPIServerEndpoint: ""
+    oidcIssuerURL: https://accounts.example.com
+    podLabels:
+      hypershift.openshift.io/request-serving-component: "true"
+    priorityClassName: hypershift-control-plane
+    replicas: 1
+    tokenMinterSidecar:
+      audience: https://test-oidc-bucket.s3.us-east-1.amazonaws.com/test-cluster
+      image: token-minter
+      kubeconfigSecret: service-network-admin-kubeconfig
+      serviceAccountName: console
+      serviceAccountNamespace: openshift-console
+    tolerations:
+    - effect: NoSchedule
+      key: hypershift.openshift.io/control-plane
+      operator: Equal
+      value: "true"
+    - effect: NoSchedule
+      key: hypershift.openshift.io/cluster
+      operator: Equal
+      value: hcp-namespace
+kind: ConfigMap
+metadata:
+  annotations:
+    hypershift.openshift.io/desired-state-hash: 06b7a76cac63055db58d9c1d5ca8fbf38a5903e6f6650bbb59271efe4c8aa318
+  name: console-scheduling
+  namespace: hcp-namespace
+  ownerReferences:
+  - apiVersion: hypershift.openshift.io/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: HostedControlPlane
+    name: hcp
+    uid: ""
+  resourceVersion: "1"

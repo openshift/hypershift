@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 328477e97aba1a41e5e6b1eb716e775cb9607d89389833ec47a5b7c876052c0d
+    hypershift.openshift.io/desired-state-hash: e8a13a91549e92018eb0b4adafd207a0fdeb071f5cff7eafd966f3db873377ed
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-version-operator
@@ -210,22 +210,6 @@ spec:
               include.release.openshift.io/ibm-cloud-managed: "true"
               release.openshift.io/delete: "true"
           ---
-          apiVersion: apiextensions.k8s.io/v1
-          kind: CustomResourceDefinition
-          metadata:
-            name: machineconfigs.machineconfiguration.openshift.io
-            annotations:
-              include.release.openshift.io/ibm-cloud-managed: "true"
-              release.openshift.io/delete: "true"
-          ---
-          apiVersion: apiextensions.k8s.io/v1
-          kind: CustomResourceDefinition
-          metadata:
-            name: machineconfigpools.machineconfiguration.openshift.io
-            annotations:
-              include.release.openshift.io/ibm-cloud-managed: "true"
-              release.openshift.io/delete: "true"
-          ---
           apiVersion: apps/v1
           kind: Deployment
           metadata:
@@ -257,6 +241,22 @@ spec:
           metadata:
             name: cluster-image-registry-operator
             namespace: openshift-image-registry
+            annotations:
+              include.release.openshift.io/ibm-cloud-managed: "true"
+              release.openshift.io/delete: "true"
+          ---
+          apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: machineconfigs.machineconfiguration.openshift.io
+            annotations:
+              include.release.openshift.io/ibm-cloud-managed: "true"
+              release.openshift.io/delete: "true"
+          ---
+          apiVersion: apiextensions.k8s.io/v1
+          kind: CustomResourceDefinition
+          metadata:
+            name: machineconfigpools.machineconfiguration.openshift.io
             annotations:
               include.release.openshift.io/ibm-cloud-managed: "true"
               release.openshift.io/delete: "true"

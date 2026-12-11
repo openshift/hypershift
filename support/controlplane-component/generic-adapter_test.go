@@ -259,6 +259,131 @@ func TestGenericAdapterReconcile(t *testing.T) {
 		err = cpCtx.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), got)
 		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
+
+	t.Run("When predicate is false and DeleteOnlyIfApplied is set and the resource was not written by the apply machinery it should not delete it", func(t *testing.T) {
+		g := NewWithT(t)
+
+		reader := &fakeReader{err: nil} // OK → accessible
+		checker := NewGVKAccessCache(reader)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-hcp",
+				Namespace: "test-ns",
+				UID:       "test-uid",
+			},
+		}
+
+		// An existing resource that carries the HCP owner reference but was
+		// never written by the apply machinery: no desired-state hash
+		// annotation, so it merely shares the manifest's name.
+		existingCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-resource",
+				Namespace: "test-ns",
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						APIVersion: hyperv1.GroupVersion.String(),
+						Kind:       "HostedControlPlane",
+						Name:       hcp.Name,
+						UID:        hcp.UID,
+					},
+				},
+			},
+		}
+
+		cpCtx := ControlPlaneContext{
+			Context:          t.Context(),
+			ApplyProvider:    upsert.NewApplyProvider(false),
+			HCP:              hcp,
+			Client:           fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(existingCM).Build(),
+			GVKAccessChecker: checker,
+		}
+
+		ga := &genericAdapter{
+			predicate:           func(_ WorkloadContext) bool { return false },
+			deleteOnlyIfApplied: true,
+		}
+
+		obj := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-resource",
+				Namespace: "test-ns",
+			},
+		}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"})
+
+		err := ga.reconcile(cpCtx, obj)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		// The resource must still exist.
+		got := &corev1.ConfigMap{}
+		err = cpCtx.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), got)
+		g.Expect(err).ToNot(HaveOccurred())
+	})
+
+	t.Run("When predicate is false and DeleteOnlyIfApplied is set and the resource was written by the apply machinery it should delete it", func(t *testing.T) {
+		g := NewWithT(t)
+
+		reader := &fakeReader{err: nil} // OK → accessible
+		checker := NewGVKAccessCache(reader)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-hcp",
+				Namespace: "test-ns",
+				UID:       "test-uid",
+			},
+		}
+
+		// An existing resource the apply machinery wrote: HCP owner
+		// reference plus the desired-state hash annotation it stamps.
+		existingCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-resource",
+				Namespace: "test-ns",
+				Annotations: map[string]string{
+					upsert.DesiredStateHashAnnotation: "deadbeef",
+				},
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						APIVersion: hyperv1.GroupVersion.String(),
+						Kind:       "HostedControlPlane",
+						Name:       hcp.Name,
+						UID:        hcp.UID,
+					},
+				},
+			},
+		}
+
+		cpCtx := ControlPlaneContext{
+			Context:          t.Context(),
+			ApplyProvider:    upsert.NewApplyProvider(false),
+			HCP:              hcp,
+			Client:           fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(existingCM).Build(),
+			GVKAccessChecker: checker,
+		}
+
+		ga := &genericAdapter{
+			predicate:           func(_ WorkloadContext) bool { return false },
+			deleteOnlyIfApplied: true,
+		}
+
+		obj := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-resource",
+				Namespace: "test-ns",
+			},
+		}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"})
+
+		err := ga.reconcile(cpCtx, obj)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		got := &corev1.ConfigMap{}
+		err = cpCtx.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
 }
 
 func TestWithPredicate(t *testing.T) {
@@ -296,6 +421,88 @@ func TestReconcileExisting(t *testing.T) {
 	opt(ga)
 
 	g.Expect(ga.reconcileExisting).To(BeTrue())
+}
+
+func TestDeleteOnlyIfApplied(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+
+	ga := &genericAdapter{}
+
+	opt := DeleteOnlyIfApplied()
+	opt(ga)
+
+	g.Expect(ga.deleteOnlyIfApplied).To(BeTrue())
+}
+
+func TestDeleteOwnedObject(t *testing.T) {
+	// The component-wide delete counterpart of the DeleteOnlyIfApplied
+	// predicate-false cleanup: only an object the apply machinery wrote (the
+	// desired-state hash annotation) is deleted; an object that merely
+	// shares the manifest's name (e.g. a user-provided certificate secret)
+	// survives.
+	t.Run("When the object was not written by the apply machinery it should not delete it", func(t *testing.T) {
+		g := NewWithT(t)
+
+		cpCtx := testCPContext(t, nil, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cpo-console-serving-cert",
+				Namespace: "test-ns",
+			},
+		})
+
+		ga := &genericAdapter{deleteOnlyIfApplied: true}
+
+		obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cpo-console-serving-cert", Namespace: "test-ns"}}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
+
+		err := ga.deleteOwnedObject(cpCtx, obj)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		got := &corev1.Secret{}
+		err = cpCtx.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), got)
+		g.Expect(err).ToNot(HaveOccurred())
+	})
+
+	t.Run("When the object was written by the apply machinery it should delete it", func(t *testing.T) {
+		g := NewWithT(t)
+
+		cpCtx := testCPContext(t, nil, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cpo-console-serving-cert",
+				Namespace: "test-ns",
+				Annotations: map[string]string{
+					upsert.DesiredStateHashAnnotation: "deadbeef",
+				},
+			},
+		})
+
+		ga := &genericAdapter{deleteOnlyIfApplied: true}
+
+		obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cpo-console-serving-cert", Namespace: "test-ns"}}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
+
+		err := ga.deleteOwnedObject(cpCtx, obj)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		got := &corev1.Secret{}
+		err = cpCtx.Client.Get(context.Background(), client.ObjectKeyFromObject(obj), got)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+	})
+
+	t.Run("When the object does not exist it should not error", func(t *testing.T) {
+		g := NewWithT(t)
+
+		cpCtx := testCPContext(t, nil)
+
+		ga := &genericAdapter{deleteOnlyIfApplied: true}
+
+		obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cpo-console-serving-cert", Namespace: "test-ns"}}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
+
+		err := ga.deleteOwnedObject(cpCtx, obj)
+		g.Expect(err).ToNot(HaveOccurred())
+	})
 }
 
 func TestNewGenericControllerConfigAdapter(t *testing.T) {

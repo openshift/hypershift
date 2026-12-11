@@ -158,6 +158,16 @@ type HostedControlPlaneSpec struct {
 	// +optional
 	KubeAPIServerDNSName string `json:"kubeAPIServerDNSName,omitempty"`
 
+	// console specifies the externally visible console configuration for the
+	// hosted cluster: whether the console-operator runs in the control plane
+	// (placement), the hostnames the console and CLI downloads are served
+	// on, and the secrets providing the console and CLI downloads serving
+	// certificates. It is propagated from the HostedCluster spec by the
+	// hypershift-operator.
+	// +optional
+	// +openshift:enable:FeatureGate=ConsolePlacement
+	Console ConsoleConfig `json:"console,omitzero"`
+
 	// services defines metadata about how control plane services are published
 	// in the management cluster.
 	// +required

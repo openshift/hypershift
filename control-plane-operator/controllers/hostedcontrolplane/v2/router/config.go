@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"fmt"
 	"sort"
+	"strings"
 	"text/template"
 
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
@@ -18,14 +19,17 @@ import (
 	routev1 "github.com/openshift/api/route/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/go-logr/logr"
 )
 
-const (
-	routerConfigKey = "haproxy.cfg"
-)
+const routerConfigKey = "haproxy.cfg"
 
 //go:embed router_config.template
 var routerConfigTemplateStr string
@@ -56,7 +60,18 @@ func adaptConfig(cpContext component.WorkloadContext, cm *corev1.ConfigMap) erro
 			},
 		}
 		if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(svc), svc); err != nil {
+			if manifests.IsConsoleOperandRoute(route.Name) && apierrors.IsNotFound(err) {
+				// The console and downloads Services are created by the
+				// console-operator operand, not by the CPO, so they may not
+				// exist yet. Node bootstrap must never depend on the console:
+				// the backends are simply left out and picked up by the
+				// existing periodic requeue plus the config-hash rollout.
+				continue
+			}
 			return err
+		}
+		if manifests.IsConsoleOperandRoute(route.Name) && (svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == "None") {
+			continue
 		}
 
 		svcsNameToIP[route.Spec.To.Name] = svc.Spec.ClusterIP
@@ -71,12 +86,20 @@ func adaptConfig(cpContext component.WorkloadContext, cm *corev1.ConfigMap) erro
 		keyVaultFQDN = kvFQDN
 	}
 
-	routerConfig, err := generateRouterConfig(routeList, svcsNameToIP, keyVaultFQDN)
+	routerConfig, err := generateRouterConfig(ctrl.LoggerFrom(cpContext), routeList, svcsNameToIP, keyVaultFQDN)
 	if err != nil {
 		return err
 	}
 	cm.Data[routerConfigKey] = routerConfig
 	return nil
+}
+
+// backendDesc describes one SNI-routed backend in the HAProxy config.
+type backendDesc struct {
+	Name                 string
+	HostName             string
+	DestinationServiceIP string
+	DestinationPort      int32
 }
 
 type byRouteName []routev1.Route
@@ -85,13 +108,14 @@ func (r byRouteName) Len() int           { return len(r) }
 func (r byRouteName) Swap(i, j int)      { r[i], r[j] = r[j], r[i] }
 func (r byRouteName) Less(i, j int) bool { return r[i].Name < r[j].Name }
 
-func generateRouterConfig(routeList *routev1.RouteList, svcsNameToIP map[string]string, keyVaultFQDN string) (string, error) {
-	type backendDesc struct {
-		Name                 string
-		HostName             string
-		DestinationServiceIP string
-		DestinationPort      int32
-	}
+// generateRouterConfig renders the HAProxy config from the HCP namespace's
+// Routes. Console and downloads backends (the CPO-owned defaults and the
+// console-operator's custom Routes) are always emitted after every
+// control-plane backend and are skipped when their Route host collides with
+// an SNI hostname owned by a control-plane route (see the loop body): the
+// console Route host is guest-influenced, and HAProxy's ordered use_backend
+// rules would otherwise let it hijack the cluster's auth or API traffic.
+func generateRouterConfig(log logr.Logger, routeList *routev1.RouteList, svcsNameToIP map[string]string, keyVaultFQDN string) (string, error) {
 	type templateParams struct {
 		HasKubeAPI              bool
 		KASSVCPort              int32
@@ -106,10 +130,24 @@ func generateRouterConfig(routeList *routev1.RouteList, svcsNameToIP map[string]
 		p.KeyVaultFQDN = keyVaultFQDN
 	}
 	sort.Sort(byRouteName(routeList.Items))
+
+	// SNI hostnames owned by control-plane routes. HAProxy evaluates the
+	// use_backend rules in order and matches req_ssl_sni case-insensitively,
+	// so a console or downloads backend claiming one of these hosts would
+	// shadow the control-plane backend if it were evaluated first.
+	ownedHosts := sets.New[string]()
+
+	// First pass: the control-plane backends, and the SNI hostnames they
+	// own. The console and downloads routes sort before most control-plane
+	// route names, so the owned hosts must be collected in a separate pass
+	// before the console backends are evaluated.
 	for _, route := range routeList.Items {
 		if _, hasHCPLabel := route.Labels[netutil.HCPRouteLabel]; !hasHCPLabel {
 			// If the hypershift.openshift.io/hosted-control-plane label is not present,
 			// then it means the route should be fulfilled by the management cluster's router.
+			continue
+		}
+		if manifests.IsConsoleOperandRoute(route.Name) {
 			continue
 		}
 		switch route.Name {
@@ -119,7 +157,6 @@ func generateRouterConfig(routeList *routev1.RouteList, svcsNameToIP map[string]
 			p.HasKubeAPI = true
 			p.KASSVCPort = config.KASSVCPort
 			p.KASDestinationServiceIP = svcsNameToIP["kube-apiserver"]
-			continue
 		case ignitionserver.Route("").Name:
 			p.Backends = append(p.Backends, backendDesc{Name: "ignition", HostName: route.Spec.Host, DestinationServiceIP: svcsNameToIP[route.Spec.To.Name], DestinationPort: 443})
 		case manifests.KonnectivityServerRoute("").Name:
@@ -134,9 +171,49 @@ func generateRouterConfig(routeList *routev1.RouteList, svcsNameToIP map[string]
 			p.Backends = append(p.Backends, backendDesc{Name: "metrics_forwarder", HostName: route.Spec.Host, DestinationServiceIP: svcsNameToIP[route.Spec.To.Name], DestinationPort: route.Spec.Port.TargetPort.IntVal})
 		case manifests.MetricsProxyRoute("").Name:
 			p.Backends = append(p.Backends, backendDesc{Name: "metrics_proxy", HostName: route.Spec.Host, DestinationServiceIP: svcsNameToIP[route.Spec.To.Name], DestinationPort: 443})
+		default:
+			continue
 		}
+		// Every control-plane backend above claims its Route host as an owned
+		// SNI hostname the console operand routes must not shadow.
+		ownedHosts.Insert(strings.ToLower(route.Spec.Host))
 	}
 
+	// Second pass: the console and downloads backends, appended after every
+	// control-plane backend so their ACLs are never evaluated before a
+	// control-plane ACL.
+	for _, route := range routeList.Items {
+		if _, hasHCPLabel := route.Labels[netutil.HCPRouteLabel]; !hasHCPLabel {
+			continue
+		}
+		if !manifests.IsConsoleOperandRoute(route.Name) {
+			continue
+		}
+		// The console operand Routes are the CPO-owned defaults (created when
+		// console placement is enabled) and the console-operator's custom
+		// Routes; their backends are added only when the operand's Services
+		// have a ClusterIP (skipped in adaptConfig otherwise); the periodic
+		// requeue plus the config-hash rollout pick them up once the Services
+		// are ready.
+		ip := svcsNameToIP[route.Spec.To.Name]
+		if ip == "" {
+			continue
+		}
+		// The Route host is guest-influenced (spec.console.hostname or a
+		// derived name). A console or downloads Route must never claim an SNI
+		// hostname owned by a control-plane route: skip the backend so the
+		// control-plane backend stays authoritative for the host.
+		if ownedHosts.Has(strings.ToLower(route.Spec.Host)) {
+			log.Info("skipping the console operand route: its hostname is already owned by a control-plane route", "route", route.Name, "hostname", route.Spec.Host)
+			continue
+		}
+		p.Backends = append(p.Backends, backendDesc{
+			Name:                 route.Name,
+			HostName:             route.Spec.Host,
+			DestinationServiceIP: ip,
+			DestinationPort:      manifests.ConsoleOperandServicePort,
+		})
+	}
 	out := &bytes.Buffer{}
 	if err := routerConfigTemplate.Execute(out, p); err != nil {
 		return "", fmt.Errorf("failed to generate router config: %w", err)

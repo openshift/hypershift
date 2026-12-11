@@ -1,0 +1,167 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  annotations:
+    hypershift.openshift.io/desired-state-hash: 41a21d5af9a0ed485e31a0915dbe1ed86139c9d0539af0c0b23bcfa8e59379c6
+  name: console-operator
+  namespace: hcp-namespace
+  ownerReferences:
+  - apiVersion: hypershift.openshift.io/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: HostedControlPlane
+    name: hcp
+    uid: ""
+  resourceVersion: "1"
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - delete
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - console-oauth-config
+  - session-secret
+  - console-custom-serving-cert
+  - console-custom-serving-cert-staged
+  - downloads-custom-serving-cert
+  - downloads-custom-serving-cert-staged
+  resources:
+  - secrets
+  verbs:
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resourceNames:
+  - cpo-console-serving-cert
+  - cpo-downloads-serving-cert
+  resources:
+  - secrets
+  verbs:
+  - get
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - ""
+  resourceNames:
+  - console
+  - downloads
+  - console-redirect
+  resources:
+  - services
+  verbs:
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resourceNames:
+  - console
+  - downloads
+  resources:
+  - deployments
+  verbs:
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - route.openshift.io
+  resourceNames:
+  - console-custom
+  - downloads-custom
+  resources:
+  - routes
+  verbs:
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes/custom-host
+  verbs:
+  - create
+  - update
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+- apiGroups:
+  - policy
+  resourceNames:
+  - console
+  - downloads
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - update
+  - patch
+  - delete

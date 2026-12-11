@@ -21,12 +21,12 @@ import (
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
+	"github.com/openshift/hypershift/support/statuspatching"
 	"github.com/openshift/hypershift/support/upsert"
 
 	routev1 "github.com/openshift/api/route/v1"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -220,6 +220,60 @@ func areLoadBalancersReady(hcp *hyperv1.HostedControlPlane, s InfrastructureStat
 	return true
 }
 
+// ReconcileConsoleRoutes reconciles the CPO-owned default console and
+// downloads Routes in the HCP namespace while console placement is
+// enabled: they carry the platform hostnames (the same values rendered
+// into the console config; the caller resolves them with
+// consoleoperator.ResolveConsoleOperandHostnames) and target the
+// console-operator's console and downloads Services (operator-owned, the
+// upstream placement behavior), with TLS passthrough and an owner
+// reference to the HCP — the same shape the CPO uses for its oauth and
+// ignition routes. The CPO owns their mode labels entirely and clears them
+// as the mode changes (see netutil.LabelConsoleRouteForHCP): the default
+// Route carries the platform hostname in every public mode and publishes
+// the record itself, so a stale route-visibility=private must never
+// survive a Private to PublicAndPrivate transition — external-dns would
+// keep ignoring the platform record.
+//
+// The console-operator's custom Routes (console-custom, downloads-custom)
+// are NOT touched here at all: the operator applies the complete label
+// set rendered into the console scheduling template verbatim (see
+// netutil.ConsoleCustomRouteLabelsForHCP), so its custom Routes are
+// created already-admittable and the CPO is never a second writer on
+// them. Their names stay whitelisted in
+// manifests.ConsoleOperandRouteNames for the SNI router's two-pass guard
+// and the Route watches.
+//
+// Call this only while the console placement gate is enabled (the caller
+// evaluates it): the opt-out cleanup owns removing the Routes when it is
+// not. Call it before route admission so the HCP router admits the Routes
+// in the same pass.
+func (r *Reconciler) ReconcileConsoleRoutes(ctx context.Context, hcp *hyperv1.HostedControlPlane, platformHostnames map[string]string, createOrUpdate upsert.CreateOrUpdateFN) error {
+	ownerRef := config.OwnerRefFrom(hcp)
+	for _, entry := range []struct {
+		route       *routev1.Route
+		serviceName string
+	}{
+		{manifests.ConsoleRoute(hcp.Namespace), manifests.ConsoleServiceName},
+		{manifests.DownloadsRoute(hcp.Namespace), manifests.DownloadsServiceName},
+	} {
+		hostname := platformHostnames[entry.route.Name]
+		if hostname == "" {
+			// The placement gate guarantees a resolvable hostname whenever
+			// this is called; an empty one means the gate no longer passes
+			// and the opt-out cleanup owns the Routes.
+			continue
+		}
+		if _, err := createOrUpdate(ctx, r.Client, entry.route, func() error {
+			ownerRef.ApplyTo(entry.route)
+			return netutil.ReconcileConsoleRoute(entry.route, hcp, hostname, entry.serviceName)
+		}); err != nil {
+			return fmt.Errorf("failed to reconcile the %s route: %w", entry.route.Name, err)
+		}
+	}
+	return nil
+}
+
 func (r *Reconciler) AdmitHCPManagedRoutes(ctx context.Context, hcp *hyperv1.HostedControlPlane, privateRouterHost, externalRouterHost string) error {
 	routeList := &routev1.RouteList{}
 	if err := r.Client.List(ctx, routeList, client.InNamespace(hcp.Namespace)); err != nil {
@@ -235,12 +289,18 @@ func (r *Reconciler) AdmitHCPManagedRoutes(ctx context.Context, hcp *hyperv1.Hos
 			// then it means the route should be fulfilled by the management cluster's router.
 			continue
 		}
-		originalRoute := route.DeepCopy()
-		ingress.ReconcileRouteStatus(route, externalRouterHost, privateRouterHost)
-		if !equality.Semantic.DeepEqual(originalRoute.Status, route.Status) {
-			if err := r.Client.Status().Patch(ctx, route, client.MergeFrom(originalRoute)); err != nil {
-				return fmt.Errorf("failed to update route %s status: %w", route.Name, err)
-			}
+		// The status write must be versioned: it carries the resourceVersion of
+		// the object the status was computed from, so a concurrent change to the
+		// Route (e.g. the console-operator reverting spec.host and clearing the
+		// route-visibility label) conflicts instead of silently overwriting the
+		// admitted status with a stale host. PatchStatus re-reads the Route and
+		// retries on conflict, so the status is always computed from the
+		// current object.
+		if err := statuspatching.PatchStatus(ctx, r.Client, route, func() error {
+			ingress.ReconcileRouteStatus(route, externalRouterHost, privateRouterHost)
+			return nil
+		}); err != nil {
+			return fmt.Errorf("failed to update route %s status: %w", route.Name, err)
 		}
 		if route.Annotations[netutil.RouteStatusWriterAnnotation] != "hcp-router" {
 			routeBeforeAnnotation := route.DeepCopy()
