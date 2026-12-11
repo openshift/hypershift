@@ -28,7 +28,7 @@ spec:
                 break
              fi
              echo "Waiting for client token"
-             sleep 2
+             sleep 1
           done
 
           echo "openshift-image-registry" > "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
@@ -41,7 +41,7 @@ spec:
               break
             fi
             echo "Waiting for access to featuregates resource"
-            sleep 2
+            sleep 1
           done
 
           exec /usr/bin/cluster-image-registry-operator \

@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 307da74b39266f84df22f435dde3217cf67743a9b6103c13a8c94696dc8c9acf
+    hypershift.openshift.io/desired-state-hash: 481d2e7e4422388593fcd228ed3434d87f895944e19b37ddb74335aecac08113
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: oauth-openshift
@@ -113,12 +113,12 @@ spec:
           timeoutSeconds: 10
         name: oauth-openshift
         readinessProbe:
-          failureThreshold: 3
+          failureThreshold: 15
           httpGet:
             path: healthz
             port: 6443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -243,15 +243,29 @@ spec:
           name: tmp-dir
       initContainers:
       - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for oauth-openshift pre-pulled: oauth-server''; exit 0'
+        image: oauth-server
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-oauth-openshift
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+      - command:
         - /usr/bin/control-plane-operator
         - availability-prober
         - --target
         - https://kube-apiserver:6443/readyz
+        - --kubeconfig=/var/kubeconfig/kubeconfig
+        - --required-api=oauth.openshift.io,v1,OAuthClient
         image: availability-prober
         imagePullPolicy: IfNotPresent
         name: availability-prober
         resources: {}
         terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/kubeconfig
+          name: kubeconfig
       priorityClassName: hypershift-api-critical
       tolerations:
       - effect: NoSchedule

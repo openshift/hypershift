@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: b628bb02434b46d50f14f07dcc3bb9355ca150ef55995a7498e862f3e1a5e6ca
+    hypershift.openshift.io/desired-state-hash: 3b3e06f71d4b8049766917c683aead39b81f959ef5518b88dbb844c3bba4738a
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: kube-controller-manager
@@ -241,7 +241,7 @@ spec:
             path: healthz
             port: 10257
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 10
         resources:
@@ -273,6 +273,16 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for kube-controller-manager pre-pulled: hyperkube''; exit
+          0'
+        image: hyperkube
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-kube-controller-manager
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
       - command:
         - /usr/bin/control-plane-operator
         - availability-prober

@@ -74,7 +74,8 @@ func NewComponent() component.ControlPlaneComponent {
 			component.WithAdaptFunction(adaptGCPPDCSIConfig),
 			component.EnableForPlatform(hyperv1.GCPPlatform),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
 		// Gate the CSO on the HCCO's reconciliation having succeeded so the HCCO
 		// creates the ClusterCSIDriver (with the KMS key when configured) before
 		// the CSO starts. The gate enforces this ordering only on the initial

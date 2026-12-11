@@ -4,6 +4,9 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	oapiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/oapi"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
+
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 const (
@@ -46,6 +49,14 @@ func NewComponent() component.ControlPlaneComponent {
 			component.WithAdaptFunction(adaptServiceMonitor),
 			component.DisableIfAnnotationExist(hyperv1.DisableMonitoringServices),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
+		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
+			KubeconfigVolumeName: "kubeconfig",
+			RequiredAPIs: []schema.GroupVersionKind{
+				{Group: "image.openshift.io", Version: "v1", Kind: "ImageStream"},
+				{Group: "build.openshift.io", Version: "v1", Kind: "Build"},
+			},
+		}).
 		Build()
 }

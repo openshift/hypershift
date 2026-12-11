@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 4918fb7801688233dcc0569b1dd777ed6ec5fe8660a7b567b9793226f694615e
+    hypershift.openshift.io/desired-state-hash: eaf65725621ec669ad0f446a67dec868fedf1d28855df612ebbecb8455d66865
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-node-tuning-operator
@@ -119,6 +119,31 @@ spec:
           name: hosted-kubeconfig
         - mountPath: /tmp
           name: tmp-dir
+      initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for cluster-node-tuning-operator pre-pulled: cluster-node-tuning-operator'';
+          exit 0'
+        image: cluster-node-tuning-operator
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-cluster-node-tuning-operator
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:2040/readyz
+        - --kubeconfig=/var/kubeconfig/kubeconfig
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/kubeconfig
+          name: hosted-kubeconfig
       priorityClassName: hypershift-control-plane
       restartPolicy: Always
       serviceAccount: cluster-node-tuning-operator

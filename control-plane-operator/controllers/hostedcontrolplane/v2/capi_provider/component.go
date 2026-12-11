@@ -3,7 +3,6 @@ package capiprovider
 import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	component "github.com/openshift/hypershift/support/controlplane-component"
-	"github.com/openshift/hypershift/support/podspec"
 
 	appsv1 "k8s.io/api/apps/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -44,7 +43,11 @@ func NewComponent(deploymentSpec *appsv1.DeploymentSpec, platformPolicyRules []r
 	builder := component.NewDeploymentComponent(ComponentName, capi).
 		WithAdaptFunction(capi.adaptDeployment).
 		WithPredicate(predicate).
-		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{}).
+		// capi-provider starts in parallel with KAS bootstrap before
+		// service-network-admin-kubeconfig exists; its token-minter sidecar
+		// hot-reloads the optional kubeconfig from disk on each mint attempt,
+		// so creating or rotating the Secret does not require a pod rollout.
+		WithExcludedSecretsFromHash("service-network-admin-kubeconfig").
 		WithManifestAdapter(
 			"role.yaml",
 			component.WithAdaptFunction(capi.adaptRole),
@@ -67,6 +70,7 @@ func NewComponent(deploymentSpec *appsv1.DeploymentSpec, platformPolicyRules []r
 			ServiceAccountName:      "capa-controller-manager",
 			ServiceAccountNameSpace: "kube-system",
 			KubeconfingVolumeName:   "svc-kubeconfig",
+			EnableOfflineBootstrap:  true,
 		})
 	case hyperv1.GCPPlatform:
 		// Inject token minter for GCP platform to support Workload Identity Federation
@@ -75,6 +79,7 @@ func NewComponent(deploymentSpec *appsv1.DeploymentSpec, platformPolicyRules []r
 			ServiceAccountName:      "capi-gcp-controller-manager",
 			ServiceAccountNameSpace: "kube-system",
 			KubeconfigSecretName:    "service-network-admin-kubeconfig",
+			EnableOfflineBootstrap:  true,
 		})
 	}
 

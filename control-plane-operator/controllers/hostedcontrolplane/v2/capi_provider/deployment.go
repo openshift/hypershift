@@ -6,6 +6,7 @@ import (
 	"github.com/openshift/hypershift/support/proxy"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -21,6 +22,22 @@ func (capi *CAPIProviderOptions) adaptDeployment(cpContext component.WorkloadCon
 	deployment.Spec.Template.Spec.ServiceAccountName = "capi-provider"
 
 	proxy.SetEnvVars(&deployment.Spec.Template.Spec.Containers[0].Env)
+
+	if cpContext.TokenMinterOfflineBootstrapEnabled {
+		if bootstrapArgs := component.TokenMinterOfflineBootstrapArgs(cpContext.HCP); len(bootstrapArgs) > 0 {
+			for _, containers := range [][]corev1.Container{
+				deployment.Spec.Template.Spec.Containers,
+				deployment.Spec.Template.Spec.InitContainers,
+			} {
+				for i := range containers {
+					c := &containers[i]
+					if len(c.Command) >= 2 && c.Command[1] == "token-minter" {
+						c.Args = append(c.Args, bootstrapArgs...)
+					}
+				}
+			}
+		}
+	}
 
 	if deployment.Annotations == nil {
 		deployment.Annotations = make(map[string]string)

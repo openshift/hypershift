@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 1d8e9804c58760cc4be2e861ddae20938a57fe93dbbdbafb77a72670b7e9bdf2
+    hypershift.openshift.io/desired-state-hash: 3d295e8071751b6c3e24def38bbefe23a75015dab5f461dfb7cd1103878512b3
     image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"catalogs:certified-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"extract-content\")].image"},{"from":{"kind":"ImageStreamTag","name":"catalogs:certified-operators"},"fieldPath":"spec.template.spec.containers[?(@.name==\"registry\")].image"},{"from":{"kind":"ImageStreamTag","name":"catalogs:certified-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"rebuild-cache\")].image"}]'
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
@@ -92,8 +92,8 @@ spec:
             - grpc_health_probe
             - -addr=:50051
           failureThreshold: 3
-          initialDelaySeconds: 5
-          periodSeconds: 10
+          initialDelaySeconds: 2
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -112,8 +112,8 @@ spec:
             command:
             - grpc_health_probe
             - -addr=:50051
-          failureThreshold: 15
-          periodSeconds: 10
+          failureThreshold: 50
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 1
         terminationMessagePath: /dev/termination-log

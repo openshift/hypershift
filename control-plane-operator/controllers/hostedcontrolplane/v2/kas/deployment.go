@@ -149,12 +149,12 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 		})
 	} else if hcp.Spec.Etcd.Managed != nil && len(hcp.Spec.Etcd.Managed.Shards) > 0 {
 		var dnsChecks []string
-		dnsChecks = append(dnsChecks, "while ! nslookup etcd-client.$(POD_NAMESPACE).svc; do sleep 1; done")
+		dnsChecks = append(dnsChecks, `until nslookup "etcd-client.$(POD_NAMESPACE).svc" >/dev/null 2>&1 && timeout 2 bash -c "exec 3<>/dev/tcp/etcd-client.$(POD_NAMESPACE).svc/2379" 2>/dev/null; do sleep 1; done`)
 		for _, shard := range hcp.Spec.Etcd.Managed.Shards {
-			dnsChecks = append(dnsChecks, fmt.Sprintf("while ! nslookup etcd-client-%s.$(POD_NAMESPACE).svc; do sleep 1; done", shard.Name))
+			dnsChecks = append(dnsChecks, fmt.Sprintf(`until nslookup "etcd-client-%s.$(POD_NAMESPACE).svc" >/dev/null 2>&1 && timeout 2 bash -c "exec 3<>/dev/tcp/etcd-client-%s.$(POD_NAMESPACE).svc/2379" 2>/dev/null; do sleep 1; done`, shard.Name, shard.Name))
 		}
 		podspec.UpdateContainer("wait-for-etcd", deployment.Spec.Template.Spec.InitContainers, func(c *corev1.Container) {
-			c.Args = []string{"-c", fmt.Sprintf("#!/bin/sh\n%s", strings.Join(dnsChecks, "\n"))}
+			c.Args = []string{"-c", fmt.Sprintf("#!/bin/bash\n%s", strings.Join(dnsChecks, "\n"))}
 		})
 	}
 

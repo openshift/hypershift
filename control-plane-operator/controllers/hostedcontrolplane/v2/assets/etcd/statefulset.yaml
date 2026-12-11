@@ -99,12 +99,12 @@ spec:
             cpu: 300m
             memory: 600Mi
         startupProbe:
-          failureThreshold: 18
+          failureThreshold: 90
           httpGet:
             path: readyz
             port: 9980
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 10
         volumeMounts:

@@ -3,6 +3,9 @@ package cvo
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -171,12 +174,22 @@ func TestPreparePayloadScript(t *testing.T) {
 			assertions: func(g Gomega, script string) {
 				crdCopyIdx := strings.Index(script, "for crd in /var/payload/release-manifests/0000_00_cluster-version-operator_01_*.crd.yaml")
 				releaseStagingIdx := strings.Index(script, "cp -R /release-manifests /var/payload/")
-				filterIdx := strings.Index(script, "for file in $(find /var/payload/manifests/")
+				filterIdx := strings.Index(script, `grep -rl --include="*.yaml" "release.openshift.io/feature-set:" /var/payload/manifests/`)
 				g.Expect(releaseStagingIdx).To(BeNumerically(">=", 0))
 				g.Expect(crdCopyIdx).To(BeNumerically(">=", 0))
 				g.Expect(filterIdx).To(BeNumerically(">=", 0))
 				g.Expect(crdCopyIdx).To(BeNumerically(">", releaseStagingIdx))
 				g.Expect(crdCopyIdx).To(BeNumerically("<", filterIdx))
+			},
+		},
+		{
+			name:         "When called, it should patch console-operator serving-cert volume to optional: false",
+			platformType: hyperv1.AWSPlatform,
+			oauthEnabled: true,
+			featureSet:   configv1.Default,
+			assertions: func(g Gomega, script string) {
+				g.Expect(script).To(ContainSubstring("for manifest in /var/payload/release-manifests/0000_50_console-operator_*operator*.yaml; do"))
+				g.Expect(script).To(ContainSubstring(`sub(/optional:[[:space:]]*true/, "optional: false", text)`))
 			},
 		},
 	}
@@ -188,6 +201,143 @@ func TestPreparePayloadScript(t *testing.T) {
 
 			script := preparePayloadScript(tt.platformType, tt.oauthEnabled, tt.featureSet)
 			tt.assertions(g, script)
+		})
+	}
+}
+
+func TestConsoleOperatorServingCertPatchScript(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		filename string
+		input    string
+		expected string
+	}{
+		{
+			name:     "When ibm-cloud-managed manifest lists optional before secretName, it should flip only serving-cert to optional: false",
+			filename: "0000_50_console-operator_07-operator-ibm-cloud-managed.yaml",
+			input: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: console-operator
+spec:
+  template:
+    spec:
+      volumes:
+      - configMap:
+          name: console-operator-config
+          optional: true
+        name: config
+      - name: serving-cert
+        secret:
+          optional: true
+          secretName: serving-cert
+      - configMap:
+          items:
+          - key: ca-bundle.crt
+            path: tls-ca-bundle.pem
+          name: trusted-ca
+        name: trusted-ca
+      - emptyDir: {}
+        name: temp-dir
+      serviceAccountName: console-operator
+`,
+			expected: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: console-operator
+spec:
+  template:
+    spec:
+      volumes:
+      - configMap:
+          name: console-operator-config
+          optional: true
+        name: config
+      - name: serving-cert
+        secret:
+          optional: false
+          secretName: serving-cert
+      - configMap:
+          items:
+          - key: ca-bundle.crt
+            path: tls-ca-bundle.pem
+          name: trusted-ca
+        name: trusted-ca
+      - emptyDir: {}
+        name: temp-dir
+      serviceAccountName: console-operator
+`,
+		},
+		{
+			name:     "When standard manifest lists secretName before optional, it should flip serving-cert to optional: false",
+			filename: "0000_50_console-operator_07-operator.yaml",
+			input: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: console-operator
+spec:
+  template:
+    spec:
+      volumes:
+        - name: serving-cert
+          secret:
+            secretName: serving-cert
+            optional: true
+        - name: trusted-ca
+          configMap:
+            name: trusted-ca
+            optional: true
+`,
+			expected: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: console-operator
+spec:
+  template:
+    spec:
+      volumes:
+        - name: serving-cert
+          secret:
+            secretName: serving-cert
+            optional: false
+        - name: trusted-ca
+          configMap:
+            name: trusted-ca
+            optional: true
+`,
+		},
+		{
+			name:     "When manifest has no console-operator deployment files, script should succeed as a no-op",
+			filename: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			payloadDir := t.TempDir()
+			releaseManifestsDir := filepath.Join(payloadDir, "release-manifests")
+			g.Expect(os.MkdirAll(releaseManifestsDir, 0o755)).To(Succeed())
+
+			var manifestPath string
+			if tt.filename != "" {
+				manifestPath = filepath.Join(releaseManifestsDir, tt.filename)
+				g.Expect(os.WriteFile(manifestPath, []byte(tt.input), 0o644)).To(Succeed())
+			}
+
+			cmd := exec.CommandContext(t.Context(), "/bin/bash", "-c", consoleOperatorServingCertPatchScript(payloadDir))
+			out, err := cmd.CombinedOutput()
+			g.Expect(err).NotTo(HaveOccurred(), "script output: %s", string(out))
+
+			if manifestPath != "" {
+				got, err := os.ReadFile(manifestPath)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(string(got)).To(Equal(tt.expected))
+			}
 		})
 	}
 }
