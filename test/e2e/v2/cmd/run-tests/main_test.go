@@ -4,12 +4,58 @@ package main
 
 import (
 	"encoding/xml"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/openshift/hypershift/test/e2e/v2/lifecycle"
 )
+
+func TestComputeVariantResults(t *testing.T) {
+	matrix := lifecycle.TestMatrix{
+		Parallel: []lifecycle.TestGroup{
+			{Name: "karpenter", Variant: "karpenter"},
+		},
+		Sequential: []lifecycle.SequentialGroup{
+			{
+				Name: "public",
+				Steps: []lifecycle.TestGroup{
+					{Name: "public-step-1", Variant: "public"},
+					{Name: "public-step-2", Variant: "public"},
+				},
+			},
+			{
+				Name: "cross-variant",
+				Steps: []lifecycle.TestGroup{
+					{Name: "step-a", Variant: "a"},
+					{Name: "step-b", Variant: "b"},
+				},
+			},
+		},
+	}
+
+	got := computeVariantResults(matrix, []testResult{
+		{name: "karpenter", variant: "karpenter", err: nil},
+		{name: "public-step-1", variant: "public", err: nil},
+		{name: "public-step-2", variant: "public", err: errors.New("boom")},
+		{name: "step-a", variant: "a", err: errors.New("fail-a")},
+		// step-b was skipped because step-a failed
+	})
+
+	want := map[string]bool{
+		"karpenter": true,
+		"public":    false,
+		"a":         false,
+		"b":         false,
+	}
+	if !reflect.DeepEqual(got.Variants, want) {
+		t.Fatalf("computeVariantResults: got %+v, want %+v", got.Variants, want)
+	}
+}
 
 func TestRunTestBinary(t *testing.T) {
 	binary := buildJUnitFixture(t)

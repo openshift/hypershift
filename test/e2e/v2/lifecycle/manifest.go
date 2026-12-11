@@ -9,7 +9,42 @@ import (
 	"path/filepath"
 )
 
-const ManifestFileName = "cluster-manifests.json"
+const (
+	ManifestFileName    = "cluster-manifests.json"
+	TestResultsFileName = "test-results.json"
+)
+
+// TestResults captures per-variant pass/fail outcomes written by run-tests to
+// SHARED_DIR so dump-guests can run full diagnostics on failed or unknown
+// variants and lightweight diagnostics on passing variants.
+type TestResults struct {
+	Variants map[string]bool `json:"variants"`
+}
+
+func WriteTestResults(dir string, r *TestResults) error {
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshaling test results: %w", err)
+	}
+	path := filepath.Join(dir, TestResultsFileName)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return fmt.Errorf("writing test results to %s: %w", path, err)
+	}
+	return nil
+}
+
+func ReadTestResults(dir string) (*TestResults, error) {
+	path := filepath.Join(dir, TestResultsFileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading test results from %s: %w", path, err)
+	}
+	var r TestResults
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("unmarshaling test results: %w", err)
+	}
+	return &r, nil
+}
 
 // ClusterManifest captures cluster identities, destroy arguments, and test prerequisites for a CI run.
 // It is written to SHARED_DIR before any infrastructure is provisioned

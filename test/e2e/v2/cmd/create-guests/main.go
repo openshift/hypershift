@@ -55,6 +55,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 	toolswatch "k8s.io/client-go/tools/watch"
+	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -69,6 +70,7 @@ func init() {
 	utilruntime.Must(configv1.AddToScheme(scheme))
 	utilruntime.Must(imagev1.AddToScheme(scheme))
 	utilruntime.Must(batchv1.AddToScheme(scheme))
+	utilruntime.Must(capiv1.AddToScheme(scheme))
 }
 
 const defaultNamespace = "clusters"
@@ -92,6 +94,9 @@ type envConfig struct {
 	platform         lifecycle.PlatformConfig
 	hypershiftBinary string
 	waitTimeout      time.Duration
+	eventCollector   *clusterEventCollector
+	guestClientFn    guestClientFunc
+	providerLogFn    providerLogFunc
 }
 
 func main() {
@@ -131,6 +136,8 @@ func loadEnvConfig() envConfig {
 		platform:         platform,
 		hypershiftBinary: envOrDefault("HYPERSHIFT_BINARY", "hypershift"),
 		waitTimeout:      45 * time.Minute,
+		guestClientFn:    defaultGuestClient,
+		providerLogFn:    defaultSaveProviderLogs,
 	}
 
 	if cfg.n1Image == "" {
@@ -188,32 +195,20 @@ func run(ctx context.Context, cfg envConfig) error {
 	}
 	log.Printf("Wrote cluster manifest to %s/%s", cfg.sharedDir, lifecycle.ManifestFileName)
 
-	// Phase 1: Some platforms need prerequisites deployed before clusters
-	// exist (e.g., OIDC providers that the HC spec references).
-	log.Println("Phase 1: Running platform pre-create hooks")
+	// Phase 1 & 2: Run platform pre-create hooks and create clusters. Platforms
+	// implementing ConcurrentPreCreatePlatform overlap PreCreate with creating
+	// clusters that do not depend on PreCreate artifacts.
+	log.Printf("Phase 1 & 2: Running platform pre-create hooks and creating %d clusters", len(named))
 	mgmtClientPre, err := newMgmtClient()
 	if err != nil {
 		return fmt.Errorf("creating management cluster client for pre-create: %w", err)
 	}
-	if err := cfg.platform.PreCreate(ctx, mgmtClientPre, cfg.namespace); err != nil {
-		return fmt.Errorf("platform pre-create hook: %w", err)
-	}
-
-	// Phase 2: Clusters are independent; creating them in parallel cuts
-	// wall-clock time proportionally.
-	log.Printf("Phase 2: Creating %d clusters in parallel", len(named))
-	createErrors := createClustersParallel(ctx, cfg, named)
-	for _, ns := range named {
-		if err := createErrors[ns.Variant]; err != nil {
-			log.Printf("ERROR: cluster %s (%s) creation failed: %v", ns.name, ns.Variant, err)
-		} else {
-			log.Printf("Cluster %s (%s) creation command completed", ns.name, ns.Variant)
-		}
-	}
-	for _, err := range createErrors {
-		if err != nil {
-			return fmt.Errorf("one or more cluster create commands failed")
-		}
+	collector := startClusterEventCollector(ctx, mgmtClientPre, cfg.namespace, named)
+	defer collector.StopAll()
+	cfg.eventCollector = collector
+	createErrors, preCreateErr := runPreCreateAndCreate(ctx, cfg, mgmtClientPre, named)
+	if err := checkCreateResults(named, createErrors, preCreateErr); err != nil {
+		return err
 	}
 
 	// Phase 3: Some platforms need configuration applied after the HC CR
@@ -251,10 +246,30 @@ func run(ctx context.Context, cfg envConfig) error {
 		return fmt.Errorf("platform post-available hook: %w", err)
 	}
 
-	// Phase 6: Tests assume rollout is complete; block until all version
-	// history entries reach CompletedUpdate.
+	// Phase 6 & 7: Wait for version rollout completion on all clusters. Platforms
+	// implementing PerClusterPostVersionRolloutPlatform run day-2 operations for
+	// each cluster as soon as its rollout completes, overlapping them with slower
+	// clusters instead of waiting for a global barrier.
 	log.Println("Phase 6: Waiting for version rollout completion on all clusters")
-	rolloutErrors := waitForVersionRollout(ctx, mgmtClient, cfg, named)
+	perClusterPostRollout, hasPerClusterPostRollout := cfg.platform.(lifecycle.PerClusterPostVersionRolloutPlatform)
+	var (
+		postRolloutMu     sync.Mutex
+		postRolloutErrors = make(map[string]error)
+	)
+	var onClusterRolledOut func(namedSpec)
+	if hasPerClusterPostRollout {
+		onClusterRolledOut = func(ns namedSpec) {
+			log.Printf("Running post-version-rollout hook for %s (%s)", ns.name, ns.Variant)
+			err := perClusterPostRollout.PostVersionRolloutCluster(ctx, mgmtClient, cfg.namespace, ns.Variant, ns.name)
+			if err != nil {
+				postRolloutMu.Lock()
+				postRolloutErrors[ns.Variant] = err
+				postRolloutMu.Unlock()
+			}
+		}
+	}
+
+	rolloutErrors := waitForVersionRollout(ctx, mgmtClient, cfg, named, onClusterRolledOut)
 	anyRolloutFailed := false
 	for _, ns := range named {
 		if err := rolloutErrors[ns.Variant]; err != nil {
@@ -267,11 +282,19 @@ func run(ctx context.Context, cfg envConfig) error {
 		}
 	}
 
-	// Phase 7: Day-2 operations that disrupt ClusterOperators (e.g., External OIDC)
-	// run after rollout so they don't block the initial version completion.
-	log.Println("Phase 7: Running platform post-version-rollout hooks (day-2 operations)")
-	if err := cfg.platform.PostVersionRollout(ctx, mgmtClient, cfg.namespace, clusterNames); err != nil {
-		return fmt.Errorf("platform post-version-rollout hook: %w", err)
+	if hasPerClusterPostRollout {
+		for _, ns := range named {
+			if err := postRolloutErrors[ns.Variant]; err != nil {
+				return fmt.Errorf("platform post-version-rollout hook (%s): %w", ns.Variant, err)
+			}
+		}
+	} else {
+		// Phase 7: Day-2 operations that disrupt ClusterOperators (e.g., External OIDC)
+		// run after rollout so they don't block the initial version completion.
+		log.Println("Phase 7: Running platform post-version-rollout hooks (day-2 operations)")
+		if err := cfg.platform.PostVersionRollout(ctx, mgmtClient, cfg.namespace, clusterNames); err != nil {
+			return fmt.Errorf("platform post-version-rollout hook: %w", err)
+		}
 	}
 
 	if anyRolloutFailed {
@@ -279,6 +302,27 @@ func run(ctx context.Context, cfg envConfig) error {
 	}
 
 	log.Println("All clusters are ready")
+	return nil
+}
+
+func checkCreateResults(named []namedSpec, createErrors map[string]error, preCreateErr error) error {
+	for _, ns := range named {
+		if err, created := createErrors[ns.Variant]; created {
+			if err != nil {
+				log.Printf("ERROR: cluster %s (%s) creation failed: %v", ns.name, ns.Variant, err)
+			} else {
+				log.Printf("Cluster %s (%s) creation command completed", ns.name, ns.Variant)
+			}
+		}
+	}
+	if preCreateErr != nil {
+		return fmt.Errorf("platform pre-create hook: %w", preCreateErr)
+	}
+	for _, err := range createErrors {
+		if err != nil {
+			return fmt.Errorf("one or more cluster create commands failed")
+		}
+	}
 	return nil
 }
 
@@ -322,6 +366,82 @@ type namedSpec struct {
 	name string
 }
 
+func partitionPreCreateSpecs(specs []namedSpec, dependentVariants []string) (immediate, dependent []namedSpec) {
+	depSet := make(map[string]struct{}, len(dependentVariants))
+	for _, v := range dependentVariants {
+		depSet[v] = struct{}{}
+	}
+	for _, ns := range specs {
+		if _, ok := depSet[ns.Variant]; ok {
+			dependent = append(dependent, ns)
+		} else {
+			immediate = append(immediate, ns)
+		}
+	}
+	return immediate, dependent
+}
+
+func runPreCreateAndCreate(ctx context.Context, cfg envConfig, mgmtClientPre crclient.WithWatch, named []namedSpec) (map[string]error, error) {
+	concurrentPlatform, ok := cfg.platform.(lifecycle.ConcurrentPreCreatePlatform)
+	if !ok {
+		if err := cfg.platform.PreCreate(ctx, mgmtClientPre, cfg.namespace); err != nil {
+			return nil, err
+		}
+		return createClustersParallel(ctx, cfg, named), nil
+	}
+
+	immediate, dependent := partitionPreCreateSpecs(named, concurrentPlatform.PreCreateDependentVariants())
+	log.Printf("Overlapping PreCreate with %d immediate cluster creates (%d deferred until PreCreate finishes)", len(immediate), len(dependent))
+
+	results := make(map[string]error, len(named))
+	var (
+		mu           sync.Mutex
+		wg           sync.WaitGroup
+		preCreateErr error
+	)
+
+	launchCreate := func(ns namedSpec) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := createSingleCluster(ctx, cfg, ns)
+			mu.Lock()
+			results[ns.Variant] = err
+			mu.Unlock()
+		}()
+	}
+
+	for _, ns := range immediate {
+		launchCreate(ns)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		preCreateErr = cfg.platform.PreCreate(ctx, mgmtClientPre, cfg.namespace)
+		if preCreateErr != nil {
+			return
+		}
+		for _, ns := range dependent {
+			launchCreate(ns)
+		}
+	}()
+
+	wg.Wait()
+	return results, preCreateErr
+}
+
+func createSingleCluster(ctx context.Context, cfg envConfig, ns namedSpec) error {
+	args := buildCreateArgs(cfg, ns)
+	log.Printf("Creating %s cluster %s", ns.Variant, ns.name)
+	log.Printf("Running: %s %v", cfg.hypershiftBinary, args)
+
+	cmd := exec.CommandContext(ctx, cfg.hypershiftBinary, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
 func createClustersParallel(ctx context.Context, cfg envConfig, specs []namedSpec) map[string]error {
 	results := make(map[string]error)
 	var mu sync.Mutex
@@ -331,14 +451,7 @@ func createClustersParallel(ctx context.Context, cfg envConfig, specs []namedSpe
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			args := buildCreateArgs(cfg, ns)
-			log.Printf("Creating %s cluster %s", ns.Variant, ns.name)
-			log.Printf("Running: %s %v", cfg.hypershiftBinary, args)
-
-			cmd := exec.CommandContext(ctx, cfg.hypershiftBinary, args...)
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			err := cmd.Run()
+			err := createSingleCluster(ctx, cfg, ns)
 
 			mu.Lock()
 			results[ns.Variant] = err
@@ -391,7 +504,7 @@ func waitForClustersAvailable(ctx context.Context, cl crclient.WithWatch, namesp
 	return results
 }
 
-func waitForVersionRollout(ctx context.Context, cl crclient.WithWatch, cfg envConfig, specs []namedSpec) map[string]error {
+func waitForVersionRollout(ctx context.Context, cl crclient.WithWatch, cfg envConfig, specs []namedSpec, onComplete func(namedSpec)) map[string]error {
 	results := make(map[string]error)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -415,12 +528,24 @@ func waitForVersionRollout(ctx context.Context, cl crclient.WithWatch, cfg envCo
 						return false
 					}
 				}
+				var collected []recordedEvent
+				if cfg.eventCollector != nil {
+					collected = cfg.eventCollector.Snapshot(ns.name)
+					cfg.eventCollector.Stop(ns.name)
+				}
+				if err := collectAndWriteInstallTiming(ctx, cl, cfg.guestClientFn, cfg.providerLogFn, cfg.artifactDir, ns.Variant, hc, collected); err != nil {
+					log.Printf("WARNING: could not record install timing for %s: %v", ns.name, err)
+				}
 				return true
 			})
 
 			mu.Lock()
 			results[ns.Variant] = err
 			mu.Unlock()
+
+			if err == nil && onComplete != nil {
+				onComplete(ns)
+			}
 		}()
 	}
 	wg.Wait()
