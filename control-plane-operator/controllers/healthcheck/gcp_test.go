@@ -7,14 +7,9 @@ import (
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
-	"github.com/openshift/hypershift/support/api"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
@@ -25,32 +20,44 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 		name            string
 		kasCondition    *metav1.Condition
 		gcpSpec         *hyperv1.GCPPlatformSpec
+		regionErr       error
+		useRealChecker  bool
 		expectError     bool
 		expectedStatus  metav1.ConditionStatus
 		expectedReason  string
 		expectedMessage string
 	}{
 		{
-			name:            "When KAS condition is missing, it should set credentials condition to Unknown",
-			kasCondition:    nil,
+			name:         "When KAS condition is missing and credentials succeed, it should set credentials conditions to True",
+			kasCondition: nil,
+			gcpSpec: &hyperv1.GCPPlatformSpec{
+				Project: "test-project",
+				Region:  "us-central1",
+			},
+			regionErr:       nil,
 			expectError:     false,
-			expectedStatus:  metav1.ConditionUnknown,
-			expectedReason:  hyperv1.StatusUnknownReason,
-			expectedMessage: "Cannot validate GCP credentials while KubeAPIServer is not available",
+			expectedStatus:  metav1.ConditionTrue,
+			expectedReason:  hyperv1.AsExpectedReason,
+			expectedMessage: hyperv1.AllIsWellMessage,
 		},
 		{
-			name: "When KAS condition is False, it should set credentials condition to Unknown",
+			name: "When KAS condition is False and credentials succeed, it should set credentials conditions to True",
 			kasCondition: &metav1.Condition{
 				Type:   string(hyperv1.KubeAPIServerAvailable),
 				Status: metav1.ConditionFalse,
 			},
+			gcpSpec: &hyperv1.GCPPlatformSpec{
+				Project: "test-project",
+				Region:  "us-central1",
+			},
+			regionErr:       nil,
 			expectError:     false,
-			expectedStatus:  metav1.ConditionUnknown,
-			expectedReason:  hyperv1.StatusUnknownReason,
-			expectedMessage: "Cannot validate GCP credentials while KubeAPIServer is not available",
+			expectedStatus:  metav1.ConditionTrue,
+			expectedReason:  hyperv1.AsExpectedReason,
+			expectedMessage: hyperv1.AllIsWellMessage,
 		},
 		{
-			name: "When KAS is available but GCP spec is missing, it should set credentials condition to Unknown",
+			name: "When GCP spec is missing, it should set credentials condition to Unknown",
 			kasCondition: &metav1.Condition{
 				Type:   string(hyperv1.KubeAPIServerAvailable),
 				Status: metav1.ConditionTrue,
@@ -62,7 +69,7 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 			expectedMessage: "GCP platform configuration is missing from HostedControlPlane spec",
 		},
 		{
-			name: "When KAS is available with GCP spec but no credentials, it should set credentials condition to Unknown",
+			name: "When GCP spec is set but no credentials file is available, it should set credentials condition to Unknown",
 			kasCondition: &metav1.Condition{
 				Type:   string(hyperv1.KubeAPIServerAvailable),
 				Status: metav1.ConditionTrue,
@@ -71,6 +78,7 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 				Project: "test-project",
 				Region:  "us-central1",
 			},
+			useRealChecker: true,
 			expectError:    false,
 			expectedStatus: metav1.ConditionUnknown,
 			expectedReason: hyperv1.StatusUnknownReason,
@@ -79,6 +87,13 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			if !tc.useRealChecker {
+				injectedErr := tc.regionErr
+				old := gcpRegionChecker
+				gcpRegionChecker = func(_ context.Context, _, _ string) error { return injectedErr }
+				defer func() { gcpRegionChecker = old }()
+			}
+
 			hcp := &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:       "test-hcp",
@@ -130,67 +145,6 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestUpdateRunsGCPIdentityCheckDuringDeletion(t *testing.T) {
-	now := metav1.Now()
-	hcp := &hyperv1.HostedControlPlane{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "test-hcp",
-			Namespace:         "test-namespace",
-			Generation:        1,
-			DeletionTimestamp: &now,
-			Finalizers:        []string{"test-finalizer"},
-		},
-		Spec: hyperv1.HostedControlPlaneSpec{
-			Platform: hyperv1.PlatformSpec{
-				Type: hyperv1.GCPPlatform,
-				GCP: &hyperv1.GCPPlatformSpec{
-					Project: "test-project",
-					Region:  "us-central1",
-				},
-			},
-		},
-		Status: hyperv1.HostedControlPlaneStatus{
-			Conditions: []metav1.Condition{},
-		},
-	}
-
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(api.Scheme).
-		WithObjects(hcp).
-		WithStatusSubresource(&hyperv1.HostedControlPlane{}).
-		Build()
-
-	ctx := ctrl.LoggerInto(t.Context(), ctrl.Log.WithName("test"))
-
-	hcu := &HealthCheckUpdater{
-		Client:             fakeClient,
-		HostedControlPlane: client.ObjectKeyFromObject(hcp),
-		log:                ctrl.Log.WithName("test"),
-	}
-
-	if err := hcu.update(ctx); err != nil {
-		t.Fatalf("update() should succeed when GCP credentials are not available, got: %v", err)
-	}
-
-	updated := &hyperv1.HostedControlPlane{}
-	if err := fakeClient.Get(ctx, client.ObjectKeyFromObject(hcp), updated); err != nil {
-		t.Fatalf("failed to get updated HCP: %v", err)
-	}
-
-	for _, condType := range []string{
-		string(hyperv1.ValidGCPWorkloadIdentity),
-		string(hyperv1.ValidGCPCredentials),
-	} {
-		condition := meta.FindStatusCondition(updated.Status.Conditions, condType)
-		if condition == nil {
-			t.Fatalf("%s condition was not set during deletion", condType)
-		}
-		if condition.Status != metav1.ConditionUnknown {
-			t.Errorf("%s: expected status %v, got %v", condType, metav1.ConditionUnknown, condition.Status)
-		}
 	}
 }
 

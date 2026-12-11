@@ -135,10 +135,13 @@ import (
 	"k8s.io/utils/ptr"
 
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/go-logr/logr"
@@ -170,8 +173,9 @@ const (
 
 	awsEndpointServiceDeletionRequeueInterval = 10 * time.Second
 
-	hcpReadyRequeueInterval    = 1 * time.Minute
-	hcpNotReadyRequeueInterval = 15 * time.Second
+	hcpReadyRequeueInterval      = 1 * time.Minute
+	hcpNotReadyRequeueInterval   = 5 * time.Second
+	infraNotReadyRequeueInterval = 3 * time.Second
 
 	cpoAzureCredentials = "CPOAzureCredentials"
 	kmsAzureCredentials = "KMSAzureCredentials"
@@ -239,7 +243,7 @@ func (r *HostedControlPlaneReconciler) SetupWithManager(mgr ctrl.Manager, create
 			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](1*time.Second, 10*time.Second),
 		})
 	for _, handler := range r.eventHandlers(mgr.GetScheme(), mgr.GetRESTMapper()) {
-		b.Watches(handler.obj, handler.handler)
+		b.Watches(handler.obj, handler.handler, handler.opts...)
 	}
 	if _, err := b.Build(r); err != nil {
 		return fmt.Errorf("failed setting up with a controller manager %w", err)
@@ -414,12 +418,67 @@ func (r *HostedControlPlaneReconciler) setup(upstreamCreateOrUpdate upsert.Creat
 type eventHandler struct {
 	obj     client.Object
 	handler handler.EventHandler
+	opts    []builder.WatchesOption
+}
+
+// controlPlaneComponentStatusPredicate triggers HCP reconciliation only when a
+// ControlPlaneComponent transitions its Available, RolloutComplete, or Version
+// state. This eliminates multi-second stalls when the informer cache catches up
+// after a dependency component becomes ready without causing self-reconcile
+// hot loops on unchanged or message-only status updates.
+func controlPlaneComponentStatusPredicate() predicate.Predicate {
+	conditionStatus := func(cpc *hyperv1.ControlPlaneComponent, condType hyperv1.ConditionType) metav1.ConditionStatus {
+		if c := meta.FindStatusCondition(cpc.Status.Conditions, string(condType)); c != nil {
+			return c.Status
+		}
+		return ""
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			cpc, ok := e.Object.(*hyperv1.ControlPlaneComponent)
+			if !ok {
+				return false
+			}
+			return cpc.Status.Version != "" ||
+				conditionStatus(cpc, hyperv1.ControlPlaneComponentAvailable) == metav1.ConditionTrue ||
+				conditionStatus(cpc, hyperv1.ControlPlaneComponentRolloutComplete) == metav1.ConditionTrue
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldCPC, okOld := e.ObjectOld.(*hyperv1.ControlPlaneComponent)
+			newCPC, okNew := e.ObjectNew.(*hyperv1.ControlPlaneComponent)
+			if !okOld || !okNew {
+				return false
+			}
+			// Only trigger immediate HCP reconciliation on upward readiness transitions
+			// or non-empty version updates. Downward transitions (e.g. True -> False
+			// during transient faults or failure injection) are already reconciled via
+			// Deployment/StatefulSet watches and periodic requeues without triggering
+			// immediate extra CPOv2 reconcile passes.
+			availableBecameTrue := conditionStatus(oldCPC, hyperv1.ControlPlaneComponentAvailable) != metav1.ConditionTrue &&
+				conditionStatus(newCPC, hyperv1.ControlPlaneComponentAvailable) == metav1.ConditionTrue
+			rolloutBecameTrue := conditionStatus(oldCPC, hyperv1.ControlPlaneComponentRolloutComplete) != metav1.ConditionTrue &&
+				conditionStatus(newCPC, hyperv1.ControlPlaneComponentRolloutComplete) == metav1.ConditionTrue
+			versionUpdated := newCPC.Status.Version != "" && oldCPC.Status.Version != newCPC.Status.Version
+			return versionUpdated || availableBecameTrue || rolloutBecameTrue
+		},
+		DeleteFunc: func(event.DeleteEvent) bool {
+			return true
+		},
+		GenericFunc: func(event.GenericEvent) bool {
+			return false
+		},
+	}
 }
 
 func (r *HostedControlPlaneReconciler) eventHandlers(scheme *runtime.Scheme, restMapper meta.RESTMapper) []eventHandler {
 	handlers := []eventHandler{
 		{obj: &corev1.Event{}, handler: handler.EnqueueRequestsFromMapFunc(r.hostedControlPlaneInNamespace)},
 		{obj: &corev1.ConfigMap{}, handler: handler.EnqueueRequestsFromMapFunc(r.hostedControlPlaneInNamespace)},
+		{
+			obj:     &hyperv1.ControlPlaneComponent{},
+			handler: handler.EnqueueRequestsFromMapFunc(r.hostedControlPlaneInNamespace),
+			opts:    []builder.WatchesOption{builder.WithPredicates(controlPlaneComponentStatusPredicate())},
+		},
 		{obj: &corev1.Service{}, handler: handler.EnqueueRequestForOwner(scheme, restMapper, &hyperv1.HostedControlPlane{})},
 		{obj: &appsv1.Deployment{}, handler: handler.EnqueueRequestForOwner(scheme, restMapper, &hyperv1.HostedControlPlane{})},
 		{obj: &appsv1.StatefulSet{}, handler: handler.EnqueueRequestForOwner(scheme, restMapper, &hyperv1.HostedControlPlane{})},
@@ -1374,16 +1433,9 @@ func (r *HostedControlPlaneReconciler) update(ctx context.Context, hostedControl
 		return reconcile.Result{}, fmt.Errorf("failed to ensure infrastructure: %w", err)
 	}
 
-	// Block here until infra status reports readiness
-	// TODO(dmace): This seems a bit heavy handed vs. making more granular bits no-op if
-	// they don't have the specific required inputs
 	infraStatus, err := r.reconcileInfrastructureStatus(ctx, hostedControlPlane)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to look up infra status: %w", err)
-	}
-	if !infraStatus.IsReady() {
-		r.Log.Info("Waiting for infrastructure to be ready before proceeding")
-		return reconcile.Result{RequeueAfter: time.Minute}, nil
 	}
 
 	// releaseImage might be overridden by spec.controlPlaneReleaseImage
@@ -1400,6 +1452,20 @@ func (r *HostedControlPlaneReconciler) update(ctx context.Context, hostedControl
 
 	userReleaseImageProvider := imageprovider.New(userReleaseImage)
 	releaseImageProvider := imageprovider.NewWithRegistryOverrides(releaseImage, r.ReleaseProvider.GetRegistryOverrides())
+
+	if !infraStatus.IsReady() {
+		r.Log.Info("Infrastructure not ready yet; bootstrapping infrastructure-independent components")
+		r.reconcilePreInfraBootstrap(ctx, hostedControlPlane, infraStatus, releaseImageProvider, userReleaseImageProvider, createOrUpdate)
+		return reconcile.Result{RequeueAfter: infraNotReadyRequeueInterval}, nil
+	}
+
+	// Ensure the in-memory ControlPlaneEndpoint reflects the ready infraStatus
+	// before reconcileCPOV2 runs (for example, if reconcileInfrastructureStatus
+	// just transitioned to ready in this reconcile pass after status sync).
+	hostedControlPlane.Status.ControlPlaneEndpoint = hyperv1.APIEndpoint{
+		Host: infraStatus.APIHost,
+		Port: infraStatus.APIPort,
+	}
 
 	var errs []error
 	if err := r.reconcileCPOV2(ctx, hostedControlPlane, infraStatus, releaseImageProvider, userReleaseImageProvider); err != nil {
@@ -1440,6 +1506,99 @@ func (r *HostedControlPlaneReconciler) update(ctx context.Context, hostedControl
 	}
 
 	return ctrl.Result{}, utilerrors.NewAggregate(errs)
+}
+
+// isPreInfraComponent returns true for CPOv2 components that do not depend on
+// external InfrastructureStatus (LB hostnames/ports) and can therefore start
+// bootstrapping immediately while cloud load balancers are still provisioning.
+func isPreInfraComponent(name string) bool {
+	return name == etcdv2.ComponentName ||
+		strings.HasPrefix(name, etcdv2.ComponentName+"-") ||
+		name == fgv2.ComponentName ||
+		name == ignitionserverv2.ComponentName
+}
+
+// reconcilePreInfraBootstrap starts infrastructure-independent control plane
+// prerequisites (default SA, internal PKI subset, combined pull secret,
+// ignition configs, AWS default security group, etcd, featuregate-generator,
+// and ignition-server) while waiting for InfrastructureStatus to become ready.
+// Errors are logged rather than returned so the normal 10s infra-readiness
+// requeue continues unimpeded and the authoritative reconcileCPOV2 pass runs as
+// soon as infrastructure reports ready.
+func (r *HostedControlPlaneReconciler) reconcilePreInfraBootstrap(
+	ctx context.Context,
+	hcp *hyperv1.HostedControlPlane,
+	infraStatus infra.InfrastructureStatus,
+	releaseImageProvider, userReleaseImageProvider imageprovider.ReleaseImageProvider,
+	createOrUpdate upsert.CreateOrUpdateFN,
+) {
+	if err := r.reconcileDefaultServiceAccount(ctx, hcp, createOrUpdate); err != nil {
+		r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile default service account")
+	}
+
+	if _, exists := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; !exists {
+		if err := r.reconcilePreInfraPKI(ctx, hcp, createOrUpdate); err != nil {
+			r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile internal PKI")
+		}
+	}
+
+	if hcp.Spec.Etcd.ManagementType == hyperv1.Unmanaged {
+		if err := r.reconcileUnmanagedEtcd(ctx, hcp, createOrUpdate); err != nil {
+			r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile unmanaged etcd")
+		}
+	}
+
+	if _, exists := hcp.Annotations[hyperv1.DisableIgnitionServerAnnotation]; !exists {
+		if err := r.reconcileCoreIgnitionConfig(ctx, hcp, createOrUpdate); err != nil {
+			r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile core ignition config")
+		}
+	}
+
+	if err := r.reconcileDefaultSecurityGroup(ctx, hcp); err != nil {
+		r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile default security group")
+	}
+
+	if err := r.reconcileCombinedPullSecret(ctx, hcp, createOrUpdate); err != nil {
+		r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile combined pull secret")
+	}
+
+	cpContext := r.buildControlPlaneContext(ctx, hcp, infraStatus, releaseImageProvider, userReleaseImageProvider)
+	for _, c := range r.components {
+		if !isPreInfraComponent(c.Name()) {
+			continue
+		}
+		r.Log.Info("Pre-infra bootstrap: reconciling component", "component_name", c.Name())
+		if err := c.Reconcile(cpContext); err != nil {
+			r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile component", "component_name", c.Name())
+		}
+	}
+}
+
+func (r *HostedControlPlaneReconciler) buildControlPlaneContext(
+	ctx context.Context,
+	hcp *hyperv1.HostedControlPlane,
+	infraStatus infra.InfrastructureStatus,
+	releaseImageProvider, userReleaseImageProvider imageprovider.ReleaseImageProvider,
+) component.ControlPlaneContext {
+	return component.ControlPlaneContext{
+		Context:                        ctx,
+		Client:                         r.Client,
+		GVKAccessChecker:               r.GVKAccessChecker,
+		HCP:                            hcp,
+		ApplyProvider:                  upsert.NewApplyProvider(r.EnableCIDebugOutput),
+		InfraStatus:                    infraStatus,
+		ReleaseImageProvider:           releaseImageProvider,
+		UserReleaseImageProvider:       userReleaseImageProvider,
+		SetDefaultSecurityContext:      r.SetDefaultSecurityContext,
+		DefaultSecurityContextUID:      r.DefaultSecurityContextUID,
+		MetricsSet:                     r.MetricsSet,
+		EnableGMPMonitoring:            r.EnableGMPMonitoring,
+		EnableCIDebugOutput:            r.EnableCIDebugOutput,
+		ImageMetadataProvider:          r.ImageMetadataProvider,
+		NativeSidecarContainersEnabled: r.ManagementClusterCapabilities.Has(capabilities.CapabilityNativeSidecarContainers),
+		SharedReconciledSecrets:        &sync.Map{},
+		SharedReconciledConfigMaps:     &sync.Map{},
+	}
 }
 
 func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *hyperv1.HostedControlPlane, infraStatus infra.InfrastructureStatus, releaseImageProvider, userReleaseImageProvider imageprovider.ReleaseImageProvider) error {
@@ -1545,26 +1704,76 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 		return fmt.Errorf("failed to reconcile combined pull secret: %w", err)
 	}
 
-	cpContext := component.ControlPlaneContext{
-		Context:                        ctx,
-		Client:                         r.Client,
-		GVKAccessChecker:               r.GVKAccessChecker,
-		HCP:                            hcp,
-		ApplyProvider:                  upsert.NewApplyProvider(r.EnableCIDebugOutput),
-		InfraStatus:                    infraStatus,
-		ReleaseImageProvider:           releaseImageProvider,
-		UserReleaseImageProvider:       userReleaseImageProvider,
-		SetDefaultSecurityContext:      r.SetDefaultSecurityContext,
-		DefaultSecurityContextUID:      r.DefaultSecurityContextUID,
-		MetricsSet:                     r.MetricsSet,
-		EnableGMPMonitoring:            r.EnableGMPMonitoring,
-		EnableCIDebugOutput:            r.EnableCIDebugOutput,
-		ImageMetadataProvider:          r.ImageMetadataProvider,
-		NativeSidecarContainersEnabled: r.ManagementClusterCapabilities.Has(capabilities.CapabilityNativeSidecarContainers),
+	cpContext := r.buildControlPlaneContext(ctx, hcp, infraStatus, releaseImageProvider, userReleaseImageProvider)
+
+	if _, exists := hcp.Annotations[hyperv1.DisableIgnitionServerAnnotation]; !exists {
+		r.reconcileEarlyIgnitionBootstrapResources(cpContext)
+	}
+
+	return r.reconcileControlPlaneComponents(hcp, cpContext)
+}
+
+func (r *HostedControlPlaneReconciler) reconcileControlPlaneComponents(hcp *hyperv1.HostedControlPlane, cpContext component.ControlPlaneContext) error {
+	// Reconcile CPOv2 components in three ordered waves:
+	// - Wave 1 (sequential): foundation components and shared-secret/route
+	//   producers (PKI, etcd + shards, featuregate-generator, kube-apiserver,
+	//   ignition-server, endpoint-resolver, metrics-proxy). Running kas here
+	//   populates SharedReconciledSecrets (e.g. service-network-admin-kubeconfig,
+	//   hcco-kubeconfig) before KAS-parallel consumers reconcile in Wave 2.
+	// - Wave 2 (bounded concurrency): all remaining components except router.
+	//   Each goroutine receives an isolated ControlPlaneContext copy with its own
+	//   deep-copied HCP and ApplyProvider while sharing SharedReconciledSecrets
+	//   and SharedReconciledConfigMaps.
+	// - Wave 3 (sequential): router, so its HAProxy config includes all routes
+	//   reconciled in Waves 1 and 2 on the first pass.
+	const maxConcurrentWave2Components = 8
+	var wave1, wave2, wave3 []component.ControlPlaneComponent
+	for _, c := range r.components {
+		switch {
+		case isWave1Component(c.Name()):
+			wave1 = append(wave1, c)
+		case c.Name() == routerv2.ComponentName:
+			wave3 = append(wave3, c)
+		default:
+			wave2 = append(wave2, c)
+		}
 	}
 
 	var errs []error
-	for _, c := range r.components {
+	for _, c := range wave1 {
+		r.Log.Info("Reconciling component", "component_name", c.Name())
+		if err := c.Reconcile(cpContext); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if len(wave2) > 0 {
+		wave2Errs := make([]error, len(wave2))
+		sem := make(chan struct{}, maxConcurrentWave2Components)
+		var wg sync.WaitGroup
+		for i, c := range wave2 {
+			wg.Add(1)
+			go func(idx int, comp component.ControlPlaneComponent) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				r.Log.Info("Reconciling component", "component_name", comp.Name())
+				waveCtx := cpContext
+				waveCtx.HCP = hcp.DeepCopy()
+				waveCtx.ApplyProvider = upsert.NewApplyProvider(r.EnableCIDebugOutput)
+				wave2Errs[idx] = comp.Reconcile(waveCtx)
+			}(i, c)
+		}
+		wg.Wait()
+		for _, err := range wave2Errs {
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	for _, c := range wave3 {
 		r.Log.Info("Reconciling component", "component_name", c.Name())
 		if err := c.Reconcile(cpContext); err != nil {
 			errs = append(errs, err)
@@ -1572,6 +1781,23 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 	}
 
 	return utilerrors.NewAggregate(errs)
+}
+
+func isWave1Component(name string) bool {
+	if name == etcdv2.ComponentName || strings.HasPrefix(name, etcdv2.ComponentName+"-") {
+		return true
+	}
+	switch name {
+	case pkioperatorv2.ComponentName,
+		fgv2.ComponentName,
+		kasv2.ComponentName,
+		ignitionserverv2.ComponentName,
+		endpointresolverv2.ComponentName,
+		metricsproxyv2.ComponentName:
+		return true
+	default:
+		return false
+	}
 }
 
 func IsStorageAndCSIManaged(hostedControlPlane *hyperv1.HostedControlPlane) bool {
@@ -2262,14 +2488,12 @@ func (r *HostedControlPlaneReconciler) reconcileAzurePlatformCerts(ctx context.C
 	return nil
 }
 
-func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hyperv1.HostedControlPlane, infraStatus infra.InfrastructureStatus, createOrUpdate upsert.CreateOrUpdateFN) error {
-	p := pki.NewPKIParams(hcp, infraStatus.APIHost, infraStatus.OAuthHost, infraStatus.KonnectivityHost)
-
+func (r *HostedControlPlaneReconciler) reconcileRootCAAndConfigMap(ctx context.Context, hcp *hyperv1.HostedControlPlane, p *pki.PKIParams, createOrUpdate upsert.CreateOrUpdateFN) (*corev1.Secret, error) {
 	rootCASecret := manifests.RootCASecret(hcp.Namespace)
 	if _, err := createOrUpdate(ctx, r, rootCASecret, func() error {
 		return pki.ReconcileRootCA(rootCASecret, p.OwnerRef)
 	}); err != nil {
-		return fmt.Errorf("failed to reconcile root CA: %w", err)
+		return nil, fmt.Errorf("failed to reconcile root CA: %w", err)
 	}
 
 	var observedDefaultIngressCert *corev1.ConfigMap
@@ -2277,21 +2501,108 @@ func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hy
 		observedDefaultIngressCert = manifests.IngressObservedDefaultIngressCertCA(hcp.Namespace)
 		if err := r.Get(ctx, client.ObjectKeyFromObject(observedDefaultIngressCert), observedDefaultIngressCert); err != nil {
 			if !apierrors.IsNotFound(err) {
-				return fmt.Errorf("failed to get observed default ingress cert: %w", err)
+				return nil, fmt.Errorf("failed to get observed default ingress cert: %w", err)
 			}
 			observedDefaultIngressCert = nil
 		}
 	}
 	namedCertCAs, err := r.getNamedCertificateCAs(ctx, hcp)
 	if err != nil {
-		return fmt.Errorf("failed to get named certificate CAs: %w", err)
+		return nil, fmt.Errorf("failed to get named certificate CAs: %w", err)
 	}
 
 	rootCAConfigMap := manifests.RootCAConfigMap(hcp.Namespace)
 	if _, err := createOrUpdate(ctx, r, rootCAConfigMap, func() error {
 		return pki.ReconcileRootCAConfigMap(rootCAConfigMap, p.OwnerRef, rootCASecret, observedDefaultIngressCert, namedCertCAs...)
 	}); err != nil {
-		return fmt.Errorf("failed to reconcile root CA configmap: %w", err)
+		return nil, fmt.Errorf("failed to reconcile root CA configmap: %w", err)
+	}
+
+	return rootCASecret, nil
+}
+
+func (r *HostedControlPlaneReconciler) reconcileTrustedCABundle(ctx context.Context, hcp *hyperv1.HostedControlPlane, createOrUpdate upsert.CreateOrUpdateFN) (*corev1.ConfigMap, error) {
+	var userCABundles []client.ObjectKey
+	if hcp.Spec.AdditionalTrustBundle != nil {
+		userCABundles = append(userCABundles, client.ObjectKey{Namespace: hcp.Namespace, Name: hcp.Spec.AdditionalTrustBundle.Name})
+	}
+	if hcp.Spec.Configuration != nil && hcp.Spec.Configuration.Proxy != nil && hcp.Spec.Configuration.Proxy.TrustedCA.Name != "" {
+		userCABundles = append(userCABundles, client.ObjectKey{Namespace: hcp.Namespace, Name: hcp.Spec.Configuration.Proxy.TrustedCA.Name})
+	}
+
+	trustedCABundle := manifests.TrustedCABundleConfigMap(hcp.Namespace)
+	if _, err := createOrUpdate(ctx, r, trustedCABundle, func() error {
+		return r.reconcileManagedTrustedCABundle(ctx, trustedCABundle, userCABundles)
+	}); err != nil {
+		return nil, fmt.Errorf("failed to reconcile managed UserCA configMap: %w", err)
+	}
+	return trustedCABundle, nil
+}
+
+func (r *HostedControlPlaneReconciler) reconcileIgnitionCerts(ctx context.Context, hcp *hyperv1.HostedControlPlane, p *pki.PKIParams, createOrUpdate upsert.CreateOrUpdateFN, rootCASecret *corev1.Secret) error {
+	if _, exists := hcp.Annotations[hyperv1.DisableIgnitionServerAnnotation]; exists {
+		return nil
+	}
+	machineConfigServerCert := manifests.MachineConfigServerCert(hcp.Namespace)
+	if _, err := createOrUpdate(ctx, r, machineConfigServerCert, func() error {
+		return pki.ReconcileMachineConfigServerCert(machineConfigServerCert, rootCASecret, p.OwnerRef)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile machine config server cert secret: %w", err)
+	}
+	if hcp.Spec.Platform.Type != hyperv1.IBMCloudPlatform {
+		ignitionServerCert := manifests.IgnitionServerCertSecret(hcp.Namespace)
+		if _, err := createOrUpdate(ctx, r, ignitionServerCert, func() error {
+			return pki.ReconcileIgnitionServerCertSecret(ignitionServerCert, rootCASecret, p.OwnerRef)
+		}); err != nil {
+			return fmt.Errorf("failed to reconcile ignition server cert: %w", err)
+		}
+	}
+	return nil
+}
+
+// reconcilePreInfraPKI reconciles the subset of PKI that does not depend on
+// external load balancer hostnames so etcd, ignition-server, and MCS configs
+// can bootstrap before InfrastructureStatus reports ready.
+func (r *HostedControlPlaneReconciler) reconcilePreInfraPKI(ctx context.Context, hcp *hyperv1.HostedControlPlane, createOrUpdate upsert.CreateOrUpdateFN) error {
+	p := pki.NewPKIParams(hcp, "", "", "")
+
+	rootCASecret, err := r.reconcileRootCAAndConfigMap(ctx, hcp, p, createOrUpdate)
+	if err != nil {
+		return err
+	}
+
+	if err := r.reconcileEtcdCerts(ctx, hcp, p, createOrUpdate); err != nil {
+		return err
+	}
+
+	totalKASClientCABundle := pkimanifests.TotalKASClientCABundle(hcp.Namespace)
+	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(totalKASClientCABundle), totalKASClientCABundle); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to fetch KAS total client CA bundle: %w", err)
+	}
+	if err := r.setupKASClientSigners(ctx, hcp, p, createOrUpdate, rootCASecret, totalKASClientCABundle); err != nil {
+		return err
+	}
+
+	if _, err := r.reconcileTrustedCABundle(ctx, hcp, createOrUpdate); err != nil {
+		return err
+	}
+
+	serviceAccountSigningKeySecret := manifests.ServiceAccountSigningKeySecret(hcp.Namespace)
+	if _, err := createOrUpdate(ctx, r, serviceAccountSigningKeySecret, func() error {
+		return pki.ReconcileServiceAccountSigningKeySecret(serviceAccountSigningKeySecret, p.OwnerRef)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile api server service account key secret: %w", err)
+	}
+
+	return r.reconcileIgnitionCerts(ctx, hcp, p, createOrUpdate, rootCASecret)
+}
+
+func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hyperv1.HostedControlPlane, infraStatus infra.InfrastructureStatus, createOrUpdate upsert.CreateOrUpdateFN) error {
+	p := pki.NewPKIParams(hcp, infraStatus.APIHost, infraStatus.OAuthHost, infraStatus.KonnectivityHost)
+
+	rootCASecret, err := r.reconcileRootCAAndConfigMap(ctx, hcp, p, createOrUpdate)
+	if err != nil {
+		return err
 	}
 
 	if err := r.reconcileEtcdCerts(ctx, hcp, p, createOrUpdate); err != nil {
@@ -2319,19 +2630,9 @@ func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hy
 		}
 	}
 
-	var userCABundles []client.ObjectKey
-	if hcp.Spec.AdditionalTrustBundle != nil {
-		userCABundles = append(userCABundles, client.ObjectKey{Namespace: hcp.Namespace, Name: hcp.Spec.AdditionalTrustBundle.Name})
-	}
-	if hcp.Spec.Configuration != nil && hcp.Spec.Configuration.Proxy != nil && hcp.Spec.Configuration.Proxy.TrustedCA.Name != "" {
-		userCABundles = append(userCABundles, client.ObjectKey{Namespace: hcp.Namespace, Name: hcp.Spec.Configuration.Proxy.TrustedCA.Name})
-	}
-
-	trustedCABundle := manifests.TrustedCABundleConfigMap(hcp.Namespace)
-	if _, err := createOrUpdate(ctx, r, trustedCABundle, func() error {
-		return r.reconcileManagedTrustedCABundle(ctx, trustedCABundle, userCABundles)
-	}); err != nil {
-		return fmt.Errorf("failed to reconcile managed UserCA configMap: %w", err)
+	trustedCABundle, err := r.reconcileTrustedCABundle(ctx, hcp, createOrUpdate)
+	if err != nil {
+		return err
 	}
 
 	if reconcilerpolicy.HCPOAuthEnabled(hcp) {
@@ -2340,13 +2641,8 @@ func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hy
 		}
 	}
 
-	if _, exists := hcp.Annotations[hyperv1.DisableIgnitionServerAnnotation]; !exists {
-		machineConfigServerCert := manifests.MachineConfigServerCert(hcp.Namespace)
-		if _, err := createOrUpdate(ctx, r, machineConfigServerCert, func() error {
-			return pki.ReconcileMachineConfigServerCert(machineConfigServerCert, rootCASecret, p.OwnerRef)
-		}); err != nil {
-			return fmt.Errorf("failed to reconcile machine config server cert secret: %w", err)
-		}
+	if err := r.reconcileIgnitionCerts(ctx, hcp, p, createOrUpdate, rootCASecret); err != nil {
+		return err
 	}
 
 	if err := r.reconcileOLMAndMiscCerts(ctx, hcp, p, createOrUpdate, rootCASecret); err != nil {
@@ -2355,17 +2651,6 @@ func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hy
 
 	if err := r.reconcileNetworkServingCerts(ctx, hcp, p, createOrUpdate, rootCASecret); err != nil {
 		return err
-	}
-
-	if _, exists := hcp.Annotations[hyperv1.DisableIgnitionServerAnnotation]; !exists {
-		if hcp.Spec.Platform.Type != hyperv1.IBMCloudPlatform {
-			ignitionServerCert := manifests.IgnitionServerCertSecret(hcp.Namespace)
-			if _, err := createOrUpdate(ctx, r, ignitionServerCert, func() error {
-				return pki.ReconcileIgnitionServerCertSecret(ignitionServerCert, rootCASecret, p.OwnerRef)
-			}); err != nil {
-				return fmt.Errorf("failed to reconcile ignition server cert: %w", err)
-			}
-		}
 	}
 
 	return r.reconcilePlatformSpecificCerts(ctx, hcp, p, createOrUpdate, rootCASecret)
@@ -2566,6 +2851,23 @@ func (r *HostedControlPlaneReconciler) cleanupClusterNetworkOperatorResources(ct
 	return nil
 }
 
+func (r *HostedControlPlaneReconciler) reconcileEarlyIgnitionBootstrapResources(cpContext component.ControlPlaneContext) {
+	// Seed bootstrap-kubeconfig and platform cloud-config ConfigMaps before CPOv2
+	// components (which gate on etcd/kube-apiserver) so ignition-server can generate
+	// node payloads in parallel with control plane startup. Errors are logged rather
+	// than returned so missing external PKI/secrets never block etcd or KAS startup;
+	// the owning component reconciles these resources normally once ready.
+	if err := kasv2.ReconcileBootstrapKubeconfig(cpContext); err != nil {
+		r.Log.Error(err, "Failed to seed bootstrap-kubeconfig early; will retry via kube-apiserver component")
+	}
+	if err := azureccmv2.ReconcileCloudConfig(cpContext); err != nil {
+		r.Log.Error(err, "Failed to seed azure-cloud-config early; will retry via azure-cloud-controller-manager component")
+	}
+	if err := openstackccmv2.ReconcileCloudConfig(cpContext); err != nil {
+		r.Log.Error(err, "Failed to seed openstack-cloud-config early; will retry via openstack-cloud-controller-manager component")
+	}
+}
+
 func (r *HostedControlPlaneReconciler) reconcileIgnitionServerConfigs(ctx context.Context, hcp *hyperv1.HostedControlPlane, createOrUpdate upsert.CreateOrUpdateFN) error {
 	// Reconcile core ignition config
 	r.Log.Info("Reconciling core ignition config")
@@ -2582,6 +2884,10 @@ func (r *HostedControlPlaneReconciler) reconcileIgnitionServerConfigs(ctx contex
 }
 
 func (r *HostedControlPlaneReconciler) reconcileMachineConfigServerConfig(ctx context.Context, hcp *hyperv1.HostedControlPlane, createOrUpdate upsert.CreateOrUpdateFN) error {
+	if hcp.Status.ControlPlaneEndpoint.Host == "" || hcp.Status.ControlPlaneEndpoint.Port == 0 {
+		return fmt.Errorf("control plane endpoint is not ready yet (host=%q, port=%d)", hcp.Status.ControlPlaneEndpoint.Host, hcp.Status.ControlPlaneEndpoint.Port)
+	}
+
 	rootCA := manifests.RootCASecret(hcp.Namespace)
 	if err := r.Get(ctx, client.ObjectKeyFromObject(rootCA), rootCA); err != nil {
 		return fmt.Errorf("failed to get root ca: %w", err)
