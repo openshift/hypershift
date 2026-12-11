@@ -2,8 +2,8 @@ package oidc
 
 import (
 	"bytes"
-	"crypto"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +14,13 @@ import (
 
 	"github.com/go-jose/go-jose/v3"
 )
+
+// KeyIDFromPublicKeyDER derives the OIDC/JWKS key ID from PKIX DER-encoded
+// public key bytes as base64.RawURLEncoding(SHA256(pubDER)).
+func KeyIDFromPublicKeyDER(pubDER []byte) string {
+	hash := sha256.Sum256(pubDER)
+	return base64.RawURLEncoding.EncodeToString(hash[:])
+}
 
 type OIDCGeneratorParams struct {
 	IssuerURL string
@@ -40,10 +47,7 @@ func GenerateJWKSDocument(params OIDCGeneratorParams) (io.ReadSeeker, error) {
 		return nil, fmt.Errorf("public key is not RSA")
 	}
 
-	hasher := crypto.SHA256.New()
-	hasher.Write(block.Bytes)
-	hash := hasher.Sum(nil)
-	kid := base64.RawURLEncoding.EncodeToString(hash)
+	kid := KeyIDFromPublicKeyDER(block.Bytes)
 
 	var keys []jose.JSONWebKey
 	keys = append(keys, jose.JSONWebKey{

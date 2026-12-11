@@ -172,6 +172,7 @@ func (p AWS) CAPIProviderDeploymentSpec(hcluster *hyperv1.HostedCluster, hcp *hy
 							Secret: &corev1.SecretVolumeSource{
 								DefaultMode: &defaultMode,
 								SecretName:  "service-network-admin-kubeconfig",
+								Optional:    ptr.To(true),
 							},
 						},
 					},

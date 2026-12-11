@@ -153,6 +153,7 @@ const (
 	useRestrictedPodSecurityLabel                              = "io.openshift.hypershift.restricted-psa"
 	defaultToControlPlaneV2Label                               = "io.openshift.hypershift.control-plane-operator.v2-isdefault"
 	controlPlaneOperatorSupportsDeterministicLBLabel           = "io.openshift.hypershift.control-plane-operator-supports-deterministic-lb"
+	tokenMinterSupportsOfflineBootstrapLabel                   = "io.openshift.hypershift.token-minter-supports-offline-bootstrap"
 
 	apiOpenShiftComLabelPrefix = "api.openshift.com/"
 
@@ -1727,6 +1728,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 
 	_, cpoSupportsKASCustomKubeconfig := controlPlaneOperatorImageLabels[controlPlaneOperatorSupportsKASCustomKubeconfigLabel]
 	enableGMPMonitoring := r.effectiveGMPMonitoring(log, hcluster.Spec.Platform.Type, controlPlaneOperatorImageLabels, controlPlaneOperatorImageLabelsResolved)
+	tokenMinterOfflineBootstrapEnabled := tokenMinterSupportsOfflineBootstrap(controlPlaneOperatorImageLabels)
 	_, controlPlaneOperatorAppliesManagementKASNetworkPolicyLabel := controlPlaneOperatorImageLabels[controlPlaneOperatorAppliesManagementKASNetworkPolicyLabel]
 	_, controlPlanePKIOperatorSignsCSRs := controlPlaneOperatorImageLabels[controlPlanePKIOperatorSignsCSRsLabel]
 	// Default to true when labels are unavailable (pull secret outage) — all
@@ -1828,7 +1830,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	report.executeOrBlock("OperatorDeployments", func() error {
 		return r.reconcileOperatorDeployments(ctx, createOrUpdate, hcluster, hcp, controlPlaneNamespace, p,
 			controlPlaneOperatorImage, utilitiesImage,
-			cpoHasUtilities, enableGMPMonitoring, r.CertRotationScale, releaseImage, releaseImageVersion, releaseProvider)
+			cpoHasUtilities, enableGMPMonitoring, tokenMinterOfflineBootstrapEnabled, r.CertRotationScale, releaseImage, releaseImageVersion, releaseProvider)
 	})
 
 	report.executeOrBlock("RBACAndPolicies", func() error {
@@ -2006,7 +2008,7 @@ func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Conte
 	hcluster *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane, controlPlaneNamespace *corev1.Namespace,
 	p platform.Platform,
 	controlPlaneOperatorImage, utilitiesImage string,
-	cpoHasUtilities, enableGMPMonitoring bool, certRotationScale time.Duration,
+	cpoHasUtilities, enableGMPMonitoring, tokenMinterOfflineBootstrapEnabled bool, certRotationScale time.Duration,
 	releaseImage *releaseinfo.ReleaseImage,
 	releaseImageVersion semver.Version,
 	releaseProvider releaseinfo.ProviderWithOpenShiftImageRegistryOverrides,
@@ -2028,17 +2030,18 @@ func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Conte
 
 	metricsSet := r.effectiveMetricsSet(hcluster.Spec.Monitoring)
 	cpContext := controlplanecomponent.ControlPlaneContext{
-		Context:                   ctx,
-		Client:                    r.Client,
-		ApplyProvider:             upsert.NewApplyProvider(r.EnableCIDebugOutput),
-		HCP:                       hcp,
-		SetDefaultSecurityContext: r.SetDefaultSecurityContext,
-		DefaultSecurityContextUID: securityContextUID,
-		EnableCIDebugOutput:       r.EnableCIDebugOutput,
-		MetricsSet:                metricsSet,
-		EnableGMPMonitoring:       enableGMPMonitoring,
-		ReleaseImageProvider:      imageProvider,
-		OmitOwnerReference:        true,
+		Context:                            ctx,
+		Client:                             r.Client,
+		ApplyProvider:                      upsert.NewApplyProvider(r.EnableCIDebugOutput),
+		HCP:                                hcp,
+		SetDefaultSecurityContext:          r.SetDefaultSecurityContext,
+		DefaultSecurityContextUID:          securityContextUID,
+		EnableCIDebugOutput:                r.EnableCIDebugOutput,
+		MetricsSet:                         metricsSet,
+		EnableGMPMonitoring:                enableGMPMonitoring,
+		TokenMinterOfflineBootstrapEnabled: tokenMinterOfflineBootstrapEnabled,
+		ReleaseImageProvider:               imageProvider,
+		OmitOwnerReference:                 true,
 	}
 
 	if err := r.reconcileControlPlaneOperator(cpContext, createOrUpdate, hcluster,
@@ -5894,10 +5897,6 @@ func oidcDocumentGenerators() map[string]oidc.OIDCDocumentGeneratorFunc {
 }
 
 func (r *HostedClusterReconciler) reconcileAWSOIDCDocuments(ctx context.Context, log logr.Logger, hcluster *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) error {
-	if hcp.Status.KubeConfig == nil {
-		return nil
-	}
-
 	// Skip creating documents if a service account signer key was set. Although technically it is possible for us
 	// to use a specified service account signing key and still create discovery documents, the presence of the
 	// signing key is what will indicate that the documents are generated and stored elsewhere.
@@ -5911,10 +5910,6 @@ func (r *HostedClusterReconciler) reconcileAWSOIDCDocuments(ctx context.Context,
 		return nil
 	}
 
-	if r.OIDCStorageProviderS3BucketName == "" || r.S3Client == nil {
-		return errors.New("hypershift wasn't configured with a S3 bucket or credentials, this makes it unable to set up OIDC for AWS clusters. Please install hypershift with the --oidc-storage-provider-s3-bucket-name, --oidc-storage-provider-s3-region and --oidc-storage-provider-s3-credentials flags set. The bucket must pre-exist and the credentials must be authorized to write into it")
-	}
-
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: hcp.Namespace,
@@ -5922,7 +5917,15 @@ func (r *HostedClusterReconciler) reconcileAWSOIDCDocuments(ctx context.Context,
 		},
 	}
 	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(secret), secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Info("sa-signing-key secret not yet available, will retry", "secret", client.ObjectKeyFromObject(secret))
+			return nil
+		}
 		return fmt.Errorf("failed to get controlplane service account signing key %q: %w", client.ObjectKeyFromObject(secret), err)
+	}
+
+	if r.OIDCStorageProviderS3BucketName == "" || r.S3Client == nil {
+		return errors.New("hypershift wasn't configured with a S3 bucket or credentials, this makes it unable to set up OIDC for AWS clusters. Please install hypershift with the --oidc-storage-provider-s3-bucket-name, --oidc-storage-provider-s3-region and --oidc-storage-provider-s3-credentials flags set. The bucket must pre-exist and the credentials must be authorized to write into it")
 	}
 
 	if !sets.StringKeySet(secret.Data).HasAll(serviceSignerPublicKey) {
@@ -6582,6 +6585,10 @@ func (r *HostedClusterReconciler) effectiveGMPMonitoring(log logr.Logger, platfo
 		return false
 	}
 	return true
+}
+
+func tokenMinterSupportsOfflineBootstrap(controlPlaneOperatorImageLabels map[string]string) bool {
+	return controlPlaneOperatorImageLabels[tokenMinterSupportsOfflineBootstrapLabel] == "true"
 }
 
 // reconcileSREMetricsConfig loads the SRE metrics configuration (avoids parsing if the content is the same)

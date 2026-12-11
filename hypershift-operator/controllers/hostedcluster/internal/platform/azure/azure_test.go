@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -1111,6 +1112,11 @@ func TestCAPIProviderDeploymentSpec(t *testing.T) {
 
 			if diff := cmp.Diff(managerContainer.Args, tc.expectedArgs); diff != "" {
 				t.Errorf("args differ (-got +want):\n%s", diff)
+			}
+
+			idx := slices.IndexFunc(spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "svc-kubeconfig" })
+			if idx < 0 || spec.Template.Spec.Volumes[idx].Secret == nil || !ptr.Deref(spec.Template.Spec.Volumes[idx].Secret.Optional, false) {
+				t.Fatalf("expected optional svc-kubeconfig secret volume in %v", spec.Template.Spec.Volumes)
 			}
 		})
 	}

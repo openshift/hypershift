@@ -250,6 +250,7 @@ func (a OpenStack) CAPIProviderDeploymentSpec(hcluster *hyperv1.HostedCluster, h
 							Secret: &corev1.SecretVolumeSource{
 								DefaultMode: &defaultMode,
 								SecretName:  "service-network-admin-kubeconfig",
+								Optional:    ptr.To(true),
 							},
 						},
 					},
