@@ -146,10 +146,10 @@ func eventTTLMatches(got, want string) (bool, error) {
 
 // eventTTLMinutesInCRDSchema reports whether the installed HostedCluster CRD exposes
 // spec.operatorConfiguration.kubeAPIServer.eventTTLMinutes. The field is gated on
-// KubeAPIServerEventTTL, so the HyperShift Operator only installs it in the
-// TechPreviewNoUpgrade CRD variant. On a Default management cluster the field is absent from the
-// schema and the API server silently prunes it from any write, which would otherwise leave these
-// tests waiting for a propagation that can never happen.
+// KubeAPIServerEventTTL, which is enabled in every feature set from 5.2 onwards and only in
+// TechPreviewNoUpgrade before that. Where the field is absent from the schema the API server
+// silently prunes it from any write, which would otherwise leave these tests waiting for a
+// propagation that can never happen.
 func eventTTLMinutesInCRDSchema(tc *internal.TestContext) (bool, error) {
 	crd := &apiextensionsv1.CustomResourceDefinition{}
 	if err := tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{Name: hostedClusterCRDName}, crd); err != nil {
@@ -480,9 +480,18 @@ func EventTTLPropagationTest(getTestCtx internal.TestContextGetter) {
 			supported, err := eventTTLMinutesInCRDSchema(tc)
 			Expect(err).NotTo(HaveOccurred())
 			if !supported {
-				Skip("spec.operatorConfiguration.kubeAPIServer.eventTTLMinutes is gated on KubeAPIServerEventTTL " +
-					"and is absent from the installed HostedCluster CRD. Set HYPERSHIFT_FEATURESET=TechPreviewNoUpgrade " +
-					"on the HyperShift operator to enable it.")
+				// Below 5.2 the gate is TechPreviewNoUpgrade-only, so a lane that installs the
+				// operator with the Default feature set legitimately has no such field and the
+				// right outcome is still a skip. This test image is consumed by release-branch
+				// presubmits, so that case is live, not hypothetical.
+				tc.SkipIfVersionBelow(v2util.Version52)
+
+				// From 5.2 the gate is enabled in every feature set, so an absent field no
+				// longer means "this lane does not have the gate". It means the gate was
+				// reverted or the CRDs were not regenerated, which the lane should report
+				// rather than skip past.
+				Fail("spec.operatorConfiguration.kubeAPIServer.eventTTLMinutes is missing from the installed HostedCluster CRD. " +
+					"KubeAPIServerEventTTL is enabled in Default from 5.2, so the gate was reverted or the CRDs were not regenerated.")
 			}
 
 			if hc.Spec.OperatorConfiguration != nil && hc.Spec.OperatorConfiguration.KubeAPIServer.EventTTLMinutes != 0 {
