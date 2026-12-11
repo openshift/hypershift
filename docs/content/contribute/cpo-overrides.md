@@ -39,6 +39,7 @@ The top-level `platforms` section contains platform-specific configurations. Cur
 
 - **`aws`**: Amazon Web Services
 - **`azure`**: Microsoft Azure
+- **`gcp`**: Google Cloud Platform
 
 Each platform section is optional. If a platform is not configured, the default CPO image from the OpenShift release will be used.
 
