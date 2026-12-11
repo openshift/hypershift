@@ -3139,9 +3139,9 @@ spec:
                         restore mapping is rejected so a control plane cannot boot
                         with partial data'
                       rule: '!has(self.shards) || (has(self.storage.restoreSnapshotURL)
-                        ? self.shards.all(s, !has(s.storage) || s.storage.type ==
-                        ''EmptyDir'' || has(s.restoreSnapshotURL)) : self.shards.all(s,
-                        !has(s.restoreSnapshotURL)))'
+                        ? self.shards.all(s, has(s.restoreSnapshotURL) || (has(s.storage)
+                        ? s.storage.type == ''EmptyDir'' : self.storage.type == ''EmptyDir''))
+                        : self.shards.all(s, !has(s.restoreSnapshotURL)))'
                   managementType:
                     description: |-
                       managementType defines how the etcd cluster is managed.

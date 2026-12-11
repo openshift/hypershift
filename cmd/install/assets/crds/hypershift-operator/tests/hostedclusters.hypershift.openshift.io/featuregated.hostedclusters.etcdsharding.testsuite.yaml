@@ -1120,7 +1120,7 @@ tests:
             type: Route
             route: {}
     expectedError: "restoreSnapshotURL must be a valid URL with scheme https and a non-empty authority"
-  - name: When restoreSnapshotURL has a bare https:// scheme with no authority it should fail
+  - name: When the default restoreSnapshotURL has a bare https:// scheme with no authority it should fail
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: HostedCluster
@@ -1135,16 +1135,7 @@ tests:
               persistentVolume:
                 size: 8Gi
               restoreSnapshotURL:
-              - "https://example.com/default.db"
-            shards:
-            - name: events
-              replicas: 1
-              resources:
-              - apiGroup: ""
-                resource: events
-              storage:
-                type: PersistentVolume
-              restoreSnapshotURL: "https://"
+              - "https://"
         platform:
           type: AWS
         pullSecret:
@@ -1624,6 +1615,108 @@ tests:
               storage:
                 type: PersistentVolume
               restoreSnapshotURL: "https://example.com/leases.db"
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+  - name: When a shard without explicit storage lacks a restore URL it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume:
+                size: 8Gi
+              restoreSnapshotURL:
+              - "https://example.com/default.db"
+            shards:
+            - name: events
+              replicas: 1
+              resources:
+              - apiGroup: ""
+                resource: events
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          aescbc:
+            activeKey:
+              name: key
+          type: aescbc
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "restoreSnapshotURL must be set on every persistent shard"
+  - name: When a shard without explicit storage has a restore URL it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns:
+          baseDomain: example.com
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume:
+                size: 8Gi
+              restoreSnapshotURL:
+              - "https://example.com/default.db"
+            shards:
+            - name: events
+              replicas: 1
+              resources:
+              - apiGroup: ""
+                resource: events
+              restoreSnapshotURL: "https://example.com/events.db"
         platform:
           type: AWS
         pullSecret:

@@ -2163,7 +2163,7 @@ type EtcdSpec struct {
 // ManagedEtcdSpec specifies the behavior of an etcd cluster managed by
 // HyperShift.
 // +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdSharding,rule="has(oldSelf.shards) == has(self.shards)",message="shards cannot be added or removed after creation"
-// +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdSharding,rule="!has(self.shards) || (has(self.storage.restoreSnapshotURL) ? self.shards.all(s, !has(s.storage) || s.storage.type == 'EmptyDir' || has(s.restoreSnapshotURL)) : self.shards.all(s, !has(s.restoreSnapshotURL)))",message="when shards are configured, restoreSnapshotURL must be set on every persistent shard (or none of them): an incomplete restore mapping is rejected so a control plane cannot boot with partial data"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdSharding,rule="!has(self.shards) || (has(self.storage.restoreSnapshotURL) ? self.shards.all(s, has(s.restoreSnapshotURL) || (has(s.storage) ? s.storage.type == 'EmptyDir' : self.storage.type == 'EmptyDir')) : self.shards.all(s, !has(s.restoreSnapshotURL)))",message="when shards are configured, restoreSnapshotURL must be set on every persistent shard (or none of them): an incomplete restore mapping is rejected so a control plane cannot boot with partial data"
 type ManagedEtcdSpec struct {
 	// storage specifies how etcd data is persisted.
 	// +required
