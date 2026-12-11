@@ -176,14 +176,22 @@ func addRebuildCacheTrigger(deployment *appsv1.Deployment, catalogSource string)
 	if !ok {
 		return nil
 	}
-	var triggers []imageTrigger
+	// Decode the existing entries as opaque JSON so fields this code does not model pass through
+	// byte-for-byte. The image-trigger controller writes back lastTriggeredImage (and entries may
+	// carry paused), and a typed round-trip would silently drop them; only the one entry we add is
+	// typed.
+	var triggers []json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &triggers); err != nil {
 		return fmt.Errorf("failed to parse %s annotation: %w", imageTriggersAnnotation, err)
 	}
-	triggers = append(triggers, imageTrigger{
+	entry, err := json.Marshal(imageTrigger{
 		From:      imageTriggerFrom{Kind: "ImageStreamTag", Name: "catalogs:" + catalogSource},
 		FieldPath: fmt.Sprintf(`spec.template.spec.initContainers[?(@.name=="%s")].image`, rebuildCacheContainerName),
 	})
+	if err != nil {
+		return fmt.Errorf("failed to marshal rebuild-cache trigger entry: %w", err)
+	}
+	triggers = append(triggers, entry)
 	out, err := json.Marshal(triggers)
 	if err != nil {
 		return fmt.Errorf("failed to marshal %s annotation: %w", imageTriggersAnnotation, err)
