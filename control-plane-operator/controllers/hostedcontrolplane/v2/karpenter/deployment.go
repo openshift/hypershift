@@ -1,6 +1,8 @@
 package karpenter
 
 import (
+	"time"
+
 	hyperkarpenterv1 "github.com/openshift/hypershift/api/karpenter/v1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	component "github.com/openshift/hypershift/support/controlplane-component"
@@ -35,6 +37,13 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 				Value: hcp.Spec.InfraID,
 			},
 		)
+		// Karpenter rejects non-positive registration timeouts, so only pass positive values.
+		if timeout, err := time.ParseDuration(hcp.Spec.Autoscaling.MaxNodeProvisionTime); err == nil && timeout > 0 {
+			c.Env = append(c.Env, corev1.EnvVar{
+				Name:  "REGISTRATION_TIMEOUT",
+				Value: hcp.Spec.Autoscaling.MaxNodeProvisionTime,
+			})
+		}
 		proxy.SetEnvVars(&c.Env)
 		// Override the image if specified in the HCP annotations.
 		karpenterProviderAWSOverride, exists := hcp.Annotations[hyperkarpenterv1.KarpenterProviderAWSImage]
