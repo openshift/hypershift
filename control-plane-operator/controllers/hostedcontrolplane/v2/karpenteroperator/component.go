@@ -26,6 +26,7 @@ type KarpenterOperatorOptions struct {
 	IgnitionEndpoint                   string
 	StandaloneKarpenterOperatorEnabled bool
 	RegistryOverrides                  map[string]string
+	OpenShiftRegistryOverrides         map[string][]string
 }
 
 // IsRequestServing implements controlplanecomponent.ComponentOptions.
