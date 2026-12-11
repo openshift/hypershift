@@ -269,8 +269,12 @@ func TestAdaptCatalogDeployment(t *testing.T) {
 		// existingRegistryImage, when set, seeds an already-created catalog Deployment whose registry
 		// container carries the ImageStream-resolved image, exercising the existing-Deployment branch.
 		existingRegistryImage string
-		// expectedImage is the image every opm container should end up with.
+		// expectedImage is the image the rebuild-cache container should end up with.
 		expectedImage string
+		// expectImagePropagation is whether the resolved image is also propagated to the registry and
+		// extract-content containers (true on the override and existing-Deployment paths; false on the
+		// first ImageStream reconcile, where the image stays empty and only the trigger resolves it).
+		expectImagePropagation bool
 		// expectTriggerAnnotation is whether the imagestream trigger annotation should survive.
 		expectTriggerAnnotation bool
 	}{
@@ -282,12 +286,25 @@ func TestAdaptCatalogDeployment(t *testing.T) {
 				hyperv1.CertifiedOperatorsCatalogImageAnnotation: overrideImage,
 			},
 			expectedImage:           overrideImage,
+			expectImagePropagation:  true,
 			expectTriggerAnnotation: false,
 		},
 		{
 			name:                    "When no override annotations are set, it should carry the existing ImageStream-resolved image into every opm container and extend the imagestream trigger to rebuild-cache",
 			existingRegistryImage:   resolvedImage,
 			expectedImage:           resolvedImage,
+			expectImagePropagation:  true,
+			expectTriggerAnnotation: true,
+		},
+		{
+			// First ImageStream reconcile on cluster creation: no override annotations and no existing
+			// Deployment yet, so getCatalogImagesOverrides returns no image and the Get finds nothing.
+			// rebuild-cache must stay on the from:imagestream placeholder, and addRebuildCacheTrigger is
+			// the only thing that makes its image resolvable in-cluster — a regression there (early
+			// return, wrong fieldPath/tag) would surface as a pod pulling an image named "from:imagestream".
+			name:                    "When there is neither an override nor an existing Deployment, it should leave rebuild-cache on the placeholder and still add its imagestream trigger",
+			expectedImage:           imageStreamPlaceholder,
+			expectImagePropagation:  false,
 			expectTriggerAnnotation: true,
 		},
 	}
@@ -317,8 +334,10 @@ func TestAdaptCatalogDeployment(t *testing.T) {
 				HCP:     hcp,
 			}
 
-			// Seed an existing catalog Deployment whose registry container already carries the
-			// ImageStream-resolved image, mirroring what the imagestream trigger produces in-cluster.
+			// The non-override paths look up the existing catalog Deployment, so always wire a client;
+			// seed it with a Deployment whose registry carries the ImageStream-resolved image only when
+			// the case wants the existing-Deployment branch, and leave it empty for the first reconcile.
+			clientBuilder := fake.NewClientBuilder().WithScheme(api.Scheme)
 			if tc.existingRegistryImage != "" {
 				existingDeployment := &appsv1.Deployment{
 					ObjectMeta: metav1.ObjectMeta{
@@ -335,27 +354,19 @@ func TestAdaptCatalogDeployment(t *testing.T) {
 						},
 					},
 				}
-				cpContext.Client = fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(existingDeployment).Build()
+				clientBuilder = clientBuilder.WithObjects(existingDeployment)
 			}
+			cpContext.Client = clientBuilder.Build()
 
 			c := &catalogOptions{capabilityImageStream: true}
 
 			err = c.adaptCatalogDeployment(cpContext, deployment)
 			g.Expect(err).ToNot(HaveOccurred())
 
-			// The resolved image should be applied to the registry, extract-content and rebuild-cache
-			// containers so they all run the same catalog image.
-			registry := podspec.FindContainer("registry", deployment.Spec.Template.Spec.Containers)
-			g.Expect(registry).ToNot(BeNil())
-			g.Expect(registry.Image).To(Equal(tc.expectedImage))
-
 			initContainers := deployment.Spec.Template.Spec.InitContainers
-			extractContent := podspec.FindContainer("extract-content", initContainers)
-			g.Expect(extractContent).ToNot(BeNil())
-			g.Expect(extractContent.Image).To(Equal(tc.expectedImage))
 
 			// adaptCatalogDeployment builds the rebuild-cache init container in Go (shared across the
-			// three catalog assets): it should exist, carry the resolved image, run after
+			// three catalog assets): it should exist, carry the expected image, run after
 			// extract-content, and mount the catalog content plus its own writable /tmp.
 			rebuildCache := podspec.FindContainer(rebuildCacheContainerName, initContainers)
 			g.Expect(rebuildCache).ToNot(BeNil(), "rebuild-cache init container should be added")
@@ -378,6 +389,19 @@ func TestAdaptCatalogDeployment(t *testing.T) {
 				Name:         rebuildCacheTmpVolumeName,
 				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 			}))
+
+			// The override and existing-Deployment paths propagate the resolved image to the registry and
+			// extract-content containers too, so all opm containers run the same image. On the first
+			// ImageStream reconcile there is no image to propagate: rebuild-cache stays on the placeholder
+			// (asserted above) and the trigger annotation is what resolves it in-cluster.
+			if tc.expectImagePropagation {
+				registry := podspec.FindContainer("registry", deployment.Spec.Template.Spec.Containers)
+				g.Expect(registry).ToNot(BeNil())
+				g.Expect(registry.Image).To(Equal(tc.expectedImage))
+				extractContent := podspec.FindContainer("extract-content", initContainers)
+				g.Expect(extractContent).ToNot(BeNil())
+				g.Expect(extractContent.Image).To(Equal(tc.expectedImage))
+			}
 
 			// An override image must drop the imagestream trigger annotation so it is not overwritten
 			// by the imagestream controller, while the ImageStream flow must preserve it and extend it
