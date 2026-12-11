@@ -1,18 +1,17 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-package runtime
+package transport
 
 import (
 	"crypto/tls"
 	"net"
 	"net/http"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
-var defaultHTTPClient *http.Client
+// DefaultHTTPClient is the default configured http.Client used by all clients.
+var DefaultHTTPClient *http.Client
 
 func init() {
 	defaultTransport := &http.Transport{
@@ -31,15 +30,14 @@ func init() {
 			MinVersion:    tls.VersionTLS12,
 			Renegotiation: tls.RenegotiateFreelyAsClient,
 		},
+		HTTP2: &http.HTTP2Config{
+			// if the connection has been idle for 10 seconds, send a ping frame for a health check
+			SendPingTimeout: 10 * time.Second,
+			// if there's no response to the ping within the timeout, the connection will be closed
+			PingTimeout: 5 * time.Second,
+		},
 	}
-	// TODO: evaluate removing this once https://github.com/golang/go/issues/59690 has been fixed
-	if http2Transport, err := http2.ConfigureTransports(defaultTransport); err == nil {
-		// if the connection has been idle for 10 seconds, send a ping frame for a health check
-		http2Transport.ReadIdleTimeout = 10 * time.Second
-		// if there's no response to the ping within the timeout, the connection will be closed
-		http2Transport.PingTimeout = 5 * time.Second
-	}
-	defaultHTTPClient = &http.Client{
+	DefaultHTTPClient = &http.Client{
 		Transport: defaultTransport,
 	}
 }
