@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 69463cb535472f9855c495c4c8c7b8e86693ff70d58fd35623f9fdb78afd1da3
+    hypershift.openshift.io/desired-state-hash: 35676982f2938c645f036a81f84b953b0da85ce22d7997b627a1f3052e01c30d
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: etcd
