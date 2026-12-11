@@ -982,20 +982,12 @@ func (opts *RawCreateOptions) validateArchAndFeatureSet() error {
 }
 
 func (opts *RawCreateOptions) validateCapabilities() error {
-	acceptedValues := sets.NewString(
-		string(hyperv1.ImageRegistryCapability),
-		string(hyperv1.OpenShiftSamplesCapability),
-		string(hyperv1.InsightsCapability),
-		string(hyperv1.BaremetalCapability),
-		string(hyperv1.ConsoleCapability),
-		string(hyperv1.NodeTuningCapability),
-		string(hyperv1.IngressCapability),
-	)
-	for _, capability := range opts.DisableClusterCapabilities {
-		if !acceptedValues.Has(capability) {
-			return fmt.Errorf("unknown disabled capability: %s, accepted values are: %v", capability, acceptedValues.List())
-		}
+	// The accepted disabled-capability values and their validation are shared with the Azure
+	// infra create command via cmd/util so both commands stay in sync.
+	if err := util.ValidateDisabledClusterCapabilities(opts.DisableClusterCapabilities); err != nil {
+		return err
 	}
+	acceptedValues := sets.NewString(util.SupportedDisabledClusterCapabilities...)
 	for _, capability := range opts.EnableClusterCapabilities {
 		if !acceptedValues.Has(capability) {
 			return fmt.Errorf("unknown enabled capability: %s, accepted values are: %v", capability, acceptedValues.List())
