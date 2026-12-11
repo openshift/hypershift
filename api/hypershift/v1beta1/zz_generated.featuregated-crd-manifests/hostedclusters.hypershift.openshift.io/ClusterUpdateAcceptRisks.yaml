@@ -3708,6 +3708,22 @@ spec:
                         required:
                         - name
                         type: object
+                      disableDefaultIngressController:
+                        description: |-
+                          disableDefaultIngressController when true prevents HyperShift from creating
+                          the default catch-all IngressController in the hosted cluster.
+                          The Ingress capability must still be enabled for the guest ingress operator to run.
+                          This field only prevents creation; it does not delete an existing default IngressController.
+                          When unset or false, the default IngressController is deployed.
+
+                          The field is a creation-time decision for the platform that creates the
+                          HostedCluster: once the default IngressController has been deployed (field
+                          unset or false), the field cannot be set to true anymore, because the
+                          existing controller may already accept customer routes and its
+                          reconciliation (including the default certificate) must continue. It may
+                          only change from true to false (or be unset), which deploys the default
+                          IngressController if it does not exist yet.
+                        type: boolean
                       endpointPublishingStrategy:
                         description: |-
                           endpointPublishingStrategy is used to publish the default ingress controller endpoints.
@@ -7221,6 +7237,10 @@ spec:
                 || !has(self.platform.aws) || self.operatorConfiguration.csiDriverOperator.aws.initialKMSKeyARN.split('':'').size()
                 < 4 || self.operatorConfiguration.csiDriverOperator.aws.initialKMSKeyARN.split('':'')[3]
                 == self.platform.aws.region'
+            - message: disableDefaultIngressController cannot be set to true once
+                unset or false; it may only change from true to false
+              rule: '!self.?operatorConfiguration.?ingressOperator.?disableDefaultIngressController.orValue(false)
+                || oldSelf.?operatorConfiguration.?ingressOperator.?disableDefaultIngressController.orValue(false)'
           status:
             description: status is the latest observed status of the HostedCluster.
             properties:

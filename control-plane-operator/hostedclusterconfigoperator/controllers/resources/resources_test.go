@@ -4448,7 +4448,77 @@ func TestIsServiceAccountPullSecretsControllerDisabled(t *testing.T) {
 	}
 }
 
-func TestReconcileRegistryAndIngress_ServiceAccountPullSecretsController(t *testing.T) {
+func TestReconciler_ReconcileRegistryAndIngress(t *testing.T) {
+	t.Parallel()
+
+	t.Run("disableDefaultIngressController", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name                            string
+			disableDefaultIngressController bool
+			expectIngressController         bool
+		}{
+			{name: "When the knob is unset, it should create the default IngressController", disableDefaultIngressController: false, expectIngressController: true},
+			{name: "When the knob is true, it should not create the default IngressController", disableDefaultIngressController: true, expectIngressController: false},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				g := NewWithT(t)
+
+				registryConfig := manifests.Registry()
+				guestClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(registryConfig).Build()
+				cpClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+
+				hcp := &hyperv1.HostedControlPlane{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-hcp-ns"},
+					Spec: hyperv1.HostedControlPlaneSpec{
+						Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+						OperatorConfiguration: &hyperv1.OperatorConfiguration{
+							IngressOperator: &hyperv1.IngressOperatorSpec{
+								DisableDefaultIngressController: tt.disableDefaultIngressController,
+							},
+						},
+					},
+				}
+
+				r := &reconciler{
+					client:                 guestClient,
+					cpClient:               cpClient,
+					CreateOrUpdateProvider: &simpleCreateOrUpdater{},
+					platformType:           hyperv1.AWSPlatform,
+					hcpNamespace:           "test-hcp-ns",
+				}
+				ingressCert := cpomanifests.IngressCert(hcp.Namespace)
+				ingressCert.Data = map[string][]byte{
+					corev1.TLSCertKey:       []byte("test-cert"),
+					corev1.TLSPrivateKeyKey: []byte("test-key"),
+				}
+				g.Expect(cpClient.Create(t.Context(), ingressCert)).To(Succeed())
+
+				log := zapr.NewLogger(zaptest.NewLogger(t))
+				errs := r.reconcileRegistryAndIngress(t.Context(), hcp, log)
+				g.Expect(errs).To(BeEmpty())
+
+				icList := &operatorv1.IngressControllerList{}
+				g.Expect(guestClient.List(t.Context(), icList)).To(Succeed())
+				if tt.expectIngressController {
+					g.Expect(icList.Items).ToNot(BeEmpty())
+				} else {
+					g.Expect(icList.Items).To(BeEmpty())
+				}
+			})
+		}
+	})
+
+	t.Run("serviceAccountPullSecretsController", func(t *testing.T) {
+		testReconcileRegistryAndIngress_ServiceAccountPullSecretsController(t)
+	})
+}
+
+func testReconcileRegistryAndIngress_ServiceAccountPullSecretsController(t *testing.T) {
 	t.Parallel()
 
 	hcpNamespace := "test-hcp-ns"

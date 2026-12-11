@@ -783,12 +783,7 @@ func (r *reconciler) reconcileRegistryAndIngress(ctx context.Context, hcp *hyper
 		}
 	}
 
-	if capabilities.IsIngressCapabilityEnabled(hcp.Spec.Capabilities) {
-		log.Info("reconciling ingress controller")
-		if err := r.reconcileIngressController(ctx, hcp); err != nil {
-			errs = append(errs, fmt.Errorf("failed to reconcile ingress controller: %w", err))
-		}
-	}
+	errs = append(errs, r.reconcileIngressControllerIfEnabled(ctx, hcp, log)...)
 
 	log.Info("reconciling oauth client secrets")
 	if err := r.reconcileAuthOIDC(ctx, hcp); err != nil {
@@ -1170,6 +1165,24 @@ func (r *reconciler) reconcileRBAC(ctx context.Context, hcp *hyperv1.HostedContr
 		IngressEnabled: capabilities.IsIngressCapabilityEnabled(hcp.Spec.Capabilities),
 		IsAROHCP:       azureutil.IsAroHCPByHCP(hcp),
 	})
+}
+
+// reconcileIngressControllerIfEnabled reconciles the default IngressController when the Ingress
+// capability is enabled and the default IngressController is not disabled via the
+// operatorConfiguration. The whole block is extracted from reconcileRegistryAndIngress to keep
+// its cyclomatic complexity within the lint threshold.
+func (r *reconciler) reconcileIngressControllerIfEnabled(ctx context.Context, hcp *hyperv1.HostedControlPlane, log logr.Logger) []error {
+	if !capabilities.IsIngressCapabilityEnabled(hcp.Spec.Capabilities) ||
+		(hcp.Spec.OperatorConfiguration != nil &&
+			hcp.Spec.OperatorConfiguration.IngressOperator != nil &&
+			hcp.Spec.OperatorConfiguration.IngressOperator.DisableDefaultIngressController) {
+		return nil
+	}
+	log.Info("reconciling ingress controller")
+	if err := r.reconcileIngressController(ctx, hcp); err != nil {
+		return []error{fmt.Errorf("failed to reconcile ingress controller: %w", err)}
+	}
+	return nil
 }
 
 func (r *reconciler) reconcileIngressController(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
