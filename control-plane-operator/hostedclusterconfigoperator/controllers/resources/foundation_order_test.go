@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -54,6 +55,7 @@ func TestReconcile(t *testing.T) {
 		for index, key := range keys {
 			failures[key] = fmt.Errorf("foundation failure %d", index)
 		}
+		var traceMu sync.Mutex
 		var attempts []string
 		var operations []string
 		hcp := fakeHCP()
@@ -77,7 +79,9 @@ func TestReconcile(t *testing.T) {
 		}
 		recyclerFailure, buildFailure, projectFailure := errors.New("recycler failure"), errors.New("observed Build failure"), errors.New("observed Project failure")
 		guestClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(initialObjects...).WithStatusSubresource(&configv1.Infrastructure{}).WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, target client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
+			traceMu.Lock()
 			operations = append(operations, fmt.Sprintf("get hosted %T %s/%s", object, key.Namespace, key.Name))
+			traceMu.Unlock()
 			return target.Get(ctx, key, object, opts...)
 		}}).Build()
 		controlPlaneClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(controlPlaneObjects...).WithStatusSubresource(&hyperv1.HostedControlPlane{}).Build()
@@ -90,12 +94,14 @@ func TestReconcile(t *testing.T) {
 			ImageMetaDataProvider: &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProviderHCCO{},
 			CreateOrUpdateProvider: foundationUpserter{func(ctx context.Context, guest client.Client, obj client.Object, mutate controllerutil.MutateFn) (controllerutil.OperationResult, error) {
 				key := fmt.Sprintf("%T/%s", obj, obj.GetName())
-				attempts = append(attempts, key)
 				cluster := "hosted"
 				if guest == controlPlaneClient {
 					cluster = "control-plane"
 				}
+				traceMu.Lock()
+				attempts = append(attempts, key)
 				operations = append(operations, fmt.Sprintf("upsert %s %T %s/%s", cluster, obj, obj.GetNamespace(), obj.GetName()))
+				traceMu.Unlock()
 				if cluster == "hosted" && client.ObjectKeyFromObject(obj) == client.ObjectKeyFromObject(manifests.RecyclerServiceAccount()) {
 					if _, ok := obj.(*corev1.ServiceAccount); ok {
 						return controllerutil.OperationResultNone, recyclerFailure

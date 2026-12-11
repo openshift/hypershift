@@ -69,15 +69,21 @@ import (
 
 type testClient struct {
 	client.Client
+	mu              sync.Mutex
 	createCount     int
 	getErrorCount   int
 	randomGetErrors bool
 }
 
-var randomSource = rand.New(rand.NewSource(time.Now().UnixNano()))
+var (
+	randomSourceMu sync.Mutex
+	randomSource   = rand.New(rand.NewSource(time.Now().UnixNano()))
+)
 
 func (c *testClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	c.mu.Lock()
 	c.createCount++
+	c.mu.Unlock()
 	return c.Client.Create(ctx, obj, opts...)
 }
 
@@ -137,8 +143,13 @@ func shouldNotError(key client.ObjectKey) bool {
 
 func (c *testClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if c.randomGetErrors && !shouldNotError(key) {
-		if randomSource.Int()%3 == 0 {
+		randomSourceMu.Lock()
+		shouldFail := randomSource.Int()%3 == 0
+		randomSourceMu.Unlock()
+		if shouldFail {
+			c.mu.Lock()
 			c.getErrorCount++
+			c.mu.Unlock()
 			return fmt.Errorf("random error")
 		}
 	}
