@@ -2,10 +2,8 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 61b6acfcddd2c70134f48d5ca04e98f9035115fe1aa5816832dff857027b0ecd
-    image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"extract-content\")].image"},
-      {"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"rebuild-cache\")].image"},
-      {"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.containers[?(@.name==\"registry\")].image"}]'
+    hypershift.openshift.io/desired-state-hash: 72d1ec38f9d7d6de2c4bf0e8e03da1efed8fd304fb08520f8fc7e0cdac0c2959
+    image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"extract-content\")].image"},{"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.containers[?(@.name==\"registry\")].image"},{"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"rebuild-cache\")].image"}]'
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: redhat-operators-catalog
@@ -29,7 +27,7 @@ spec:
     metadata:
       annotations:
         alpha.image.policy.openshift.io/resolve-names: '*'
-        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: utilities,catalog-content,tmp-dir
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: utilities,catalog-content,rebuild-cache-tmp,tmp-dir
         component.hypershift.openshift.io/config-hash: ""
         hypershift.openshift.io/release-image: quay.io/openshift-release-dev/ocp-release:4.16.10-x86_64
       labels:
@@ -173,19 +171,26 @@ spec:
           set -e
           catalog=/extracted-catalog/catalog
           cache=/extracted-catalog/cache
-          if /bin/opm serve "$catalog" --cache-dir="$cache" --cache-only --cache-enforce-integrity=true; then
+          if opm serve "$catalog" --cache-dir="$cache" --cache-only --cache-enforce-integrity=true; then
             echo "opm cache is consistent with the extracted catalog; keeping shipped cache"
           else
             echo "opm cache missing or stale; rebuilding from the extracted catalog"
-            rm -rf "$cache"/* "$cache"/.[!.]* 2>/dev/null || true
-            /bin/opm serve "$catalog" --cache-dir="$cache" --cache-only --cache-enforce-integrity=false
+            rebuilt="${cache}.rebuild"
+            rm -rf "$rebuilt"
+            mkdir -p "$rebuilt"
+            opm serve "$catalog" --cache-dir="$rebuilt" --cache-only --cache-enforce-integrity=false
+            rm -rf "$cache"
+            mv "$rebuilt" "$cache"
           fi
         command:
-        - /bin/sh
+        - sh
         - -c
         image: from:imagestream
         name: rebuild-cache
-        resources: {}
+        resources:
+          requests:
+            cpu: 10m
+            memory: 420Mi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -199,7 +204,7 @@ spec:
         - mountPath: /extracted-catalog
           name: catalog-content
         - mountPath: /tmp
-          name: tmp-dir
+          name: rebuild-cache-tmp
       nodeSelector:
         kubernetes.io/os: linux
       priorityClassName: hypershift-control-plane
@@ -217,6 +222,8 @@ spec:
         name: utilities
       - emptyDir: {}
         name: catalog-content
+      - emptyDir: {}
+        name: rebuild-cache-tmp
       - emptyDir: {}
         name: tmp-dir
 status: {}
