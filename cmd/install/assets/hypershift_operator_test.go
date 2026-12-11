@@ -652,6 +652,8 @@ func TestExternalDNSDeployment_Build(t *testing.T) {
 			modify: func(d *ExternalDNSDeployment) {},
 			assertArgs: func(g *GomegaWithT, args []string) {
 				g.Expect(args).To(ContainElement("--interval=" + DefaultExternalDNSInterval))
+				g.Expect(args).To(ContainElement("--events"))
+				g.Expect(args).To(ContainElement("--min-event-sync-interval=" + DefaultExternalDNSMinEventSyncInterval))
 			},
 		},
 		"When a custom interval is specified it should use the custom interval": {

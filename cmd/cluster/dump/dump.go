@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -157,6 +158,8 @@ type DumpOptions struct {
 
 	IsDumpingGuestCluster    bool
 	DumpGuestClusterPolicies map[DumpGuestClusterPolicy]struct{}
+	SkipManagementCluster    bool
+	SkipPodLogs              bool
 
 	ImpersonateAs string
 
@@ -233,6 +236,8 @@ func NewDumpCommand(dumpCallback DumpCallback, clientProviders ...*util.ClientPr
 	cmd.Flags().StringVar(&opts.ImpersonateAs, "as", opts.ImpersonateAs, "The user or service account to impersonate to and used to execute the cluster dump command")
 	cmd.Flags().StringVar(&opts.ArtifactDir, "artifact-dir", opts.ArtifactDir, "Destination directory for dump files")
 	cmd.Flags().BoolVar(&opts.ArchiveDump, "archive-dump", opts.ArchiveDump, "Create a tar archive of the artifact directory")
+	cmd.Flags().BoolVar(&opts.SkipManagementCluster, "skip-management-cluster", opts.SkipManagementCluster, "Skip dumping shared management-cluster resources and namespaces (nodes, ClusterSizingConfiguration, hypershift, host namespace, shared-ingress)")
+	cmd.Flags().BoolVar(&opts.SkipPodLogs, "skip-pod-logs", opts.SkipPodLogs, "Skip dumping pod container logs and OVN network logs")
 	cmd.Flags().StringVar(&azureCredentialsFile, "azure-creds", "", "Azure credentials file for worker machine diagnostics")
 	cmd.Flags().StringVar(&opts.AgentNamespace, "agent-namespace", opts.AgentNamespace, "For agent platform, the namespace where the agents are located")
 	cmd.Flags().StringVar(&dumpGuestClusterFlag, "dump-guest-cluster", "", "Dump data plane content as well. "+
@@ -495,7 +500,9 @@ func DumpCluster(ctx context.Context, opts *DumpOptions) error {
 	}
 	cmd.WithNamespace(opts.Namespace).Run(ctx, objectNames...)
 
-	cmd.Run(ctx, objectType(&corev1.Node{}))
+	if !opts.SkipManagementCluster {
+		cmd.Run(ctx, objectType(&corev1.Node{}))
+	}
 
 	controlPlaneNamespace := manifests.HostedControlPlaneNamespace(opts.Namespace, opts.Name)
 
@@ -506,15 +513,8 @@ func DumpCluster(ctx context.Context, opts *DumpOptions) error {
 	kubeClient := kubeclient.NewForConfigOrDie(cfg)
 	kubeDiscoveryClient := kubeClient.Discovery()
 
-	// ClusterSizingConfiguration is cluster-scoped, so it is dumped on its own
-	// rather than as part of the per-namespace resource list below.
-	clusterSizingConfiguration := &scheduling.ClusterSizingConfiguration{}
-	clusterSizingConfigurationRegistered, err := isObjectRegistered(c, kubeDiscoveryClient, clusterSizingConfiguration)
-	if err != nil {
+	if err := dumpClusterSizingConfig(ctx, c, kubeDiscoveryClient, cmd, opts); err != nil {
 		return err
-	}
-	if clusterSizingConfigurationRegistered {
-		cmd.Run(ctx, objectType(clusterSizingConfiguration))
 	}
 
 	resources, err := buildDumpResourceList(ctx, c, kubeDiscoveryClient, opts, localKubevirtInUse)
@@ -529,29 +529,15 @@ func DumpCluster(ctx context.Context, opts *DumpOptions) error {
 		resourceList += ",clusterdeployment.hive.openshift.io,agentclusterinstall.extensions.hive.openshift.io"
 	}
 
-	namespaces := []string{controlPlaneNamespace, opts.Namespace, hypershiftNamespace}
-	if localKubevirtInUse {
-		namespaces = append(namespaces, kubevirtNamespace)
-	}
-	if sharedingress.UseSharedIngress() {
-		namespaces = append(namespaces, sharedingress.RouterNamespace)
-	}
-
-	for _, ns := range namespaces {
+	for _, ns := range dumpClusterNamespaces(opts, controlPlaneNamespace, localKubevirtInUse) {
 		cmd.WithNamespace(ns).Run(ctx, resourceList)
 	}
 
-	outputLogs(ctx, opts.Log, kubeClient, opts.ArtifactDir, controlPlaneNamespace, opts)
-	outputLogs(ctx, opts.Log, kubeClient, opts.ArtifactDir, hypershiftNamespace, opts)
-	if sharedingress.UseSharedIngress() {
-		outputLogs(ctx, opts.Log, kubeClient, opts.ArtifactDir, sharedingress.RouterNamespace, opts)
-	}
+	dumpClusterPodLogs(ctx, opts, kubeClient, ocCommand, c, controlPlaneNamespace)
 
 	if opts.AgentNamespace != "" {
 		cmd.WithNamespace(opts.AgentNamespace).Run(ctx, "agent.agent-install.openshift.io,infraenv.agent-install.openshift.io")
 	}
-
-	gatherNetworkLogs(ocCommand, controlPlaneNamespace, opts.ArtifactDir, ctx, c, opts.Log)
 
 	if opts.IsDumpingGuestCluster {
 		if err = dumpGuestCluster(ctx, opts); err != nil {
@@ -578,6 +564,52 @@ func DumpCluster(ctx context.Context, opts *DumpOptions) error {
 	}
 
 	return nil
+}
+
+func dumpClusterSizingConfig(ctx context.Context, c client.Client, discoveryClient discovery.DiscoveryInterface, cmd OCAdmInspect, opts *DumpOptions) error {
+	if opts.SkipManagementCluster {
+		return nil
+	}
+	// ClusterSizingConfiguration is cluster-scoped, so it is dumped on its own
+	// rather than as part of the per-namespace resource list below.
+	clusterSizingConfiguration := &scheduling.ClusterSizingConfiguration{}
+	registered, err := isObjectRegistered(c, discoveryClient, clusterSizingConfiguration)
+	if err != nil {
+		return err
+	}
+	if registered {
+		cmd.Run(ctx, objectType(clusterSizingConfiguration))
+	}
+	return nil
+}
+
+func dumpClusterNamespaces(opts *DumpOptions, controlPlaneNamespace string, localKubevirtInUse bool) []string {
+	namespaces := []string{controlPlaneNamespace}
+	if opts.SkipManagementCluster {
+		return namespaces
+	}
+	namespaces = append(namespaces, opts.Namespace, hypershiftNamespace)
+	if localKubevirtInUse {
+		namespaces = append(namespaces, kubevirtNamespace)
+	}
+	if sharedingress.UseSharedIngress() {
+		namespaces = append(namespaces, sharedingress.RouterNamespace)
+	}
+	return namespaces
+}
+
+func dumpClusterPodLogs(ctx context.Context, opts *DumpOptions, kubeClient kubeclient.Interface, ocCommand string, c client.Client, controlPlaneNamespace string) {
+	if opts.SkipPodLogs {
+		return
+	}
+	outputLogs(ctx, opts.Log, kubeClient, opts.ArtifactDir, controlPlaneNamespace, opts)
+	if !opts.SkipManagementCluster {
+		outputLogs(ctx, opts.Log, kubeClient, opts.ArtifactDir, hypershiftNamespace, opts)
+		if sharedingress.UseSharedIngress() {
+			outputLogs(ctx, opts.Log, kubeClient, opts.ArtifactDir, sharedingress.RouterNamespace, opts)
+		}
+	}
+	gatherNetworkLogs(ocCommand, controlPlaneNamespace, opts.ArtifactDir, ctx, c, opts.Log)
 }
 
 // DumpGuestCluster dumps resources from a hosted cluster using its apiserver
@@ -762,6 +794,27 @@ func typedName(obj client.Object, name string) string {
 
 type LogChecker func(filename string, content []byte)
 
+const maxConcurrentLogFetches = 16
+
+type logFetchTask struct {
+	fileName   string
+	req        *restclient.Request
+	skipLogErr bool
+}
+
+func containerHasPreviousLogs(pod corev1.Pod, containerName string, isInit bool) bool {
+	statuses := pod.Status.ContainerStatuses
+	if isInit {
+		statuses = pod.Status.InitContainerStatuses
+	}
+	for _, cs := range statuses {
+		if cs.Name == containerName {
+			return cs.RestartCount > 0 || cs.LastTerminationState.Terminated != nil
+		}
+	}
+	return false
+}
+
 func outputLogs(ctx context.Context, l logr.Logger, c kubeclient.Interface, artifactDir string, namespace string, opts *DumpOptions) {
 	podList, err := c.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -779,24 +832,55 @@ func outputLogs(ctx context.Context, l logr.Logger, c kubeclient.Interface, arti
 		return
 	}
 
-	opts.Log.Info("dumping container logs", "namespace", namespace)
+	var tasks []logFetchTask
 	for _, pod := range podList.Items {
 		for _, container := range pod.Spec.InitContainers {
-			outputLog(ctx, l, filepath.Join(dir, fmt.Sprintf("%s-%s.log", pod.Name, container.Name)),
-				c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name}), false, opts.LogCheckers...)
-			outputLog(ctx, l, filepath.Join(dir, fmt.Sprintf("%s-%s-previous.log", pod.Name, container.Name)),
-				c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name, Previous: true}), true, opts.LogCheckers...)
+			tasks = append(tasks, logFetchTask{
+				fileName: filepath.Join(dir, fmt.Sprintf("%s-%s.log", pod.Name, container.Name)),
+				req:      c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name}),
+			})
+			if containerHasPreviousLogs(pod, container.Name, true) {
+				tasks = append(tasks, logFetchTask{
+					fileName:   filepath.Join(dir, fmt.Sprintf("%s-%s-previous.log", pod.Name, container.Name)),
+					req:        c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name, Previous: true}),
+					skipLogErr: true,
+				})
+			}
 		}
 		for _, container := range pod.Spec.Containers {
-			outputLog(ctx, l, filepath.Join(dir, fmt.Sprintf("%s-%s.log", pod.Name, container.Name)),
-				c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name}), false, opts.LogCheckers...)
-			outputLog(ctx, l, filepath.Join(dir, fmt.Sprintf("%s-%s-previous.log", pod.Name, container.Name)),
-				c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name, Previous: true}), true, opts.LogCheckers...)
+			tasks = append(tasks, logFetchTask{
+				fileName: filepath.Join(dir, fmt.Sprintf("%s-%s.log", pod.Name, container.Name)),
+				req:      c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name}),
+			})
+			if containerHasPreviousLogs(pod, container.Name, false) {
+				tasks = append(tasks, logFetchTask{
+					fileName:   filepath.Join(dir, fmt.Sprintf("%s-%s-previous.log", pod.Name, container.Name)),
+					req:        c.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name, Previous: true}),
+					skipLogErr: true,
+				})
+			}
 		}
 	}
+
+	opts.Log.Info("dumping container logs", "namespace", namespace)
+	sem := make(chan struct{}, maxConcurrentLogFetches)
+	var (
+		wg        sync.WaitGroup
+		checkerMu sync.Mutex
+	)
+	for _, task := range tasks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(t logFetchTask) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			outputLog(ctx, l, t.fileName, t.req, t.skipLogErr, &checkerMu, opts.LogCheckers...)
+		}(task)
+	}
+	wg.Wait()
 }
 
-func outputLog(ctx context.Context, l logr.Logger, fileName string, req *restclient.Request, skipLogErr bool, checker ...LogChecker) {
+func outputLog(ctx context.Context, l logr.Logger, fileName string, req *restclient.Request, skipLogErr bool, checkerMu *sync.Mutex, checker ...LogChecker) {
 	b, err := req.DoRaw(ctx)
 	if err != nil {
 		if !skipLogErr {
@@ -804,8 +888,16 @@ func outputLog(ctx context.Context, l logr.Logger, fileName string, req *restcli
 		}
 		return
 	}
-	for _, c := range checker {
-		c(fileName, b)
+	if len(checker) > 0 {
+		if checkerMu != nil {
+			checkerMu.Lock()
+		}
+		for _, c := range checker {
+			c(fileName, b)
+		}
+		if checkerMu != nil {
+			checkerMu.Unlock()
+		}
 	}
 	if err := os.WriteFile(fileName, b, 0644); err != nil {
 		l.Error(err, "Failed to write file", "file", fileName)
