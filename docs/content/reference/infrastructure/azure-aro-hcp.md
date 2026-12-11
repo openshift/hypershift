@@ -112,6 +112,28 @@ The control plane identities are provided in a JSON file with the following form
 }
 ```
 
+The control-plane `imageRegistry` identity and data-plane `imageRegistryMSIClientID` are
+required when the `ImageRegistry` capability is enabled. When it is disabled, unstructured
+HostedCluster input and identity input files may omit both fields. Typed Go clients emit an
+explicit empty `imageRegistryMSIClientID` while omitting the control-plane `imageRegistry` field.
+HyperShift accepts either representation and skips the Azure role assignments and runtime registry
+resources.
+
+#### Rollback and older-client (N-1) compatibility
+
+The data-plane `imageRegistryMSIClientID` is always sent on the wire (an explicit empty string when
+unset), so an older ("N-1") client reads and writes it unchanged. The control-plane and workload
+`imageRegistry` identities are omitted when the `ImageRegistry` capability is disabled and no
+identity is supplied.
+
+!!! warning
+
+    A known, still-unresolved limitation affects older typed clients on managed Azure: once newer
+    code admits a HostedCluster with a registry identity omitted, an older client that submits a
+    whole-object update (including metadata- or finalizer-only changes) can have that update
+    rejected. Rolling the stored CRD schema back is not a validated mitigation, and no workaround is
+    documented here.
+
 ### Data Plane Identities
 
 Data plane identities are Azure managed identities with federated credentials for components running on worker nodes. Each managed identity is assigned an Azure built-in role that grants the specific permissions required by that component:
