@@ -215,6 +215,17 @@ type DataVolumeSourceRegistry struct {
 	//Platform describes the minimum runtime requirements of the image
 	// +optional
 	Platform *PlatformOptions `json:"platform,omitempty"`
+	//Layer selects a single OCI artifact layer to import as the disk image, not supported with the node pull method.
+	//Only KubeVirt artifacts are currently supported, of artifact type application/vnd.kubevirt.virtualmachine.v1
+	//or application/vnd.kubevirt.virtualmachinetemplate.v1
+	// +optional
+	Layer *LayerSelector `json:"layer,omitempty"`
+}
+
+// LayerSelector selects a single layer of an OCI artifact
+type LayerSelector struct {
+	//MatchAnnotations the layer has to carry
+	MatchAnnotations map[string]string `json:"matchAnnotations,omitempty"`
 }
 
 type PlatformOptions struct {
@@ -261,6 +272,9 @@ type DataVolumeSourceHTTP struct {
 	// If specified, the importer will verify the downloaded content matches this checksum
 	// +optional
 	Checksum string `json:"checksum,omitempty"`
+	// InsecureSkipVerify is a flag to skip certificate verification for the HTTP endpoint
+	// +optional
+	InsecureSkipVerify *bool `json:"insecureSkipVerify,omitempty"`
 }
 
 // DataVolumeSourceImageIO provides the parameters to create a Data Volume from an imageio source
@@ -289,6 +303,9 @@ type DataVolumeSourceVDDK struct {
 	Thumbprint string `json:"thumbprint,omitempty"`
 	// SecretRef provides a reference to a secret containing the username and password needed to access the vCenter or ESXi host
 	SecretRef string `json:"secretRef,omitempty"`
+	// CertConfigMap provides a reference to a ConfigMap containing the certificate authority (CA) certificate for the vCenter or ESXi host
+	// +optional
+	CertConfigMap string `json:"certConfigMap,omitempty"`
 	// InitImageURL is an optional URL to an image containing an extracted VDDK library, overrides v2v-vmware config map
 	InitImageURL string `json:"initImageURL,omitempty"`
 	// ExtraArgs is a reference to a ConfigMap containing extra arguments to pass directly to the VDDK library
@@ -617,7 +634,7 @@ type DataImportCronSpec struct {
 	// ManagedDataSource specifies the name of the corresponding DataSource this cron will manage.
 	// DataSource has to be in the same namespace.
 	ManagedDataSource string `json:"managedDataSource"`
-	// RetentionPolicy specifies whether the created DataVolumes and DataSources are retained when their DataImportCron is deleted. Default is RatainAll.
+	// RetentionPolicy specifies whether the created DataVolumes and DataSources are retained when their DataImportCron is deleted. Default is RetainAll.
 	// +optional
 	RetentionPolicy *DataImportCronRetentionPolicy `json:"retentionPolicy,omitempty"`
 	// ServiceAccountName is the name of the ServiceAccount for creating DataVolumes.
@@ -1044,6 +1061,17 @@ type FilesystemOverhead struct {
 	StorageClass map[string]Percent `json:"storageClass,omitempty"`
 }
 
+// WebhookPvcRenderingPolicy defines the policy for PVC mutating webhook rendering
+type WebhookPvcRenderingPolicy string
+
+const (
+	// WebhookPvcRenderingEnabled means the PVC mutating webhook is active and completes PVC specs from StorageProfiles
+	WebhookPvcRenderingEnabled WebhookPvcRenderingPolicy = "Enabled"
+	// WebhookPvcRenderingDisabled means the PVC mutating webhook is not active;
+	// only PVCs created via DataVolumes will be rendered by the controller
+	WebhookPvcRenderingDisabled WebhookPvcRenderingPolicy = "Disabled"
+)
+
 // CDIConfigSpec defines specification for user configuration
 type CDIConfigSpec struct {
 	// Override the URL used when uploading to a DataVolume
@@ -1057,16 +1085,17 @@ type CDIConfigSpec struct {
 	PodResourceRequirements *corev1.ResourceRequirements `json:"podResourceRequirements,omitempty"`
 	// FeatureGates are a list of specific enabled feature gates
 	FeatureGates []string `json:"featureGates,omitempty"`
+	// WebhookPvcRendering controls whether the PVC mutating webhook that completes
+	// PVC specs from StorageProfiles is enabled or disabled
+	// Allowed values are "Enabled" (default) and "Disabled"
+	// +optional
+	WebhookPvcRendering WebhookPvcRenderingPolicy `json:"webhookPvcRendering,omitempty"`
 	// FilesystemOverhead describes the space reserved for overhead when using Filesystem volumes. A value is between 0 and 1, if not defined it is 0.06 (6% overhead)
 	FilesystemOverhead *FilesystemOverhead `json:"filesystemOverhead,omitempty"`
 	// Preallocation controls whether storage for DataVolumes should be allocated in advance.
 	Preallocation *bool `json:"preallocation,omitempty"`
 	// InsecureRegistries is a list of TLS disabled registries
 	InsecureRegistries []string `json:"insecureRegistries,omitempty"`
-	// DataVolumeTTLSeconds is the time in seconds after DataVolume completion it can be garbage collected. Disabled by default.
-	// Deprecated: Removed in v1.62.
-	// +optional
-	DataVolumeTTLSeconds *int32 `json:"dataVolumeTTLSeconds,omitempty"`
 	// TLSSecurityProfile is used by operators to apply cluster-wide TLS security settings to operands.
 	TLSSecurityProfile *TLSSecurityProfile `json:"tlsSecurityProfile,omitempty"`
 	// The imagePullSecrets used to pull the container images
