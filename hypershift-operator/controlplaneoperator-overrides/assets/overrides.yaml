@@ -525,3 +525,14 @@ platforms:
       latest: quay.io/openshift-release-dev/ocp-release:4.17.43-x86_64
       previous: quay.io/openshift-release-dev/ocp-release:4.17.20-x86_64
       runTests: false
+  gcp:
+    # CPO image overrides for HostedClusters on the GCP platform (GKE-based
+    # management clusters). Entries are added per fix, following the same
+    # conventions as the azure and aws sections above: exact
+    # major.minor.patch matches, and globs scoped to a major.minor.patch-
+    # prefix for suffixed payload versions. The operator only applies them
+    # when installed with --enable-cpo-overrides.
+    overrides: []
+    # A testing block (latest/previous/runTests) is added together with the
+    # GKE override e2e lane (CNTRLPLANE-5264).
+  # End of gcp section
