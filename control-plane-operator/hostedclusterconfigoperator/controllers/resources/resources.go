@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -279,7 +280,6 @@ func Setup(ctx context.Context, opts *operator.HostedClusterConfigOperatorConfig
 		&configv1.ClusterOperator{},
 		&configv1.OperatorHub{},
 		&appsv1.DaemonSet{},
-		&configv1.ClusterOperator{},
 		&configv1.ClusterVersion{},
 		&apiregistrationv1.APIService{},
 		&operatorv1.Network{},
@@ -506,24 +506,10 @@ func (r *reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (result ctrl
 		errs = append(errs, fmt.Errorf("failed to reconcile rbac: %w", err))
 	}
 
-	errs = append(errs, r.reconcileRegistryAndIngress(ctx, hcp, log)...)
+	deferredCloudCredsNamespace, postFoundationErrs := r.reconcilePostFoundationResources(ctx, log, hcp, pullSecret, releaseImage)
+	errs = append(errs, postFoundationErrs...)
 
-	errs = append(errs, r.reconcileAPIServicesAndOAuth(ctx, hcp, log, releaseImage)...)
-
-	errs = append(errs, r.reconcileNetworkingAndSecrets(ctx, hcp, log, pullSecret)...)
-
-	log.Info("reconciling olm resources")
-	errs = append(errs, r.reconcileOLM(ctx, hcp, pullSecret)...)
-
-	errs = append(errs, r.reconcileStorageAndMisc(ctx, log, hcp, releaseImage)...)
 	r.cleanupLegacyResources(ctx, log, hcp, releaseImage, &errs)
-
-	log.Info("reconciling OpenShiftAPIServer encryption condition")
-	if err := oapi.ReconcileEncryptionCondition(ctx, r.client, hcp); err != nil {
-		errs = append(errs, fmt.Errorf("failed to reconcile OpenShiftAPIServer encryption condition: %w", err))
-	}
-
-	errs = append(errs, r.reconcilePlatformSpecificResources(ctx, log, hcp, releaseImage)...)
 
 	if result, err := r.reconcileClusterRecovery(ctx, log, hcp, errs); err != nil || result.RequeueAfter > 0 {
 		return result, utilerrors.NewAggregate(append(errs, err))
@@ -532,7 +518,63 @@ func (r *reconciler) Reconcile(ctx context.Context, _ ctrl.Request) (result ctrl
 	if aggregatedErr := utilerrors.NewAggregate(errs); aggregatedErr != nil {
 		return ctrl.Result{}, aggregatedErr
 	}
+	if deferredCloudCredsNamespace {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
 	return ctrl.Result{RequeueAfter: 60 * time.Second}, nil
+}
+
+// reconcilePostFoundationResources runs independent post-foundation subsystem
+// reconcilers concurrently while preserving deterministic error ordering and
+// the NetworkingAndSecrets -> StorageAndMisc ordering invariant.
+func (r *reconciler) reconcilePostFoundationResources(ctx context.Context, log logr.Logger, hcp *hyperv1.HostedControlPlane, pullSecret *corev1.Secret, releaseImage *releaseinfo.ReleaseImage) (bool, []error) {
+	var deferredCloudCredsNamespace atomic.Bool
+	tasks := []func() []error{
+		func() []error {
+			return r.reconcileRegistryAndIngress(ctx, hcp.DeepCopy(), log)
+		},
+		func() []error {
+			return r.reconcileAPIServicesAndOAuth(ctx, hcp.DeepCopy(), log, releaseImage)
+		},
+		func() []error {
+			var taskErrs []error
+			deferred, netErrs := r.reconcileNetworkingAndSecrets(ctx, hcp.DeepCopy(), log, pullSecret.DeepCopy())
+			if deferred {
+				deferredCloudCredsNamespace.Store(true)
+			}
+			taskErrs = append(taskErrs, netErrs...)
+			taskErrs = append(taskErrs, r.reconcileStorageAndMisc(ctx, log, hcp.DeepCopy(), releaseImage)...)
+			return taskErrs
+		},
+		func() []error {
+			log.Info("reconciling olm resources")
+			return r.reconcileOLM(ctx, hcp.DeepCopy(), pullSecret.DeepCopy())
+		},
+		func() []error {
+			var taskErrs []error
+			log.Info("reconciling OpenShiftAPIServer encryption condition")
+			if err := oapi.ReconcileEncryptionCondition(ctx, r.client, hcp.DeepCopy()); err != nil {
+				taskErrs = append(taskErrs, fmt.Errorf("failed to reconcile OpenShiftAPIServer encryption condition: %w", err))
+			}
+			taskErrs = append(taskErrs, r.reconcilePlatformSpecificResources(ctx, log, hcp.DeepCopy(), releaseImage)...)
+			return taskErrs
+		},
+	}
+	taskResults := make([][]error, len(tasks))
+	var wg sync.WaitGroup
+	wg.Add(len(tasks))
+	for i, task := range tasks {
+		go func(idx int, fn func() []error) {
+			defer wg.Done()
+			taskResults[idx] = fn()
+		}(i, task)
+	}
+	wg.Wait()
+	var errs []error
+	for _, taskErrs := range taskResults {
+		errs = append(errs, taskErrs...)
+	}
+	return deferredCloudCredsNamespace.Load(), errs
 }
 
 func (r *reconciler) reconcileStorageAndMisc(ctx context.Context, log logr.Logger, hcp *hyperv1.HostedControlPlane, releaseImage *releaseinfo.ReleaseImage) []error {
@@ -929,8 +971,9 @@ func (r *reconciler) reconcileOAuthAPIServerResources(ctx context.Context, hcp *
 	return errs
 }
 
-func (r *reconciler) reconcileNetworkingAndSecrets(ctx context.Context, hcp *hyperv1.HostedControlPlane, log logr.Logger, pullSecret *corev1.Secret) []error {
+func (r *reconciler) reconcileNetworkingAndSecrets(ctx context.Context, hcp *hyperv1.HostedControlPlane, log logr.Logger, pullSecret *corev1.Secret) (bool, []error) {
 	var errs []error
+	var deferredNamespaceNotFound bool
 
 	log.Info("reconciling network operator")
 	networkOperator := networkoperator.NetworkOperator()
@@ -1021,7 +1064,11 @@ func (r *reconciler) reconcileNetworkingAndSecrets(ctx context.Context, hcp *hyp
 	}
 
 	log.Info("reconciling cloud credential secrets")
-	errs = append(errs, r.reconcileCloudCredentialSecrets(ctx, hcp, log)...)
+	deferred, credErrs := r.reconcileCloudCredentialSecrets(ctx, hcp, log)
+	if deferred {
+		deferredNamespaceNotFound = true
+	}
+	errs = append(errs, credErrs...)
 
 	log.Info("reconciling in-cluster cloud config")
 	if err := r.reconcileCloudConfig(ctx, hcp); err != nil {
@@ -1040,7 +1087,7 @@ func (r *reconciler) reconcileNetworkingAndSecrets(ctx context.Context, hcp *hyp
 		errs = append(errs, fmt.Errorf("failed to reconcile openshift controller manager service ca bundle: %w", err))
 	}
 
-	return errs
+	return deferredNamespaceNotFound, errs
 }
 
 func (r *reconciler) reconcileConfigOperatorReconciliationCondition(ctx context.Context, hcp *hyperv1.HostedControlPlane, reconcileErr error) error {
@@ -1886,8 +1933,9 @@ func buildAWSWebIdentityCredentials(roleArn, region string) (string, error) {
 	return fmt.Sprintf(awsCredentialsTemplate, roleArn, region), nil
 }
 
-func (r *reconciler) reconcileCloudCredentialSecrets(ctx context.Context, hcp *hyperv1.HostedControlPlane, log logr.Logger) []error {
+func (r *reconciler) reconcileCloudCredentialSecrets(ctx context.Context, hcp *hyperv1.HostedControlPlane, log logr.Logger) (bool, []error) {
 	var errs []error
+	var deferredNamespaceNotFound bool
 	switch hcp.Spec.Platform.Type {
 	case hyperv1.AWSPlatform:
 		var region string
@@ -1899,6 +1947,7 @@ func (r *reconciler) reconcileCloudCredentialSecrets(ctx context.Context, hcp *h
 			err := r.client.Get(ctx, client.ObjectKey{Name: secret.Namespace}, ns)
 			if err != nil {
 				if apierrors.IsNotFound(err) {
+					deferredNamespaceNotFound = true
 					log.Info("WARNING: cannot sync cloud credential secret because namespace does not exist", "secret", client.ObjectKeyFromObject(secret))
 					return nil
 				}
@@ -1962,12 +2011,12 @@ func (r *reconciler) reconcileCloudCredentialSecrets(ctx context.Context, hcp *h
 		// Set up the operand credentials for either managed or self-managed Azure environments
 		errs = azureresources.SetupOperandCredentials(ctx, r.client, r.CreateOrUpdateProvider, hcp, secretData, azureutil.IsAroHCPByHCP(hcp))
 		if len(errs) > 0 {
-			return errs
+			return deferredNamespaceNotFound, errs
 		}
 	case hyperv1.OpenStackPlatform:
 		credentialsSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: hcp.Spec.Platform.OpenStack.IdentityRef.Name}}
 		if err := r.cpClient.Get(ctx, client.ObjectKeyFromObject(credentialsSecret), credentialsSecret); err != nil {
-			return []error{fmt.Errorf("failed to get cloud credentials secret in hcp namespace: %w", err)}
+			return deferredNamespaceNotFound, []error{fmt.Errorf("failed to get cloud credentials secret in hcp namespace: %w", err)}
 		}
 		caCertData := openstack.GetCACertFromCredentialsSecret(credentialsSecret)
 		errs = append(errs,
@@ -2012,7 +2061,7 @@ func (r *reconciler) reconcileCloudCredentialSecrets(ctx context.Context, hcp *h
 			err := r.cpClient.Get(ctx, client.ObjectKey{Namespace: hcp.Namespace, Name: hcp.Spec.Platform.PowerVS.IngressOperatorCloudCreds.Name}, &ingressCredentials)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("failed to get ingress operator cloud credentials secret %s from hcp namespace : %w", hcp.Spec.Platform.PowerVS.IngressOperatorCloudCreds.Name, err))
-				return errs
+				return deferredNamespaceNotFound, errs
 			}
 
 			cloudCredentials := &corev1.Secret{
@@ -2030,7 +2079,7 @@ func (r *reconciler) reconcileCloudCredentialSecrets(ctx context.Context, hcp *h
 		err := r.cpClient.Get(ctx, client.ObjectKey{Namespace: hcp.Namespace, Name: hcp.Spec.Platform.PowerVS.StorageOperatorCloudCreds.Name}, &storageCredentials)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to get storage operator cloud credentials secret %s from hcp namespace : %w", hcp.Spec.Platform.PowerVS.StorageOperatorCloudCreds.Name, err))
-			return errs
+			return deferredNamespaceNotFound, errs
 		}
 
 		ibmPowerVSCloudCredentials := &corev1.Secret{
@@ -2049,7 +2098,7 @@ func (r *reconciler) reconcileCloudCredentialSecrets(ctx context.Context, hcp *h
 			err = r.cpClient.Get(ctx, client.ObjectKey{Namespace: hcp.Namespace, Name: hcp.Spec.Platform.PowerVS.ImageRegistryOperatorCloudCreds.Name}, &imageRegistryCredentials)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("failed to get image registry operator cloud credentials secret %s from hcp namespace : %w", hcp.Spec.Platform.PowerVS.ImageRegistryOperatorCloudCreds.Name, err))
-				return errs
+				return deferredNamespaceNotFound, errs
 			}
 
 			imageRegistryInstallerCloudCredentials := &corev1.Secret{
@@ -2065,10 +2114,14 @@ func (r *reconciler) reconcileCloudCredentialSecrets(ctx context.Context, hcp *h
 		}
 	case hyperv1.GCPPlatform:
 		if hcp.Spec.Platform.GCP != nil {
-			errs = append(errs, gcpresources.SetupOperandCredentials(ctx, r.client, r.CreateOrUpdateProvider, hcp)...)
+			deferred, gcpErrs := gcpresources.SetupOperandCredentials(ctx, r.client, r.CreateOrUpdateProvider, hcp)
+			if deferred {
+				deferredNamespaceNotFound = true
+			}
+			errs = append(errs, gcpErrs...)
 		}
 	}
-	return errs
+	return deferredNamespaceNotFound, errs
 }
 
 // reconcileOpenStackCredentialsSecret is a wrapper used to reconcile the OpenStack credentials secrets.
