@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -117,7 +118,21 @@ func check(ctx context.Context, log logr.Logger, target *url.URL, requestTimeout
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
 	}
+
+	// Group required APIs by GroupVersion once so each poll makes targeted
+	// ServerResourcesForGroupVersion calls instead of full-cluster discovery
+	// across unrelated (or still-starting aggregated) API groups.
+	requiredByGV := groupRequiredAPIsByGroupVersion(requiredAPIs)
+	requiredGVs := make([]string, 0, len(requiredByGV))
+	for gv := range requiredByGV {
+		requiredGVs = append(requiredGVs, gv)
+	}
+	sort.Strings(requiredGVs)
+
 	for ; ; time.Sleep(sleepTime) {
+		if ctx.Err() != nil {
+			return
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 		if err != nil {
 			log.Error(err, "Failed to create request, retrying...")
@@ -128,25 +143,30 @@ func check(ctx context.Context, log logr.Logger, target *url.URL, requestTimeout
 			log.Error(err, "Request failed, retrying...")
 			continue
 		}
-		defer response.Body.Close()
-		if response.StatusCode < 200 || response.StatusCode > 299 {
-			log.WithValues("statuscode", response.StatusCode).Info("Request didn't return a 2XX status code, retrying...")
+		statusCode := response.StatusCode
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		_ = response.Body.Close()
+		if statusCode < 200 || statusCode > 299 {
+			log.WithValues("statuscode", statusCode).Info("Request didn't return a 2XX status code, retrying...")
 			continue
 		}
-		log.Info("URI probing succeeded", "uri", target.String(), "statuscode", response.StatusCode)
+		log.Info("URI probing succeeded", "uri", target.String(), "statuscode", statusCode)
 
-		if len(requiredAPIs) > 0 {
-			_, apis, err := discoveryClient.ServerGroupsAndResources()
-			// Ignore GroupDiscoveryFailedError error, as the groups we care about might have been successfully discovered
-			if err != nil && !discovery.IsGroupDiscoveryFailedError(err) {
-				log.Error(err, "discovering api resources failed, retrying...")
-				continue
-			}
+		if len(requiredGVs) > 0 {
 			var hasMissingAPIs bool
-			for _, requiredAPI := range requiredAPIs {
-				if !isAPIInAPIs(requiredAPI, apis) {
-					log.Info("API not yet available, will retry", "gvk", requiredAPI.String())
+			for _, gv := range requiredGVs {
+				apiResourceList, err := discoveryClient.ServerResourcesForGroupVersion(gv)
+				if err != nil {
+					log.Info("API group/version not yet available, will retry", "groupVersion", gv, "err", err)
 					hasMissingAPIs = true
+					continue
+				}
+				apis := []*metav1.APIResourceList{apiResourceList}
+				for _, requiredAPI := range requiredByGV[gv] {
+					if !isAPIInAPIs(requiredAPI, apis) {
+						log.Info("API not yet available, will retry", "gvk", requiredAPI.String())
+						hasMissingAPIs = true
+					}
 				}
 			}
 			if hasMissingAPIs {
@@ -265,9 +285,21 @@ func parseGroupVersionKindArgValues(vals []string) ([]schema.GroupVersionKind, e
 	return result, utilerrors.NewAggregate(errs)
 }
 
+func groupRequiredAPIsByGroupVersion(requiredAPIs []schema.GroupVersionKind) map[string][]schema.GroupVersionKind {
+	grouped := make(map[string][]schema.GroupVersionKind)
+	for _, gvk := range requiredAPIs {
+		gv := gvk.GroupVersion().String()
+		grouped[gv] = append(grouped[gv], gvk)
+	}
+	return grouped
+}
+
 func isAPIInAPIs(api schema.GroupVersionKind, apis []*metav1.APIResourceList) bool {
 	for _, item := range apis {
-		if item.GroupVersion != api.GroupVersion().String() {
+		if item == nil {
+			continue
+		}
+		if item.GroupVersion != "" && item.GroupVersion != api.GroupVersion().String() {
 			continue
 		}
 		for _, apiResource := range item.APIResources {
