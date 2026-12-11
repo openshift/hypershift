@@ -12,6 +12,7 @@ import (
 
 	. "github.com/onsi/gomega"
 
+	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/cmd/util"
 	"github.com/openshift/hypershift/support/config"
 
@@ -293,6 +294,44 @@ func TestValidate(t *testing.T) {
 			} else {
 				g.Expect(err).ToNot(HaveOccurred(), test.description)
 			}
+		})
+	}
+}
+
+func TestShouldCreateKASPublicIP(t *testing.T) {
+	tests := map[string]struct {
+		opts CreateInfraOptions
+		want bool
+	}{
+		"When the cluster is self-managed with a public endpoint, it should create the KAS public IP": {
+			opts: CreateInfraOptions{EndpointAccess: string(hyperv1.AzureTopologyPublic), WorkloadIdentitiesFile: "wi.json"},
+			want: true,
+		},
+		"When the cluster is self-managed with a public and private endpoint, it should create the KAS public IP": {
+			opts: CreateInfraOptions{EndpointAccess: string(hyperv1.AzureTopologyPublicAndPrivate), WorkloadIdentitiesFile: "wi.json"},
+			want: true,
+		},
+		"When the endpoint access is empty for the legacy CLI, it should create the KAS public IP": {
+			opts: CreateInfraOptions{WorkloadIdentitiesFile: "wi.json"},
+			want: true,
+		},
+		"When the cluster is self-managed with a private endpoint, it should not create the KAS public IP": {
+			opts: CreateInfraOptions{EndpointAccess: string(hyperv1.AzureTopologyPrivate), WorkloadIdentitiesFile: "wi.json"},
+			want: false,
+		},
+		"When the cluster is ARO-HCP with managed identities, it should not create the KAS public IP": {
+			opts: CreateInfraOptions{EndpointAccess: string(hyperv1.AzureTopologyPublic), ManagedIdentitiesFile: "mi.json"},
+			want: false,
+		},
+		"When the cluster is ARO-HCP with data-plane identities, it should not create the KAS public IP": {
+			opts: CreateInfraOptions{EndpointAccess: string(hyperv1.AzureTopologyPublic), DataPlaneIdentitiesFile: "dp.json"},
+			want: false,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			g.Expect(shouldCreateKASPublicIP(&test.opts)).To(Equal(test.want))
 		})
 	}
 }

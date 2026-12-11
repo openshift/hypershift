@@ -330,7 +330,37 @@ func (o *CreateInfraOptions) createDNSAndLBResources(ctx context.Context, l logr
 		return err
 	}
 	l.Info("Successfully created guest cluster egress load balancer")
+
+	// Create a dedicated Public IP for the hosted cluster's kube-apiserver
+	// LoadBalancer frontend when the KAS is published publicly. This allows KAS
+	// to use standard port 6443 without colliding with the management cluster's
+	// KAS on the shared LB frontend. The PIP name "{infraID}-kas-pip" matches the
+	// annotation set by CPO's ReconcileService (azure-pip-name).
+	if shouldCreateKASPublicIP(o) {
+		if _, err := netMgr.CreatePublicIPAddressForKAS(ctx, resourceGroupName, o.InfraID, o.Location); err != nil {
+			return err
+		}
+		l.Info("Successfully created dedicated public IP for KAS load balancer frontend")
+	}
+
 	return nil
+}
+
+// shouldCreateKASPublicIP reports whether infra provisioning must create the
+// dedicated KAS public IP. Private-only clusters use the internal load balancer
+// and ARO-HCP uses Swift networking without the azure-pip-name annotation, so
+// the public IP would be unused in both cases. An empty EndpointAccess preserves
+// the legacy CLI behavior of treating the endpoint as public.
+func shouldCreateKASPublicIP(o *CreateInfraOptions) bool {
+	if o.ManagedIdentitiesFile != "" || o.DataPlaneIdentitiesFile != "" {
+		return false
+	}
+	switch o.EndpointAccess {
+	case "", string(hyperv1.AzureTopologyPublic), string(hyperv1.AzureTopologyPublicAndPrivate):
+		return true
+	default:
+		return false
+	}
 }
 
 func (o *CreateInfraOptions) writeOutputFile(l logr.Logger, result CreateInfraOutput) error {

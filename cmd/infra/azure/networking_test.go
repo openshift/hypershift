@@ -482,19 +482,39 @@ func TestDefaultPrivateDNSZoneLinkWaitConfig(t *testing.T) {
 }
 
 func TestCappedExponentialBackoffWithContext(t *testing.T) {
-	g := NewGomegaWithT(t)
-	attempts := 0
-	err := cappedExponentialBackoffWithContext(context.Background(), wait.Backoff{
-		Duration: time.Nanosecond,
-		Factor:   2,
-		Steps:    7,
-		Cap:      time.Nanosecond,
-	}, func(context.Context) (bool, error) {
-		attempts++
-		return false, nil
+	t.Run("When the condition never completes, it should exhaust the configured steps", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+		attempts := 0
+		err := cappedExponentialBackoffWithContext(context.Background(), wait.Backoff{
+			Duration: time.Nanosecond,
+			Factor:   2,
+			Steps:    7,
+			Cap:      time.Nanosecond,
+		}, func(context.Context) (bool, error) {
+			attempts++
+			return false, nil
+		})
+		g.Expect(wait.Interrupted(err)).To(BeTrue())
+		g.Expect(attempts).To(Equal(7))
 	})
-	g.Expect(wait.Interrupted(err)).To(BeTrue())
-	g.Expect(attempts).To(Equal(7))
+
+	t.Run("When the context is canceled between attempts, it should return context.Canceled without sleeping", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		attempts := 0
+		err := cappedExponentialBackoffWithContext(ctx, wait.Backoff{
+			Duration: time.Hour,
+			Steps:    3,
+		}, func(context.Context) (bool, error) {
+			attempts++
+			// Cancel between attempts: the backoff wait must return promptly instead
+			// of sleeping for the full hour.
+			cancel()
+			return false, nil
+		})
+		g.Expect(err).To(MatchError(context.Canceled))
+		g.Expect(attempts).To(Equal(1))
+	})
 }
 
 func getVirtualNetworkLink(link armprivatedns.VirtualNetworkLink) virtualNetworkLinkGetAction {
