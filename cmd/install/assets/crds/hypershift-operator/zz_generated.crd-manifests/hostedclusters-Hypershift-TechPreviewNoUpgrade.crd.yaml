@@ -10760,7 +10760,10 @@ spec:
                     snapshotURL:
                       description: |-
                         snapshotURL is the URL of the snapshot in cloud storage.
-                        Must be a valid URL with scheme https or s3, and between 1 and 2048 characters.
+                        It must be between 1 and 2048 characters and follow the same rule as the
+                        top-level snapshotURL field: an https or s3 scheme, "://", and a
+                        non-empty authority, with anything after the authority (path, query
+                        parameters, fragments) unconstrained so presigned URLs fit.
                       maxLength: 2048
                       minLength: 1
                       type: string

@@ -10349,7 +10349,18 @@ string
 <p>snapshotURL is the URL of the completed backup snapshot in cloud storage.
 This field contains the default shard&rsquo;s snapshot URL for backward compatibility.
 New consumers should prefer shardSnapshots.
-Must be a valid URL with scheme https or s3.</p>
+It is written by the backup controller, not by users.
+When set, it must be between 1 and 2048 characters and the same rule
+applies to both schemes: an https or s3 scheme, &ldquo;://&rdquo;, and a non-empty
+authority. Everything after the authority is unconstrained, so path
+segments, query parameters and fragments are all accepted and presigned
+https URLs (whose credential and signature live in the query string)
+fit. User information in the authority (<a href="https://user:password@host/key">https://user:password@host/key</a>)
+is not rejected by this rule, although HyperShift never produces it.
+Note that the restore fields this value is eventually fed to
+(spec.etcd.managed.storage.restoreSnapshotURL and
+spec.etcd.managed.shards[].restoreSnapshotURL on HostedCluster) accept
+https only, so an s3 URL must be presigned before it can be restored.</p>
 </td>
 </tr>
 <tr>
@@ -10398,6 +10409,16 @@ string
 <p>attemptKeyPrefix is the object key prefix used by the most recent
 backup attempt for this HCPEtcdBackup, in the format
 &ldquo;<keyPrefix>/<unix-timestamp>&rdquo; (e.g. &ldquo;backups/my-cluster/1731400000&rdquo;).
+It is written by the backup controller, not by users, and only for
+multi-shard backups: the legacy single-shard uploader picks its own
+timestamp.
+The keyPrefix part is normalized before it is recorded - trailing
+slashes are removed, and &ldquo;root&rdquo; is substituted when nothing remains
+(the spec admits keyPrefix &ldquo;/&rdquo;) - so the recorded value always has a
+non-empty first path segment. A degenerate value such as
+&ldquo;//123456789&rdquo;, whose keyPrefix part is empty, is therefore never
+published by HyperShift even though the format rule below admits it; it
+would identify objects written at the bucket root for an empty prefix.
 Objects written by the attempt are <attemptKeyPrefix>/<shard>.db for
 multi-shard backups, or <attemptKeyPrefix>.db for single-shard backups.
 The field lets operators identify and clean up objects left behind by
@@ -10533,7 +10554,10 @@ string
 </td>
 <td>
 <p>snapshotURL is the URL of the snapshot in cloud storage.
-Must be a valid URL with scheme https or s3, and between 1 and 2048 characters.</p>
+It must be between 1 and 2048 characters and follow the same rule as the
+top-level snapshotURL field: an https or s3 scheme, &ldquo;://&rdquo;, and a
+non-empty authority, with anything after the authority (path, query
+parameters, fragments) unconstrained so presigned URLs fit.</p>
 </td>
 </tr>
 </tbody>

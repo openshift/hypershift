@@ -3001,8 +3001,6 @@ func terminatedMessage(terminated *corev1.ContainerStateTerminated) string {
 	return message
 }
 
-// hasRestoreURLs returns true if any etcd shard (default or named) has a
-// restore snapshot URL configured.
 // restoreURLCoverageGaps returns the public identities of persistent shards
 // that have no restoreSnapshotURL, using the shared MissingPersistentShards
 // contract, given the restore URLs that ARE set.
