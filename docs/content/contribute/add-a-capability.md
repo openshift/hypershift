@@ -98,7 +98,7 @@ Add test cases for the new helper function in [`support/capabilities/hosted_cont
 
 ### 7. Add CEL Validation (If Needed)
 
-If the new capability has cross-capability dependencies (like Ingress requiring Console to also be disabled), add a CEL validation rule on the `Disabled` field in the `Capabilities` struct (line 514 area). See the existing Ingress/Console constraint as an example:
+If disabling the new capability requires disabling another capability, add a CEL validation rule on the `Disabled` field in the `Capabilities` struct. This example adds an Ingress/Console constraint:
 
 ```go
 // +kubebuilder:validation:XValidation:rule="!self.exists(cap, cap == 'Ingress') || self.exists(cap, cap == 'Console')",message="Ingress capability can only be disabled if Console capability is also disabled"

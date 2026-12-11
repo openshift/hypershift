@@ -11,22 +11,21 @@ When `spec.capabilities` is not set on a HostedCluster, the cluster uses the Ope
 
 ## Supported Capabilities
 
-| Capability | Description |
-|---|---|
-| `ImageRegistry` | OpenShift Image Registry operator and its operands, including cloud storage infrastructure (S3 buckets, IAM users, etc.) |
-| `openshift-samples` | OpenShift Samples operator, which manages example ImageStreams and Templates |
-| `Insights` | Insights operator, which collects and uploads cluster telemetry data |
-| `baremetal` | Bare metal infrastructure operator. Excluded from the default set; must be explicitly enabled if needed |
-| `Console` | OpenShift web console operator and its operands |
-| `NodeTuning` | Node Tuning Operator (NTO), which manages node-level performance tuning via TuneD and PerformanceProfiles |
-| `Ingress` | OpenShift Ingress operator, which manages the cluster's default router |
+| Capability          | Description                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `ImageRegistry`     | OpenShift Image Registry operator and its operands, including cloud storage infrastructure (S3 buckets, IAM users, etc.) |
+| `openshift-samples` | OpenShift Samples operator, which manages example ImageStreams and Templates                                             |
+| `Insights`          | Insights operator, which collects and uploads cluster telemetry data                                                     |
+| `baremetal`         | Bare metal infrastructure operator. Excluded from the default set; must be explicitly enabled if needed                  |
+| `Console`           | OpenShift web console operator and its operands                                                                          |
+| `NodeTuning`        | Node Tuning Operator (NTO), which manages node-level performance tuning via TuneD and PerformanceProfiles                |
+| `Ingress`           | OpenShift Ingress operator, which manages the cluster's default router                                                   |
 
 ## Constraints
 
 The following rules apply when combining capability settings:
 
 - **No overlap**: A capability cannot appear in both `enabled` and `disabled` lists simultaneously.
-- **Console requires Ingress**: The `Ingress` capability can only be disabled if `Console` is also disabled, because the console depends on Ingress ([OCPBUGS-58422](https://issues.redhat.com/browse/OCPBUGS-58422)).
 - **Version requirement**: Disabling `openshift-samples`, `Insights`, `Console`, `NodeTuning`, or `Ingress` requires OpenShift 4.20 or later. `ImageRegistry` and `baremetal` can be disabled on earlier versions.
 - **Baremetal default exclusion**: The `baremetal` capability is already excluded from the default set. Explicitly disabling it is a no-op; explicitly enabling it will add it to the cluster.
 
@@ -39,7 +38,7 @@ Use the `--disable-cluster-capabilities` flag when creating a cluster:
 ```shell
 hypershift create cluster aws \
   --name my-cluster \
-  --disable-cluster-capabilities=ImageRegistry,Console,Ingress
+  --disable-cluster-capabilities=ImageRegistry,Ingress,Console
 ```
 
 Multiple capabilities can be specified as a comma-separated list. The supported values are: `ImageRegistry`, `openshift-samples`, `Insights`, `baremetal`, `Console`, `NodeTuning`, `Ingress`.
@@ -58,8 +57,8 @@ spec:
   capabilities:
     disabled:
       - ImageRegistry
-      - Console
       - Ingress
+      - Console
   # ... rest of spec
 ```
 
@@ -83,3 +82,9 @@ spec:
       - ImageRegistry
       - openshift-samples
 ```
+
+### Console access without the default router
+
+Keeping Console enabled with Ingress disabled requires a compatible guest release. Publish the guest Console `Service` through a load balancer or reverse proxy with a reachable HTTPS hostname and a trusted certificate. If you offer CLI downloads, publish the downloads `Service` through its own HTTPS endpoint. The [Console operator's AWS ALB guide for ROSA HCP](https://github.com/openshift/console-operator/blob/main/docs/alb-ingress-rosa-hcp.md) has a worked example using the AWS Load Balancer Operator.
+
+Use the guest kubeconfig to set `spec.ingress.consoleURL` and, if applicable, `spec.ingress.clientDownloadsURL` on `consoles.operator.openshift.io/cluster`. Set `consoleURL` before waiting for Console rollout. Verify the setup by signing in through the Console hostname and, if configured, downloading a CLI binary.
