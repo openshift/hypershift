@@ -38,9 +38,12 @@ func TestAWSHealthCheckIdentityProviderEC2ClientNil(t *testing.T) {
 		},
 	}
 
-	err := awsHealthCheckIdentityProvider(t.Context(), hcp, nil)
+	outcome, err := awsHealthCheckIdentityProvider(t.Context(), hcp, nil)
 	if err != nil {
 		t.Errorf("Expected no error but got: %v", err)
+	}
+	if outcome != checkPending {
+		t.Errorf("Expected outcome %v, got %v", checkPending, outcome)
 	}
 
 	condition := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidAWSIdentityProvider))
@@ -99,10 +102,14 @@ func TestUpdateRunsAWSIdentityCheckDuringDeletion(t *testing.T) {
 	}
 
 	// With no EC2 client available, awsHealthCheckIdentityProvider sets
-	// ValidAWSIdentityProvider to Unknown and returns nil, so update()
-	// itself succeeds but still patches the status.
-	if err := hcu.update(ctx); err != nil {
-		t.Fatalf("When HCP has a deletionTimestamp, update() should succeed when KAS is unavailable, got: %v", err)
+	// ValidAWSIdentityProvider to Unknown and returns checkPending without error,
+	// so update() patches the status and signals a short requeue.
+	outcome, err := hcu.update(ctx)
+	if err != nil {
+		t.Fatalf("When HCP has a deletionTimestamp, update() should succeed when EC2 client is unavailable, got: %v", err)
+	}
+	if outcome != checkPending {
+		t.Errorf("Expected outcome %v, got %v", checkPending, outcome)
 	}
 
 	updated := &hyperv1.HostedControlPlane{}
@@ -375,13 +382,20 @@ func TestAWSHealthCheckIdentityProviderWithMockEC2(t *testing.T) {
 				},
 			}
 
-			err := awsHealthCheckIdentityProvider(t.Context(), hcp, mockEC2)
+			outcome, err := awsHealthCheckIdentityProvider(t.Context(), hcp, mockEC2)
 
 			if tc.expectedErrNil && err != nil {
 				t.Errorf("Expected no error, got: %v", err)
 			}
 			if !tc.expectedErrNil && err == nil {
 				t.Error("Expected an error, got nil")
+			}
+			expectedOutcome := checkFailed
+			if tc.expectedErrNil {
+				expectedOutcome = checkSucceeded
+			}
+			if outcome != expectedOutcome {
+				t.Errorf("Expected outcome %v, got %v", expectedOutcome, outcome)
 			}
 
 			condition := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidAWSIdentityProvider))
