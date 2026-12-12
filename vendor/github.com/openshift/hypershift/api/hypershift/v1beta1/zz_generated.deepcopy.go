@@ -22,6 +22,7 @@ package v1beta1
 
 import (
 	configv1 "github.com/openshift/api/config/v1"
+	"github.com/openshift/api/config/v1alpha1"
 	operatorv1 "github.com/openshift/api/operator/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1396,6 +1397,11 @@ func (in *ClusterConfiguration) DeepCopyInto(out *ClusterConfiguration) {
 	if in.Proxy != nil {
 		in, out := &in.Proxy, &out.Proxy
 		*out = new(configv1.ProxySpec)
+		(*in).DeepCopyInto(*out)
+	}
+	if in.PKI != nil {
+		in, out := &in.PKI, &out.PKI
+		*out = new(v1alpha1.PKISpec)
 		(*in).DeepCopyInto(*out)
 	}
 }
