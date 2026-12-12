@@ -14,6 +14,7 @@ import (
 
 func TestIsErrorRetryable(t *testing.T) {
 	t.Parallel()
+	regionRequiredErr := fmt.Errorf("%w: no region was provided", errRegionRequired)
 	tests := []struct {
 		name     string
 		err      error
@@ -63,6 +64,40 @@ func TestIsErrorRetryable(t *testing.T) {
 		{
 			name:     "When wrapped aggregate has single generic error, it should be retryable",
 			err:      fmt.Errorf("operation failed: %w", utilerrors.NewAggregate([]error{errors.New("transient")})),
+			expected: true,
+		},
+		{
+			name: "When credential load error wraps an aggregate with other errors, it should not be retryable",
+			err: config.SharedConfigLoadError{Err: utilerrors.NewAggregate([]error{
+				errors.New("first error"),
+				errors.New("second error"),
+			})},
+			expected: false,
+		},
+		{
+			name:     "When error wraps the region required error, it should not be retryable",
+			err:      regionRequiredErr,
+			expected: false,
+		},
+		{
+			name:     "When aggregate has single region required error, it should not be retryable",
+			err:      utilerrors.NewAggregate([]error{regionRequiredErr}),
+			expected: false,
+		},
+		{
+			name: "When aggregate has only credential load and region required errors, it should not be retryable",
+			err: utilerrors.NewAggregate([]error{
+				config.SharedConfigLoadError{},
+				regionRequiredErr,
+			}),
+			expected: false,
+		},
+		{
+			name: "When aggregate has region required and other errors, it should be retryable",
+			err: utilerrors.NewAggregate([]error{
+				regionRequiredErr,
+				errors.New("some other error"),
+			}),
 			expected: true,
 		},
 	}
