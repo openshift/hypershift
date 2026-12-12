@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -164,7 +165,7 @@ func Check(opts Options) error {
 		r.skip("reconciliation check skipped")
 		return nil
 	}
-	if err := checkReconciliation(opts.Context, opts.Client, hc, primary, strategy.LoadBalancer, expectedIPs); err != nil {
+	if err := CheckReconciliation(opts.Context, opts.Client, hc, primary, strategy.LoadBalancer, expectedIPs); err != nil {
 		r.fail("reconciliation check: %v", err)
 		return err
 	}
@@ -392,7 +393,10 @@ func checkKASReachable(ctx context.Context, client crclient.Client, guestClient 
 	})
 }
 
-func checkReconciliation(ctx context.Context, client crclient.Client, hc *hyperv1.HostedCluster, primary *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy, expectedIPs []string) (err error) {
+// CheckReconciliation triggers reconciliation of an already-ready KAS Service
+// and checks that the Service keeps its address, class and annotations.
+// preservedAnnotations identifies provider-owned annotations to snapshot and check.
+func CheckReconciliation(ctx context.Context, client crclient.Client, hc *hyperv1.HostedCluster, primary *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy, expectedIPs []string, preservedAnnotations ...string) (err error) {
 	labelKey := hyperv1.ControlPlaneComponentLabel
 
 	before := &corev1.Service{}
@@ -402,6 +406,18 @@ func checkReconciliation(ctx context.Context, client crclient.Client, hc *hyperv
 	originalLabelValue, hasLabel := before.Labels[labelKey]
 	if !hasLabel {
 		return fmt.Errorf("service %s has no %s label to trigger reconciliation", before.Name, labelKey)
+	}
+	expected := *lb
+	if len(preservedAnnotations) > 0 {
+		expected.ServiceAnnotations = make(map[string]string, len(lb.ServiceAnnotations)+len(preservedAnnotations))
+		maps.Copy(expected.ServiceAnnotations, lb.ServiceAnnotations)
+		for _, key := range preservedAnnotations {
+			value := before.Annotations[key]
+			if value == "" {
+				return fmt.Errorf("service %s has no value for annotation %s before reconciliation", before.Name, key)
+			}
+			expected.ServiceAnnotations[key] = value
+		}
 	}
 
 	patched := before.DeepCopy()
@@ -424,14 +440,19 @@ func checkReconciliation(ctx context.Context, client crclient.Client, hc *hyperv
 		if err := client.Get(ctx, crclient.ObjectKeyFromObject(primary), current); err != nil {
 			return false, err
 		}
+		if len(preservedAnnotations) > 0 {
+			if err := compareServiceState(current, before, &expected); err != nil {
+				return false, err
+			}
+		}
 		return current.Labels[labelKey] == originalLabelValue, nil
 	}); err != nil {
-		return fmt.Errorf("the controller did not restore the %s label: %w", labelKey, err)
+		return fmt.Errorf("waiting for reconciliation to restore the %s label: %w", labelKey, err)
 	}
 
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := verifyServiceUnchanged(ctx, client, primary, before, lb); err != nil {
+		if err := verifyServiceUnchanged(ctx, client, primary, before, &expected); err != nil {
 			return err
 		}
 		select {
@@ -440,7 +461,7 @@ func checkReconciliation(ctx context.Context, client crclient.Client, hc *hyperv
 		case <-time.After(5 * time.Second):
 		}
 	}
-	if err := verifyServiceUnchanged(ctx, client, primary, before, lb); err != nil {
+	if err := verifyServiceUnchanged(ctx, client, primary, before, &expected); err != nil {
 		return err
 	}
 	if err := verifyExpectedIP(ctx, client, primary, expectedIPs, 2*time.Minute); err != nil {
@@ -457,6 +478,10 @@ func verifyServiceUnchanged(ctx context.Context, client crclient.Client, ref *co
 	if err := client.Get(ctx, crclient.ObjectKeyFromObject(ref), svc); err != nil {
 		return err
 	}
+	return compareServiceState(svc, before, lb)
+}
+
+func compareServiceState(svc, before *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy) error {
 	if svc.UID != before.UID {
 		return fmt.Errorf("service %s was recreated (UID changed)", svc.Name)
 	}
