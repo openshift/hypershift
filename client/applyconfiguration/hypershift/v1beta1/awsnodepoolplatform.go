@@ -24,16 +24,17 @@ import (
 // AWSNodePoolPlatformApplyConfiguration represents a declarative configuration of the AWSNodePoolPlatform type for use
 // with apply.
 type AWSNodePoolPlatformApplyConfiguration struct {
-	InstanceType    *string                                    `json:"instanceType,omitempty"`
-	InstanceProfile *string                                    `json:"instanceProfile,omitempty"`
-	Subnet          *AWSResourceReferenceApplyConfiguration    `json:"subnet,omitempty"`
-	AMI             *string                                    `json:"ami,omitempty"`
-	ImageType       *hypershiftv1beta1.ImageType               `json:"imageType,omitempty"`
-	SecurityGroups  []AWSResourceReferenceApplyConfiguration   `json:"securityGroups,omitempty"`
-	RootVolume      *VolumeApplyConfiguration                  `json:"rootVolume,omitempty"`
-	ResourceTags    []AWSNodePoolResourceTagApplyConfiguration `json:"resourceTags,omitempty"`
-	Placement       *PlacementOptionsApplyConfiguration        `json:"placement,omitempty"`
-	CPUOptions      *CPUOptionsApplyConfiguration              `json:"cpuOptions,omitempty"`
+	InstanceType         *string                                    `json:"instanceType,omitempty"`
+	InstanceProfile      *string                                    `json:"instanceProfile,omitempty"`
+	Subnet               *AWSResourceReferenceApplyConfiguration    `json:"subnet,omitempty"`
+	AMI                  *string                                    `json:"ami,omitempty"`
+	ImageType            *hypershiftv1beta1.ImageType               `json:"imageType,omitempty"`
+	SecurityGroups       []AWSResourceReferenceApplyConfiguration   `json:"securityGroups,omitempty"`
+	RootVolume           *VolumeApplyConfiguration                  `json:"rootVolume,omitempty"`
+	ResourceTags         []AWSNodePoolResourceTagApplyConfiguration `json:"resourceTags,omitempty"`
+	Placement            *PlacementOptionsApplyConfiguration        `json:"placement,omitempty"`
+	CPUOptions           *CPUOptionsApplyConfiguration              `json:"cpuOptions,omitempty"`
+	NetworkInterfaceType *hypershiftv1beta1.AWSNetworkInterfaceType `json:"networkInterfaceType,omitempty"`
 }
 
 // AWSNodePoolPlatformApplyConfiguration constructs a declarative configuration of the AWSNodePoolPlatform type for use with
@@ -129,5 +130,13 @@ func (b *AWSNodePoolPlatformApplyConfiguration) WithPlacement(value *PlacementOp
 // If called multiple times, the CPUOptions field is set to the value of the last call.
 func (b *AWSNodePoolPlatformApplyConfiguration) WithCPUOptions(value *CPUOptionsApplyConfiguration) *AWSNodePoolPlatformApplyConfiguration {
 	b.CPUOptions = value
+	return b
+}
+
+// WithNetworkInterfaceType sets the NetworkInterfaceType field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the NetworkInterfaceType field is set to the value of the last call.
+func (b *AWSNodePoolPlatformApplyConfiguration) WithNetworkInterfaceType(value hypershiftv1beta1.AWSNetworkInterfaceType) *AWSNodePoolPlatformApplyConfiguration {
+	b.NetworkInterfaceType = &value
 	return b
 }

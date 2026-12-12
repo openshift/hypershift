@@ -57,6 +57,9 @@ type CAPI struct {
 	*Token
 	capiClusterName       string
 	scaleFromZeroPlatform hyperv1.PlatformType
+	// withholdAWSNetworkInterfaceType leaves networkInterfaceType out of the rendered
+	// AWSMachineTemplate when the HostedCluster's CAPA predates support for it.
+	withholdAWSNetworkInterfaceType bool
 	upsert.ApplyProvider
 }
 

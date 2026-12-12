@@ -72,6 +72,9 @@
                     },
                     {
                         "name": "IgnitionPayloadSystem"
+                    },
+                    {
+                        "name": "AWSEFA"
                     }
                 ],
                 "version": ""
