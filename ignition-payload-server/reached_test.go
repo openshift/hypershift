@@ -21,14 +21,14 @@ func reachedTestCR(name string) *hyperv1.IgnitionPayload {
 	return &hyperv1.IgnitionPayload{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "hcp", Name: name},
 		Status: hyperv1.IgnitionPayloadStatus{
-			Current:  hyperv1.PayloadReference{ConfigHash: "h", RolloutHash: "r", UserDataSecret: hyperv1.SecretReference{Name: name + "-2"}, RolloutGeneration: 2},
-			Previous: hyperv1.PayloadReference{ConfigHash: "h0", RolloutHash: "r0", UserDataSecret: hyperv1.SecretReference{Name: name + "-1"}, RolloutGeneration: 1},
+			Current:                         hyperv1.PayloadReference{ConfigHash: "h", RolloutHash: "r", UserDataSecret: hyperv1.SecretReference{Name: name + "-2"}, RolloutGeneration: 2},
+			OldestRetainedRolloutGeneration: 1,
 		},
 	}
 }
 
 func TestSetIgnitionReached(t *testing.T) {
-	t.Run("the current generation flips IgnitionReached and leaves current/previous untouched", func(t *testing.T) {
+	t.Run("the current generation flips IgnitionReached and leaves current and the retained range untouched", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := context.Background()
 		cr := reachedTestCR("np-1")
@@ -41,10 +41,10 @@ func TestSetIgnitionReached(t *testing.T) {
 		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(cr), got)).To(Succeed())
 		g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, hyperv1.IgnitionPayloadIgnitionReachedCondition)).To(BeTrue())
 		g.Expect(got.Status.Current.RolloutGeneration).To(Equal(int64(2)))
-		g.Expect(got.Status.Previous.RolloutGeneration).To(Equal(int64(1)))
+		g.Expect(got.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 	})
 
-	t.Run("serving the previous (draining) generation does not flip IgnitionReached", func(t *testing.T) {
+	t.Run("serving an older retained (draining) generation does not flip IgnitionReached", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := context.Background()
 		cr := reachedTestCR("np-2")
