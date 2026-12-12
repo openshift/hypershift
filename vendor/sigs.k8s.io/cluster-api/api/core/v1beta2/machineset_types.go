@@ -18,16 +18,17 @@ package v1beta2
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	capierrors "sigs.k8s.io/cluster-api/api/deprecated/errors"
 )
 
 const (
-	// MachineSetTopologyFinalizer is the finalizer used by the topology MachineDeployment controller to
+	// MachineSetTopologyFinalizer was the finalizer used by the topology MachineSet controller to
 	// clean up referenced template resources if necessary when a MachineSet is being deleted.
+	//
+	// Deprecated: The topology MachineSet controller has been merged into the MachineSet controller,
+	// which now handles the cleanup based on MachineSetFinalizer. This finalizer is not set anymore and is only
+	// removed by the MachineSet controller from MachineSets which still have it.
 	MachineSetTopologyFinalizer = "machineset.topology.cluster.x-k8s.io"
 
 	// MachineSetFinalizer is the finalizer used by the MachineSet controller to
@@ -57,6 +58,21 @@ const (
 	// Note: This annotation is used in pair with PendingAcknowledgeMoveAnnotation on Machines.
 	AcknowledgedMoveAnnotation = "in-place-updates.internal.cluster.x-k8s.io/acknowledged-move"
 )
+
+// MachineSetMoveMachinesToMachineSetAnnotationData is used to store data about the in-place update in the MachineSetMoveMachinesToMachineSetAnnotation.
+// +kubebuilder:object:generate=false
+type MachineSetMoveMachinesToMachineSetAnnotationData struct {
+	// name of the MachineSet where the machines should be moved to.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name,omitempty"`
+
+	// affectsAvailability indicates if the in-place update affects availability of the Machine.
+	// Default is true.
+	// +optional
+	AffectsAvailability *bool `json:"affectsAvailability,omitempty"`
+}
 
 // MachineSetSpec defines the desired state of MachineSet.
 type MachineSetSpec struct {
@@ -427,29 +443,6 @@ type MachineSetV1Beta1DeprecatedStatus struct {
 	//
 	// +optional
 	AvailableReplicas int32 `json:"availableReplicas"` //nolint:kubeapilinter // field will be removed when v1beta1 is removed
-}
-
-// Validate validates the MachineSet fields.
-func (m *MachineSet) Validate() field.ErrorList {
-	errors := field.ErrorList{}
-
-	// validate spec.selector and spec.template.labels
-	fldPath := field.NewPath("spec")
-	errors = append(errors, metav1validation.ValidateLabelSelector(&m.Spec.Selector, metav1validation.LabelSelectorValidationOptions{}, fldPath.Child("selector"))...)
-	if len(m.Spec.Selector.MatchLabels)+len(m.Spec.Selector.MatchExpressions) == 0 {
-		errors = append(errors, field.Invalid(fldPath.Child("selector"), m.Spec.Selector, "empty selector is not valid for MachineSet."))
-	}
-	selector, err := metav1.LabelSelectorAsSelector(&m.Spec.Selector)
-	if err != nil {
-		errors = append(errors, field.Invalid(fldPath.Child("selector"), m.Spec.Selector, "invalid label selector."))
-	} else {
-		labels := labels.Set(m.Spec.Template.Labels)
-		if !selector.Matches(labels) {
-			errors = append(errors, field.Invalid(fldPath.Child("template", "metadata", "labels"), m.Spec.Template.Labels, "`selector` does not match template `labels`"))
-		}
-	}
-
-	return errors
 }
 
 // +kubebuilder:object:root=true

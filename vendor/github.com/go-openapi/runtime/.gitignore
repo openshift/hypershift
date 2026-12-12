@@ -1,5 +1,8 @@
-secrets.yml
-coverage.out
-*.cov
 *.out
-playground
+*.cov
+.idea
+.env
+.mcp.json
+go.work
+go.work.sum
+.worktrees/
