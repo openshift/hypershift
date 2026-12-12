@@ -495,7 +495,17 @@ func TestReconcileWhenPullSecretMissingAndNodePoolListFails(t *testing.T) {
 		"When NodePool list fails during pull secret recovery it should default to keeping the autoscaler enabled")
 }
 
-func TestReconcileHostedControlPlaneAdditionalTrustBundle(t *testing.T) {
+func TestReconcileHostedControlPlane(t *testing.T) {
+	t.Parallel()
+	t.Run("When the HostedCluster has an additional trust bundle, it should reconcile it on the HostedControlPlane", testReconcileHostedControlPlaneAdditionalTrustBundle)
+	t.Run("When the HostedCluster has api.openshift.com labels, it should sync them to the HostedControlPlane", testReconcileHostedControlPlaneLabelSync)
+	t.Run("When the HostedCluster release changes, it should reconcile the upgrade on the HostedControlPlane", testReconcileHostedControlPlaneUpgrades)
+	t.Run("When the HostedCluster has API networking, it should reconcile it on the HostedControlPlane", testReconcileHostedControlPlaneAPINetwork)
+	t.Run("When the HostedCluster has a cluster configuration, it should reconcile it on the HostedControlPlane", testReconcileHostedControlPlaneConfiguration)
+	t.Run("When the HostedCluster has monitoring settings, it should reconcile them on the HostedControlPlane", testReconcileHostedControlPlaneMonitoring)
+}
+
+func testReconcileHostedControlPlaneAdditionalTrustBundle(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name                          string
@@ -553,7 +563,7 @@ func TestReconcileHostedControlPlaneAdditionalTrustBundle(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneLabelSync(t *testing.T) {
+func testReconcileHostedControlPlaneLabelSync(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name           string
@@ -611,7 +621,7 @@ func TestReconcileHostedControlPlaneLabelSync(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneUpgrades(t *testing.T) {
+func testReconcileHostedControlPlaneUpgrades(t *testing.T) {
 	t.Parallel()
 	// TODO: the spec/status comparison of control plane is a weak check; the
 	// conditions should give us more information about e.g. whether that
@@ -799,7 +809,7 @@ func TestComputeHostedClusterAvailability(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneAPINetwork(t *testing.T) {
+func testReconcileHostedControlPlaneAPINetwork(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name                        string
@@ -860,7 +870,7 @@ func TestReconcileHostedControlPlaneAPINetwork(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
+func testReconcileHostedControlPlaneConfiguration(t *testing.T) {
 	t.Parallel()
 	idp := configv1.IdentityProvider{
 		Name: "htpasswd",
@@ -911,7 +921,7 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneMonitoring(t *testing.T) {
+func testReconcileHostedControlPlaneMonitoring(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
