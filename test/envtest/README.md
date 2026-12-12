@@ -93,3 +93,6 @@ make test-envtest-api-all ENVTEST_JOBS=MAX
 The YAML format is compatible with
 [openshift/api tests](https://github.com/openshift/api/tree/master/tests).
 See [types.go](./types.go) for the Go type definitions.
+
+Use `crdPatches` to change the CRD installed for a suite. The harness applies
+any `initialCRDPatches` for an update case after the suite patches.

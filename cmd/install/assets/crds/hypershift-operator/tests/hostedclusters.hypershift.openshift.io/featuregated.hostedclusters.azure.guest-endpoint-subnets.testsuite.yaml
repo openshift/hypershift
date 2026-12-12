@@ -1,0 +1,838 @@
+apiVersion: apiextensions.k8s.io/v1
+name: HostedCluster Azure guest Private Endpoint subnet validation
+crdName: hostedclusters.hypershift.openshift.io
+featureGates:
+  - AzureGuestPrivateEndpointSubnets
+version: v1beta1
+# Exercise the subnet validation contract with the temporary admission guard removed.
+# CNTRLPLANE-5172 can remove these patches when it enables the feature.
+crdPatches:
+  - op: test
+    path: /spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/platform/properties/azure/properties/private/properties/privateLink/x-kubernetes-validations/0/message
+    value: guestPrivateEndpointSubnets requires control plane operator support
+  - op: remove
+    path: /spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/platform/properties/azure/properties/private/properties/privateLink/x-kubernetes-validations/0
+tests:
+  onCreate:
+  - name: When both endpoint subnet IDs differ from the guest VNet ID only in case it should accept the cluster
+    initial: &both-subnets |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/Test-RG/providers/Microsoft.Network/virtualNetworks/TEST-VNet/subnets/api-ingress"
+                  oauthServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/Test-VNet/subnets/oauth-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+
+  - name: When only the API subnet is provided and OAuth uses Route it should accept the cluster
+    initial: &api-subnet-only |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/api-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+
+  - name: When only the OAuth subnet is provided it should accept the cluster
+    initial: &oauth-subnet-only |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  oauthServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/oauth-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+
+  - name: When no guest endpoint subnets are provided it should accept the cluster
+    initial: &no-endpoint-subnets |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+
+  - name: When the API subnet is a name instead of a resource ID it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "api-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "apiServerSubnetID: Invalid value"
+
+  - name: When the OAuth subnet has an invalid subscription UUID it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  oauthServerSubnetID: "/subscriptions/not-a-uuid/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/oauth-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "oauthServerSubnetID: Invalid value"
+
+  - name: When the guest endpoint subnet configuration is empty it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets: {}
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "guestPrivateEndpointSubnets: Invalid value"
+
+  - name: When an API endpoint subnet is supplied with API LoadBalancer it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/api-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "apiServerSubnetID requires APIServer to use Route"
+
+  - name: When an OAuth endpoint subnet is supplied with OAuth Route it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  oauthServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/oauth-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "oauthServerSubnetID requires OAuthServer to use LoadBalancer"
+
+  - name: When a managed Azure cluster supplies an API endpoint subnet it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/api-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: ManagedIdentities
+              managedIdentities:
+                controlPlane:
+                  managedIdentitiesKeyVault:
+                    name: test-kv
+                    tenantID: "87654321-4321-8765-2109-876543210987"
+                  cloudProvider:
+                    clientID: "12345678-1234-5678-9012-123456789012"
+                    objectEncoding: utf-8
+                    credentialsSecretName: cp-secret
+                  nodePoolManagement:
+                    clientID: "12345678-1234-5678-9012-123456789012"
+                    objectEncoding: utf-8
+                    credentialsSecretName: npm-secret
+                  controlPlaneOperator:
+                    clientID: "12345678-1234-5678-9012-123456789012"
+                    objectEncoding: utf-8
+                    credentialsSecretName: cpo-secret
+                  imageRegistry:
+                    clientID: "12345678-1234-5678-9012-123456789012"
+                    objectEncoding: utf-8
+                    credentialsSecretName: ir-secret
+                  ingress:
+                    clientID: "12345678-1234-5678-9012-123456789012"
+                    objectEncoding: utf-8
+                    credentialsSecretName: ingress-secret
+                  network:
+                    clientID: "12345678-1234-5678-9012-123456789012"
+                    objectEncoding: utf-8
+                    credentialsSecretName: network-secret
+                  disk:
+                    clientID: "12345678-1234-5678-9012-123456789012"
+                    objectEncoding: utf-8
+                    credentialsSecretName: disk-secret
+                  file:
+                    clientID: "12345678-1234-5678-9012-123456789012"
+                    objectEncoding: utf-8
+                    credentialsSecretName: file-secret
+                dataPlane:
+                  imageRegistryMSIClientID: "12345678-1234-5678-9012-123456789012"
+                  diskMSIClientID: "12345678-1234-5678-9012-123456789012"
+                  fileMSIClientID: "12345678-1234-5678-9012-123456789012"
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "guestPrivateEndpointSubnets is only supported on self-managed Azure"
+
+  - name: When a conflicting API strategy follows API LoadBalancer it should reject the API subnet
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/api-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "apiServerSubnetID requires APIServer to use Route"
+
+
+  - name: When a non-Azure platform carries an Azure endpoint subnet it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: None
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/api-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "guestPrivateEndpointSubnets is only supported on self-managed Azure"
+
+  - name: When the API endpoint subnet belongs to another VNet it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/other-vnet/subnets/api-ingress"
+                  oauthServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/oauth-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "apiServerSubnetID must belong to the guest VNet (vnetID)"
+
+  - name: When the OAuth endpoint subnet belongs to another subscription it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/api-ingress"
+                  oauthServerSubnetID: "/subscriptions/87654321-4321-8765-2109-876543210987/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/oauth-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "oauthServerSubnetID must belong to the guest VNet (vnetID)"
+
+  - name: When the API endpoint subnet name contains a question mark it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/api?ingress"
+                  oauthServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/oauth-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "must end with a valid Azure subnet name"
+
+  - name: When the OAuth endpoint subnet name ends in a hyphen it should reject it
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/api-ingress"
+                  oauthServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/oauth-ingress-"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "must end with a valid Azure subnet name"
+
+  onUpdate:
+  - name: When an existing cluster omits endpoint subnet overrides it should remain updatable
+    initial: *no-endpoint-subnets
+    updated: *no-endpoint-subnets
+    expected: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+
+  - name: When adding guest endpoint subnets to an existing cluster it should reject the update
+    initial: *no-endpoint-subnets
+    updated: *both-subnets
+    expectedError: "guestPrivateEndpointSubnets can only be set when the cluster is created"
+
+  - name: When an old-format full write omits configured guest subnets it should reject the update
+    initial: *both-subnets
+    updated: *no-endpoint-subnets
+    expectedError: "guestPrivateEndpointSubnets can only be set when the cluster is created"
+
+  - name: When clearing one of the selected guest endpoint subnets it should reject the update
+    initial: *both-subnets
+    updated: *oauth-subnet-only
+    expectedError: "guestPrivateEndpointSubnets is immutable"
+
+  - name: When the Azure parent is removed it should reject the loss of the configured endpoint subnet
+    initial: *api-subnet-only
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform: {type: Azure}
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "guestPrivateEndpointSubnets can only be set when the cluster is created"
+
+  - name: When the API endpoint subnet changes within the same VNet it should reject the update
+    initial: *both-subnets
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        dns: {baseDomain: example.com}
+        platform:
+          type: Azure
+          azure:
+            location: eastus
+            resourceGroup: test-rg
+            vnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet"
+            subnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/workers"
+            subscriptionID: "12345678-1234-5678-9012-123456789012"
+            securityGroupID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/networkSecurityGroups/test-nsg"
+            tenantID: "87654321-4321-8765-2109-876543210987"
+            topology: Private
+            private:
+              type: PrivateLink
+              privateLink:
+                natSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/nat"
+                guestPrivateEndpointSubnets:
+                  apiServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/Test-RG/providers/Microsoft.Network/virtualNetworks/TEST-VNet/subnets/api-ingress-other"
+                  oauthServerSubnetID: "/subscriptions/12345678-1234-5678-9012-123456789012/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/Test-VNet/subnets/oauth-ingress"
+            azureAuthenticationConfig:
+              azureAuthenticationConfigType: WorkloadIdentities
+              workloadIdentities:
+                imageRegistry: &identity {clientID: "12345678-1234-5678-9012-123456789012"}
+                ingress: *identity
+                file: *identity
+                disk: *identity
+                nodePoolManagement: *identity
+                cloudProvider: *identity
+                network: *identity
+                controlPlaneOperator: *identity
+        pullSecret: {name: secret}
+        release: {image: "quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64"}
+        secretEncryption: {type: aescbc, aescbc: {activeKey: {name: key}}}
+        services:
+        - {service: APIServer, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: OAuthServer, servicePublishingStrategy: {type: LoadBalancer, loadBalancer: {}}}
+        - {service: Konnectivity, servicePublishingStrategy: {type: Route, route: {}}}
+        - {service: Ignition, servicePublishingStrategy: {type: Route, route: {}}}
+    expectedError: "guestPrivateEndpointSubnets is immutable"

@@ -48654,6 +48654,66 @@ applications and dev/test.</p>
 </td>
 </tr></tbody>
 </table>
+###AzureGuestEndpointSubnetID { #hypershift.openshift.io/v1beta1.AzureGuestEndpointSubnetID }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.AzureGuestPrivateEndpointSubnets">AzureGuestPrivateEndpointSubnets</a>)
+</p>
+<p>
+<p>AzureGuestEndpointSubnetID is a full Azure subnet resource ID for a guest Private Endpoint.</p>
+</p>
+###AzureGuestPrivateEndpointSubnets { #hypershift.openshift.io/v1beta1.AzureGuestPrivateEndpointSubnets }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.AzurePrivateLinkSpec">AzurePrivateLinkSpec</a>)
+</p>
+<p>
+<p>AzureGuestPrivateEndpointSubnets specifies the guest VNet subnets for the API server and OAuth server Private Endpoints.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>apiServerSubnetID</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.AzureGuestEndpointSubnetID">
+AzureGuestEndpointSubnetID
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>apiServerSubnetID is the Azure resource ID of an existing subnet in the guest VNet for the API server Private Endpoint.
+This field applies to API server Route publishing and selects the subnet for the private router&rsquo;s Private Endpoint.
+When omitted, this endpoint uses the subnet specified by spec.platform.azure.subnetID.
+This field is immutable.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>oauthServerSubnetID</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.AzureGuestEndpointSubnetID">
+AzureGuestEndpointSubnetID
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>oauthServerSubnetID is the Azure resource ID of an existing subnet in the guest VNet for the OAuth server Private Endpoint.
+This field requires OAuth server LoadBalancer publishing, which creates a dedicated Private Endpoint for OAuth.
+When omitted, the dedicated endpoint uses the subnet specified by spec.platform.azure.subnetID.
+This field is immutable.</p>
+</td>
+</tr>
+</tbody>
+</table>
 ###AzureIPForwarding { #hypershift.openshift.io/v1beta1.AzureIPForwarding }
 <p>
 (<em>Appears on:</em>
@@ -49785,6 +49845,7 @@ The expected format is:
 </p>
 <p>
 <p>AzurePrivateLinkSpec configures Azure Private Link Service connectivity.</p>
+<p>TODO(CNTRLPLANE-5172): Remove the admission guard once the selected control plane operator is checked before provisioning.</p>
 </p>
 <table>
 <thead>
@@ -49830,6 +49891,23 @@ own subscription is always automatically allowed, so it does not need to be list
 Each item must be a valid UUID consisting of lowercase hexadecimal characters and hyphens,
 in the format xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 (e.g., &ldquo;550e8400-e29b-41d4-a716-446655440000&rdquo;). A maximum of 50 subscriptions may be specified.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>guestPrivateEndpointSubnets,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.AzureGuestPrivateEndpointSubnets">
+AzureGuestPrivateEndpointSubnets
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>guestPrivateEndpointSubnets selects subnets for Private Endpoints in the guest VNet on self-managed Azure.
+When omitted, both endpoints use the subnet specified by spec.platform.azure.subnetID.
+This configuration requires Private Endpoint subnet placement support from the control plane operator.
+It can only be set when the cluster is created.</p>
 </td>
 </tr>
 </tbody>

@@ -206,6 +206,10 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"DeterministicLBIP should be %v for feature set %s",
 				tc.expected["DeterministicLBIP"], tc.featureSet)
 
+			assert.Equal(t, tc.featureSet == configv1.TechPreviewNoUpgrade,
+				featuregate.Gate().Enabled(featuregate.AzureGuestPrivateEndpointSubnets),
+				"AzureGuestPrivateEndpointSubnets should match feature set %s", tc.featureSet)
+
 			// Test KubeletHAProxyRouting
 			actualKubeletHAProxyRouting := featuregate.Gate().Enabled(featuregate.KubeletHAProxyRouting)
 			assert.Equal(t, tc.expected["KubeletHAProxyRouting"], actualKubeletHAProxyRouting,
