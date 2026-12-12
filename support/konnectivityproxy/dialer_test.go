@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -284,7 +285,12 @@ func TestKonnectivityHealthEndRetryPreventsStubbornFlag(t *testing.T) {
 // All accepted connections inherit a deadline so io.Copy never blocks indefinitely.
 func startTCPEchoServer(t *testing.T) net.Listener {
 	t.Helper()
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	return startCountedTCPEchoServer(t, "127.0.0.1:0", nil)
+}
+
+func startCountedTCPEchoServer(t *testing.T, address string, count *atomic.Int32) net.Listener {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", address)
 	if err != nil {
 		t.Fatalf("failed to start echo server: %v", err)
 	}
@@ -295,6 +301,9 @@ func startTCPEchoServer(t *testing.T) net.Listener {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
+			}
+			if count != nil {
+				count.Add(1)
 			}
 			go func() {
 				defer conn.Close()
@@ -310,16 +319,29 @@ func startTCPEchoServer(t *testing.T) net.Listener {
 	return ln
 }
 
+type recordingConnectProxy struct {
+	net.Listener
+	mutex   sync.Mutex
+	targets []string
+}
+
+func (proxy *recordingConnectProxy) destinations() []string {
+	proxy.mutex.Lock()
+	defer proxy.mutex.Unlock()
+	return append([]string(nil), proxy.targets...)
+}
+
 // startConnectProxy starts an HTTP CONNECT proxy that increments connectCount
 // for every successful tunnel. Relay goroutines are bounded by per-connection
 // deadlines so they cannot outlive the test.
-func startConnectProxy(t *testing.T, connectCount *atomic.Int32) net.Listener {
+func startConnectProxy(t *testing.T, connectCount *atomic.Int32, forwardAddress ...string) *recordingConnectProxy {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed to start proxy server: %v", err)
 	}
 	t.Cleanup(func() { ln.Close() })
+	proxy := &recordingConnectProxy{Listener: ln}
 
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -328,8 +350,15 @@ func startConnectProxy(t *testing.T, connectCount *atomic.Int32) net.Listener {
 				return
 			}
 			connectCount.Add(1)
+			proxy.mutex.Lock()
+			proxy.targets = append(proxy.targets, r.Host)
+			proxy.mutex.Unlock()
 
-			target, err := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(r.Context(), "tcp", r.Host)
+			targetAddress := r.Host
+			if len(forwardAddress) > 0 {
+				targetAddress = forwardAddress[0]
+			}
+			target, err := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(r.Context(), "tcp", targetAddress)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
@@ -368,7 +397,7 @@ func startConnectProxy(t *testing.T, connectCount *atomic.Int32) net.Listener {
 	}
 	t.Cleanup(func() { srv.Close() })
 	go func() { _ = srv.Serve(ln) }()
-	return ln
+	return proxy
 }
 
 func TestBuildAddressList(t *testing.T) {
@@ -424,13 +453,17 @@ func TestBuildAddressList(t *testing.T) {
 
 func TestDialDirectWithProxy(t *testing.T) {
 	const testTimeout = 5 * time.Second
+	t.Run("When management bypass rules are configured, it should select each socket route", testManagementProxyRoutes)
+	t.Run("When a cloud hostname matches NO_PROXY, it should bypass while nonmatching hostnames CONNECT", testManagementProxyHostnames)
+	t.Run("When bypass matching forms vary, it should use the cached management selector", testManagementProxySelector)
+	t.Run("When proxy configuration is invalid, it should fall back without exposing credentials", testManagementProxyInvalidConfig)
 
 	t.Run("When HTTPS_PROXY is set it should route through the proxy", func(t *testing.T) {
 		g := NewGomegaWithT(t)
 		t.Setenv("HTTP_PROXY", "")
 		t.Setenv("HTTPS_PROXY", "")
 		t.Setenv("NO_PROXY", "")
-		echo := startTCPEchoServer(t)
+		echo := startCountedTCPEchoServer(t, net.JoinHostPort(managementTestIP(t), "0"), nil)
 		var connectCount atomic.Int32
 		proxyLn := startConnectProxy(t, &connectCount)
 		t.Setenv("HTTPS_PROXY", fmt.Sprintf("http://%s", proxyLn.Addr().String()))
@@ -449,6 +482,7 @@ func TestDialDirectWithProxy(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred(), "read should succeed")
 		g.Expect(string(buf)).To(Equal(string(msg)))
 		g.Expect(connectCount.Load()).To(Equal(int32(1)), "proxy should receive 1 CONNECT request")
+		g.Expect(proxyLn.destinations()).To(Equal([]string{echo.Addr().String()}))
 	})
 
 	t.Run("When HTTPS_PROXY is not set it should connect directly", func(t *testing.T) {
