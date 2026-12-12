@@ -1,0 +1,42 @@
+apiVersion: hypershift.openshift.io/v1beta1
+kind: HostedCluster
+metadata:
+  name: mirror-priority
+  namespace: clusters
+spec:
+  release:
+    image: release.example.invalid/ocp:4.22.0
+  pullSecret:
+    name: pull-secret
+  infraID: mirror-priority
+  clusterID: 00000000-0000-0000-0000-000000000001
+  dns:
+    baseDomain: example.invalid
+  platform:
+    type: None
+  services:
+    - service: APIServer
+      servicePublishingStrategy:
+        type: LoadBalancer
+    - service: Ignition
+      servicePublishingStrategy:
+        type: Route
+    - service: OAuthServer
+      servicePublishingStrategy:
+        type: Route
+    - service: Konnectivity
+      servicePublishingStrategy:
+        type: Route
+  etcd:
+    managementType: Managed
+    managed:
+      storage:
+        type: PersistentVolume
+        persistentVolume:
+          storageClassName: standard
+          size: 4Gi
+  imageContentSources:
+    - source: source.example.invalid/release
+      mirrors:
+        - mirror-a.example.invalid/release
+        - mirror-b.example.invalid/release

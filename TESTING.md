@@ -68,10 +68,11 @@ func TestSerializationCompatibility(t *testing.T) { ... }
 ## Test Placement
 
 - Place unit tests next to the code they test — in the same package directory, in a `_test.go` file.
-- Do **not** place new tests in `test/integration/` — this is a legacy directory. New unit tests go alongside the code under test. New integration-style tests that require a cluster should use `test/e2e/` or `test/envtest/`.
+- Use [`test/integration/hcp/`](test/integration/hcp/README.md) for local HCP integration specs that exercise production reconciliation via the HCP simulator. Add reusable simulator capabilities under `test/integration/internal/hcpsim/` only when a spec needs them. Do not add new tests to the legacy integration suites.
+- Use `test/e2e/` for tests that need a deployed cluster or real infrastructure, and `test/envtest/` for API and CEL validation.
 
 ## Additional Rules
 
-- Do not export functions that are only used in tests. Use unexported helpers or keep them in `_test.go` files.
+- Do not export functions that are only used in tests. Use unexported helpers or keep them in `_test.go` files. Cross-package HCP simulator adapters may wrap an existing production reconciler in a file guarded by the `hcpsim` build tag; regular binaries must not include these adapters.
 - Use real-world values in test fixtures when possible (e.g., `quay.io/openshift-release-dev/ocp-release:4.21.10-x86_64` instead of `example.com/image:latest`). Real values catch edge cases that synthetic values miss.
 - When adding test assertions for OwnerReferences, check that they were actually set during reconciliation — not just that the object exists.

@@ -11,6 +11,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/test/e2e/v2/util/mirrorregistry"
+	"github.com/openshift/hypershift/test/internal/mirroring"
 
 	configv1 "github.com/openshift/api/config/v1"
 	routev1 "github.com/openshift/api/route/v1"
@@ -34,7 +35,7 @@ var imageMirroringTestHC = &hyperv1.HostedCluster{Spec: hyperv1.HostedClusterSpe
 }}}
 var imageMirroringTestRoute = &routev1.Route{Spec: routev1.RouteSpec{Host: "mirror.apps.ci.hypershift.dev"}}
 var imageMirroringTestIDMS = &configv1.ImageDigestMirrorSet{
-	ObjectMeta: metav1.ObjectMeta{Name: "cluster", Labels: map[string]string{imageMirroringWorkerLabel: "worker", "unrelated": "allowed"}},
+	ObjectMeta: metav1.ObjectMeta{Name: "cluster", Labels: map[string]string{mirroring.WorkerLabel: "worker", "unrelated": "allowed"}},
 	Spec: configv1.ImageDigestMirrorSetSpec{ImageDigestMirrors: []configv1.ImageDigestMirrors{
 		{Source: "quay.io/libpod/registry", Mirrors: []configv1.ImageMirror{"mirror.apps.ci.hypershift.dev/libpod/registry", "backup.apps.ci.hypershift.dev/libpod/registry"}},
 		{Source: "mirror-source.hypershift-e2e.invalid/libpod/registry", Mirrors: []configv1.ImageMirror{"mirror.apps.ci.hypershift.dev/libpod/registry"}},
@@ -255,7 +256,7 @@ func TestImageMirroringCheckMappings(t *testing.T) {
 			expected := imageMirroringTestHC.DeepCopy().Spec.ImageContentSources
 			before := o.DeepCopy()
 			expectedBefore := imageMirroringTestHC.DeepCopy().Spec.ImageContentSources
-			done, reason, err := imageMirroringCheckMappings(o.Spec.ImageDigestMirrors, expected)
+			done, reason, err := mirroring.CheckMappings(o.Spec.ImageDigestMirrors, expected)
 			if err != nil || done != tt.want || (!done && !strings.Contains(reason, "expected HC mappings")) {
 				t.Fatalf("done=%v reason=%q err=%v", done, reason, err)
 			}
@@ -269,11 +270,11 @@ func TestImageMirroringCheckMappings(t *testing.T) {
 		expected[1].Mirrors = append(expected[1].Mirrors, "mirror.apps.ci.hypershift.dev/libpod/registry")
 		actual := imageMirroringTestIDMS.DeepCopy().Spec.ImageDigestMirrors
 		actual[1].Mirrors = append(actual[1].Mirrors, "mirror.apps.ci.hypershift.dev/libpod/registry")
-		if done, reason, err := imageMirroringCheckMappings(actual, expected); !done || err != nil {
+		if done, reason, err := mirroring.CheckMappings(actual, expected); !done || err != nil {
 			t.Fatalf("matching multiplicity rejected: %s %v", reason, err)
 		}
 		actual[1].Mirrors = actual[1].Mirrors[:1]
-		if done, reason, err := imageMirroringCheckMappings(actual, expected); done || reason == "" || err != nil {
+		if done, reason, err := mirroring.CheckMappings(actual, expected); done || reason == "" || err != nil {
 			t.Fatalf("deduplicated mirrors accepted: %v %q %v", done, reason, err)
 		}
 	})
@@ -288,7 +289,7 @@ func TestImageMirroringCheckMappings(t *testing.T) {
 		{name: "When expected sources are duplicated, it should reject them", expected: []hyperv1.ImageContentSource{{Source: "source", Mirrors: []string{"mirror/repo"}}, {Source: "source", Mirrors: []string{"mirror/repo"}}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			done, reason, err := imageMirroringCheckMappings(imageMirroringTestIDMS.Spec.ImageDigestMirrors, tt.expected)
+			done, reason, err := mirroring.CheckMappings(imageMirroringTestIDMS.Spec.ImageDigestMirrors, tt.expected)
 			if done || reason == "" || err != nil {
 				t.Fatalf("%v %q %v", done, reason, err)
 			}
@@ -306,7 +307,7 @@ func TestImageMirroringCheckIDMS(t *testing.T) {
 		{name: "When name is unrelated, it should reject it", change: func(o *configv1.ImageDigestMirrorSet) { o.Name = "unrelated" }, want: "cluster-scoped"},
 		{name: "When namespace is nonempty, it should reject it", change: func(o *configv1.ImageDigestMirrorSet) { o.Namespace = "wrong" }, want: "cluster-scoped"},
 		{name: "When worker label is missing, it should reject it", change: func(o *configv1.ImageDigestMirrorSet) { o.Labels = nil }, want: "worker role"},
-		{name: "When worker label is wrong, it should reject it", change: func(o *configv1.ImageDigestMirrorSet) { o.Labels[imageMirroringWorkerLabel] = "master" }, want: "worker role"},
+		{name: "When worker label is wrong, it should reject it", change: func(o *configv1.ImageDigestMirrorSet) { o.Labels[mirroring.WorkerLabel] = "master" }, want: "worker role"},
 		{name: "When mappings are empty, it should reject them", change: func(o *configv1.ImageDigestMirrorSet) { o.Spec.ImageDigestMirrors = nil }, want: "mappings mismatch"},
 	}
 	for _, tt := range tests {
@@ -316,7 +317,7 @@ func TestImageMirroringCheckIDMS(t *testing.T) {
 				tt.change(o)
 			}
 			before := o.DeepCopy()
-			done, reason, err := imageMirroringCheckIDMS([]*configv1.ImageDigestMirrorSet{o}, imageMirroringTestHC.Spec.ImageContentSources)
+			done, reason, err := mirroring.CheckIDMS([]*configv1.ImageDigestMirrorSet{o}, imageMirroringTestHC.Spec.ImageContentSources)
 			if err != nil || done != (tt.want == "") || !strings.Contains(reason, tt.want) {
 				t.Fatalf("%v %q %v", done, reason, err)
 			}
@@ -335,7 +336,7 @@ func TestImageMirroringCheckIDMS(t *testing.T) {
 		{name: "When multiple targets exist, it should reject them", objects: []*configv1.ImageDigestMirrorSet{imageMirroringTestIDMS, imageMirroringTestIDMS}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			done, reason, err := imageMirroringCheckIDMS(tt.objects, imageMirroringTestHC.Spec.ImageContentSources)
+			done, reason, err := mirroring.CheckIDMS(tt.objects, imageMirroringTestHC.Spec.ImageContentSources)
 			if done || reason == "" || err != nil {
 				t.Fatalf("%v %q %v", done, reason, err)
 			}
@@ -356,7 +357,7 @@ func TestImageMirroringCheckConfigMap(t *testing.T) {
 		{name: "When CM name is wrong, it should reject it", change: func(o *corev1.ConfigMap) { o.Name = "unrelated" }, want: "named HCP ignition target"},
 		{name: "When CM namespace is wrong, it should reject it", change: func(o *corev1.ConfigMap) { o.Namespace = "wrong" }, want: "named HCP ignition target"},
 		{name: "When core label is missing, it should reject it", change: func(o *corev1.ConfigMap) { o.Labels = nil }, want: "core-ignition-config"},
-		{name: "When core label is wrong, it should reject it", change: func(o *corev1.ConfigMap) { o.Labels[imageMirroringCoreLabel] = "false" }, want: "core-ignition-config"},
+		{name: "When core label is wrong, it should reject it", change: func(o *corev1.ConfigMap) { o.Labels[mirroring.CoreLabel] = "false" }, want: "core-ignition-config"},
 		{name: "When config is missing, it should reject it", change: func(o *corev1.ConfigMap) { o.Data = nil }, want: "missing/empty"},
 		{name: "When config is empty, it should reject it", change: func(o *corev1.ConfigMap) { o.Data["config"] = " \n" }, want: "missing/empty"},
 		{name: "When YAML is malformed, it should retry with decode diagnostics", change: func(o *corev1.ConfigMap) { o.Data["config"] = "metadata: [" }, want: "YAML decode failed"},
@@ -388,12 +389,12 @@ func TestImageMirroringCheckConfigMap(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			o := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-hc", Name: imageMirroringIgnitionName, Labels: map[string]string{imageMirroringCoreLabel: "true", "unrelated": "allowed"}}, Data: map[string]string{"config": imageMirroringTestYAML, "unrelated": "allowed"}}
+			o := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-hc", Name: mirroring.IgnitionConfigName, Labels: map[string]string{mirroring.CoreLabel: "true", "unrelated": "allowed"}}, Data: map[string]string{"config": imageMirroringTestYAML, "unrelated": "allowed"}}
 			if tt.change != nil {
 				tt.change(o)
 			}
 			before := o.DeepCopy()
-			done, reason, err := imageMirroringCheckConfigMap([]*corev1.ConfigMap{o}, "clusters-hc", imageMirroringTestHC.Spec.ImageContentSources)
+			done, reason, err := mirroring.CheckConfigMap([]*corev1.ConfigMap{o}, "clusters-hc", imageMirroringTestHC.Spec.ImageContentSources)
 			if err != nil || done != (tt.want == "") || !strings.Contains(reason, tt.want) {
 				t.Fatalf("%v %q %v", done, reason, err)
 			}
@@ -411,10 +412,10 @@ func TestImageMirroringCheckConfigMap(t *testing.T) {
 		{name: "When collection is empty, it should reject it", objects: []*corev1.ConfigMap{}, ns: "clusters-hc"},
 		{name: "When target is nil, it should reject it", objects: []*corev1.ConfigMap{nil}, ns: "clusters-hc"},
 		{name: "When multiple targets exist, it should reject them", objects: []*corev1.ConfigMap{{}, {}}, ns: "clusters-hc"},
-		{name: "When namespace is empty, it should reject it", objects: []*corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: imageMirroringIgnitionName}}}},
+		{name: "When namespace is empty, it should reject it", objects: []*corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: mirroring.IgnitionConfigName}}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			done, reason, err := imageMirroringCheckConfigMap(tt.objects, tt.ns, imageMirroringTestHC.Spec.ImageContentSources)
+			done, reason, err := mirroring.CheckConfigMap(tt.objects, tt.ns, imageMirroringTestHC.Spec.ImageContentSources)
 			if done || reason == "" || err != nil {
 				t.Fatalf("%v %q %v", done, reason, err)
 			}
@@ -450,7 +451,7 @@ func TestImageMirroringGetIDMS(t *testing.T) {
 				}
 				return c.Get(got, key, o, opts...)
 			}}).Build()
-			objects, err := imageMirroringGetIDMS(ctx, client)
+			objects, err := mirroring.GetIDMS(ctx, client)
 			if tt.found {
 				if err != nil || len(objects) != 1 || !reflect.DeepEqual(objects[0].Spec, imageMirroringTestIDMS.Spec) {
 					t.Fatalf("got %+v %v", objects, err)
@@ -473,7 +474,7 @@ func TestImageMirroringGetIDMS(t *testing.T) {
 
 func TestImageMirroringGetConfigMap(t *testing.T) {
 	sentinel := errors.New("API unavailable")
-	target := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-hc", Name: imageMirroringIgnitionName}, Data: map[string]string{"config": imageMirroringTestYAML}}
+	target := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-hc", Name: mirroring.IgnitionConfigName}, Data: map[string]string{"config": imageMirroringTestYAML}}
 	for _, tt := range []struct {
 		name    string
 		objects []crclient.Object
@@ -483,7 +484,7 @@ func TestImageMirroringGetConfigMap(t *testing.T) {
 	}{
 		{name: "When the exact HCP ConfigMap exists, it should return its payload", objects: []crclient.Object{target}, ns: "clusters-hc", found: true},
 		{name: "When ConfigMap is absent, it should preserve NotFound", ns: "clusters-hc"},
-		{name: "When only a wrong namespace ConfigMap exists, it should preserve NotFound", objects: []crclient.Object{&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "wrong", Name: imageMirroringIgnitionName}}}, ns: "clusters-hc"},
+		{name: "When only a wrong namespace ConfigMap exists, it should preserve NotFound", objects: []crclient.Object{&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "wrong", Name: mirroring.IgnitionConfigName}}}, ns: "clusters-hc"},
 		{name: "When only an unrelated ConfigMap exists, it should preserve NotFound", objects: []crclient.Object{&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-hc", Name: "unrelated"}}}, ns: "clusters-hc"},
 		{name: "When API fails, it should preserve the error", failure: sentinel, ns: "clusters-hc"},
 		{name: "When namespace is empty, it should fail without an API call"},
@@ -498,7 +499,7 @@ func TestImageMirroringGetConfigMap(t *testing.T) {
 				if tt.ns == "" {
 					t.Fatal("unexpected API call")
 				}
-				if got != ctx || key != (crclient.ObjectKey{Namespace: "clusters-hc", Name: imageMirroringIgnitionName}) {
+				if got != ctx || key != (crclient.ObjectKey{Namespace: "clusters-hc", Name: mirroring.IgnitionConfigName}) {
 					t.Fatalf("wrong context or key: %v", key)
 				}
 				if tt.failure != nil {
@@ -506,7 +507,7 @@ func TestImageMirroringGetConfigMap(t *testing.T) {
 				}
 				return c.Get(got, key, o, opts...)
 			}}).Build()
-			objects, err := imageMirroringGetConfigMap(ctx, client, tt.ns)
+			objects, err := mirroring.GetConfigMap(ctx, client, tt.ns)
 			if tt.found {
 				if err != nil || len(objects) != 1 || !reflect.DeepEqual(objects[0].Data, target.Data) {
 					t.Fatalf("got %+v %v", objects, err)

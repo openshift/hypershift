@@ -13,6 +13,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
 	"github.com/openshift/hypershift/test/e2e/v2/util/mirrorregistry"
+	"github.com/openshift/hypershift/test/internal/mirroring"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -55,9 +56,9 @@ func RegisterHostedClusterImageMirroringTests(getTestCtx internal.TestContextGet
 		Expect(err).NotTo(HaveOccurred(), "open hosted client for HC %s/%s", hc.Namespace, hc.Name)
 		DeferCleanup(hostedClient.Close)
 		Eventually(func(g Gomega, ctx context.Context) {
-			objects, err := imageMirroringGetIDMS(ctx, hostedClient)
+			objects, err := mirroring.GetIDMS(ctx, hostedClient)
 			g.Expect(err).NotTo(HaveOccurred(), "get hosted ImageDigestMirrorSet/cluster")
-			done, reason, err := imageMirroringCheckIDMS(objects, expected)
+			done, reason, err := mirroring.CheckIDMS(objects, expected)
 			if err != nil {
 				StopTrying("check hosted ImageDigestMirrorSet/cluster").Wrap(err).Now()
 			}
@@ -72,15 +73,15 @@ func RegisterHostedClusterImageMirroringTests(getTestCtx internal.TestContextGet
 		Expect(tc.ControlPlaneNamespace).NotTo(BeEmpty(), "HC %s/%s must have a control plane namespace", hc.Namespace, hc.Name)
 
 		Eventually(func(g Gomega, ctx context.Context) {
-			objects, err := imageMirroringGetConfigMap(ctx, tc.MgmtClient, tc.ControlPlaneNamespace)
-			g.Expect(err).NotTo(HaveOccurred(), "get ConfigMap %s/%s", tc.ControlPlaneNamespace, imageMirroringIgnitionName)
-			done, reason, err := imageMirroringCheckConfigMap(objects, tc.ControlPlaneNamespace, expected)
+			objects, err := mirroring.GetConfigMap(ctx, tc.MgmtClient, tc.ControlPlaneNamespace)
+			g.Expect(err).NotTo(HaveOccurred(), "get ConfigMap %s/%s", tc.ControlPlaneNamespace, mirroring.IgnitionConfigName)
+			done, reason, err := mirroring.CheckConfigMap(objects, tc.ControlPlaneNamespace, expected)
 			if err != nil {
-				StopTrying(fmt.Sprintf("check ConfigMap %s/%s", tc.ControlPlaneNamespace, imageMirroringIgnitionName)).Wrap(err).Now()
+				StopTrying(fmt.Sprintf("check ConfigMap %s/%s", tc.ControlPlaneNamespace, mirroring.IgnitionConfigName)).Wrap(err).Now()
 			}
 			g.Expect(done).To(BeTrue(), reason)
 		}).WithContext(tc.Context).WithTimeout(10*time.Minute).WithPolling(3*time.Second).Should(Succeed(),
-			"HC %s/%s ConfigMap %s/%s decoded IDMS mappings and labels", hc.Namespace, hc.Name, tc.ControlPlaneNamespace, imageMirroringIgnitionName)
+			"HC %s/%s ConfigMap %s/%s decoded IDMS mappings and labels", hc.Namespace, hc.Name, tc.ControlPlaneNamespace, mirroring.IgnitionConfigName)
 	})
 	It("should pull a workload image by digest through the mirror when the source is unreachable", func() {
 		tc := getTestCtx()
@@ -187,11 +188,11 @@ func RegisterHostedClusterImageMirroringRemovalTests(getTestCtx internal.TestCon
 		Expect(err).NotTo(HaveOccurred(), "build direct mirror by-digest reference")
 
 		By("verifying the pre-removal baseline")
-		configMaps, err := imageMirroringGetConfigMap(tc.Context, tc.MgmtClient, tc.ControlPlaneNamespace)
-		Expect(err).NotTo(HaveOccurred(), "read ConfigMap %s/%s", tc.ControlPlaneNamespace, imageMirroringIgnitionName)
-		done, reason, err := imageMirroringCheckConfigMap(configMaps, tc.ControlPlaneNamespace, expected)
-		Expect(err).NotTo(HaveOccurred(), "HC %s/%s baseline ConfigMap %s/%s", hc.Namespace, hc.Name, tc.ControlPlaneNamespace, imageMirroringIgnitionName)
-		Expect(done).To(BeTrue(), "baseline ConfigMap %s/%s: %s", tc.ControlPlaneNamespace, imageMirroringIgnitionName, reason)
+		configMaps, err := mirroring.GetConfigMap(tc.Context, tc.MgmtClient, tc.ControlPlaneNamespace)
+		Expect(err).NotTo(HaveOccurred(), "read ConfigMap %s/%s", tc.ControlPlaneNamespace, mirroring.IgnitionConfigName)
+		done, reason, err := mirroring.CheckConfigMap(configMaps, tc.ControlPlaneNamespace, expected)
+		Expect(err).NotTo(HaveOccurred(), "HC %s/%s baseline ConfigMap %s/%s", hc.Namespace, hc.Name, tc.ControlPlaneNamespace, mirroring.IgnitionConfigName)
+		Expect(done).To(BeTrue(), "baseline ConfigMap %s/%s: %s", tc.ControlPlaneNamespace, mirroring.IgnitionConfigName, reason)
 
 		nodePoolList := &hyperv1.NodePoolList{}
 		Expect(tc.MgmtClient.List(tc.Context, nodePoolList, crclient.InNamespace(hc.Namespace))).To(Succeed(), "list NodePools in %s", hc.Namespace)
@@ -214,9 +215,9 @@ func RegisterHostedClusterImageMirroringRemovalTests(getTestCtx internal.TestCon
 		baselineClient, err := tc.GetHostedClusterClientViaPortForward(hc)
 		Expect(err).NotTo(HaveOccurred(), "open hosted client for HC %s/%s", hc.Namespace, hc.Name)
 		DeferCleanup(baselineClient.Close)
-		idms, err := imageMirroringGetIDMS(tc.Context, baselineClient)
+		idms, err := mirroring.GetIDMS(tc.Context, baselineClient)
 		Expect(err).NotTo(HaveOccurred(), "read hosted ImageDigestMirrorSet/cluster of HC %s/%s", hc.Namespace, hc.Name)
-		done, reason, err = imageMirroringCheckIDMS(idms, expected)
+		done, reason, err = mirroring.CheckIDMS(idms, expected)
 		Expect(err).NotTo(HaveOccurred(), "HC %s/%s baseline hosted ImageDigestMirrorSet/cluster", hc.Namespace, hc.Name)
 		Expect(done).To(BeTrue(), "baseline hosted ImageDigestMirrorSet/cluster of HC %s/%s: %s", hc.Namespace, hc.Name, reason)
 		baselineNodes := map[string]sets.Set[string]{}
@@ -244,16 +245,16 @@ func RegisterHostedClusterImageMirroringRemovalTests(getTestCtx internal.TestCon
 
 		By("waiting for the CPO to delete the ignition ConfigMap")
 		Eventually(func(g Gomega, ctx context.Context) {
-			err := tc.MgmtClient.Get(ctx, crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: imageMirroringIgnitionName}, &corev1.ConfigMap{})
-			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "ConfigMap %s/%s still readable (err: %v)", tc.ControlPlaneNamespace, imageMirroringIgnitionName, err)
+			err := tc.MgmtClient.Get(ctx, crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: mirroring.IgnitionConfigName}, &corev1.ConfigMap{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "ConfigMap %s/%s still readable (err: %v)", tc.ControlPlaneNamespace, mirroring.IgnitionConfigName, err)
 		}).WithContext(tc.Context).WithTimeout(ignitionDeleteTimeout).WithPolling(resourcePollInterval).Should(Succeed(),
-			"ConfigMap %s/%s to be deleted", tc.ControlPlaneNamespace, imageMirroringIgnitionName)
+			"ConfigMap %s/%s to be deleted", tc.ControlPlaneNamespace, mirroring.IgnitionConfigName)
 
 		By("waiting for the HCCO to empty the hosted IDMS")
 		Eventually(func(g Gomega, ctx context.Context) {
-			objects, err := imageMirroringGetIDMS(ctx, baselineClient)
+			objects, err := mirroring.GetIDMS(ctx, baselineClient)
 			g.Expect(err).NotTo(HaveOccurred(), "get hosted ImageDigestMirrorSet/cluster")
-			done, reason := imageMirroringCheckEmptyIDMS(objects)
+			done, reason := mirroring.CheckEmptyIDMS(objects)
 			g.Expect(done).To(BeTrue(), reason)
 		}).WithContext(tc.Context).WithTimeout(idmsEmptyTimeout).WithPolling(resourcePollInterval).Should(Succeed(),
 			"HC %s/%s hosted ImageDigestMirrorSet/cluster to have no mappings", hc.Namespace, hc.Name)

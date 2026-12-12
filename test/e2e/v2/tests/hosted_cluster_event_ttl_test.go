@@ -17,7 +17,6 @@ limitations under the License.
 package tests
 
 import (
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -25,9 +24,9 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
-	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
 	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
+	"github.com/openshift/hypershift/test/internal/kasconfig"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -50,35 +49,6 @@ const (
 
 func RegisterHostedClusterEventTTLTests(getTestCtx internal.TestContextGetter) {
 	EventTTLPropagationTest(getTestCtx)
-}
-
-// kasEventTTL reads the --event-ttl value the control plane operator rendered into the
-// kube-apiserver config ConfigMap in the control plane namespace.
-func kasEventTTL(tc *internal.TestContext) (string, error) {
-	cm := cpomanifests.KubeAPIServerConfigMap(tc.ControlPlaneNamespace)
-	if err := tc.MgmtClient.Get(tc.Context, crclient.ObjectKeyFromObject(cm), cm); err != nil {
-		return "", fmt.Errorf("failed to get %s ConfigMap: %w", cm.Name, err)
-	}
-
-	raw, ok := cm.Data[cpomanifests.KubeAPIServerConfigKey]
-	if !ok {
-		return "", fmt.Errorf("%s ConfigMap has no %q key", cm.Name, cpomanifests.KubeAPIServerConfigKey)
-	}
-
-	// Decode only the argument of interest; the full KubeAPIServerConfig type is not needed here.
-	var config struct {
-		APIServerArguments map[string][]string `json:"apiServerArguments"`
-	}
-	if err := json.Unmarshal([]byte(raw), &config); err != nil {
-		return "", fmt.Errorf("failed to unmarshal kube-apiserver config: %w", err)
-	}
-
-	values := config.APIServerArguments["event-ttl"]
-	if len(values) != 1 {
-		return "", fmt.Errorf("expected exactly one event-ttl argument, got %v", values)
-	}
-
-	return values[0], nil
 }
 
 // eventTTLMatches reports whether two --event-ttl values represent the same duration.
@@ -179,7 +149,7 @@ func EventTTLPropagationTest(getTestCtx internal.TestContextGetter) {
 				Expect(tc.MgmtClient.Patch(tc.Context, hc, crclient.RawPatch(types.MergePatchType, restorePatch))).To(Succeed())
 
 				Eventually(func(g Gomega) {
-					ttl, err := kasEventTTL(tc)
+					ttl, err := kasconfig.EventTTL(tc.Context, tc.MgmtClient, tc.ControlPlaneNamespace)
 					g.Expect(err).NotTo(HaveOccurred())
 					matched, err := eventTTLMatches(ttl, defaultEventTTL)
 					g.Expect(err).NotTo(HaveOccurred())
@@ -190,7 +160,7 @@ func EventTTLPropagationTest(getTestCtx internal.TestContextGetter) {
 
 		It("should render the configured value as the kube-apiserver --event-ttl flag", Label("event-ttl-propagation"), func() {
 			By("confirming the kube-apiserver starts on the 180m default")
-			ttl, err := kasEventTTL(tc)
+			ttl, err := kasconfig.EventTTL(tc.Context, tc.MgmtClient, tc.ControlPlaneNamespace)
 			Expect(err).NotTo(HaveOccurred())
 			matched, err := eventTTLMatches(ttl, defaultEventTTL)
 			Expect(err).NotTo(HaveOccurred())
@@ -202,7 +172,7 @@ func EventTTLPropagationTest(getTestCtx internal.TestContextGetter) {
 
 			By("waiting for the value to reach the kube-apiserver config")
 			Eventually(func(g Gomega) {
-				ttl, err := kasEventTTL(tc)
+				ttl, err := kasconfig.EventTTL(tc.Context, tc.MgmtClient, tc.ControlPlaneNamespace)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(ttl).To(Equal(fmt.Sprintf("%dm", eventTTLTestMinutes)))
 			}, 10*time.Minute, 10*time.Second).Should(Succeed(),

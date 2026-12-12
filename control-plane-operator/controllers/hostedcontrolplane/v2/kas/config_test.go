@@ -758,10 +758,17 @@ func TestKubernetesVersionForFeatureGates(t *testing.T) {
 		featureGates     []string
 		componentVersion map[string]string
 		componentError   error
+		withoutProvider  bool
 		expectedVersion  string
 		expectedError    string
 	}
 	testCases := []testcase{
+		{
+			name:            "When DRADeviceTaintRules is enabled without a release provider, it should return an error",
+			featureGates:    []string{"DRADeviceTaintRules=true"},
+			withoutProvider: true,
+			expectedError:   "release image provider is required for DRADeviceTaintRules",
+		},
 		{
 			name:           "When DRADeviceTaintRules is not enabled, it should not request component versions",
 			componentError: errors.New("component versions should not be requested"),
@@ -803,10 +810,13 @@ func TestKubernetesVersionForFeatureGates(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			releaseImageProvider := &componentVersionReleaseImageProvider{
-				ReleaseImageProvider: testutil.FakeImageProvider(),
-				componentVersions:    tc.componentVersion,
-				componentError:       tc.componentError,
+			var releaseImageProvider imageprovider.ReleaseImageProvider
+			if !tc.withoutProvider {
+				releaseImageProvider = &componentVersionReleaseImageProvider{
+					ReleaseImageProvider: testutil.FakeImageProvider(),
+					componentVersions:    tc.componentVersion,
+					componentError:       tc.componentError,
+				}
 			}
 			version, err := kubernetesVersionForFeatureGates(tc.featureGates, releaseImageProvider)
 			if tc.expectedError != "" {
