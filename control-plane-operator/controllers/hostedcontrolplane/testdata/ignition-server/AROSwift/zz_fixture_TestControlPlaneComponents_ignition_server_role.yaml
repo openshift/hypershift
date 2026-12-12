@@ -2,7 +2,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 18472d367b088859730caed173f02a63d8c14b6f6d7a137fd42b97a4ba336c8a
+    hypershift.openshift.io/desired-state-hash: 5a35dbc161231c1efa861dec0cb4fbd80c64ab4f0d10d61e416a755db384f859
   name: ignition-server
   namespace: hcp-namespace
   ownerReferences:
@@ -53,3 +53,20 @@ rules:
   - hostedcontrolplanes/status
   verbs:
   - '*'
+- apiGroups:
+  - cluster.x-k8s.io
+  resources:
+  - machines
+  - machines/status
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - get
+  - create
+  - delete
