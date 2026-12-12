@@ -16,6 +16,9 @@
             {
                 "disabled": [
                     {
+                        "name": "EtcdVolumeExpansion"
+                    },
+                    {
                       "name": "AROHCPManagedIdentities"
                     },
                     {
@@ -53,6 +56,11 @@
                     }
                 ],
                 "enabled": [
+                    # Inverse of EtcdVolumeExpansion: carries the "size is immutable" CRD rules.
+                    # Disable it here when EtcdVolumeExpansion is enabled in this feature set.
+                    {
+                        "name": "EtcdVolumeSizeImmutable"
+                    },
                     # These OCP feature gates preserve fields already exposed in the Default CRDs.
                     # Each HostedCluster can configure its feature gate CR at creation time via spec.configuration.
                     {

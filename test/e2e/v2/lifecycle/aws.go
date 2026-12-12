@@ -499,6 +499,11 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 						Variant:     "upgrade",
 						LabelFilter: "etcd-chaos",
 					},
+					{
+						Name:        "etcd-volume-resize",
+						Variant:     "upgrade",
+						LabelFilter: "etcd-volume-resize",
+					},
 				},
 			},
 			{

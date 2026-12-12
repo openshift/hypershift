@@ -3867,6 +3867,11 @@ spec:
                               With this implementation, a PersistentVolume will be allocated for every
                               etcd member (either 1 or 3 depending on the HostedCluster control plane
                               availability configuration).
+                              persistentVolume cannot be removed once set. When it is added after creation,
+                              size must be 8Gi, or at least 8Gi when the EtcdVolumeExpansion feature gate
+                              is enabled, and storageClassName cannot be set. When omitted,
+                              each etcd member gets an 8Gi volume from the default StorageClass of the
+                              management cluster.
                             properties:
                               size:
                                 anyOf:
@@ -3876,22 +3881,35 @@ spec:
                                 description: |-
                                   size is the minimum size of the data volume for each etcd member.
                                   Default is 8Gi.
-                                  This field is immutable
+                                  This field is immutable unless the EtcdVolumeExpansion feature gate is
+                                  enabled. With the gate it can be increased but not decreased. Increasing it
+                                  expands the existing etcd PersistentVolumeClaims, which requires a StorageClass
+                                  that allows volume expansion. It does not change the etcd backend quota. A
+                                  resize cannot be reverted, even when the storage cannot provide the new size.
+                                  Progress and failures are reported by the EtcdVolumeSizeUpToDate condition.
                                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                                 x-kubernetes-int-or-string: true
                                 x-kubernetes-validations:
-                                - message: Etcd PV storage size is immutable
-                                  rule: self == oldSelf
+                                - message: etcd persistentVolume size cannot be decreased
+                                  rule: quantity(string(self)).compareTo(quantity(string(oldSelf)))
+                                    >= 0
                               storageClassName:
                                 description: |-
                                   storageClassName is the StorageClass of the data volume for each etcd member.
                                   See https://kubernetes.io/docs/concepts/storage/persistent-volumes#class-1.
+                                  storageClassName can only be set when the HostedCluster is created. It cannot be
+                                  changed, added or removed afterwards, and it cannot be set when persistentVolume
+                                  is added after creation.
                                 maxLength: 255
                                 type: string
                                 x-kubernetes-validations:
                                 - message: storageClassName is immutable
                                   rule: self == oldSelf
                             type: object
+                            x-kubernetes-validations:
+                            - message: storageClassName cannot be added or removed
+                                after creation
+                              rule: has(oldSelf.storageClassName) == has(self.storageClassName)
                           restoreSnapshotURL:
                             description: |-
                               restoreSnapshotURL allows an optional URL to be provided where
@@ -3928,6 +3946,17 @@ spec:
                         - message: restoreSnapshotURL cannot be added or removed after
                             creation
                           rule: has(self.restoreSnapshotURL) == has(oldSelf.restoreSnapshotURL)
+                        - message: persistentVolume cannot be removed once set
+                          rule: '!has(oldSelf.persistentVolume) || has(self.persistentVolume)'
+                        - message: persistentVolume.size must be at least 8Gi when
+                            persistentVolume is added after creation
+                          rule: has(oldSelf.persistentVolume) || !has(self.persistentVolume)
+                            || !has(self.persistentVolume.size) || quantity(string(self.persistentVolume.size)).compareTo(quantity('8Gi'))
+                            >= 0
+                        - message: persistentVolume.storageClassName cannot be set
+                            when persistentVolume is added after creation
+                          rule: has(oldSelf.persistentVolume) || !has(self.persistentVolume)
+                            || !has(self.persistentVolume.storageClassName)
                     required:
                     - storage
                     type: object

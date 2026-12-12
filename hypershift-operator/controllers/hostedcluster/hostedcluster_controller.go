@@ -99,6 +99,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -153,8 +154,12 @@ const (
 	useRestrictedPodSecurityLabel                              = "io.openshift.hypershift.restricted-psa"
 	defaultToControlPlaneV2Label                               = "io.openshift.hypershift.control-plane-operator.v2-isdefault"
 	controlPlaneOperatorSupportsDeterministicLBLabel           = "io.openshift.hypershift.control-plane-operator-supports-deterministic-lb"
+	controlPlaneOperatorSupportsEtcdVolumeExpansionLabel       = "io.openshift.hypershift.control-plane-operator-supports-etcd-volume-expansion"
 
 	apiOpenShiftComLabelPrefix = "api.openshift.com/"
+
+	// A terminating operator pod going away changes nothing that triggers a reconcile.
+	controlPlaneOperatorRolloutRecheck = 30 * time.Second
 
 	etcdEncKeyPostfix = "-etcd-encryption-key"
 
@@ -179,6 +184,9 @@ var (
 type HostedClusterReconciler struct {
 	client.Client
 
+	// APIReader reads from the API server, for objects too numerous to cache.
+	APIReader client.Reader
+
 	// ManagementClusterCapabilities can be asked for support of optional management cluster capabilities
 	ManagementClusterCapabilities capabilities.CapabiltyChecker
 
@@ -196,6 +204,9 @@ type HostedClusterReconciler struct {
 	Clock clock.WithTickerAndDelayedExecution
 
 	EnableOCPClusterMonitoring bool
+
+	// EnableEtcdVolumeExpansion reflects the EtcdVolumeExpansion feature gate.
+	EnableEtcdVolumeExpansion bool
 
 	createOrUpdate func(reconcile.Request) upsert.CreateOrUpdateFN
 
@@ -1039,6 +1050,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			condition.ObservedGeneration = hcluster.Generation
 			meta.SetStatusCondition(&hcluster.Status.Conditions, *condition)
 		}
+		propagateEtcdVolumeSizeCondition(hcluster, hcp)
 	}
 
 	// Aggregate deprecated-configuration warnings from the HostedCluster and the HCP.
@@ -1758,12 +1770,27 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		})
 	}
 
+	_, cpoSupportsEtcdVolumeExpansion := controlPlaneOperatorImageLabels[controlPlaneOperatorSupportsEtcdVolumeExpansionLabel]
+	cpoRolledOut := false
+	// Not gated on resolved labels: the size is held back in that case too.
+	report.execute("EtcdVolumeExpansionSupport", nonCritical, func() error {
+		var rolloutErr error
+		if _, _, pending := pendingEtcdVolumeExpansion(hcluster, hcp); pending && r.EnableEtcdVolumeExpansion && cpoSupportsEtcdVolumeExpansion {
+			cpoRolledOut, rolloutErr = r.controlPlaneOperatorRolledOut(ctx, controlPlaneNamespace.Name, controlPlaneOperatorImage)
+			if !cpoRolledOut {
+				recheck := controlPlaneOperatorRolloutRecheck
+				report.requestRequeue(&recheck)
+			}
+		}
+		return errors.Join(rolloutErr, r.reconcilePendingEtcdVolumeExpansionCondition(ctx, hcluster, hcp, cpoSupportsEtcdVolumeExpansion, cpoRolledOut))
+	})
+
 	// Phase 7: Core HCP chain — sequential (HCP → InfraCR → CAPI Cluster).
 	// Always runs regardless of Phase 6a failures (these are K8s resource operations).
 	report.execute("CoreHCPChain", critical, func() error {
 		var chainErr error
 		hcp, chainErr = r.reconcileCoreHCPChain(ctx, log, hcluster, hcp, createOrUpdate,
-			controlPlaneNamespace.Name, defaultToControlPlaneV2, p)
+			controlPlaneNamespace.Name, defaultToControlPlaneV2, r.EnableEtcdVolumeExpansion && cpoSupportsEtcdVolumeExpansion && cpoRolledOut, p)
 		if chainErr != nil {
 			return chainErr
 		}
@@ -1929,7 +1956,7 @@ func (r *HostedClusterReconciler) reconcileDeprecatedConfigurationStatus(hcluste
 func (r *HostedClusterReconciler) reconcileCoreHCPChain(
 	ctx context.Context, log logr.Logger, hcluster *hyperv1.HostedCluster,
 	hcp *hyperv1.HostedControlPlane, createOrUpdate upsert.CreateOrUpdateFN,
-	controlPlaneNamespace string, defaultToControlPlaneV2 bool,
+	controlPlaneNamespace string, defaultToControlPlaneV2, cpoSupportsEtcdVolumeExpansion bool,
 	p platform.Platform,
 ) (*hyperv1.HostedControlPlane, error) {
 	isAutoscalingNeeded, err := r.isAutoscalingNeeded(ctx, hcluster)
@@ -1944,7 +1971,7 @@ func (r *HostedClusterReconciler) reconcileCoreHCPChain(
 
 	hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace, hcluster.Name)
 	_, err = createOrUpdate(ctx, r.Client, hcp, func() error {
-		return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded,
+		return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, cpoSupportsEtcdVolumeExpansion,
 			annotationsForCertRenewal(log,
 				hcp,
 				shouldCheckForStaleCerts(hcluster, defaultToControlPlaneV2),
@@ -3435,7 +3462,7 @@ func reconcileHostedControlPlaneAnnotations(hcp *hyperv1.HostedControlPlane, hcl
 
 // reconcileHostedControlPlane reconciles the given HostedControlPlane, which
 // will be mutated.
-func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hyperv1.HostedCluster, isAutoscalingNeeded bool, isAWSNodeTerminationHandlerNeeded bool, certRenewalAnnotations func() (map[string]string, error)) error {
+func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hyperv1.HostedCluster, isAutoscalingNeeded bool, isAWSNodeTerminationHandlerNeeded bool, cpoSupportsEtcdVolumeExpansion bool, certRenewalAnnotations func() (map[string]string, error)) error {
 	if err := reconcileHostedControlPlaneAnnotations(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, certRenewalAnnotations); err != nil {
 		return err
 	}
@@ -3494,7 +3521,9 @@ func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hype
 		hcp.Spec.Etcd.Unmanaged = hcluster.Spec.Etcd.Unmanaged.DeepCopy()
 	}
 	if hcluster.Spec.Etcd.ManagementType == hyperv1.Managed && hcluster.Spec.Etcd.Managed != nil {
+		existing := hcp.Spec.Etcd.Managed
 		hcp.Spec.Etcd.Managed = hcluster.Spec.Etcd.Managed.DeepCopy()
+		preserveEtcdVolumeSize(existing, hcp.Spec.Etcd.Managed, cpoSupportsEtcdVolumeExpansion)
 	}
 	if hcluster.Spec.ImageContentSources != nil {
 		hcp.Spec.ImageContentSources = hcluster.Spec.ImageContentSources
@@ -3958,6 +3987,140 @@ func deterministicLBIPSupportedCondition(hc *hyperv1.HostedCluster, controlPlane
 	condition.Reason = hyperv1.UnsupportedControlPlaneOperatorReason
 	condition.Message = "HostedCluster specifies serviceAnnotations or loadBalancerClass but the control plane operator image does not support deterministic LB IP management; upgrade the control plane release image"
 	return condition
+}
+
+// etcdVolumeSize returns the etcd data volume size in effect for the given spec.
+func etcdVolumeSize(managed *hyperv1.ManagedEtcdSpec) resource.Quantity {
+	if pv := managed.Storage.PersistentVolume; pv != nil && pv.Size != nil {
+		return pv.Size.DeepCopy()
+	}
+	return hyperv1.DefaultPersistentVolumeEtcdStorageSize.DeepCopy()
+}
+
+// preserveEtcdVolumeSize adjusts desired so that writing it over existing never
+// removes persistentVolume or shrinks it (both rejected by the API), and only
+// grows it when the control plane operator can expand etcd volumes. Older ones
+// would fail on the immutable StatefulSet volumeClaimTemplates. A nil existing
+// means the HostedControlPlane is new, so desired is left untouched.
+func preserveEtcdVolumeSize(existing, desired *hyperv1.ManagedEtcdSpec, cpoSupportsExpansion bool) {
+	if existing == nil {
+		return
+	}
+	pv := desired.Storage.PersistentVolume
+	if pv == nil {
+		desired.Storage.PersistentVolume = existing.Storage.PersistentVolume.DeepCopy()
+		return
+	}
+	current, requested := etcdVolumeSize(existing), etcdVolumeSize(desired)
+	if cmp := requested.Cmp(current); cmp < 0 || (cmp > 0 && !cpoSupportsExpansion) {
+		pv.Size = &current
+	}
+}
+
+// pendingEtcdVolumeExpansion reports whether the HostedCluster requests a larger
+// etcd volume than the HostedControlPlane currently has, along with both sizes.
+func pendingEtcdVolumeExpansion(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) (requested, effective resource.Quantity, pending bool) {
+	if hc.Spec.Etcd.Managed == nil || hcp == nil || hcp.Spec.Etcd.Managed == nil {
+		return requested, effective, false
+	}
+	requested, effective = etcdVolumeSize(hc.Spec.Etcd.Managed), etcdVolumeSize(hcp.Spec.Etcd.Managed)
+	return requested, effective, requested.Cmp(effective) > 0
+}
+
+// propagateEtcdVolumeSizeCondition copies EtcdVolumeSizeUpToDate from the HCP,
+// removing it when the HCP does not report it. While an expansion is pending, or
+// the HCP condition predates the current HCP spec, it describes an old size, so
+// the HostedCluster one is left alone.
+func propagateEtcdVolumeSizeCondition(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) {
+	if _, _, pending := pendingEtcdVolumeExpansion(hc, hcp); pending {
+		return
+	}
+	if hcp != nil {
+		if condition := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.EtcdVolumeSizeUpToDate)); condition != nil {
+			if condition.ObservedGeneration < hcp.Generation {
+				return
+			}
+			propagated := *condition
+			propagated.ObservedGeneration = hc.Generation
+			meta.SetStatusCondition(&hc.Status.Conditions, propagated)
+			return
+		}
+	}
+	meta.RemoveStatusCondition(&hc.Status.Conditions, string(hyperv1.EtcdVolumeSizeUpToDate))
+}
+
+// controlPlaneOperatorRolledOut reports whether image is the only control plane operator
+// still running. The image labels describe the desired operator, and an older pod that is
+// still up would receive a larger etcd size it cannot apply.
+func (r *HostedClusterReconciler) controlPlaneOperatorRolledOut(ctx context.Context, namespace, image string) (bool, error) {
+	deployment := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: cpov2.ComponentName}, deployment); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to get control plane operator deployment: %w", err)
+	}
+	runsImage := slices.ContainsFunc(deployment.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
+		return c.Name == cpov2.ComponentName && c.Image == image
+	})
+	replicas := ptr.Deref(deployment.Spec.Replicas, 1)
+	status := deployment.Status
+	if !runsImage || replicas == 0 || status.ObservedGeneration < deployment.Generation ||
+		status.Replicas != replicas || status.UpdatedReplicas != replicas || status.AvailableReplicas != replicas {
+		return false, nil
+	}
+	// The deployment status stops counting a pod as soon as it starts terminating.
+	pods := &corev1.PodList{}
+	// Uncached: a cached list would watch every pod on the management cluster.
+	if err := r.APIReader.List(ctx, pods, client.InNamespace(namespace), client.MatchingLabels(deployment.Spec.Selector.MatchLabels)); err != nil {
+		return false, fmt.Errorf("failed to list control plane operator pods: %w", err)
+	}
+	return !slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool { return !p.DeletionTimestamp.IsZero() }), nil
+}
+
+// reconcilePendingEtcdVolumeExpansionCondition reports that a requested expansion
+// has not reached the HostedControlPlane, either because it is still to be written
+// or because the control plane operator image cannot perform it.
+func (r *HostedClusterReconciler) reconcilePendingEtcdVolumeExpansionCondition(ctx context.Context, hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane, cpoSupportsExpansion, cpoRolledOut bool) error {
+	requested, effective, pending := pendingEtcdVolumeExpansion(hc, hcp)
+	if !pending {
+		return nil
+	}
+	condition := metav1.Condition{
+		Type:               string(hyperv1.EtcdVolumeSizeUpToDate),
+		ObservedGeneration: hc.Generation,
+		Status:             metav1.ConditionFalse,
+		Reason:             hyperv1.EtcdVolumeResizingReason,
+		Message: fmt.Sprintf("Requested etcd volume size %s is not yet applied to the control plane, effective size is %s",
+			requested.String(), effective.String()),
+	}
+	if cpoSupportsExpansion && !cpoRolledOut {
+		condition.Message = fmt.Sprintf("Requested etcd volume size %s waits for the control plane operator rollout, effective size is %s",
+			requested.String(), effective.String())
+	}
+	switch {
+	case !r.EnableEtcdVolumeExpansion:
+		condition.Reason = hyperv1.EtcdVolumeExpansionDisabledReason
+		condition.Message = fmt.Sprintf("Requested etcd volume size %s is not applied, effective size remains %s: the EtcdVolumeExpansion feature gate is not enabled on the HyperShift Operator",
+			requested.String(), effective.String())
+	case !cpoSupportsExpansion:
+		condition.Reason = hyperv1.UnsupportedControlPlaneOperatorReason
+		condition.Message = fmt.Sprintf("Requested etcd volume size %s is not applied, effective size remains %s: the control plane operator image does not support etcd volume expansion or its labels could not be read",
+			requested.String(), effective.String())
+	}
+	original := hc.DeepCopy()
+	if !meta.SetStatusCondition(&hc.Status.Conditions, condition) {
+		return nil
+	}
+	// Not statuspatching: its re-fetch leaves hc stale, failing later status writes in this
+	// reconcile. Patch a copy so the response does not drop in-memory spec mutations.
+	updated := hc.DeepCopy()
+	if err := r.Client.Status().Patch(ctx, updated, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to update %s condition: %w", condition.Type, err)
+	}
+	// The optimistic lock proves hc was current, so later writes can build on the new version.
+	hc.ResourceVersion = updated.ResourceVersion
+	return nil
 }
 
 // reconcileCLISecrets makes sure the secrets that were created by the cli, and are safe to be deleted with the
