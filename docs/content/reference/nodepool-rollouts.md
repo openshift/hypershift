@@ -38,6 +38,8 @@ Changes to the following fields alter the configuration hash that the controller
 
 - **`HostedCluster.spec.imageContentSources`** — changes to image content source policies managed at the HostedCluster level produce an additional core ignition config that alters the configuration hash.
 
+- **`HostedCluster.spec.imageTagMirrors`** (Tech Preview) — changes to image tag mirrors produce an additional core ignition config that alters the configuration hash. A control plane that predates the field ignores it, so setting it there does not roll out; the rollout happens when the control plane is upgraded to a release that supports it.
+
 ### HostedCluster Global Configuration
 
 Some fields in `HostedCluster.spec.configuration` affect all Nodes and therefore trigger a rollout across **every NodePool** in the cluster when they change:
@@ -187,6 +189,7 @@ Use the NodePool's `UpdatingVersion`, `UpdatingConfig`, and `UpdatingPlatformMac
 | `HostedCluster.spec.pullSecret` (name change) | Yes | All NodePools |
 | `HostedCluster.spec.additionalTrustBundle` (name change) | Yes | All NodePools |
 | `HostedCluster.spec.imageContentSources` | Yes | All NodePools |
+| `HostedCluster.spec.imageTagMirrors` | Yes | All NodePools |
 | `HostedCluster.spec.configuration.proxy` | Yes | All NodePools |
 | `HostedCluster.spec.configuration.image` | Yes | All NodePools |
 | Platform machine template fields | Yes | The changed NodePool |

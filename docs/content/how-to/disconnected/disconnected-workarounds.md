@@ -9,6 +9,10 @@ The ImageContentSourcePolicies (ICSP) have not exposed the API to handle the par
 
 !!! note
 
+    For a HostedCluster, `spec.imageTagMirrors` (Tech Preview) configures tag mirrors on the workers without a MachineConfig. See [Configuring mirrors for images referenced by tag through ImageTagMirrors](image-tag-mirrors.md).
+
+!!! note
+
     This workaround could also be applied in the management cluster first, prior to deploying a HostedCluster from the management cluster.
 
 This is our MachineConfig template:

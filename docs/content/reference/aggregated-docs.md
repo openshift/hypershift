@@ -26886,6 +26886,10 @@ The ImageContentSourcePolicies (ICSP) have not exposed the API to handle the par
 
 !!! note
 
+    For a HostedCluster, `spec.imageTagMirrors` (Tech Preview) configures tag mirrors on the workers without a MachineConfig. See Configuring mirrors for images referenced by tag through ImageTagMirrors.
+
+!!! note
+
     This workaround could also be applied in the management cluster first, prior to deploying a HostedCluster from the management cluster.
 
 This is our MachineConfig template:
@@ -27148,6 +27152,80 @@ Here is an example of the expected format for this field, `ImageContentSources`:
 
 ---
 
+## Source: docs/content/how-to/disconnected/image-tag-mirrors.md
+
+# Configuring mirrors for images referenced by tag through ImageTagMirrors
+
+!!! warning "Tech Preview"
+
+    `imageTagMirrors` is behind the `ImageTagMirrors` feature gate. The field only exists when the HyperShift Operator is installed with `--tech-preview-no-upgrade`. See Feature Gates.
+
+## What is ImageTagMirrors and why do we need it?
+
+`ImageContentSources` becomes an `ImageDigestMirrorSet`, so it only redirects images that are referenced by digest (`repo@sha256:...`). An image referenced by tag (`repo:tag`) is always pulled from its source, which fails in a disconnected environment.
+
+`imageTagMirrors` is the tag counterpart. Each entry redirects images of a source registry or repository, when they are referenced by tag, to one or more mirrors.
+
+```yaml
+apiVersion: hypershift.openshift.io/v1beta1
+kind: HostedCluster
+spec:
+  imageContentSources:
+  - source: quay.io/team
+    mirrors:
+    - mirror.example.com/team
+  imageTagMirrors:
+  - source: quay.io/team
+    mirrors:
+    - mirror.example.com/team
+  - source: registry.example.io
+    mirrors:
+    - mirror-a.example.com/example-io
+    - mirror-b.example.com/example-io
+```
+
+- `source` is a registry or a repository: `host[:port]`, optionally followed by a path, or a `*.host` wildcard. It cannot carry a scheme, a tag or a digest. Each `source` can appear only once.
+- `mirrors` lists one or more locations, in order of preference. A mirror cannot be a wildcard.
+- When the pull fails from every mirror, the image is pulled from the source.
+- The same source can be listed in both `imageContentSources` and `imageTagMirrors`. Digest references then use the first and tag references the second.
+
+!!! important
+
+    A tag can point to a different image on a mirror than on the source. Prefer digest references and `imageContentSources` where you can, and use `imageTagMirrors` for images you can only reference by tag.
+
+## How ImageTagMirrors are used in the nodes within a NodePool
+
+- The HyperShift Operator copies the field to the HostedControlPlane.
+- The Control Plane Operator (CPO) writes an `ImageTagMirrorSet` into a core ignition config. The NodePool controller includes it in the configuration of every node of every NodePool, and the nodes get `pull-from-mirror = "tag-only"` mirror entries in `/etc/containers/registries.conf`.
+- The HostedClusterConfigOperator (HCCO) creates an `ImageTagMirrorSet` named `cluster` in the hosted cluster. It only exists while the field has entries.
+
+`imageTagMirrors` only configures the nodes of the hosted cluster. It does not change how control plane components running on the management cluster pull images. See Configuring Disconnected HostedControlPlane Deployments for those.
+
+An `ImageTagMirrorSet` is not accepted in the ConfigMaps referenced by `NodePool.spec.config`, and it cannot be created directly in the hosted cluster. `HostedCluster.spec.imageTagMirrors` is the only place to set tag mirrors.
+
+## Day 2 changes
+
+`imageTagMirrors` can be added, changed and removed at any time. Like `imageContentSources`, every change is part of the node configuration, so it triggers a rollout of **all NodePools** of the HostedCluster. See NodePool Rollouts.
+
+## Control plane version requirement
+
+The Control Plane Operator comes from the release of the HostedCluster, so a HostedCluster on a release that predates this feature cannot apply the field. In that case:
+
+- The field is ignored. Nodes get no tag mirrors, and no `ImageTagMirrorSet` is created in the hosted cluster.
+- NodePools keep working and do not roll out.
+- The HostedCluster reports it in the `ImageTagMirrorsSupported` condition:
+
+    ```
+    type: ImageTagMirrorsSupported
+    status: "False"
+    reason: UnsupportedControlPlaneOperator
+    ```
+
+When the control plane is upgraded to a release that supports the field, the mirrors are applied, all NodePools roll out, and the condition becomes `True`. The condition is absent on a HostedCluster that does not set `imageTagMirrors`.
+
+
+---
+
 ## Source: docs/content/how-to/disconnected/index.md
 
 ---
@@ -27165,13 +27243,14 @@ We have two distinct environments:
 - **ControlPlane**: Located in the Management Cluster, where the pods of the HostedControlPlane are running and managed by the ControlPlaneOperator.
 - **DataPlane**: Located in the workers of the HostedCluster, where the workloads and some other pods run, all managed by the HostedClusterConfigOperator.
 
-Depending on where the pods are running, they will be affected by the `IDMS`/`ICSP` created in the Management Cluster (Control Plane) or the `ImageContentSources` set in the HostedCluster manifest's spec field. The latter will be translated into an `IDMS` object on the HostedCluster side.
+Depending on where the pods are running, they will be affected by the `IDMS`/`ICSP` created in the Management Cluster (Control Plane) or the `ImageContentSources` set in the HostedCluster manifest's spec field. The latter will be translated into an `IDMS` object on the HostedCluster side. `ImageContentSources` only applies to images referenced by digest; `ImageTagMirrors` (Tech Preview) does the same for images referenced by tag.
 
 These are the relevant resources for disconnected deployments:
 
 - Configuring the Registry TLS Certificates
 - Configuring Disconnected HostedControlPlane Deployments
 - Configuring Disconnected Workloads in the HostedCluster through ImageContentSources
+- Configuring Mirrors for Images Referenced by Tag through ImageTagMirrors
 - Disconnected Workarounds
 - Known Issues
 
@@ -45519,6 +45598,36 @@ Changing this value will trigger a rollout for all existing NodePools in the clu
 </tr>
 <tr>
 <td>
+<code>imageTagMirrors</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ImageTagMirror">
+[]ImageTagMirror
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>imageTagMirrors specifies image mirrors that cluster nodes can use to pull
+images that are referenced by tag. It is the tag counterpart of
+imageContentSources, which only applies to images referenced by digest.
+Each entry becomes a tag-only mirror in the container runtime configuration
+of every node, and the entries are exposed in the hosted cluster as an
+ImageTagMirrorSet named &ldquo;cluster&rdquo;.
+A mirror can serve a different image than the source for the same tag.
+Prefer imageContentSources and digest references where possible.
+imageTagMirrors only configures cluster nodes. It does not change how
+control plane components running on the management cluster pull images.
+This will be part of every payload generated by the controllers for any NodePool of the HostedCluster.
+Changing this value will trigger a rollout for all existing NodePools in the cluster.
+The control plane operator of the HostedCluster release must support this
+field. When it does not, the value is ignored and the
+ImageTagMirrorsSupported condition is False until the control plane is
+upgraded, at which point the mirrors are applied and all NodePools roll out.
+When omitted, no tag mirrors are configured.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>additionalTrustBundle</code></br>
 <em>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#localobjectreference-v1-core">
@@ -51674,6 +51783,15 @@ A failure here often means a software bug or a non-stable cluster.</p>
 <td><p>IgnitionServerValidReleaseInfo indicates if the release contains all the images used by the local ignition provider
 and reports missing images if any.</p>
 </td>
+</tr><tr><td><p>&#34;ImageTagMirrorsSupported&#34;</p></td>
+<td><p>ImageTagMirrorsSupported indicates whether the HostedCluster&rsquo;s
+imageTagMirrors are honored by the control plane operator image in use.
+A False condition means the HostedCluster sets imageTagMirrors and the
+control plane operator image predates them, so the field is ignored and
+nodes get no tag mirrors. Upgrading the control plane release image
+resolves it, and rolls out all NodePools to apply the mirrors; the
+HostedCluster keeps reconciling in the meantime.</p>
+</td>
 </tr><tr><td><p>&#34;InfrastructureReady&#34;</p></td>
 <td><p>InfrastructureReady bubbles up the same condition from HCP. It signals if the infrastructure for a control plane to be operational,
 e.g. load balancers were created successfully.
@@ -55536,6 +55654,36 @@ Changing this value will trigger a rollout for all existing NodePools in the clu
 </tr>
 <tr>
 <td>
+<code>imageTagMirrors</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ImageTagMirror">
+[]ImageTagMirror
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>imageTagMirrors specifies image mirrors that cluster nodes can use to pull
+images that are referenced by tag. It is the tag counterpart of
+imageContentSources, which only applies to images referenced by digest.
+Each entry becomes a tag-only mirror in the container runtime configuration
+of every node, and the entries are exposed in the hosted cluster as an
+ImageTagMirrorSet named &ldquo;cluster&rdquo;.
+A mirror can serve a different image than the source for the same tag.
+Prefer imageContentSources and digest references where possible.
+imageTagMirrors only configures cluster nodes. It does not change how
+control plane components running on the management cluster pull images.
+This will be part of every payload generated by the controllers for any NodePool of the HostedCluster.
+Changing this value will trigger a rollout for all existing NodePools in the cluster.
+The control plane operator of the HostedCluster release must support this
+field. When it does not, the value is ignored and the
+ImageTagMirrorsSupported condition is False until the control plane is
+upgraded, at which point the mirrors are applied and all NodePools roll out.
+When omitted, no tag mirrors are configured.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>additionalTrustBundle</code></br>
 <em>
 <a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#localobjectreference-v1-core">
@@ -56355,6 +56503,23 @@ When omitted, metrics forwarding is not configured and will be inactive.</p>
 <td>
 <em>(Optional)</em>
 <p>imageContentSources lists sources/repositories for the release-image content.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>imageTagMirrors</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ImageTagMirror">
+[]ImageTagMirror
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>imageTagMirrors specifies image mirrors that cluster nodes can use to pull
+images that are referenced by tag. It is the tag counterpart of
+imageContentSources, which only applies to images referenced by digest.
+When omitted, no tag mirrors are configured.</p>
 </td>
 </tr>
 <tr>
@@ -57480,6 +57645,66 @@ specifications.</p>
 <td>
 <em>(Optional)</em>
 <p>mirrors are one or more repositories that may also contain the same images.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###ImageTagMirror { #hypershift.openshift.io/v1beta1.ImageTagMirror }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.HostedClusterSpec">HostedClusterSpec</a>,
+<a href="#hypershift.openshift.io/v1beta1.HostedControlPlaneSpec">HostedControlPlaneSpec</a>)
+</p>
+<p>
+<p>ImageTagMirror specifies image mirrors that cluster nodes can use to pull
+content that is referenced by tag. When the repository of an image pull
+specification matches source, the part that matches is replaced by each of
+the mirrors, which are tried in order before the source itself.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>source</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<p>source is the registry or repository that image pull specifications refer to.
+It uses one of the following formats:
+host[:port]
+host[:port]/namespace[/namespace…]
+host[:port]/namespace[/namespace…]/repo
+[*.]host
+It must be at most 255 characters long.
+For more information about the format, see the description of the location field in
+<a href="https://github.com/containers/image/blob/main/docs/containers-registries.conf.5.md#choosing-a-registry-toml-table">https://github.com/containers/image/blob/main/docs/containers-registries.conf.5.md#choosing-a-registry-toml-table</a></p>
+</td>
+</tr>
+<tr>
+<td>
+<code>mirrors</code></br>
+<em>
+[]string
+</em>
+</td>
+<td>
+<p>mirrors is one or more locations that may also contain the same images,
+in order of preference. Images are pulled from these mirrors only when
+they are referenced by tag. When the pull fails from every mirror, the
+image is pulled from the source.
+Each mirror uses one of the following formats:
+host[:port]
+host[:port]/namespace[/namespace…]
+host[:port]/namespace[/namespace…]/repo
+Each mirror must be at most 255 characters long, and there can be at most 255 mirrors.</p>
 </td>
 </tr>
 </tbody>
@@ -73840,6 +74065,8 @@ Changes to the following fields alter the configuration hash that the controller
 
 - **`HostedCluster.spec.imageContentSources`** — changes to image content source policies managed at the HostedCluster level produce an additional core ignition config that alters the configuration hash.
 
+- **`HostedCluster.spec.imageTagMirrors`** (Tech Preview) — changes to image tag mirrors produce an additional core ignition config that alters the configuration hash. A control plane that predates the field ignores it, so setting it there does not roll out; the rollout happens when the control plane is upgraded to a release that supports it.
+
 ### HostedCluster Global Configuration
 
 Some fields in `HostedCluster.spec.configuration` affect all Nodes and therefore trigger a rollout across **every NodePool** in the cluster when they change:
@@ -73989,6 +74216,7 @@ Use the NodePool's `UpdatingVersion`, `UpdatingConfig`, and `UpdatingPlatformMac
 | `HostedCluster.spec.pullSecret` (name change) | Yes | All NodePools |
 | `HostedCluster.spec.additionalTrustBundle` (name change) | Yes | All NodePools |
 | `HostedCluster.spec.imageContentSources` | Yes | All NodePools |
+| `HostedCluster.spec.imageTagMirrors` | Yes | All NodePools |
 | `HostedCluster.spec.configuration.proxy` | Yes | All NodePools |
 | `HostedCluster.spec.configuration.image` | Yes | All NodePools |
 | Platform machine template fields | Yes | The changed NodePool |

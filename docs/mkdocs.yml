@@ -152,6 +152,7 @@ nav:
   - 'Disconnected':
     - how-to/disconnected/index.md
     - how-to/disconnected/image-content-sources.md
+    - how-to/disconnected/image-tag-mirrors.md
     - how-to/disconnected/disconnected-workarounds.md
     - how-to/disconnected/tls-certificates.md
     - 'IDMS/ICSP Config for Management Cluster': how-to/disconnected/idms-icsp-for-management-clusters.md
