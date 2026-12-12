@@ -8,6 +8,7 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/infra"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/pki"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	cpomanifests "github.com/openshift/hypershift/pkg/manifests/cpo"
 	"github.com/openshift/hypershift/support/certs"
@@ -16,6 +17,7 @@ import (
 	"github.com/openshift/hypershift/support/netutil"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	clientcmd "k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
@@ -164,6 +166,44 @@ func adaptCustomAdminKubeconfigSecret(cpContext component.WorkloadContext, secre
 	}
 	secret.Data[externalKubeconfigKey(hcp)] = kubeconfig
 
+	return nil
+}
+
+// ReconcileBootstrapKubeconfig seeds the bootstrap-kubeconfig Secret before the
+// kube-apiserver component reconciles (which waits on etcd and featuregate-generator),
+// so ignition-server can generate node ignition payloads in parallel with control plane startup.
+// Ongoing updates once the secret exists remain owned by the kube-apiserver component.
+func ReconcileBootstrapKubeconfig(cpContext component.ControlPlaneContext) error {
+	existing := &corev1.Secret{}
+	if err := cpContext.Client.Get(cpContext, client.ObjectKey{Namespace: cpContext.HCP.Namespace, Name: "bootstrap-kubeconfig"}, existing); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get bootstrap-kubeconfig secret: %w", err)
+	}
+
+	secret := &corev1.Secret{}
+	if _, _, err := assets.LoadManifestInto(ComponentName, "bootstrap-kubeconfig.yaml", secret); err != nil {
+		return fmt.Errorf("failed to load bootstrap-kubeconfig manifest: %w", err)
+	}
+	secret.SetNamespace(cpContext.HCP.Namespace)
+	if !cpContext.OmitOwnerReference {
+		config.OwnerRefFrom(cpContext.HCP).ApplyTo(secret)
+	}
+
+	workloadCtx := component.WorkloadContext{
+		Context:                cpContext.Context,
+		Client:                 cpContext.Client,
+		HCP:                    cpContext.HCP,
+		InfraStatus:            cpContext.InfraStatus,
+		SkipCertificateSigning: cpContext.SkipCertificateSigning,
+	}
+	if err := adaptBootstrapKubeconfigSecret(workloadCtx, secret); err != nil {
+		return err
+	}
+
+	if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, secret); err != nil {
+		return fmt.Errorf("failed to apply bootstrap-kubeconfig secret: %w", err)
+	}
 	return nil
 }
 

@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   annotations:
     hypershift.openshift.io/cluster: ""
-    hypershift.openshift.io/desired-state-hash: a7139f20c0989310c18fc153a1cbd1fa10f48547c5e87b0a7fb399ed107eb4ca
+    hypershift.openshift.io/desired-state-hash: 333cf9e74ff098d0d9336aff8185da118dbe141d3fb8f75e15037a21a13d741f
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: capi-provider
@@ -130,17 +130,6 @@ spec:
           name: svc-kubeconfig
         - mountPath: /tmp
           name: tmp-dir
-      initContainers:
-      - command:
-        - /usr/bin/control-plane-operator
-        - availability-prober
-        - --target
-        - https://kube-apiserver:6443/readyz
-        image: availability-prober
-        imagePullPolicy: IfNotPresent
-        name: availability-prober
-        resources: {}
-        terminationMessagePolicy: FallbackToLogsOnError
       priorityClassName: hypershift-control-plane
       serviceAccountName: capi-provider
       terminationGracePeriodSeconds: 10
@@ -165,6 +154,7 @@ spec:
       - name: svc-kubeconfig
         secret:
           defaultMode: 416
+          optional: true
           secretName: service-network-admin-kubeconfig
       - emptyDir:
           medium: Memory

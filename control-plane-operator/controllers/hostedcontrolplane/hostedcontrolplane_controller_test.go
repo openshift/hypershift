@@ -1613,9 +1613,165 @@ func TestNonReadyInfraTriggersRequeueAfter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconciliation failed: %v", err)
 	}
-	if result.RequeueAfter != time.Minute {
-		t.Errorf("expected requeue after of %s when infrastructure is not ready, got %s", time.Minute, result.RequeueAfter)
+	if result.RequeueAfter != infraNotReadyRequeueInterval {
+		t.Errorf("expected requeue after of %s when infrastructure is not ready, got %s", infraNotReadyRequeueInterval, result.RequeueAfter)
 	}
+}
+
+type recordingComponent struct {
+	name       string
+	reconciled bool
+}
+
+func (c *recordingComponent) Name() string {
+	return c.name
+}
+
+func (c *recordingComponent) Reconcile(controlplanecomponent.ControlPlaneContext) error {
+	c.reconciled = true
+	return nil
+}
+
+//nolint:hypershiftlinter // end-to-end Reconcile test verifying pre-infra bootstrap behavior
+func TestPreInfraBootstrap(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+
+	mockCtrl := gomock.NewController(t)
+	mockedProvider := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(mockCtrl)
+	mockedProvider.EXPECT().Lookup(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(testutils.InitReleaseImageOrDie("4.15.0"), nil).AnyTimes()
+	mockedProvider.EXPECT().GetRegistryOverrides().Return(map[string]string{}).AnyTimes()
+	mockEC2 := awsapi.NewMockEC2API(mockCtrl)
+	mockEC2.EXPECT().DescribeVpcEndpoints(gomock.Any(), gomock.Any()).Return(&ec2.DescribeVpcEndpointsOutput{}, fmt.Errorf("not ready")).AnyTimes()
+
+	hcp := sampleHCP(t)
+	pullSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: "pull-secret"},
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+	}
+	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp, pullSecret).WithStatusSubresource(&hyperv1.HostedControlPlane{}).Build()
+
+	etcdComp := &recordingComponent{name: etcdv2.ComponentName}
+	etcdShardComp := &recordingComponent{name: "etcd-events"}
+	fgComp := &recordingComponent{name: fg.ComponentName}
+	ignComp := &recordingComponent{name: ignitionserverv2.ComponentName}
+	kasComp := &recordingComponent{name: kasv2.ComponentName}
+
+	r := &HostedControlPlaneReconciler{
+		Client:                        c,
+		ManagementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+		ReleaseProvider:               mockedProvider,
+		UserReleaseProvider:           &fakereleaseprovider.FakeReleaseProvider{},
+		ImageMetadataProvider:         &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProviderHCCO{},
+		reconcileInfrastructureStatus: func(context.Context, *hyperv1.HostedControlPlane) (infra.InfrastructureStatus, error) {
+			return infra.InfrastructureStatus{}, nil
+		},
+		ec2Client:  mockEC2,
+		components: []controlplanecomponent.ControlPlaneComponent{etcdComp, etcdShardComp, fgComp, ignComp, kasComp},
+	}
+	r.setup(controllerutil.CreateOrUpdate)
+
+	ctx := ctrl.LoggerInto(t.Context(), zapr.NewLogger(zaptest.NewLogger(t)))
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(hcp)})
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(infraNotReadyRequeueInterval))
+
+	// Infrastructure-independent components should be reconciled before infra is ready.
+	g.Expect(etcdComp.reconciled).To(BeTrue(), "etcd should bootstrap before infra is ready")
+	g.Expect(etcdShardComp.reconciled).To(BeTrue(), "etcd shard should bootstrap before infra is ready")
+	g.Expect(fgComp.reconciled).To(BeTrue(), "featuregate-generator should bootstrap before infra is ready")
+	g.Expect(ignComp.reconciled).To(BeTrue(), "ignition-server should bootstrap before infra is ready")
+	// Infrastructure-dependent components must remain gated until infra is ready.
+	g.Expect(kasComp.reconciled).To(BeFalse(), "kube-apiserver must not reconcile before infra is ready")
+
+	// Core pre-infra PKI and configs must be created, including sa-signing-key for
+	// early OIDC discovery upload and offline bootstrap JWT signing.
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(manifests.RootCASecret(hcp.Namespace)), manifests.RootCASecret(hcp.Namespace))).To(Succeed())
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(manifests.EtcdSignerSecret(hcp.Namespace)), manifests.EtcdSignerSecret(hcp.Namespace))).To(Succeed())
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(manifests.KubeletClientCABundle(hcp.Namespace)), manifests.KubeletClientCABundle(hcp.Namespace))).To(Succeed())
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(manifests.ServiceAccountSigningKeySecret(hcp.Namespace)), manifests.ServiceAccountSigningKeySecret(hcp.Namespace))).To(Succeed())
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(manifests.IgnitionServerCertSecret(hcp.Namespace)), manifests.IgnitionServerCertSecret(hcp.Namespace))).To(Succeed())
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(manifests.IgnitionFIPSConfig(hcp.Namespace)), manifests.IgnitionFIPSConfig(hcp.Namespace))).To(Succeed())
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(manifests.IgnitionWorkerSSHConfig(hcp.Namespace)), manifests.IgnitionWorkerSSHConfig(hcp.Namespace))).To(Succeed())
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(common.CombinedPullSecret(hcp.Namespace)), common.CombinedPullSecret(hcp.Namespace))).To(Succeed())
+	// machine-config-server must NOT be created before ControlPlaneEndpoint is populated,
+	// otherwise cluster-infrastructure-02-config.yaml would serialize https://:0.
+	g.Expect(apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(manifests.MachineConfigServerConfig(hcp.Namespace)), manifests.MachineConfigServerConfig(hcp.Namespace)))).To(BeTrue())
+}
+
+func TestControlPlaneComponentStatusPredicate(t *testing.T) {
+	t.Parallel()
+	g := NewWithT(t)
+	pred := controlPlaneComponentStatusPredicate()
+
+	mkCPC := func(version string, avail, rollout metav1.ConditionStatus, msg string) *hyperv1.ControlPlaneComponent {
+		var conds []metav1.Condition
+		if avail != "" {
+			conds = append(conds, metav1.Condition{
+				Type:    string(hyperv1.ControlPlaneComponentAvailable),
+				Status:  avail,
+				Message: msg,
+			})
+		}
+		if rollout != "" {
+			conds = append(conds, metav1.Condition{
+				Type:    string(hyperv1.ControlPlaneComponentRolloutComplete),
+				Status:  rollout,
+				Message: msg,
+			})
+		}
+		return &hyperv1.ControlPlaneComponent{
+			ObjectMeta: metav1.ObjectMeta{Name: "etcd", Namespace: "ns"},
+			Status:     hyperv1.ControlPlaneComponentStatus{Version: version, Conditions: conds},
+		}
+	}
+
+	g.Expect(pred.Create(event.CreateEvent{Object: mkCPC("", metav1.ConditionFalse, metav1.ConditionFalse, "")})).To(BeFalse())
+	g.Expect(pred.Create(event.CreateEvent{Object: mkCPC("", metav1.ConditionTrue, metav1.ConditionFalse, "")})).To(BeTrue())
+	g.Expect(pred.Create(event.CreateEvent{Object: mkCPC("4.22.0", metav1.ConditionFalse, metav1.ConditionFalse, "")})).To(BeTrue())
+
+	// Message-only status change should not re-trigger reconciliation.
+	g.Expect(pred.Update(event.UpdateEvent{
+		ObjectOld: mkCPC("", metav1.ConditionFalse, metav1.ConditionFalse, "waiting"),
+		ObjectNew: mkCPC("", metav1.ConditionFalse, metav1.ConditionFalse, "still waiting"),
+	})).To(BeFalse())
+
+	// Upward Available transition should trigger reconciliation.
+	g.Expect(pred.Update(event.UpdateEvent{
+		ObjectOld: mkCPC("", metav1.ConditionFalse, metav1.ConditionFalse, "waiting"),
+		ObjectNew: mkCPC("", metav1.ConditionTrue, metav1.ConditionFalse, "ready"),
+	})).To(BeTrue())
+
+	// Downward Available transition (True -> False) should not trigger extra reconciliation.
+	g.Expect(pred.Update(event.UpdateEvent{
+		ObjectOld: mkCPC("4.22.0", metav1.ConditionTrue, metav1.ConditionTrue, "ready"),
+		ObjectNew: mkCPC("4.22.0", metav1.ConditionFalse, metav1.ConditionTrue, "degraded"),
+	})).To(BeFalse())
+
+	// Upward RolloutComplete transition should trigger reconciliation.
+	g.Expect(pred.Update(event.UpdateEvent{
+		ObjectOld: mkCPC("", metav1.ConditionTrue, metav1.ConditionFalse, "rolling"),
+		ObjectNew: mkCPC("", metav1.ConditionTrue, metav1.ConditionTrue, "done"),
+	})).To(BeTrue())
+
+	// Downward RolloutComplete transition (True -> False) should not trigger extra reconciliation.
+	g.Expect(pred.Update(event.UpdateEvent{
+		ObjectOld: mkCPC("4.22.0", metav1.ConditionTrue, metav1.ConditionTrue, "done"),
+		ObjectNew: mkCPC("4.22.0", metav1.ConditionTrue, metav1.ConditionFalse, "rolling"),
+	})).To(BeFalse())
+
+	// Non-empty Version transition should trigger reconciliation.
+	g.Expect(pred.Update(event.UpdateEvent{
+		ObjectOld: mkCPC("4.21.0", metav1.ConditionTrue, metav1.ConditionTrue, "done"),
+		ObjectNew: mkCPC("4.22.0", metav1.ConditionTrue, metav1.ConditionTrue, "done"),
+	})).To(BeTrue())
+
+	// Clearing Version to empty should not trigger reconciliation.
+	g.Expect(pred.Update(event.UpdateEvent{
+		ObjectOld: mkCPC("4.22.0", metav1.ConditionTrue, metav1.ConditionTrue, "done"),
+		ObjectNew: mkCPC("", metav1.ConditionTrue, metav1.ConditionTrue, "done"),
+	})).To(BeFalse())
 }
 
 func TestSetKASCustomKubeconfigStatus(t *testing.T) {
@@ -2340,7 +2496,7 @@ func componentsFakeDependencies(componentName string, namespace string) []client
 		},
 	}
 
-	// all components depend on KAS and KAS depends on etcd
+	// all components depend on KAS and KAS depends on etcd; KAS-parallel components depend on fg
 	if componentName == kasv2.ComponentName {
 		fakeComponentTemplate.Name = etcdv2.ComponentName
 		fakeComponents = append(fakeComponents, fakeComponentTemplate.DeepCopy())
@@ -2349,6 +2505,10 @@ func componentsFakeDependencies(componentName string, namespace string) []client
 	} else {
 		fakeComponentTemplate.Name = kasv2.ComponentName
 		fakeComponents = append(fakeComponents, fakeComponentTemplate.DeepCopy())
+		if componentName != fg.ComponentName {
+			fakeComponentTemplate.Name = fg.ComponentName
+			fakeComponents = append(fakeComponents, fakeComponentTemplate.DeepCopy())
+		}
 	}
 
 	if componentName != oapiv2.ComponentName {

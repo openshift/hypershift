@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   annotations:
     hypershift.openshift.io/cluster: ""
-    hypershift.openshift.io/desired-state-hash: 844c6d9543448ed692ef0d3fc38f47e052accf6a174e7ea196c269be7eb6b8f5
+    hypershift.openshift.io/desired-state-hash: 71d07ea887e74342fd94c82e80ebb068c317184d9e546fb132d94d4e1fb0838a
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: control-plane-operator
@@ -132,7 +132,7 @@ spec:
             path: /readyz
             port: 6060
             scheme: HTTP
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         resources:

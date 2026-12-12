@@ -23,17 +23,25 @@ import (
 )
 
 type options struct {
-	serviceAccountNamespace   string
-	serviceAccountName        string
-	tokenAudience             string
-	tokenFile                 string
-	kubeconfigPath            string
-	kubeconfigSecretName      string
-	kubeconfigSecretNamespace string
-	oneshot                   bool
+	serviceAccountNamespace            string
+	serviceAccountName                 string
+	tokenAudience                      string
+	tokenFile                          string
+	kubeconfigPath                     string
+	kubeconfigSecretName               string
+	kubeconfigSecretNamespace          string
+	oneshot                            bool
+	bootstrapSigningKeySecretName      string
+	bootstrapSigningKeySecretNamespace string
+	bootstrapIssuerURL                 string
 }
 
-const ErrorRetryPeriod = 10 * time.Second
+const (
+	ErrorRetryPeriod           = 10 * time.Second
+	BootstrapRetryPeriod       = 2 * time.Second
+	defaultBootstrapTokenTTL   = time.Hour
+	serviceSignerPrivateKeyKey = "service-account.key"
+)
 
 func NewStartCommand() *cobra.Command {
 	cmd := &cobra.Command{
@@ -62,6 +70,9 @@ refresh the token as it expires.`,
 	cmd.Flags().StringVar(&opts.kubeconfigSecretName, "kubeconfig-secret-name", "", "name of a secret containing a kubeconfig key")
 	cmd.Flags().StringVar(&opts.kubeconfigSecretNamespace, "kubeconfig-secret-namespace", "", "namespace of a secret containing a kubeconfig key")
 	cmd.Flags().BoolVar(&opts.oneshot, "oneshot", false, "Exit after minting the token")
+	cmd.Flags().StringVar(&opts.bootstrapSigningKeySecretName, "bootstrap-signing-key-secret-name", "", "name of a management-cluster secret containing the SA signing key for offline bootstrap JWT minting when the tenant KAS is unreachable")
+	cmd.Flags().StringVar(&opts.bootstrapSigningKeySecretNamespace, "bootstrap-signing-key-secret-namespace", "", "namespace of the management-cluster secret containing the SA signing key for offline bootstrap JWT minting")
+	cmd.Flags().StringVar(&opts.bootstrapIssuerURL, "bootstrap-issuer-url", "", "OIDC issuer URL used as the iss claim for offline bootstrap JWT minting")
 
 	_ = cmd.MarkFlagRequired("service-account-namespace")
 	_ = cmd.MarkFlagRequired("service-account-name")
@@ -70,6 +81,10 @@ refresh the token as it expires.`,
 		ctx, cancel := context.WithCancel(cmd.Context())
 
 		log.Printf("Starting token minter. Version = %s\n", supportedversion.String())
+
+		if _, err := opts.validateBootstrapOptions(); err != nil {
+			log.Fatalln(err)
+		}
 
 		c := make(chan os.Signal, 2)
 		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
@@ -80,9 +95,10 @@ refresh the token as it expires.`,
 			os.Exit(1) // second signal. Exit directly.
 		}()
 
+		m := newMinter(opts)
+
 		if opts.oneshot {
-			_, err := mintToken(ctx, opts)
-			if err != nil {
+			if _, err := m.mintOnce(ctx); err != nil {
 				log.Fatalln(err)
 			}
 			os.Exit(0)
@@ -93,14 +109,13 @@ refresh the token as it expires.`,
 			select {
 			case <-time.After(renewDuration):
 				log.Println("minting token")
-				expirationTimestamp, err := mintToken(ctx, opts)
+				delay, err := m.mintOnce(ctx)
 				if err != nil {
-					log.Println("error minting token, will retry in", ErrorRetryPeriod.String(), err)
-					renewDuration = ErrorRetryPeriod
+					log.Println("error minting token, will retry in", delay.String(), err)
 				} else {
-					renewDuration = renewDurationFromExpiration(expirationTimestamp)
-					log.Println("renew delay set for", renewDuration.String())
+					log.Println("renew delay set for", delay.String())
 				}
+				renewDuration = delay
 			case <-ctx.Done():
 				return
 			}
@@ -110,36 +125,164 @@ refresh the token as it expires.`,
 	return cmd
 }
 
-func renewDurationFromExpiration(expirationTimestamp metav1.Time) time.Duration {
-	// kubelet waits until 80% of valid time has passed to renew
-	// https://github.com/kubernetes/kubernetes/blob/047a6b9f861b2cc9dd2eea77da752ac398e7546f/pkg/kubelet/token/token_manager.go#L186
-	return time.Duration(time.Until(expirationTimestamp.Time).Nanoseconds() * 80 / 100)
+func (o options) validateBootstrapOptions() (bool, error) {
+	setCount := 0
+	if o.bootstrapSigningKeySecretName != "" {
+		setCount++
+	}
+	if o.bootstrapSigningKeySecretNamespace != "" {
+		setCount++
+	}
+	if o.bootstrapIssuerURL != "" {
+		setCount++
+	}
+	switch setCount {
+	case 0:
+		return false, nil
+	case 3:
+		return true, nil
+	default:
+		return false, fmt.Errorf("all of --bootstrap-signing-key-secret-name, --bootstrap-signing-key-secret-namespace, and --bootstrap-issuer-url must be set together")
+	}
 }
 
-func mintToken(ctx context.Context, opts options) (metav1.Time, error) {
+func renewDurationFromExpiration(expirationTimestamp metav1.Time) time.Duration {
+	return renewDurationFrom(expirationTimestamp.Time, time.Now())
+}
+
+func renewDurationFrom(expiration, now time.Time) time.Duration {
+	// kubelet waits until 80% of valid time has passed to renew
+	// https://github.com/kubernetes/kubernetes/blob/047a6b9f861b2cc9dd2eea77da752ac398e7546f/pkg/kubelet/token/token_manager.go#L186
+	return time.Duration(expiration.Sub(now).Nanoseconds() * 80 / 100)
+}
+
+type minter struct {
+	opts                  options
+	now                   func() time.Time
+	bootstrapTTL          time.Duration
+	bootstrapExpiration   time.Time
+	mintFromKAS           func(ctx context.Context) (string, metav1.Time, error)
+	fetchSigningKeySecret func(ctx context.Context) (*corev1.Secret, error)
+}
+
+func newMinter(opts options) *minter {
+	return &minter{
+		opts:         opts,
+		now:          time.Now,
+		bootstrapTTL: defaultBootstrapTokenTTL,
+		mintFromKAS: func(ctx context.Context) (string, metav1.Time, error) {
+			return mintTokenFromKAS(ctx, opts)
+		},
+		fetchSigningKeySecret: func(ctx context.Context) (*corev1.Secret, error) {
+			return fetchInClusterSecret(ctx, opts.bootstrapSigningKeySecretNamespace, opts.bootstrapSigningKeySecretName)
+		},
+	}
+}
+
+func (m *minter) mintOnce(ctx context.Context) (time.Duration, error) {
+	bootstrapEnabled, err := m.opts.validateBootstrapOptions()
+	if err != nil {
+		return ErrorRetryPeriod, err
+	}
+
+	token, expirationTimestamp, kasErr := m.mintFromKAS(ctx)
+	if kasErr == nil {
+		if err := writeTokenFileAtomic(m.opts.tokenFile, token); err != nil {
+			return ErrorRetryPeriod, err
+		}
+		m.bootstrapExpiration = time.Time{}
+		log.Println("Successfully wrote token to", m.opts.tokenFile)
+		return renewDurationFrom(expirationTimestamp.Time, m.now()), nil
+	}
+
+	if !bootstrapEnabled {
+		return ErrorRetryPeriod, kasErr
+	}
+
+	now := m.now()
+	ttl := m.bootstrapTTL
+	if ttl <= 0 {
+		ttl = defaultBootstrapTokenTTL
+	}
+	if !m.bootstrapExpiration.IsZero() && m.bootstrapExpiration.Sub(now) > ttl/5 {
+		log.Println("KAS still unreachable; retaining active offline bootstrap token until KAS is ready:", kasErr)
+		return ErrorRetryPeriod, nil
+	}
+
+	secret, bootstrapErr := m.fetchSigningKeySecret(ctx)
+	if bootstrapErr != nil {
+		retryPeriod := ErrorRetryPeriod
+		if m.bootstrapExpiration.IsZero() {
+			// Initial bootstrap before any token exists on disk: retry quickly so
+			// pods pick up sa-signing-key as soon as CPO writes it.
+			retryPeriod = BootstrapRetryPeriod
+		}
+		return retryPeriod, fmt.Errorf("failed to mint token from KAS (%w) and offline bootstrap fallback failed: %w", kasErr, bootstrapErr)
+	}
+	privKeyPEM, ok := secret.Data[serviceSignerPrivateKeyKey]
+	if !ok || len(privKeyPEM) == 0 {
+		retryPeriod := ErrorRetryPeriod
+		if m.bootstrapExpiration.IsZero() {
+			retryPeriod = BootstrapRetryPeriod
+		}
+		return retryPeriod, fmt.Errorf("failed to mint token from KAS (%w) and offline bootstrap signing key secret %s/%s is missing key %q",
+			kasErr, m.opts.bootstrapSigningKeySecretNamespace, m.opts.bootstrapSigningKeySecretName, serviceSignerPrivateKeyKey)
+	}
+	defer clear(privKeyPEM)
+
+	bootstrapToken, bootstrapExp, signErr := signBootstrapJWT(
+		privKeyPEM,
+		m.opts.bootstrapIssuerURL,
+		m.opts.serviceAccountNamespace,
+		m.opts.serviceAccountName,
+		m.opts.tokenAudience,
+		now,
+		ttl,
+	)
+	if signErr != nil {
+		return ErrorRetryPeriod, fmt.Errorf("failed to mint token from KAS (%w) and offline bootstrap signing failed: %w", kasErr, signErr)
+	}
+
+	if err := writeTokenFileAtomic(m.opts.tokenFile, bootstrapToken); err != nil {
+		return ErrorRetryPeriod, err
+	}
+	m.bootstrapExpiration = bootstrapExp
+	log.Printf("Successfully wrote offline bootstrap token to %s (KAS unreachable: %v); will upgrade when KAS is ready\n", m.opts.tokenFile, kasErr)
+	return ErrorRetryPeriod, nil
+}
+
+func fetchInClusterSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
+	cfg, err := rest.InClusterConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get in-cluster config: %w", err)
+	}
+	kubeClient, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to make kube client: %w", err)
+	}
+	apiContext, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	secret, err := kubeClient.CoreV1().Secrets(namespace).Get(apiContext, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get secret %s/%s: %w", namespace, name, err)
+	}
+	return secret, nil
+}
+
+func mintTokenFromKAS(ctx context.Context, opts options) (string, metav1.Time, error) {
 	var restConfig *rest.Config
 	if opts.kubeconfigSecretName != "" && opts.kubeconfigSecretNamespace != "" {
-		config, err := rest.InClusterConfig()
+		secret, err := fetchInClusterSecret(ctx, opts.kubeconfigSecretNamespace, opts.kubeconfigSecretName)
 		if err != nil {
-			return metav1.Time{}, fmt.Errorf("failed to get kubeconfig: %w", err)
-		}
-		kubeClient, err := kubernetes.NewForConfig(config)
-		if err != nil {
-			return metav1.Time{}, fmt.Errorf("failed to make kube client: %w", err)
-		}
-		apiContext, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		secret, err := kubeClient.CoreV1().Secrets(opts.kubeconfigSecretNamespace).Get(apiContext, opts.kubeconfigSecretName, metav1.GetOptions{})
-		if err != nil {
-			return metav1.Time{}, fmt.Errorf("failed to get kubeconfig secret: %w", err)
+			return "", metav1.Time{}, fmt.Errorf("failed to get kubeconfig secret: %w", err)
 		}
 		kubeconfigBytes, ok := secret.Data["kubeconfig"]
 		if !ok {
-			return metav1.Time{}, fmt.Errorf("kubeconfig secret does not have a kubeconfig key")
+			return "", metav1.Time{}, fmt.Errorf("kubeconfig secret does not have a kubeconfig key")
 		}
 		restConfig, err = clientcmd.RESTConfigFromKubeConfig(kubeconfigBytes)
 		if err != nil {
-			return metav1.Time{}, fmt.Errorf("invalid kubeconfig: %w", err)
+			return "", metav1.Time{}, fmt.Errorf("invalid kubeconfig: %w", err)
 		}
 	} else {
 		loadingRules := clientcmd.ClientConfigLoadingRules{ExplicitPath: opts.kubeconfigPath}
@@ -147,13 +290,13 @@ func mintToken(ctx context.Context, opts options) (metav1.Time, error) {
 		var err error
 		restConfig, err = clientConfig.ClientConfig()
 		if err != nil {
-			return metav1.Time{}, fmt.Errorf("failed to get client config: %w", err)
+			return "", metav1.Time{}, fmt.Errorf("failed to get client config: %w", err)
 		}
 	}
 
 	clientset, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
-		return metav1.Time{}, fmt.Errorf("failed to get guest kube client: %w", err)
+		return "", metav1.Time{}, fmt.Errorf("failed to get guest kube client: %w", err)
 	}
 
 	// Get the service account
@@ -163,7 +306,7 @@ func mintToken(ctx context.Context, opts options) (metav1.Time, error) {
 	serviceAccount, err := clientset.CoreV1().ServiceAccounts(opts.serviceAccountNamespace).Get(apiContext, opts.serviceAccountName, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			return metav1.Time{}, fmt.Errorf("failed to get serviceaccount: %w", err)
+			return "", metav1.Time{}, fmt.Errorf("failed to get serviceaccount: %w", err)
 		}
 	} else {
 		serviceAccountExists = true
@@ -185,7 +328,7 @@ func mintToken(ctx context.Context, opts options) (metav1.Time, error) {
 			if apierrors.IsAlreadyExists(err) {
 				log.Println("Service account already exists", serviceAccount.GetName())
 			} else {
-				return metav1.Time{}, fmt.Errorf("failed to create serviceaccount: %w", err)
+				return "", metav1.Time{}, fmt.Errorf("failed to create serviceaccount: %w", err)
 			}
 		} else {
 			log.Println("Created service account", serviceAccount.GetName())
@@ -206,24 +349,11 @@ func mintToken(ctx context.Context, opts options) (metav1.Time, error) {
 		if apierrors.IsAlreadyExists(err) {
 			log.Println("Token already exists", token.GetName())
 		} else {
-			return metav1.Time{}, fmt.Errorf("failed to create token: %w", err)
+			return "", metav1.Time{}, fmt.Errorf("failed to create token: %w", err)
 		}
 	} else {
 		log.Println("Created service account token for service account", serviceAccount.GetName())
 	}
 
-	// Write token to file
-	f, err := os.Create(opts.tokenFile)
-	if err != nil {
-		return metav1.Time{}, fmt.Errorf("failed to create token file: %w", err)
-	}
-	defer func(f *os.File) {
-		_ = f.Close()
-	}(f)
-	if _, err := f.WriteString(token.Status.Token); err != nil {
-		return metav1.Time{}, fmt.Errorf("failed to write token file: %w", err)
-	}
-
-	log.Println("Successfully wrote token to", opts.tokenFile)
-	return token.Status.ExpirationTimestamp, nil
+	return token.Status.Token, token.Status.ExpirationTimestamp, nil
 }

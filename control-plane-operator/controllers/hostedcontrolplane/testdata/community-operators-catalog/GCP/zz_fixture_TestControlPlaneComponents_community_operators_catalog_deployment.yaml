@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 18fb2ad5102a41e7128d5b4a866ab16ccc59b8b1271193efc8ef7ae17665ee8f
+    hypershift.openshift.io/desired-state-hash: 39ec6592bf009871d1e2183ae7d2bb35694bc47af09e085d3a841b9dd2b59bbf
     image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"catalogs:community-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"extract-content\")].image"},
       {"from":{"kind":"ImageStreamTag","name":"catalogs:community-operators"},"fieldPath":"spec.template.spec.containers[?(@.name==\"registry\")].image"}]'
   labels:
@@ -93,8 +93,8 @@ spec:
             - grpc_health_probe
             - -addr=:50051
           failureThreshold: 3
-          initialDelaySeconds: 5
-          periodSeconds: 10
+          initialDelaySeconds: 2
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -113,8 +113,8 @@ spec:
             command:
             - grpc_health_probe
             - -addr=:50051
-          failureThreshold: 15
-          periodSeconds: 10
+          failureThreshold: 50
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 1
         terminationMessagePath: /dev/termination-log

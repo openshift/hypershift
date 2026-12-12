@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/fg"
+	kasv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/kas"
 	oapiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/oapi"
 	"github.com/openshift/hypershift/support/azureutil"
 	component "github.com/openshift/hypershift/support/controlplane-component"
@@ -54,7 +56,9 @@ func NewComponent() component.ControlPlaneComponent {
 			component.WithAdaptFunction(adaptAzureSecretProvider),
 			component.WithPredicate(isAroHCP),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithDependencies(fg.ComponentName).
+		WithUpgradeOnlyDependencies(kasv2.ComponentName, oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
 		InjectKonnectivityContainer(component.KonnectivityContainerOptions{
 			Mode: component.Socks5, // CNO uses konnectivity-proxy to perform proxy readiness checks through the hosted cluster's network
 			Socks5Options: component.Socks5Options{

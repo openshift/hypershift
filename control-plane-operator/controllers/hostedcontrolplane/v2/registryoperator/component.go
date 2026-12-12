@@ -48,7 +48,7 @@ func NewComponent() component.ControlPlaneComponent {
 			component.WithAdaptFunction(adaptAzureSecretProvider),
 			component.WithPredicate(isAroHCP),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(oapiv2.ComponentName).
 		InjectTokenMinterContainer(component.TokenMinterContainerOptions{
 			TokenType:               component.CloudAndAPIServerToken,
 			ServiceAccountName:      "cluster-image-registry-operator",

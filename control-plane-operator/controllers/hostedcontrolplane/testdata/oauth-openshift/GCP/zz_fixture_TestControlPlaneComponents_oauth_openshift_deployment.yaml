@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: d69c21759ea1a20a5ba6a617e388ba2c5857b36cd49d3220bb9dddcffc5b3090
+    hypershift.openshift.io/desired-state-hash: 51a117a9fedd731af94e4d23e0d35dcfaabd4d932fcce6e0d1edc76117eca92d
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: oauth-openshift
@@ -113,12 +113,12 @@ spec:
           timeoutSeconds: 10
         name: oauth-openshift
         readinessProbe:
-          failureThreshold: 3
+          failureThreshold: 15
           httpGet:
             path: healthz
             port: 6443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -263,10 +263,27 @@ spec:
           name: tmp-dir
       initContainers:
       - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for oauth-openshift pre-pulled: oauth-server''; exit 0'
+        image: oauth-server
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-oauth-openshift
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
+      - command:
         - /usr/bin/control-plane-operator
         - availability-prober
         - --target
         - https://kube-apiserver:6443/readyz
+        - --kubeconfig=/var/kubeconfig/kubeconfig
+        - --required-api=oauth.openshift.io,v1,OAuthClient
         image: availability-prober
         imagePullPolicy: IfNotPresent
         name: availability-prober
@@ -278,6 +295,9 @@ spec:
             - ALL
           runAsNonRoot: true
         terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/kubeconfig
+          name: kubeconfig
       priorityClassName: hypershift-api-critical
       tolerations:
       - effect: NoSchedule

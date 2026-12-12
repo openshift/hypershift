@@ -32,6 +32,6 @@ func (r *konnectivityAgent) NeedsManagementKASAccess() bool {
 func NewComponent() component.ControlPlaneComponent {
 	return component.NewDeploymentComponent(ComponentName, &konnectivityAgent{}).
 		WithAdaptFunction(adaptDeployment).
-		WithDependencies(kasv2.ComponentName).
+		WithUpgradeOnlyDependencies(kasv2.ComponentName).
 		Build()
 }

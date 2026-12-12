@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 02284ce0ad4bfb31affe8faf8ba33ea3c571274b2840c5d411ba6eddac3133e3
+    hypershift.openshift.io/desired-state-hash: efb8861649f2c7bc029e9c6b742d615e8de99c922ae1260acb836475dc972db9
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: openshift-apiserver
@@ -114,12 +114,12 @@ spec:
           name: https
           protocol: TCP
         readinessProbe:
-          failureThreshold: 10
+          failureThreshold: 50
           httpGet:
             path: readyz?exclude=etcd&exclude=etcd-readiness
             port: 8443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 1
         resources:
@@ -129,12 +129,12 @@ spec:
         securityContext:
           readOnlyRootFilesystem: true
         startupProbe:
-          failureThreshold: 30
+          failureThreshold: 75
           httpGet:
             path: livez
             port: 8443
             scheme: HTTPS
-          periodSeconds: 5
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 10
         terminationMessagePolicy: FallbackToLogsOnError
@@ -253,16 +253,6 @@ spec:
           name: tmp-dir
       initContainers:
       - command:
-        - /usr/bin/control-plane-operator
-        - availability-prober
-        - --target
-        - https://kube-apiserver:6443/readyz
-        image: availability-prober
-        imagePullPolicy: IfNotPresent
-        name: availability-prober
-        resources: {}
-        terminationMessagePolicy: FallbackToLogsOnError
-      - command:
         - /bin/bash
         - -c
         - |2
@@ -294,6 +284,16 @@ spec:
         volumeMounts:
         - mountPath: /run/ca-trust-generated
           name: oas-trust-anchor
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:6443/readyz
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
       - args:
         - -c
         - |

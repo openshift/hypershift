@@ -178,6 +178,16 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 			InitialNodePoolReplicas: &twoInitialReplicas,
 		},
 		{
+			// Dedicated single-replica guest for heavy nodepool rollout tests so
+			// rollout suites run in parallel with the public suite instead of
+			// serially behind it.
+			Variant:                 "public-rollouts",
+			DestroyArgs:             destroyArgs,
+			CreateArgs:              clusterArgs(),
+			DumpArgs:                []string{"--azure-creds=" + a.creds},
+			InitialNodePoolReplicas: &oneInitialReplica,
+		},
+		{
 			// Scaling changes the guest's capacity, so the benchmark runs in
 			// isolation from other specs. Use the legacy benchmark's default
 			// etcd encryption configuration.
@@ -251,8 +261,15 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 	}
 }
 
-// PreCreate deploys infrastructure that must be ready before clusters
-// are created (e.g., the Keycloak OIDC provider for the external-oidc variant).
+// PreCreateDependentVariants reports that no Azure cluster variant requires
+// PreCreate artifacts (Keycloak) at creation time; Keycloak is only consumed
+// in PostVersionRollout, so all Azure clusters can start creating concurrently.
+func (a *AzurePlatformConfig) PreCreateDependentVariants() []string {
+	return nil
+}
+
+// PreCreate deploys infrastructure needed before PostVersionRollout
+// (e.g., the Keycloak OIDC provider for the external-oidc variant).
 func (a *AzurePlatformConfig) PreCreate(ctx context.Context, cl crclient.WithWatch, namespace string) error {
 	return a.externalOIDC.preCreate(ctx, cl)
 }
@@ -281,6 +298,10 @@ func (a *AzurePlatformConfig) PostAvailable(ctx context.Context, cl crclient.Wit
 
 func (a *AzurePlatformConfig) PostVersionRollout(ctx context.Context, cl crclient.WithWatch, namespace string, clusterNames map[string]string) error {
 	return a.externalOIDC.postVersionRollout(ctx, cl, namespace, clusterNames)
+}
+
+func (a *AzurePlatformConfig) PostVersionRolloutCluster(ctx context.Context, cl crclient.WithWatch, namespace, variant, name string) error {
+	return a.externalOIDC.postVersionRollout(ctx, cl, namespace, map[string]string{variant: name})
 }
 
 func (a *AzurePlatformConfig) postCreatePublic(ctx context.Context, cl crclient.Client, namespace, name string) error {
@@ -341,11 +362,20 @@ func (a *AzurePlatformConfig) TestMatrix() TestMatrix {
 						Skip:        "KAS allowed CIDRs",
 					},
 					{
-						Name:    "public-nodepool-rollouts",
-						Variant: "public",
-						LabelFilter: "azure-machine-diagnostics-bootstrap || nodepool-vm-size-rollout || nodepool-replace-version-upgrade || nodepool-inplace-version-upgrade || " +
-							"nodepool-n1-release || nodepool-n2-release || nodepool-auto-repair || nodepool-disk-encryption || " +
-							"nodepool-ip-forwarding || nodepool-osimagestream-upgrade",
+						Name:        "public-nodepool-rollouts",
+						Variant:     "public",
+						LabelFilter: "azure-machine-diagnostics-bootstrap || nodepool-vm-size-rollout || nodepool-disk-encryption || nodepool-ip-forwarding",
+					},
+				},
+			},
+			{
+				Name: "public-rollouts",
+				Steps: []TestGroup{
+					{
+						Name:    "public-nodepool-rollouts-2",
+						Variant: "public-rollouts",
+						LabelFilter: "nodepool-auto-repair || nodepool-replace-version-upgrade || nodepool-inplace-version-upgrade || " +
+							"nodepool-n1-release || nodepool-n2-release || nodepool-osimagestream-upgrade",
 					},
 				},
 			},

@@ -51,7 +51,8 @@ func NewComponent() component.ControlPlaneComponent {
 	return component.NewDeploymentComponent(ComponentName, &KubeAPIServer{}).
 		WithPredicate(checkExternalOIDCWebhookMigration).
 		WithAdaptFunction(adaptDeployment).
-		WithDependencies(etcdv2.ComponentName, fg.ComponentName).
+		WithDependencies(fg.ComponentName).
+		WithUpgradeOnlyDependencies(etcdv2.ComponentName).
 		WithManifestAdapter(
 			"service-network-admin-kubeconfig.yaml",
 			component.WithAdaptFunction(adaptServiceKubeconfigSecret),

@@ -67,12 +67,12 @@ spec:
           timeoutSeconds: 1
         name: openshift-oauth-apiserver
         readinessProbe:
-          failureThreshold: 10
+          failureThreshold: 50
           httpGet:
             path: readyz
             port: 8443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 1
         resources:

@@ -27,7 +27,7 @@ spec:
         - --kubeconfig=/etc/kubernetes/kubeconfig/kubeconfig
         - --leader-elect-lease-duration=137s
         - --leader-elect-renew-deadline=107s
-        - --leader-elect-retry-period=26s
+        - --leader-elect-retry-period=5s
         - --leader-elect-resource-namespace=openshift-cloud-controller-manager
         - --v=4
         command:

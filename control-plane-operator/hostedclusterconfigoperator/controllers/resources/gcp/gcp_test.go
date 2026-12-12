@@ -97,8 +97,10 @@ func TestSetupOperandCredentials(t *testing.T) {
 				}
 			}
 
-			errs := SetupOperandCredentials(t.Context(), c, upsert.New(false), hcp)
+			deferred, errs := SetupOperandCredentials(t.Context(), c, upsert.New(false), hcp)
 			g.Expect(errs).To(BeEmpty())
+			// Storage and ingress namespaces are not created in this test, so deferral is always true.
+			g.Expect(deferred).To(BeTrue())
 
 			key := client.ObjectKey{Namespace: "openshift-image-registry", Name: "installer-cloud-credentials"}
 			var sec corev1.Secret
@@ -168,8 +170,10 @@ func TestSetupOperandCredentials_Ingress(t *testing.T) {
 				}
 			}
 
-			errs := SetupOperandCredentials(t.Context(), c, upsert.New(false), hcp)
+			deferred, errs := SetupOperandCredentials(t.Context(), c, upsert.New(false), hcp)
 			g.Expect(errs).To(BeEmpty())
+			// Storage and image-registry namespaces are not created in this test, so deferral is always true.
+			g.Expect(deferred).To(BeTrue())
 
 			key := client.ObjectKey{Namespace: "openshift-ingress-operator", Name: "cloud-credentials"}
 			var sec corev1.Secret
@@ -239,8 +243,10 @@ func TestSetupOperandCredentials_Storage(t *testing.T) {
 				}
 			}
 
-			errs := SetupOperandCredentials(t.Context(), c, upsert.New(false), hcp)
+			deferred, errs := SetupOperandCredentials(t.Context(), c, upsert.New(false), hcp)
 			g.Expect(errs).To(BeEmpty())
+			// Ingress and image-registry namespaces are not created in this test, so deferral is always true.
+			g.Expect(deferred).To(BeTrue())
 
 			key := client.ObjectKey{Namespace: "openshift-cluster-csi-drivers", Name: "gcp-pd-cloud-credentials"}
 			var sec corev1.Secret
@@ -285,7 +291,8 @@ func TestReconcileGCPCredentials_EmptySecretKey(t *testing.T) {
 		},
 	}
 
-	errs := reconcileGCPCredentials(t.Context(), c, upsert.New(false), hcp, configs)
+	deferred, errs := reconcileGCPCredentials(t.Context(), c, upsert.New(false), hcp, configs)
+	g.Expect(deferred).To(BeFalse())
 	g.Expect(errs).To(HaveLen(1), "expected an empty secretKey to be rejected instead of silently writing under an empty data key")
 	g.Expect(errs[0]).To(MatchError(ContainSubstring("missing secretKey")))
 

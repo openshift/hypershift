@@ -38,13 +38,6 @@ var gcpRegionChecker = func(ctx context.Context, project, region string) error {
 var errComputeClientUnavailable = fmt.Errorf("GCP compute client unavailable")
 
 func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
-	kasAvailable := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.KubeAPIServerAvailable))
-	if kasAvailable == nil || kasAvailable.Status != metav1.ConditionTrue {
-		setGCPConditions(hcp, metav1.ConditionUnknown, hyperv1.StatusUnknownReason,
-			"Cannot validate GCP credentials while KubeAPIServer is not available")
-		return nil
-	}
-
 	if hcp.Spec.Platform.GCP == nil {
 		// Use Unknown rather than False: a missing GCP spec is a configuration
 		// defect, not a credential failure. Setting False would cause

@@ -32,6 +32,7 @@ import (
 	etcdrecoverymanifests "github.com/openshift/hypershift/pkg/manifests/etcdrecovery"
 	e2eutil "github.com/openshift/hypershift/test/e2e/util"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
+	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -39,6 +40,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -112,7 +114,7 @@ func EtcdSingleMemberRecoveryTest(getTestCtx internal.TestContextGetter) {
 			e2eutil.WithTimeout(30*time.Minute),
 		)
 
-		waitForEtcdConvergence(ctx, testCtx.MgmtClient, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
+		waitForEtcdConvergence(ctx, testCtx, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
 	})
 }
 
@@ -158,7 +160,7 @@ func EtcdKillRandomMembersTest(getTestCtx internal.TestContextGetter) {
 		}
 		Expect(deletionCount).To(BeNumerically(">", 0), "at least one pod deletion should have succeeded")
 
-		waitForEtcdConvergence(ctx, testCtx.MgmtClient, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
+		waitForEtcdConvergence(ctx, testCtx, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
 
 		verifyMarkerSurvived(ctx, hcClient, markerCM)
 	})
@@ -234,7 +236,7 @@ func EtcdKillAllMembersTest(getTestCtx internal.TestContextGetter) {
 			e2eutil.WithTimeout(30*time.Minute),
 		)
 
-		waitForEtcdConvergence(ctx, testCtx.MgmtClient, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
+		waitForEtcdConvergence(ctx, testCtx, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
 
 		verifyMarkerSurvived(ctx, hcClient, markerCM)
 	})
@@ -284,7 +286,7 @@ func EtcdSingleMemberCorruptionTest(getTestCtx internal.TestContextGetter) {
 			e2eutil.WithTimeout(15*time.Minute),
 		)
 
-		waitForEtcdConvergence(ctx, testCtx.MgmtClient, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
+		waitForEtcdConvergence(ctx, testCtx, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
 	})
 }
 
@@ -317,20 +319,27 @@ func EtcdMissingMemberRecoveryTest(getTestCtx internal.TestContextGetter) {
 		memberID = strings.TrimSpace(memberID)
 		Expect(memberID).NotTo(BeEmpty(), "member ID should not be empty for %s", pod.Name)
 
-		// Step 2: Remove the member
+		// Step 2: Remove the member. Retry transiently if the cluster has not yet
+		// fully stabilized after a prior recovery (e.g. "unhealthy cluster" or
+		// "not enough started members"). Redirect stderr to stdout because
+		// RunCommandInPod only returns stdout.
 		removeCommand := []string{
-			"/usr/bin/etcdctl",
-			"--cacert=/etc/etcd/tls/etcd-ca/ca.crt",
-			"--cert=/etc/etcd/tls/server/server.crt",
-			"--key=/etc/etcd/tls/server/server.key",
-			fmt.Sprintf("--endpoints=%s", ep),
-			"member", "remove", memberID,
+			"/bin/sh", "-c",
+			fmt.Sprintf("/usr/bin/etcdctl --cacert=/etc/etcd/tls/etcd-ca/ca.crt --cert=/etc/etcd/tls/server/server.crt --key=/etc/etcd/tls/server/server.key --endpoints=%s member remove %s 2>&1", ep, memberID),
 		}
 
 		GinkgoWriter.Printf("Removing etcd member %s (ID: %s)\n", pod.Name, memberID)
-		cmdStdout, err := e2eutil.RunCommandInPod(ctx, testCtx.MgmtClient, "etcd", pod.Namespace, removeCommand, "etcd", 5*time.Minute)
-		Expect(err).NotTo(HaveOccurred(), "failed to remove etcd member %s", pod.Name)
-		Expect(cmdStdout).NotTo(ContainSubstring("Error:"), "failed to remove etcd member %s", pod.Name)
+		Eventually(func(g Gomega) {
+			cmdStdout, err := e2eutil.RunCommandInPod(ctx, testCtx.MgmtClient, "etcd", pod.Namespace, removeCommand, "etcd", 2*time.Minute)
+			if strings.Contains(cmdStdout, "member not found") {
+				return
+			}
+			if err != nil {
+				GinkgoWriter.Printf("Retrying etcd member remove for %s: stdout=%q err=%v\n", pod.Name, cmdStdout, err)
+			}
+			g.Expect(err).NotTo(HaveOccurred(), "failed to remove etcd member %s (output: %s)", pod.Name, cmdStdout)
+			g.Expect(cmdStdout).NotTo(ContainSubstring("Error:"), "failed to remove etcd member %s", pod.Name)
+		}).WithContext(ctx).WithTimeout(5 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
 
 		GinkgoWriter.Printf("Deleting pod: %s\n", pod.Name)
 		Expect(testCtx.MgmtClient.Delete(ctx, &pod)).To(Succeed(), "failed to delete pod %s", pod.Name)
@@ -351,7 +360,7 @@ func EtcdMissingMemberRecoveryTest(getTestCtx internal.TestContextGetter) {
 			e2eutil.WithTimeout(15*time.Minute),
 		)
 
-		waitForEtcdConvergence(ctx, testCtx.MgmtClient, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
+		waitForEtcdConvergence(ctx, testCtx, cpNamespace, ptr.Deref(etcdSts.Spec.Replicas, 0))
 	})
 }
 
@@ -373,14 +382,15 @@ func getEtcdStsAndPods(ctx context.Context, client crclient.Client, cpNamespace 
 	return etcdSts, etcdPods
 }
 
-// waitForEtcdConvergence polls the etcd StatefulSet until ReadyReplicas equals the expected replica count.
-func waitForEtcdConvergence(ctx context.Context, client crclient.Client, cpNamespace string, expectedReplicas int32) {
+// waitForEtcdConvergence polls the etcd StatefulSet until ReadyReplicas equals
+// the expected replica count and every member is started and healthy in etcd quorum.
+func waitForEtcdConvergence(ctx context.Context, testCtx *internal.TestContext, cpNamespace string, expectedReplicas int32) {
 	GinkgoHelper()
 
 	e2eutil.EventuallyObject(GinkgoTB(), ctx, "etcd StatefulSet replicas to converge",
 		func(ctx context.Context) (*appsv1.StatefulSet, error) {
 			sts := cpomanifests.EtcdStatefulSet(cpNamespace)
-			err := client.Get(ctx, crclient.ObjectKeyFromObject(sts), sts)
+			err := testCtx.MgmtClient.Get(ctx, crclient.ObjectKeyFromObject(sts), sts)
 			return sts, err
 		},
 		[]e2eutil.Predicate[*appsv1.StatefulSet]{func(sts *appsv1.StatefulSet) (bool, string, error) {
@@ -390,6 +400,61 @@ func waitForEtcdConvergence(ctx context.Context, client crclient.Client, cpNames
 		e2eutil.WithInterval(5*time.Second),
 		e2eutil.WithTimeout(30*time.Minute),
 	)
+
+	waitForEtcdQuorumHealthy(ctx, testCtx, cpNamespace, expectedReplicas)
+}
+
+// waitForEtcdQuorumHealthy verifies that all expected etcd members are started
+// (none unstarted) and report healthy via etcdctl endpoint health --cluster so
+// subsequent chaos tests do not race with post-recovery member promotion.
+func waitForEtcdQuorumHealthy(ctx context.Context, testCtx *internal.TestContext, cpNamespace string, expectedReplicas int32) {
+	GinkgoHelper()
+
+	clientset, err := kubernetes.NewForConfig(testCtx.MgmtRESTConfig)
+	Expect(err).NotTo(HaveOccurred(), "failed to create kubernetes clientset for etcd quorum health check")
+
+	ep := fmt.Sprintf("https://etcd-client.%s.svc:2379", cpNamespace)
+	checkScript := fmt.Sprintf(
+		`/usr/bin/etcdctl --cacert=/etc/etcd/tls/etcd-ca/ca.crt --cert=/etc/etcd/tls/server/server.crt --key=/etc/etcd/tls/server/server.key --endpoints=%s member list && echo "---" && /usr/bin/etcdctl --cacert=/etc/etcd/tls/etcd-ca/ca.crt --cert=/etc/etcd/tls/server/server.crt --key=/etc/etcd/tls/server/server.key --endpoints=%s endpoint health --cluster`,
+		ep, ep,
+	)
+
+	Eventually(func(g Gomega) {
+		podList := &corev1.PodList{}
+		g.Expect(testCtx.MgmtClient.List(ctx, podList,
+			crclient.InNamespace(cpNamespace),
+			crclient.MatchingLabels{"app": "etcd"},
+		)).To(Succeed(), "failed to list etcd pods")
+		g.Expect(podList.Items).NotTo(BeEmpty(), "no etcd pods found")
+
+		execCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		out, err := v2util.RunCommandInPod(execCtx, clientset, testCtx.MgmtRESTConfig, cpNamespace, podList.Items[0].Name, "etcd", "/bin/sh", "-c", checkScript)
+		g.Expect(err).NotTo(HaveOccurred(), "etcd quorum health check failed: %s", out)
+
+		parts := strings.SplitN(out, "---\n", 2)
+		g.Expect(parts).To(HaveLen(2), "unexpected etcd health output: %s", out)
+
+		var startedMembers int32
+		for _, line := range strings.Split(strings.TrimSpace(parts[0]), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			g.Expect(line).NotTo(ContainSubstring(", unstarted,"), "etcd member still unstarted: %s", line)
+			if strings.Contains(line, ", started,") {
+				startedMembers++
+			}
+		}
+		g.Expect(startedMembers).To(Equal(expectedReplicas), "expected %d started etcd members, got %d:\n%s", expectedReplicas, startedMembers, parts[0])
+
+		var healthyEndpoints int32
+		for _, line := range strings.Split(strings.TrimSpace(parts[1]), "\n") {
+			if strings.Contains(line, "is healthy:") {
+				healthyEndpoints++
+			}
+		}
+		g.Expect(healthyEndpoints).To(Equal(expectedReplicas), "expected %d healthy etcd endpoints, got %d:\n%s", expectedReplicas, healthyEndpoints, parts[1])
+	}).WithContext(ctx).WithTimeout(10 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
 }
 
 // randomEtcdPods selects count random pods from the provided slice.

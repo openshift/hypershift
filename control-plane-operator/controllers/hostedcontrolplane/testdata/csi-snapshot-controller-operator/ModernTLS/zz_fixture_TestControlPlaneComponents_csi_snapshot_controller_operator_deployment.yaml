@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 2faed6de5ba043a184bc97d24fb7a3b1920bda9f637ae99e2c5712e9929c0141
+    hypershift.openshift.io/desired-state-hash: 31cbeb7aaa54c1ebe2fa61f7350d8c3bee0f5d7cbdc464944ff9848349be5466
   labels:
     app: csi-snapshot-controller-operator
     hypershift.openshift.io/managed-by: control-plane-operator
@@ -107,6 +107,16 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for csi-snapshot-controller-operator pre-pulled: cluster-csi-snapshot-controller-operator'';
+          exit 0'
+        image: cluster-csi-snapshot-controller-operator
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-csi-snapshot-controller-operator
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
       - command:
         - /usr/bin/control-plane-operator
         - availability-prober

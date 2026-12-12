@@ -254,12 +254,12 @@ done`, payloadDir, payloadDir, payloadDir))
 	// We only have access to bash, so we must filter based on the feature-set annotation in the manifests manually.
 	// Any file that has a feature-set annotation must have a value that matches the current feature set else it is removed.
 	// Files that do not have a feature-set annotation are included unconditionally.
-	stmts = append(stmts, fmt.Sprintf(`for file in $(find %s/manifests/ -name "*.yaml"); do
-    IFS=',' read -ra feature_sets <<< "$(cat $file | grep "release.openshift.io/feature-set:" | awk '{print $2}')"
+	stmts = append(stmts, fmt.Sprintf(`while IFS= read -r file; do
+    IFS=',' read -ra feature_sets <<< "$(grep "release.openshift.io/feature-set:" "$file" | awk '{print $2}')"
     if [[ "${#feature_sets[@]}" -gt 0 ]] && ! [[ " ${feature_sets[*]} " =~ "%s" ]]; then
-        rm -vf $file
+        rm -vf "$file"
     fi
-done`, payloadDir, featureSet))
+done < <(grep -rl --include="*.yaml" "release.openshift.io/feature-set:" %s/manifests/ || true)`, featureSet, payloadDir))
 
 	for _, manifest := range manifestsToOmit {
 		if platformType == hyperv1.IBMCloudPlatform || platformType == hyperv1.PowerVSPlatform {
@@ -275,6 +275,7 @@ done`, payloadDir, featureSet))
 	if !oauthEnabled {
 		stmts = append(stmts, fmt.Sprintf("rm -f %s", path.Join(payloadDir, "release-manifests", "0000_50_console-operator_01-oauth.yaml")))
 	}
+	stmts = append(stmts, consoleOperatorServingCertPatchScript(payloadDir))
 	toRemove := resourcesToRemove(platformType)
 	if len(toRemove) > 0 {
 		// NOTE: the name of the cleanup file indicates the CVO runlevel for the cleanup.
@@ -307,6 +308,61 @@ done`, payloadDir, featureSet))
 	}
 	stmts = append(stmts, "EOF")
 	return strings.Join(stmts, "\n")
+}
+
+// consoleOperatorServingCertPatchScript returns a bash snippet that mutates the
+// console-operator Deployment manifest's serving-cert secret volume from
+// optional: true to optional: false. When optional: true is set, console-operator
+// can start before service-ca creates Secret/serving-cert, acquire its leader
+// election lease, and then exit via --terminate-on-files once kubelet projects
+// the Secret without releasing console-operator-lock — stalling console rollout
+// for the full lease duration (~2m48s). Making the volume required causes
+// kubelet to wait until Secret/serving-cert exists before starting the container.
+func consoleOperatorServingCertPatchScript(payloadDir string) string {
+	return fmt.Sprintf(`for manifest in %s/release-manifests/0000_50_console-operator_*operator*.yaml; do
+    if [[ -f "$manifest" ]] && grep -qE 'secretName:[[:space:]]*"?serving-cert"?' "$manifest"; then
+        awk '
+function flush_item(text) {
+    if (item == "") {
+        return
+    }
+    text = item
+    if (text ~ /secretName:[[:space:]]*"?serving-cert"?/) {
+        sub(/optional:[[:space:]]*true/, "optional: false", text)
+    }
+    printf "%%s", text
+    item = ""
+}
+{
+    if (in_volumes) {
+        match($0, /^[[:space:]]*/)
+        indent = RLENGTH
+        if ($0 !~ /^[[:space:]]*(#|$)/ && (indent < vol_indent || (indent == vol_indent && $0 !~ /^[[:space:]]*-[[:space:]]/))) {
+            flush_item()
+            in_volumes = 0
+        } else if ($0 ~ /^[[:space:]]*-[[:space:]]/ && (list_indent == -1 || indent == list_indent)) {
+            flush_item()
+            list_indent = indent
+            item = $0 "\n"
+            next
+        } else {
+            item = sprintf("%%s%%s\n", item, $0)
+            next
+        }
+    }
+    if ($0 ~ /^[[:space:]]*volumes:[[:space:]]*$/) {
+        match($0, /^[[:space:]]*/)
+        vol_indent = RLENGTH
+        list_indent = -1
+        in_volumes = 1
+    }
+    print
+}
+END {
+    flush_item()
+}' "$manifest" > "$manifest.tmp" && mv "$manifest.tmp" "$manifest"
+    fi
+done`, payloadDir)
 }
 
 func resourcesToRemove(platformType hyperv1.PlatformType) []client.Object {

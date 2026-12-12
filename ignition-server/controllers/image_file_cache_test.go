@@ -164,3 +164,77 @@ func simulateFileCorruption(t *testing.T, cacheDir string) {
 		t.Fatal("failed to add data to a cache file", err)
 	}
 }
+
+func TestImageFileCache_ExtractImageFilesAndDir(t *testing.T) {
+	t.Parallel()
+	g := NewGomegaWithT(t)
+
+	cacheDir := t.TempDir()
+	outDir1 := t.TempDir()
+	outDir2 := t.TempDir()
+
+	multiCalls := 0
+	singleCalls := 0
+	sut := &imageFileCache{
+		cacheMap: make(map[cacheKey]cacheValue),
+		cacheDir: cacheDir,
+		regClient: func(ctx context.Context, imageRef string, pullSecret []byte, file string, out io.Writer) error {
+			singleCalls++
+			return errors.New("unexpected single-file pull after prefetch")
+		},
+		multiRegClient: func(ctx context.Context, imageRef string, pullSecret []byte, exactFiles map[string]io.Writer, dirPattern string, outputDir string) (map[string]bool, error) {
+			multiCalls++
+			found := make(map[string]bool)
+			if w, ok := exactFiles["usr/lib/os-release"]; ok {
+				_, _ = w.Write([]byte("VERSION_ID=\"9.4\"\n"))
+				found["usr/lib/os-release"] = true
+			}
+			if w, ok := exactFiles["usr/bin/machine-config-operator"]; ok {
+				_, _ = w.Write([]byte("mco-binary"))
+				found["usr/bin/machine-config-operator"] = true
+			}
+			// Optional .rhel9 binary intentionally absent.
+			if dirPattern != "" && outputDir != "" {
+				tpl := filepath.Join(outputDir, "etc/mcc/templates/common/test.yaml")
+				if err := os.MkdirAll(filepath.Dir(tpl), 0755); err != nil {
+					return nil, err
+				}
+				if err := os.WriteFile(tpl, []byte("template-body"), 0644); err != nil {
+					return nil, err
+				}
+			}
+			return found, nil
+		},
+	}
+
+	candidates := []string{
+		"usr/lib/os-release",
+		"usr/bin/machine-config-operator",
+		"usr/bin/machine-config-operator.rhel9",
+	}
+
+	// First call: one multi-target OCI pass populates both files and templates dir.
+	g.Expect(sut.extractImageFilesAndDir(t.Context(), "quay.io/test/mco@sha256:1111", []byte("{}"), candidates, "etc/mcc/templates/*", outDir1)).To(Succeed())
+	g.Expect(multiCalls).To(Equal(1))
+
+	// Subsequent extractImageFile calls hit the cache with zero single-file pulls.
+	gotOS, err := getImageFile(t, sut, "quay.io/test/mco@sha256:1111", "usr/lib/os-release")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(gotOS).To(Equal("VERSION_ID=\"9.4\"\n"))
+	gotBin, err := getImageFile(t, sut, "quay.io/test/mco@sha256:1111", "usr/bin/machine-config-operator")
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(gotBin).To(Equal("mco-binary"))
+	g.Expect(singleCalls).To(Equal(0))
+
+	// Templates extracted to outDir1.
+	tplBytes, err := os.ReadFile(filepath.Join(outDir1, "etc/mcc/templates/common/test.yaml"))
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(string(tplBytes)).To(Equal("template-body"))
+
+	// Second call with same candidates (including absent optional .rhel9): zero additional pulls, copies cached dir to outDir2.
+	g.Expect(sut.extractImageFilesAndDir(t.Context(), "quay.io/test/mco@sha256:1111", []byte("{}"), candidates, "etc/mcc/templates/*", outDir2)).To(Succeed())
+	g.Expect(multiCalls).To(Equal(1))
+	tplBytes2, err := os.ReadFile(filepath.Join(outDir2, "etc/mcc/templates/common/test.yaml"))
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(string(tplBytes2)).To(Equal("template-body"))
+}

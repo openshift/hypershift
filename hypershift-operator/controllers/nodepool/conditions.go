@@ -294,7 +294,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 			ObservedGeneration: nodePool.Generation,
 		})
 		log.Info("Ignition endpoint not available, waiting")
-		return &ctrl.Result{}, nil
+		return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	// Gate on AzurePlatform (not just ARO HCP) because Azure DNS API throttling
 	// (429s) can delay any Azure DNS zone, not only ARO-managed ones.
@@ -317,7 +317,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 					ObservedGeneration: nodePool.Generation,
 				})
 				log.Info("Ignition endpoint DNS hostname is not resolvable, waiting")
-				return &ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+				return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 			}
 		}
 	}
@@ -334,7 +334,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 				ObservedGeneration: nodePool.Generation,
 			})
 			log.Info("Ignition endpoint not available, waiting")
-			return &ctrl.Result{}, nil
+			return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		} else {
 			return &ctrl.Result{}, fmt.Errorf("failed to get ignition CA Secret: %w", err)
 		}
@@ -351,7 +351,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 			ObservedGeneration: nodePool.Generation,
 		})
 		log.Info("CA Secret is missing tls.crt key")
-		return &ctrl.Result{}, nil
+		return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 
 	}
 	removeStatusCondition(&nodePool.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable))
@@ -397,10 +397,10 @@ func (r *NodePoolReconciler) validMachineConfigCondition(ctx context.Context, no
 		return &ctrl.Result{}, fmt.Errorf("failed to look up release image metadata: %w", err)
 	}
 
-	// TODO (alberto): we should hide haproxy config generation within NewConfigGenerator and let the kubeconfig absence to be an error type.
+	// TODO (alberto): we should hide haproxy config generation within NewConfigGenerator and let the endpoint absence to be an error type.
 	// The func consumer can then choose how to handle it.
-	if hcluster.Status.KubeConfig == nil {
-		log.Info("waiting on hostedCluster.status.kubeConfig to be set")
+	if !hasAPIServerEndpoint(hcluster) {
+		log.Info("waiting on hostedCluster.status.controlPlaneEndpoint or hostedCluster.status.kubeConfig to be set")
 		return &ctrl.Result{}, nil
 	}
 

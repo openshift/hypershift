@@ -9,6 +9,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/testutil"
 	"github.com/openshift/hypershift/support/upsert"
 
@@ -129,7 +130,7 @@ func TestNewComponent(t *testing.T) {
 		expectedMinterMounts []corev1.VolumeMount
 	}{
 		{
-			name:           "When the platform is AWS and native sidecars are supported, it should run the shared cloud token minter as a native sidecar after the availability prober",
+			name:           "When the platform is AWS and native sidecars are supported, it should run the shared cloud token minter as a native sidecar without availability prober",
 			platformType:   hyperv1.AWSPlatform,
 			nativeSidecars: true,
 			expectMinter:   true,
@@ -165,7 +166,7 @@ func TestNewComponent(t *testing.T) {
 			},
 		},
 		{
-			name:           "When the platform is GCP and native sidecars are supported, it should run the cloud token minter as a native sidecar after the availability prober",
+			name:           "When the platform is GCP and native sidecars are supported, it should run the cloud token minter as a native sidecar without availability prober",
 			platformType:   hyperv1.GCPPlatform,
 			nativeSidecars: true,
 			expectMinter:   true,
@@ -201,7 +202,7 @@ func TestNewComponent(t *testing.T) {
 			},
 		},
 		{
-			name:           "When the platform does not use cloud tokens, it should not inject a cloud token minter",
+			name:           "When the platform does not use cloud tokens, it should not inject a cloud token minter or availability prober",
 			platformType:   hyperv1.AgentPlatform,
 			nativeSidecars: true,
 			expectMinter:   false,
@@ -247,6 +248,7 @@ func TestNewComponent(t *testing.T) {
 			g.Expect(cpContext.Client.Get(t.Context(), client.ObjectKey{Namespace: hcpNamespace, Name: ComponentName}, deployment)).To(Succeed())
 			podSpec := deployment.Spec.Template.Spec
 
+			g.Expect(podspec.FindContainer("availability-prober", podSpec.InitContainers)).To(BeNil())
 			g.Expect(podSpec.Containers).ToNot(BeEmpty())
 			manager := podSpec.Containers[0]
 			g.Expect(manager.Name).To(Equal("manager"))
@@ -256,7 +258,7 @@ func TestNewComponent(t *testing.T) {
 			}
 
 			if !tc.expectMinter {
-				g.Expect(containerNames(podSpec.InitContainers)).To(Equal([]string{"availability-prober"}))
+				g.Expect(podSpec.InitContainers).To(BeEmpty())
 				g.Expect(containerNames(podSpec.Containers)).To(Equal([]string{"manager"}))
 				g.Expect(volumeNames(podSpec.Volumes)).ToNot(ContainElement("cloud-token"))
 				return
@@ -264,15 +266,15 @@ func TestNewComponent(t *testing.T) {
 
 			var minter corev1.Container
 			if tc.nativeSidecars {
-				g.Expect(containerNames(podSpec.InitContainers)).To(Equal([]string{"availability-prober", minterName}))
+				g.Expect(containerNames(podSpec.InitContainers)).To(Equal([]string{minterName}))
 				g.Expect(containerNames(podSpec.Containers)).To(Equal([]string{"manager"}))
-				minter = podSpec.InitContainers[1]
+				minter = podSpec.InitContainers[0]
 				g.Expect(minter.RestartPolicy).To(HaveValue(Equal(corev1.ContainerRestartPolicyAlways)))
 				g.Expect(minter.StartupProbe).ToNot(BeNil())
 				g.Expect(minter.StartupProbe.Exec).ToNot(BeNil())
 				g.Expect(minter.StartupProbe.Exec.Command).To(Equal([]string{"test", "-f", tokenFile}))
 			} else {
-				g.Expect(containerNames(podSpec.InitContainers)).To(Equal([]string{"availability-prober"}))
+				g.Expect(podSpec.InitContainers).To(BeEmpty())
 				g.Expect(containerNames(podSpec.Containers)).To(Equal([]string{"manager", minterName}))
 				minter = podSpec.Containers[1]
 				g.Expect(minter.RestartPolicy).To(BeNil())
@@ -311,6 +313,347 @@ func TestNewComponent(t *testing.T) {
 			g.Expect(tokenVolumes).To(Equal(1))
 		})
 	}
+
+	t.Run("When TokenMinterOfflineBootstrapEnabled is true on AWS, it should append bootstrap args to injected cloud-token-minter", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "hcp",
+				Namespace: "clusters-aws",
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				IssuerURL: "https://s3.amazonaws.com/oidc/aws-cluster",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+					AWS:  &hyperv1.AWSPlatformSpec{},
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		cpContext := component.ControlPlaneContext{
+			Context:                            t.Context(),
+			Client:                             fakeClient,
+			ReleaseImageProvider:               testutil.FakeImageProvider(),
+			HCP:                                hcp,
+			ApplyProvider:                      upsert.NewApplyProvider(true),
+			OmitOwnerReference:                 true,
+			SkipPredicate:                      true,
+			SkipCertificateSigning:             true,
+			NativeSidecarContainersEnabled:     true,
+			TokenMinterOfflineBootstrapEnabled: true,
+		}
+
+		capi := NewComponent(testCAPIProviderDeploymentSpec(hyperv1.AWSPlatform), nil, hyperv1.AWSPlatform)
+		g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+		deployment := &appsv1.Deployment{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}, deployment)).To(Succeed())
+
+		minter := podspec.FindContainer("cloud-token-minter", deployment.Spec.Template.Spec.InitContainers)
+		g.Expect(minter).NotTo(BeNil())
+		g.Expect(minter.Args).To(ContainElements(
+			"--bootstrap-signing-key-secret-name=sa-signing-key",
+			"--bootstrap-signing-key-secret-namespace=clusters-aws",
+			"--bootstrap-issuer-url=https://s3.amazonaws.com/oidc/aws-cluster",
+		))
+	})
+
+	t.Run("When TokenMinterOfflineBootstrapEnabled is true on GCP, it should append bootstrap args to injected cloud-token-minter", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "hcp",
+				Namespace: "clusters-gcp",
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				IssuerURL: "https://storage.googleapis.com/oidc/gcp-cluster",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.GCPPlatform,
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		cpContext := component.ControlPlaneContext{
+			Context:                            t.Context(),
+			Client:                             fakeClient,
+			ReleaseImageProvider:               testutil.FakeImageProvider(),
+			HCP:                                hcp,
+			ApplyProvider:                      upsert.NewApplyProvider(true),
+			OmitOwnerReference:                 true,
+			SkipPredicate:                      true,
+			SkipCertificateSigning:             true,
+			TokenMinterOfflineBootstrapEnabled: true,
+		}
+
+		capi := NewComponent(testCAPIProviderDeploymentSpec(hyperv1.GCPPlatform), nil, hyperv1.GCPPlatform)
+		g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+		deployment := &appsv1.Deployment{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}, deployment)).To(Succeed())
+
+		minter := podspec.FindContainer("cloud-token-minter", deployment.Spec.Template.Spec.Containers)
+		g.Expect(minter).NotTo(BeNil())
+		g.Expect(minter.Args).To(ContainElements(
+			"--bootstrap-signing-key-secret-name=sa-signing-key",
+			"--bootstrap-signing-key-secret-namespace=clusters-gcp",
+			"--bootstrap-issuer-url=https://storage.googleapis.com/oidc/gcp-cluster",
+		))
+	})
+
+	t.Run("When TokenMinterOfflineBootstrapEnabled is true on Azure with platform token-minter, it should append bootstrap args", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "hcp",
+				Namespace: "clusters-azure",
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				IssuerURL: "https://oidc.example.com/azure-cluster",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AzurePlatform,
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		cpContext := component.ControlPlaneContext{
+			Context:                            t.Context(),
+			Client:                             fakeClient,
+			ReleaseImageProvider:               testutil.FakeImageProvider(),
+			HCP:                                hcp,
+			ApplyProvider:                      upsert.NewApplyProvider(true),
+			OmitOwnerReference:                 true,
+			SkipPredicate:                      true,
+			SkipCertificateSigning:             true,
+			TokenMinterOfflineBootstrapEnabled: true,
+		}
+
+		deploymentSpec := &appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "manager", Image: "registry.redhat.io/openshift4/ose-cluster-api-provider-azure:v4.19"},
+						{
+							Name:    "cloud-token-minter",
+							Image:   "registry.redhat.io/openshift4/ose-hypershift-control-plane-operator:v4.19",
+							Command: []string{"/usr/bin/control-plane-operator", "token-minter"},
+							Args:    []string{"--token-audience=api://AzureADTokenExchange"},
+						},
+					},
+				},
+			},
+		}
+
+		capi := NewComponent(deploymentSpec, nil, hyperv1.AzurePlatform)
+		g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+		deployment := &appsv1.Deployment{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}, deployment)).To(Succeed())
+
+		minter := podspec.FindContainer("cloud-token-minter", deployment.Spec.Template.Spec.Containers)
+		g.Expect(minter).NotTo(BeNil())
+		g.Expect(minter.Args).To(ContainElements(
+			"--bootstrap-signing-key-secret-name=sa-signing-key",
+			"--bootstrap-signing-key-secret-namespace=clusters-azure",
+			"--bootstrap-issuer-url=https://oidc.example.com/azure-cluster",
+		))
+	})
+
+	t.Run("When TokenMinterOfflineBootstrapEnabled is false on AWS, it should not append bootstrap args", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "hcp",
+				Namespace: "clusters-aws",
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				IssuerURL: "https://s3.amazonaws.com/oidc/aws-cluster",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+					AWS:  &hyperv1.AWSPlatformSpec{},
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		cpContext := component.ControlPlaneContext{
+			Context:                            t.Context(),
+			Client:                             fakeClient,
+			ReleaseImageProvider:               testutil.FakeImageProvider(),
+			HCP:                                hcp,
+			ApplyProvider:                      upsert.NewApplyProvider(true),
+			OmitOwnerReference:                 true,
+			SkipPredicate:                      true,
+			SkipCertificateSigning:             true,
+			TokenMinterOfflineBootstrapEnabled: false,
+		}
+
+		capi := NewComponent(testCAPIProviderDeploymentSpec(hyperv1.AWSPlatform), nil, hyperv1.AWSPlatform)
+		g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+		deployment := &appsv1.Deployment{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}, deployment)).To(Succeed())
+
+		minter := podspec.FindContainer("cloud-token-minter", deployment.Spec.Template.Spec.Containers)
+		g.Expect(minter).NotTo(BeNil())
+		g.Expect(minter.Args).NotTo(ContainElement(HavePrefix("--bootstrap-")))
+	})
+
+	t.Run("When TokenMinterOfflineBootstrapEnabled is true on AWS with empty IssuerURL, it should not append bootstrap args", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "hcp",
+				Namespace: "clusters-aws",
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				IssuerURL: "",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+					AWS:  &hyperv1.AWSPlatformSpec{},
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		cpContext := component.ControlPlaneContext{
+			Context:                            t.Context(),
+			Client:                             fakeClient,
+			ReleaseImageProvider:               testutil.FakeImageProvider(),
+			HCP:                                hcp,
+			ApplyProvider:                      upsert.NewApplyProvider(true),
+			OmitOwnerReference:                 true,
+			SkipPredicate:                      true,
+			SkipCertificateSigning:             true,
+			TokenMinterOfflineBootstrapEnabled: true,
+		}
+
+		capi := NewComponent(testCAPIProviderDeploymentSpec(hyperv1.AWSPlatform), nil, hyperv1.AWSPlatform)
+		g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+		deployment := &appsv1.Deployment{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}, deployment)).To(Succeed())
+
+		minter := podspec.FindContainer("cloud-token-minter", deployment.Spec.Template.Spec.Containers)
+		g.Expect(minter).NotTo(BeNil())
+		g.Expect(minter.Args).NotTo(ContainElement(HavePrefix("--bootstrap-")))
+	})
+
+	t.Run("When service-network-admin-kubeconfig is created after initial reconcile, it should not change config-hash", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "hcp",
+				Namespace: "clusters-aws",
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+					AWS:  &hyperv1.AWSPlatformSpec{},
+				},
+			},
+		}
+
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: hcp.Namespace,
+				Name:      "capi-creds",
+			},
+			Data: map[string][]byte{
+				"credentials": []byte("initial-creds"),
+			},
+		}).Build()
+		cpContext := component.ControlPlaneContext{
+			Context:                t.Context(),
+			Client:                 fakeClient,
+			ReleaseImageProvider:   testutil.FakeImageProvider(),
+			HCP:                    hcp,
+			ApplyProvider:          upsert.NewApplyProvider(true),
+			OmitOwnerReference:     true,
+			SkipPredicate:          true,
+			SkipCertificateSigning: true,
+		}
+
+		deploymentSpec := &appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "manager", Image: "registry.redhat.io/openshift4/ose-cluster-api-provider-aws:v4.19"},
+					},
+					Volumes: []corev1.Volume{
+						{
+							Name: "credentials",
+							VolumeSource: corev1.VolumeSource{
+								Secret: &corev1.SecretVolumeSource{
+									SecretName: "capi-creds",
+								},
+							},
+						},
+						{
+							Name: "svc-kubeconfig",
+							VolumeSource: corev1.VolumeSource{
+								Secret: &corev1.SecretVolumeSource{
+									SecretName: "service-network-admin-kubeconfig",
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		capi := NewComponent(deploymentSpec, nil, hyperv1.AWSPlatform)
+		g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+		deploymentBefore := &appsv1.Deployment{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}, deploymentBefore)).To(Succeed())
+		hashBefore := deploymentBefore.Spec.Template.Annotations["component.hypershift.openshift.io/config-hash"]
+		g.Expect(hashBefore).NotTo(BeEmpty())
+
+		// Create service-network-admin-kubeconfig as KAS does later in bootstrap.
+		g.Expect(fakeClient.Create(t.Context(), &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: hcp.Namespace,
+				Name:      "service-network-admin-kubeconfig",
+			},
+			Data: map[string][]byte{
+				"kubeconfig": []byte("apiVersion: v1\nkind: Config\n"),
+			},
+		})).To(Succeed())
+
+		g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+		deploymentAfter := &appsv1.Deployment{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}, deploymentAfter)).To(Succeed())
+		hashAfter := deploymentAfter.Spec.Template.Annotations["component.hypershift.openshift.io/config-hash"]
+		g.Expect(hashAfter).To(Equal(hashBefore))
+
+		// Verify other mounted Secrets still trigger config-hash updates.
+		creds := &corev1.Secret{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: "capi-creds"}, creds)).To(Succeed())
+		creds.Data["credentials"] = []byte("rotated-creds")
+		g.Expect(fakeClient.Update(t.Context(), creds)).To(Succeed())
+
+		g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+		deploymentRotated := &appsv1.Deployment{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}, deploymentRotated)).To(Succeed())
+		g.Expect(deploymentRotated.Spec.Template.Annotations["component.hypershift.openshift.io/config-hash"]).NotTo(Equal(hashBefore))
+	})
 }
 
 // testCAPIProviderDeploymentSpec returns a minimal provider deployment spec shaped like the ones the platforms render.

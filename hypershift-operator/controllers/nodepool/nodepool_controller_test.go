@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 
@@ -4584,7 +4585,7 @@ func TestNodePoolReconciler_reconcile(t *testing.T) {
 					},
 				},
 			},
-			want:    ctrl.Result{},
+			want:    ctrl.Result{RequeueAfter: 2 * time.Second},
 			wantErr: false,
 		},
 	}

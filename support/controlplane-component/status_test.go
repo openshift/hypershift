@@ -703,51 +703,23 @@ func TestCheckDependencies(t *testing.T) {
 			},
 		},
 		{
-			// capi-provider mounts the service-network-admin-kubeconfig secret the
-			// kube-apiserver component applies, so unlike the other components that
-			// predate the kube-apiserver (cluster-api, router, ...) it must wait for
-			// its rollout on releases guaranteed to run a v2 CPO (4.20+).
-			testName:        "When capi-provider uses release 4.20 or later, it should depend on kube-apiserver",
+			// capi-provider starts at t=0 in parallel with control plane startup
+			// (CNTRLPLANE-5242); it mounts service-network-admin-kubeconfig
+			// optionally and uses offline bootstrap tokens for federated cloud auth.
+			testName:        "When capi-provider uses release 4.20 or later, it should not depend on kube-apiserver",
 			mockComponents:  []hyperv1.ControlPlaneComponent{},
-			expectedMissing: []string{kubeAPIServerComponentName},
+			expectedMissing: []string{},
 			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
 				cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion("4.20.0"))
 				return createMockWorkload("capi-provider", nil)
 			},
 		},
 		{
-			// Releases before 4.20 may run a v1 CPO, which never publishes a
-			// kube-apiserver ControlPlaneComponent; waiting for one would block
-			// capi-provider forever (OCPBUGS-143987).
 			testName:        "When capi-provider uses a release before 4.20, it should not depend on kube-apiserver",
 			mockComponents:  []hyperv1.ControlPlaneComponent{},
 			expectedMissing: []string{},
 			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
 				cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion("4.19.0"))
-				return createMockWorkload("capi-provider", nil)
-			},
-		},
-		{
-			// 4.20 pre-release payloads (ec, rc, nightly) already ship a v2-only
-			// CPO, so the pre-release must not drag them below the 4.20.0
-			// threshold and strip the dependency.
-			testName:        "When capi-provider uses a 4.20 pre-release, it should depend on kube-apiserver",
-			mockComponents:  []hyperv1.ControlPlaneComponent{},
-			expectedMissing: []string{kubeAPIServerComponentName},
-			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
-				cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion("4.20.0-0.nightly-2025-01-01-000000"))
-				return createMockWorkload("capi-provider", nil)
-			},
-		},
-		{
-			// An unparsable version can't prove the CPO is v2-only. Skipping the
-			// dependency risks a transient FailedMount; keeping it would block the
-			// component forever, so the skip is the recoverable choice.
-			testName:        "When capi-provider has an unparsable release version, it should not depend on kube-apiserver",
-			mockComponents:  []hyperv1.ControlPlaneComponent{},
-			expectedMissing: []string{},
-			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
-				cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion("not-a-version"))
 				return createMockWorkload("capi-provider", nil)
 			},
 		},
@@ -770,6 +742,97 @@ func TestCheckDependencies(t *testing.T) {
 			expectedMissing: []string{},
 			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
 				return createMockWorkload("test-component", []string{"test-component"})
+			},
+		},
+		{
+			testName: "When component has not completed initial rollout, upgrade-only dependencies should be skipped",
+			mockComponents: []hyperv1.ControlPlaneComponent{
+				createMockControlPlaneComponent(kubeAPIServerComponentName, true, true, testVersion),
+			},
+			expectedMissing: []string{},
+			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
+				w := createMockWorkload("test-component", nil)
+				w.upgradeOnlyDependencies = []string{"openshift-apiserver"}
+				return w
+			},
+		},
+		{
+			testName: "When component has empty Status.Version during initial rollout, upgrade-only dependencies should be skipped",
+			mockComponents: []hyperv1.ControlPlaneComponent{
+				createMockControlPlaneComponent(kubeAPIServerComponentName, true, true, testVersion),
+				createMockControlPlaneComponent("test-component", false, false, ""),
+			},
+			expectedMissing: []string{},
+			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
+				w := createMockWorkload("test-component", nil)
+				w.upgradeOnlyDependencies = []string{"openshift-apiserver"}
+				return w
+			},
+		},
+		{
+			testName: "When component has completed initial rollout and is upgrading, upgrade-only dependencies must be at desired version",
+			mockComponents: []hyperv1.ControlPlaneComponent{
+				createMockControlPlaneComponent(kubeAPIServerComponentName, true, true, testVersion),
+				createMockControlPlaneComponent("test-component", true, true, "4.17.0"),
+				createMockControlPlaneComponent("openshift-apiserver", true, true, "4.17.0"),
+			},
+			expectedMissing: []string{"openshift-apiserver"},
+			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
+				w := createMockWorkload("test-component", nil)
+				w.upgradeOnlyDependencies = []string{"openshift-apiserver"}
+				return w
+			},
+		},
+		{
+			testName: "When upgrade-only dependency reaches desired version during upgrade, component should be unblocked",
+			mockComponents: []hyperv1.ControlPlaneComponent{
+				createMockControlPlaneComponent(kubeAPIServerComponentName, true, true, testVersion),
+				createMockControlPlaneComponent("test-component", true, true, "4.17.0"),
+				createMockControlPlaneComponent("openshift-apiserver", true, true, testVersion),
+			},
+			expectedMissing: []string{},
+			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
+				w := createMockWorkload("test-component", nil)
+				w.upgradeOnlyDependencies = []string{"openshift-apiserver"}
+				return w
+			},
+		},
+		{
+			testName: "When dns-operator deploys on initial install before kube-apiserver is ready, it should not be blocked",
+			mockComponents: []hyperv1.ControlPlaneComponent{
+				createMockControlPlaneComponent(kubeAPIServerComponentName, false, false, ""),
+			},
+			expectedMissing: []string{},
+			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
+				w := createMockWorkload("dns-operator", nil)
+				w.upgradeOnlyDependencies = []string{kubeAPIServerComponentName, "openshift-apiserver"}
+				return w
+			},
+		},
+		{
+			testName: "When ingress-operator deploys on initial install before kube-apiserver is ready, it should not be blocked",
+			mockComponents: []hyperv1.ControlPlaneComponent{
+				createMockControlPlaneComponent(kubeAPIServerComponentName, false, false, ""),
+			},
+			expectedMissing: []string{},
+			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
+				w := createMockWorkload("ingress-operator", nil)
+				w.upgradeOnlyDependencies = []string{kubeAPIServerComponentName, "openshift-apiserver"}
+				return w
+			},
+		},
+		{
+			testName: "When dns-operator upgrades before kube-apiserver and openshift-apiserver finish rolling out, it should wait for both",
+			mockComponents: []hyperv1.ControlPlaneComponent{
+				createMockControlPlaneComponent(kubeAPIServerComponentName, true, true, "4.17.0"),
+				createMockControlPlaneComponent("openshift-apiserver", true, true, "4.17.0"),
+				createMockControlPlaneComponent("dns-operator", true, true, "4.17.0"),
+			},
+			expectedMissing: []string{kubeAPIServerComponentName, "openshift-apiserver"},
+			setup: func(cpContext *ControlPlaneContext) *controlPlaneWorkload[*appsv1.Deployment] {
+				w := createMockWorkload("dns-operator", nil)
+				w.upgradeOnlyDependencies = []string{kubeAPIServerComponentName, "openshift-apiserver"}
+				return w
 			},
 		},
 	}

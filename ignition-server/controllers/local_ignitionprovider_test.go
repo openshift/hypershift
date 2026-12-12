@@ -18,9 +18,11 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/imageprovider"
+	"github.com/openshift/hypershift/support/releaseinfo"
 	"github.com/openshift/hypershift/support/util"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -306,6 +308,41 @@ func TestGetOrGenerateMCSCertCacheReuse(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(certPEM3).To(Equal(certPEM1))
 		g.Expect(keyPEM3).To(Equal(keyPEM1))
+	})
+}
+
+func TestReadFeatureGateManifest(t *testing.T) {
+	t.Run("When FeatureGateManifest path is set it reads from file", func(t *testing.T) {
+		g := NewWithT(t)
+		f := filepath.Join(t.TempDir(), "99_feature-gate.yaml")
+		g.Expect(os.WriteFile(f, []byte("from-file"), 0644)).To(Succeed())
+
+		p := &LocalIgnitionProvider{
+			FeatureGateManifest: f,
+			FeatureGateYAML:     "from-inline",
+		}
+		got, err := p.readFeatureGateManifest()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(string(got)).To(Equal("from-file"))
+	})
+
+	t.Run("When FeatureGateManifest is empty it uses inline FeatureGateYAML", func(t *testing.T) {
+		g := NewWithT(t)
+		p := &LocalIgnitionProvider{
+			FeatureGateYAML: "from-inline",
+		}
+		got, err := p.readFeatureGateManifest()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(string(got)).To(Equal("from-inline"))
+	})
+
+	t.Run("When both fields are empty it falls back to FEATURE_GATE_YAML env var", func(t *testing.T) {
+		g := NewWithT(t)
+		t.Setenv("FEATURE_GATE_YAML", "from-env")
+		p := &LocalIgnitionProvider{}
+		got, err := p.readFeatureGateManifest()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(string(got)).To(Equal("from-env"))
 	})
 }
 
@@ -1144,6 +1181,57 @@ func TestFetchAndValidateMCSConfig(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "When MCS infrastructure config has valid API server URLs, it should succeed",
+			objects: []client.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "machine-config-server", Namespace: "test-ns"},
+					Data: map[string]string{
+						"user-ca-bundle-config.yaml":            "{}",
+						"cluster-infrastructure-02-config.yaml": `{"apiVersion":"config.openshift.io/v1","kind":"Infrastructure","status":{"apiServerURL":"https://api.example.com:6443","apiServerInternalURI":"https://api-int.example.com:6443"}}`,
+					},
+				},
+			},
+		},
+		{
+			name: "When MCS infrastructure config has uninitialized :0 APIServerURL, it should return an error",
+			objects: []client.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "machine-config-server", Namespace: "test-ns"},
+					Data: map[string]string{
+						"user-ca-bundle-config.yaml":            "{}",
+						"cluster-infrastructure-02-config.yaml": `{"apiVersion":"config.openshift.io/v1","kind":"Infrastructure","status":{"apiServerURL":"https://:0","apiServerInternalURI":"https://api-int.example.com:6443"}}`,
+					},
+				},
+			},
+			expectError: "uninitialized apiServerURL",
+		},
+		{
+			name: "When MCS infrastructure config has uninitialized :0 APIServerInternalURL, it should return an error",
+			objects: []client.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "machine-config-server", Namespace: "test-ns"},
+					Data: map[string]string{
+						"user-ca-bundle-config.yaml":            "{}",
+						"cluster-infrastructure-02-config.yaml": `{"apiVersion":"config.openshift.io/v1","kind":"Infrastructure","status":{"apiServerURL":"https://api.example.com:6443","apiServerInternalURI":"https://api-int.example.com:0"}}`,
+					},
+				},
+			},
+			expectError: "uninitialized apiServerInternalURL",
+		},
+		{
+			name: "When MCS infrastructure config has empty APIServerURL, it should return an error",
+			objects: []client.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "machine-config-server", Namespace: "test-ns"},
+					Data: map[string]string{
+						"user-ca-bundle-config.yaml":            "{}",
+						"cluster-infrastructure-02-config.yaml": `{"apiVersion":"config.openshift.io/v1","kind":"Infrastructure","status":{"apiServerURL":"","apiServerInternalURI":"https://api-int.example.com:6443"}}`,
+					},
+				},
+			},
+			expectError: "empty apiServerURL",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1168,7 +1256,7 @@ func TestFetchAndValidateMCSConfig(t *testing.T) {
 	}
 }
 
-func TestWriteCloudProviderConfig(t *testing.T) {
+func TestFetchCloudProviderConfig(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -1257,7 +1345,10 @@ func TestWriteCloudProviderConfig(t *testing.T) {
 				CloudProvider: tt.cloudProvider,
 			}
 
-			err := provider.writeCloudProviderConfig(t.Context(), mcoDir, tt.cloudConfigHash)
+			cloudConfigMap, err := provider.fetchCloudProviderConfig(t.Context(), tt.cloudConfigHash)
+			if err == nil {
+				err = writeCloudProviderConfigMap(mcoDir, cloudConfigMap)
+			}
 			if tt.expectError != "" {
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(ContainSubstring(tt.expectError))
@@ -1600,6 +1691,51 @@ func TestSyncBuffer(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type failingReleaseProvider struct {
+	releaseinfo.ProviderWithOpenShiftImageRegistryOverrides
+	called bool
+}
+
+func (f *failingReleaseProvider) Lookup(_ context.Context, _ string, _ []byte) (*releaseinfo.ReleaseImage, error) {
+	f.called = true
+	return nil, fmt.Errorf("release lookup should not be invoked before cloud config validation")
+}
+
+func TestLocalIgnitionProvider_GetPayload(t *testing.T) {
+	t.Parallel()
+
+	t.Run("When cloud config ConfigMap is missing, it should fail before release lookup", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		pullSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: pullSecretName, Namespace: "test-ns"},
+			Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		}
+		bootstrapKC := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "bootstrap-kubeconfig", Namespace: "test-ns"},
+			Data:       map[string][]byte{"kubeconfig": []byte("kc")},
+		}
+		mcsCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "machine-config-server", Namespace: "test-ns"},
+			Data:       map[string]string{"user-ca-bundle-config.yaml": "apiVersion: v1\nkind: ConfigMap\n"},
+		}
+
+		releaseProv := &failingReleaseProvider{}
+		provider := &LocalIgnitionProvider{
+			Client:          newFakeClientWithScheme(pullSecret, bootstrapKC, mcsCM),
+			ReleaseProvider: releaseProv,
+			Namespace:       "test-ns",
+			CloudProvider:   hyperv1.AzurePlatform,
+		}
+
+		_, err := provider.GetPayload(t.Context(), "quay.io/example/release:latest", "", "", "", "", "", "")
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "missing cloud provider configmap must wrap NotFound so TokenSecretReconciler requeues without exponential backoff")
+		g.Expect(releaseProv.called).To(BeFalse(), "GetPayload must fail before ReleaseProvider.Lookup when cloud config is missing")
+	})
+}
 
 type errReader struct{ err error }
 

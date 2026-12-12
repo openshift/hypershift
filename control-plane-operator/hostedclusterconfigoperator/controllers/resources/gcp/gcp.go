@@ -42,12 +42,14 @@ type gcpCredentialConfig struct {
 
 // SetupOperandCredentials ensures that the required GCP operand credential secrets are created or updated
 // for the guest cluster's components based on the HostedControlPlane configuration.
+// It returns whether any credential sync was deferred because its target namespace does not exist yet,
+// along with any errors encountered.
 func SetupOperandCredentials(
 	ctx context.Context,
 	c client.Client,
 	upsertProvider upsert.CreateOrUpdateProvider,
 	hcp *hyperv1.HostedControlPlane,
-) []error {
+) (bool, []error) {
 	configs := []gcpCredentialConfig{
 		{
 			manifestFunc:        manifests.GCPIngressCloudCredsSecret,
@@ -80,8 +82,9 @@ func reconcileGCPCredentials(
 	upsertProvider upsert.CreateOrUpdateProvider,
 	hcp *hyperv1.HostedControlPlane,
 	configs []gcpCredentialConfig,
-) []error {
+) (bool, []error) {
 	var errs []error
+	var deferredNamespaceNotFound bool
 
 	for _, cfg := range configs {
 		if cfg.capabilityChecker != nil && !cfg.capabilityChecker(hcp.Spec.Capabilities) {
@@ -106,6 +109,7 @@ func reconcileGCPCredentials(
 		ns := &corev1.Namespace{}
 		if err := c.Get(ctx, client.ObjectKey{Name: secret.Namespace}, ns); err != nil {
 			if apierrors.IsNotFound(err) {
+				deferredNamespaceNotFound = true
 				ctrl.LoggerFrom(ctx).Info("WARNING: cannot sync cloud credential secret because namespace does not exist",
 					"secret", client.ObjectKeyFromObject(secret),
 					"context", cfg.errorContext)
@@ -132,5 +136,5 @@ func reconcileGCPCredentials(
 		}
 	}
 
-	return errs
+	return deferredNamespaceNotFound, errs
 }

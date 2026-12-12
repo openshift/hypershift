@@ -225,6 +225,23 @@ type PlatformConfig interface {
 	SetupTestEnv(sharedDir string)
 }
 
+// ConcurrentPreCreatePlatform is an optional interface for platforms whose
+// PreCreate setup can run concurrently with creating clusters that do not
+// depend on PreCreate artifacts. Variants returned by PreCreateDependentVariants
+// wait for PreCreate to succeed before their create command starts; all other
+// variants begin immediately while PreCreate runs in the background.
+type ConcurrentPreCreatePlatform interface {
+	PreCreateDependentVariants() []string
+}
+
+// PerClusterPostVersionRolloutPlatform is an optional interface for platforms
+// whose PostVersionRollout hook can run for each cluster independently as soon
+// as that cluster completes its version rollout, overlapping day-2 transitions
+// (such as External OIDC) with slower clusters still rolling out.
+type PerClusterPostVersionRolloutPlatform interface {
+	PostVersionRolloutCluster(ctx context.Context, cl crclient.WithWatch, namespace, variant, name string) error
+}
+
 // NewPlatformConfig creates a PlatformConfig for the given platform
 // name. The sharedDir is passed for platforms that read fallback
 // config from files.

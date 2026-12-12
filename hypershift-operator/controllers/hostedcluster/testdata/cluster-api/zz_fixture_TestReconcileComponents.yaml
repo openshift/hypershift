@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   annotations:
     hypershift.openshift.io/cluster: ""
-    hypershift.openshift.io/desired-state-hash: 534cf79dea866ba5793144653a480ca394c8bc437f0ad1fabf2ebdea258d7c5d
+    hypershift.openshift.io/desired-state-hash: 1e4231b26ce08fce4c3b7b55ef40904813124ebb45eb1a4616693e6d369119bb
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-api
@@ -67,7 +67,7 @@ spec:
         - --v=4
         - --leader-elect=true
         - --leader-elect-lease-duration=137s
-        - --leader-elect-retry-period=26s
+        - --leader-elect-retry-period=5s
         - --leader-elect-renew-deadline=107s
         - --diagnostics-address=:8080
         - --insecure-diagnostics
@@ -100,7 +100,7 @@ spec:
             path: /readyz
             port: 9440
             scheme: HTTP
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         resources:

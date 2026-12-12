@@ -3020,9 +3020,46 @@ users:
 			expectedConfig: "private=false,server=https://api.example.com:6443",
 		},
 		{
-			name:        "public cluster without kubeconfig status fails",
+			name: "public cluster resolves from ControlPlaneEndpoint without kubeconfig",
+			hcluster: func() *hyperv1.HostedCluster {
+				hc := newPublicAWSHC()
+				hc.Status.ControlPlaneEndpoint = hyperv1.APIEndpoint{
+					Host: "api.example.com",
+					Port: 6443,
+				}
+				return hc
+			}(),
+			expectedConfig: "private=false,server=https://api.example.com:6443",
+		},
+		{
+			name: "public cluster resolves IPv6 ControlPlaneEndpoint without kubeconfig",
+			hcluster: func() *hyperv1.HostedCluster {
+				hc := newPublicAWSHC()
+				hc.Status.ControlPlaneEndpoint = hyperv1.APIEndpoint{
+					Host: "2001:db8::1",
+					Port: 6443,
+				}
+				return hc
+			}(),
+			expectedConfig: "private=false,server=https://[2001:db8::1]:6443",
+		},
+		{
+			name: "public cluster produces identical endpoint string before and after kubeconfig is set",
+			hcluster: func() *hyperv1.HostedCluster {
+				hc := withKubeconfigStatus(newPublicAWSHC())
+				hc.Status.ControlPlaneEndpoint = hyperv1.APIEndpoint{
+					Host: "api.example.com",
+					Port: 6443,
+				}
+				return hc
+			}(),
+			objects:        []crclient.Object{kubeconfigSecret([]byte(testKubeconfig))},
+			expectedConfig: "private=false,server=https://api.example.com:6443",
+		},
+		{
+			name:        "public cluster without ControlPlaneEndpoint or kubeconfig status fails",
 			hcluster:    newPublicAWSHC(),
-			expectedErr: "waiting on hcluster.Status.KubeConfig to be set",
+			expectedErr: "waiting on hcluster.Status.ControlPlaneEndpoint or hcluster.Status.KubeConfig to be set",
 		},
 		{
 			name:        "public cluster with missing kubeconfig secret fails",
@@ -3082,6 +3119,213 @@ users:
 			}
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(config).To(Equal(tc.expectedConfig))
+		})
+	}
+
+	invarianceCases := []struct {
+		name           string
+		host           string
+		port           int32
+		kubeconfigHost string
+	}{
+		{
+			name:           "When Route strategy transitions from ControlPlaneEndpoint to KubeConfig, endpointConfigString should remain invariant",
+			host:           "api-test.apps.mgmt.example.com",
+			port:           443,
+			kubeconfigHost: "https://api-test.apps.mgmt.example.com:443",
+		},
+		{
+			name:           "When LoadBalancer strategy transitions from ControlPlaneEndpoint to KubeConfig, endpointConfigString should remain invariant",
+			host:           "api.example.com",
+			port:           6443,
+			kubeconfigHost: "https://api.example.com:6443",
+		},
+	}
+
+	for _, tc := range invarianceCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			kubeconfigData := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: %s
+contexts:
+- name: admin
+  context:
+    cluster: cluster
+    user: admin
+current-context: admin
+users:
+- name: admin
+  user:
+    token: test-token
+`, tc.kubeconfigHost)
+
+			kubeconfigSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-admin-kubeconfig",
+					Namespace: "clusters",
+				},
+				Data: map[string][]byte{
+					"kubeconfig": []byte(kubeconfigData),
+				},
+			}
+
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(kubeconfigSecret).Build()
+
+			hcPreKubeConfig := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "clusters"},
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{EndpointAccess: hyperv1.Public},
+					},
+					Services: []hyperv1.ServicePublishingStrategyMapping{
+						{
+							Service: hyperv1.APIServer,
+							ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
+								Type: hyperv1.Route,
+							},
+						},
+					},
+				},
+				Status: hyperv1.HostedClusterStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{
+						Host: tc.host,
+						Port: tc.port,
+					},
+				},
+			}
+
+			hcPostKubeConfig := hcPreKubeConfig.DeepCopy()
+			hcPostKubeConfig.Status.KubeConfig = &corev1.LocalObjectReference{Name: kubeconfigSecret.Name}
+
+			preInputs, err := endpointConfigString(t.Context(), fakeClient, hcPreKubeConfig, hyperv1.APIEndpoint{})
+			g.Expect(err).ToNot(HaveOccurred())
+
+			postInputs, err := endpointConfigString(t.Context(), fakeClient, hcPostKubeConfig, hyperv1.APIEndpoint{})
+			g.Expect(err).ToNot(HaveOccurred())
+
+			g.Expect(postInputs).To(Equal(preInputs))
+		})
+	}
+}
+
+func TestHasAPIServerEndpoint(t *testing.T) {
+	tests := []struct {
+		name     string
+		hcluster *hyperv1.HostedCluster
+		expected bool
+	}{
+		{
+			name: "When cluster is private and neither ControlPlaneEndpoint nor KubeConfig is set, it should return true",
+			hcluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{EndpointAccess: hyperv1.Private},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "When cluster uses ARO shared ingress and neither ControlPlaneEndpoint nor KubeConfig is set, it should return true",
+			hcluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{
+							AzureAuthenticationConfig: hyperv1.AzureAuthenticationConfiguration{
+								AzureAuthenticationConfigType: hyperv1.AzureAuthenticationTypeManagedIdentities,
+							},
+						},
+					},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "When public cluster has KubeConfig set, it should return true",
+			hcluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{EndpointAccess: hyperv1.Public},
+					},
+				},
+				Status: hyperv1.HostedClusterStatus{
+					KubeConfig: &corev1.LocalObjectReference{Name: "admin-kubeconfig"},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "When public cluster has ControlPlaneEndpoint host and port set without KubeConfig, it should return true",
+			hcluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{EndpointAccess: hyperv1.Public},
+					},
+				},
+				Status: hyperv1.HostedClusterStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com", Port: 6443},
+				},
+			},
+			expected: true,
+		},
+		{
+			name: "When public cluster has only ControlPlaneEndpoint port set (empty host), it should return false",
+			hcluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{EndpointAccess: hyperv1.Public},
+					},
+				},
+				Status: hyperv1.HostedClusterStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "", Port: 443},
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "When public cluster has only ControlPlaneEndpoint host set (zero port), it should return false",
+			hcluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{EndpointAccess: hyperv1.Public},
+					},
+				},
+				Status: hyperv1.HostedClusterStatus{
+					ControlPlaneEndpoint: hyperv1.APIEndpoint{Host: "api.example.com", Port: 0},
+				},
+			},
+			expected: false,
+		},
+		{
+			name: "When public cluster has neither ControlPlaneEndpoint nor KubeConfig set, it should return false",
+			hcluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{EndpointAccess: hyperv1.Public},
+					},
+				},
+			},
+			expected: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(hasAPIServerEndpoint(tc.hcluster)).To(Equal(tc.expected))
 		})
 	}
 }

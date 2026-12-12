@@ -2,8 +2,9 @@ package cno
 
 // Tests the rewrite-config init container script from the CNO deployment.
 //
-// The init container builds kubeconfig files using KUBERNETES_SERVICE_HOST and
-// KUBERNETES_SERVICE_PORT to construct the management cluster's server URL.
+// The init container removes any legacy network-operator Deployment and builds
+// kubeconfig files using KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT
+// to construct the management cluster's server URL.
 // The URL must be correctly formatted per RFC 3986:
 //
 //   - IPv6 addresses require brackets: https://[fd00::1]:443
@@ -11,62 +12,31 @@ package cno
 //
 // This is required for CVE-2025-47912 compliance (Go 1.24.8+ rejects IPv4 in brackets).
 //
-// The test extracts the shell script from the actual deployment.yaml and runs it with a mocked kubectl that logs its
-// arguments. The logged calls are compared against an expected template to verify the logic of IPV4 and IPV6 detection
-// in the init container shell scripts.
+// The test extracts the shell script from the actual deployment.yaml, executes
+// it with a mocked kubectl and temporary config directory, verifies the single
+// legacy-deployment delete invocation, and parses the generated kubeconfigs
+// with clientcmd.LoadFromFile to verify RFC 3986 URL formatting and schema validity.
 
 import (
-	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"text/template"
+
+	. "github.com/onsi/gomega"
 
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/client-go/tools/clientcmd"
 
 	"sigs.k8s.io/yaml"
-
-	"github.com/google/go-cmp/cmp"
 )
 
-// expectedKubectlLogTemplate is a template of the expected calls of kubectl. The {{.MgmtServer}} placeholder is the dynamic
-// part calculated by the shell script. It will be filled by expectedKubectlLog() for each test case.
-//
-// We'll be mocking kubectl via a function that echos all the args its receives to a file and use this template to
-// compare the expected output vs the actual output.
-const expectedKubectlLogTemplate = `--kubeconfig /configs/management config set clusters.default.server {{.MgmtServer}}
---kubeconfig /configs/management config set clusters.default.certificate-authority /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
---kubeconfig /configs/management config set users.admin.tokenFile /var/run/secrets/kubernetes.io/serviceaccount/token
---kubeconfig /configs/management config set contexts.default.cluster default
---kubeconfig /configs/management config set contexts.default.user admin
---kubeconfig /configs/management config set contexts.default.namespace NAMESPACE
---kubeconfig /configs/management config use-context default
---kubeconfig /configs/hosted config set clusters.default.server https://kube-apiserver:6443
---kubeconfig /configs/hosted config set clusters.default.certificate-authority /etc/certificate/ca/ca.crt
---kubeconfig /configs/hosted config set users.admin.tokenFile /var/run/secrets/kubernetes.io/hosted/token
---kubeconfig /configs/hosted config set contexts.default.cluster default
---kubeconfig /configs/hosted config set contexts.default.user admin
---kubeconfig /configs/hosted config set contexts.default.namespace openshift-network-operator
---kubeconfig /configs/hosted config use-context default
-`
+const expectedKubectlLog = "--kubeconfig=/etc/hosted-kubernetes/kubeconfig -n=openshift-network-operator delete --ignore-not-found=true deployment network-operator\n"
 
-// expectedKubectlLog renders the template with the expected server URL.
-func expectedKubectlLog(mgmtServer string) string {
-	tmpl := template.Must(template.New("log").Parse(expectedKubectlLogTemplate))
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, map[string]string{
-		"MgmtServer": mgmtServer,
-	}); err != nil {
-		panic("failed to execute kubectlLogTemplate: " + err.Error())
-	}
-	return buf.String()
-}
-
-// TestRewriteConfigInitContainer verifies that the rewrite-config init container generates calls kubectl with the
-// correct args, including the properly formatted server URLs. This is basically verifying the logic of IPV4 and IPV6
-// detection in the init container shell scripts
+// TestRewriteConfigInitContainer verifies that the rewrite-config init container
+// removes the legacy network-operator deployment and writes valid management and
+// hosted kubeconfig files with properly formatted server URLs.
 func TestRewriteConfigInitContainer(t *testing.T) {
 	// Read and parse the deployment manifest
 	deploymentYAML, err := os.ReadFile("../assets/cluster-network-operator/deployment.yaml")
@@ -84,7 +54,6 @@ func TestRewriteConfigInitContainer(t *testing.T) {
 		t.Fatal("could not find rewrite-config init container script")
 	}
 
-	// Test cases - only the varying parts
 	tests := []struct {
 		name           string
 		host           string
@@ -143,31 +112,70 @@ func TestRewriteConfigInitContainer(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			kubectlLog := filepath.Join(t.TempDir(), "kubectl.log")
+			g := NewWithT(t)
+
+			tmpDir := t.TempDir()
+			kubectlLog := filepath.Join(tmpDir, "kubectl.log")
+			configsDir := filepath.Join(tmpDir, "configs")
+			g.Expect(os.MkdirAll(configsDir, 0o755)).To(Succeed())
+
+			nsFile := filepath.Join(tmpDir, "namespace")
+			g.Expect(os.WriteFile(nsFile, []byte("clusters-test"), 0o600)).To(Succeed())
 
 			testScript := buildTestScript(script, kubectlLog)
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", testScript)
 			cmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
+				"CONFIGS_DIR=" + configsDir,
+				"SA_NAMESPACE_FILE=" + nsFile,
 				"KUBERNETES_SERVICE_HOST=" + tt.host,
 				"KUBERNETES_SERVICE_PORT=" + tt.port,
 				"KUBE_APISERVER_SERVICE_PORT=6443",
 			}
 
 			output, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("script failed: %v\nOutput: %s", err, output)
-			}
+			g.Expect(err).ToNot(HaveOccurred(), "script output:\n%s", string(output))
 
 			actualLog, err := os.ReadFile(kubectlLog)
-			if err != nil {
-				t.Fatalf("failed to read kubectl log: %v", err)
-			}
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(string(actualLog)).To(Equal(expectedKubectlLog))
 
-			expectedLog := expectedKubectlLog(tt.expectedServer)
-			if diff := cmp.Diff(expectedLog, string(actualLog)); diff != "" {
-				t.Errorf("kubectl log mismatch (-want +got):\n%s", diff)
-			}
+			mgmtPath := filepath.Join(configsDir, "management")
+			mgmtInfo, err := os.Stat(mgmtPath)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(mgmtInfo.Mode().Perm()).To(Equal(os.FileMode(0o600)))
+
+			mgmtCfg, err := clientcmd.LoadFromFile(mgmtPath)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(mgmtCfg.CurrentContext).To(Equal("default"))
+			g.Expect(mgmtCfg.Clusters).To(HaveKey("default"))
+			g.Expect(mgmtCfg.Clusters["default"].Server).To(Equal(tt.expectedServer))
+			g.Expect(mgmtCfg.Clusters["default"].CertificateAuthority).To(Equal("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"))
+			g.Expect(mgmtCfg.AuthInfos).To(HaveKey("admin"))
+			g.Expect(mgmtCfg.AuthInfos["admin"].TokenFile).To(Equal("/var/run/secrets/kubernetes.io/serviceaccount/token"))
+			g.Expect(mgmtCfg.Contexts).To(HaveKey("default"))
+			g.Expect(mgmtCfg.Contexts["default"].Cluster).To(Equal("default"))
+			g.Expect(mgmtCfg.Contexts["default"].AuthInfo).To(Equal("admin"))
+			g.Expect(mgmtCfg.Contexts["default"].Namespace).To(Equal("clusters-test"))
+
+			hostedPath := filepath.Join(configsDir, "hosted")
+			hostedInfo, err := os.Stat(hostedPath)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(hostedInfo.Mode().Perm()).To(Equal(os.FileMode(0o600)))
+
+			hostedCfg, err := clientcmd.LoadFromFile(hostedPath)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(hostedCfg.CurrentContext).To(Equal("default"))
+			g.Expect(hostedCfg.Clusters).To(HaveKey("default"))
+			g.Expect(hostedCfg.Clusters["default"].Server).To(Equal("https://kube-apiserver:6443"))
+			g.Expect(hostedCfg.Clusters["default"].CertificateAuthority).To(Equal("/etc/certificate/ca/ca.crt"))
+			g.Expect(hostedCfg.AuthInfos).To(HaveKey("admin"))
+			g.Expect(hostedCfg.AuthInfos["admin"].TokenFile).To(Equal("/var/run/secrets/kubernetes.io/hosted/token"))
+			g.Expect(hostedCfg.Contexts).To(HaveKey("default"))
+			g.Expect(hostedCfg.Contexts["default"].Cluster).To(Equal("default"))
+			g.Expect(hostedCfg.Contexts["default"].AuthInfo).To(Equal("admin"))
+			g.Expect(hostedCfg.Contexts["default"].Namespace).To(Equal("openshift-network-operator"))
 		})
 	}
 }
@@ -188,11 +196,10 @@ func extractRewriteConfigScript(t *testing.T, deployment *appsv1.Deployment) str
 	return ""
 }
 
-// buildTestScript prepends mock functions for kubectl and cat to the script.
+// buildTestScript prepends a mock function for kubectl to the script.
 func buildTestScript(script, kubectlLog string) string {
 	mocks := `
 kubectl() { echo "$@" >> "` + kubectlLog + `"; }
-cat() { echo "NAMESPACE"; }
 `
 	return mocks + script
 }

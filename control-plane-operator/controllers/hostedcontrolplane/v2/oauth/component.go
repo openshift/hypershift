@@ -6,6 +6,7 @@ import (
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
 
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 )
 
@@ -67,7 +68,8 @@ func NewComponent() component.ControlPlaneComponent {
 			"default-error-template-secret.yaml",
 			component.WithAdaptFunction(adaptErrorTemplateSecret),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
 		InjectKonnectivityContainer(component.KonnectivityContainerOptions{
 			Mode: component.Dual,
 			Socks5Options: component.Socks5Options{
@@ -79,7 +81,12 @@ func NewComponent() component.ControlPlaneComponent {
 				ConnectDirectlyToCloudAPIs: ptr.To(true),
 			},
 		}).
-		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{}).
+		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{
+			KubeconfigVolumeName: "kubeconfig",
+			RequiredAPIs: []schema.GroupVersionKind{
+				{Group: "oauth.openshift.io", Version: "v1", Kind: "OAuthClient"},
+			},
+		}).
 		Build()
 }
 
