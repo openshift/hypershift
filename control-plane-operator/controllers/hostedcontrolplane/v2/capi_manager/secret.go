@@ -5,11 +5,19 @@ import (
 	"crypto/x509/pkix"
 	"fmt"
 
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/support/certs"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/k8sutil"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	metricsServerName = "cluster-api"
 )
 
 func adaptWebhookTLSSecret(cpContext component.WorkloadContext, secret *corev1.Secret) error {
@@ -49,4 +57,37 @@ func adaptWebhookTLSSecret(cpContext component.WorkloadContext, secret *corev1.S
 	secret.Data[corev1.TLSCertKey] = certs.CertToPem(crt)
 	secret.Data[corev1.TLSPrivateKeyKey] = certs.PrivateKeyToPem(key)
 	return nil
+}
+
+func adaptMetricsTLSSecret(cpContext component.WorkloadContext, secret *corev1.Secret) error {
+	if secret.Annotations == nil {
+		secret.Annotations = make(map[string]string)
+	}
+	secret.Annotations[k8sutil.HostedClusterAnnotation] = cpContext.HCP.Annotations[k8sutil.HostedClusterAnnotation]
+
+	if cpContext.SkipCertificateSigning {
+		return nil
+	}
+
+	rootCA := manifests.RootCASecret(cpContext.HCP.Namespace)
+	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(rootCA), rootCA); err != nil {
+		if apierrors.IsNotFound(err) {
+			// The Control Plane Operator can create the root CA after the first CAPI manager reconcile.
+			return nil
+		}
+		return fmt.Errorf("failed to get root CA secret: %w", err)
+	}
+
+	return certs.ReconcileSignedCert(
+		secret,
+		rootCA,
+		"cluster-api-metrics",
+		[]string{"openshift"},
+		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		corev1.TLSCertKey,
+		corev1.TLSPrivateKeyKey,
+		"",
+		[]string{metricsServerName},
+		nil,
+	)
 }

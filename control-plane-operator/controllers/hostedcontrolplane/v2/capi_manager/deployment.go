@@ -31,6 +31,15 @@ var clientRateLimitArgs = []string{
 	"--clustercache-client-burst=200",
 }
 
+var diagnosticsArgs = []string{
+	"--diagnostics-address=127.0.0.1:8080",
+	"--insecure-diagnostics",
+}
+
+// OCP 4.16 adds the diagnostics flags, including in prereleases.
+// The 4.14 and 4.15 managers serve HTTP metrics on localhost:8080 by default.
+var minDiagnosticsArgsVersion = semver.MustParse("4.16.0-0")
+
 func (capi *CAPIManagerOptions) adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Deployment) error {
 	versionStr := cpContext.ReleaseImageProvider.Version()
 	version, err := semver.Parse(versionStr)
@@ -57,7 +66,12 @@ func (capi *CAPIManagerOptions) adaptDeployment(cpContext component.WorkloadCont
 	usesBackwardCompatibleImage := capi.imageOverride != "" && capi.usesBackwardCompatibleImage
 	supportsClientRateLimitArgs := version.GE(config.Version419) || usesBackwardCompatibleImage
 
+	supportsDiagnosticsArgs := version.GE(minDiagnosticsArgsVersion) || usesBackwardCompatibleImage
+
 	podspec.UpdateContainer("manager", deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
+		if supportsDiagnosticsArgs {
+			c.Args = append(c.Args, diagnosticsArgs...)
+		}
 		if version.GE(config.Version419) {
 			c.Args = append(c.Args, "--feature-gates=MachineSetPreflightChecks=false")
 		}
@@ -81,6 +95,10 @@ func (capi *CAPIManagerOptions) adaptDeployment(cpContext component.WorkloadCont
 		if len(capi.imageOverride) > 0 {
 			c.Image = capi.imageOverride
 		}
+	})
+
+	podspec.UpdateContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
+		c.Args = append(c.Args, tlsArgs...)
 	})
 
 	if deployment.Annotations == nil {
