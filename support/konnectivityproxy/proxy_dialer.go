@@ -2,32 +2,92 @@ package konnectivityproxy
 
 import (
 	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"golang.org/x/net/proxy"
 )
 
-func newHTTPDialer(proxyURL *url.URL) proxy.Dialer {
-	return &httpProxyDialer{proxyURL: proxyURL, forwardDial: proxy.Direct.Dial}
+const proxySetupTimeout = 60 * time.Second
+
+func newHTTPDialer(proxyURL *url.URL) *httpProxyDialer {
+	return &httpProxyDialer{proxyURL: proxyURL, forwardDial: proxy.Direct.DialContext}
 }
 
 // Everything below is a copied from https://github.com/fasthttp/websocket/blob/2f8e79d2aac1e8e5a06518870e872b15608cea90/proxy.go
 // as the golang.org/x/net/proxy package only supports socks5 proxies, but does allow registering additional protocols.
 type httpProxyDialer struct {
 	proxyURL    *url.URL
-	forwardDial func(network, addr string) (net.Conn, error)
+	forwardDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// rootCAs is a test seam; production intentionally leaves it nil to use Go's system trust.
+	rootCAs      *x509.CertPool
+	setupTimeout time.Duration
 }
 
-func (hpd *httpProxyDialer) Dial(network string, addr string) (net.Conn, error) {
+func (hpd *httpProxyDialer) DialContext(ctx context.Context, network string, addr string) (result net.Conn, err error) {
+	timeout := hpd.setupTimeout
+	if timeout == 0 {
+		timeout = proxySetupTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	hostPort, _ := hostPortNoPort(hpd.proxyURL)
-	conn, err := hpd.forwardDial(network, hostPort)
+	stage := "dialing TCP"
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("%s via management proxy %q: %w", stage, hostPort, err)
+		}
+	}()
+	raw, err := hpd.forwardDial(ctx, network, hostPort)
 	if err != nil {
+		return nil, errors.Join(err, ctx.Err())
+	}
+	conn := raw
+	canceled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		raw.Close()
+		close(canceled)
+	})
+	defer func() {
+		if !stop() {
+			<-canceled
+		}
+		err = errors.Join(err, ctx.Err())
+		if err == nil {
+			stage = "clearing setup deadline"
+			err = conn.SetDeadline(time.Time{})
+		}
+		if err != nil {
+			raw.Close()
+			result = nil
+		}
+	}()
+	deadline, _ := ctx.Deadline()
+	stage = "setting setup deadline"
+	if err := raw.SetDeadline(deadline); err != nil {
 		return nil, err
+	}
+
+	if hpd.proxyURL.Scheme == "https" {
+		stage = "negotiating TLS"
+		tlsConn := tls.Client(conn, &tls.Config{
+			ServerName: hpd.proxyURL.Hostname(),
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    hpd.rootCAs,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return nil, err
+		}
+		conn = tlsConn
 	}
 
 	connectHeader := make(http.Header)
@@ -46,25 +106,27 @@ func (hpd *httpProxyDialer) Dial(network string, addr string) (net.Conn, error) 
 		Header: connectHeader,
 	}
 
+	stage = "writing CONNECT request"
 	if err := connectReq.Write(conn); err != nil {
-		conn.Close()
 		return nil, err
 	}
 
 	// Read response. It's OK to use and discard buffered reader here because
 	// the remote server does not speak until spoken to.
+	stage = "reading CONNECT response"
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, connectReq)
 	if err != nil {
-		conn.Close()
 		return nil, err
 	}
 
+	stage = "checking CONNECT response"
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		conn.Close()
-		f := strings.SplitN(resp.Status, " ", 2)
-		return nil, errors.New(f[1])
+		raw.Close()
+		return nil, errors.Join(errors.New(resp.Status), resp.Body.Close())
+	}
+	if br.Buffered() > 0 {
+		return nil, fmt.Errorf("unexpected %d bytes of buffered data after CONNECT", br.Buffered())
 	}
 	return conn, nil
 }
