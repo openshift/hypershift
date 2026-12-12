@@ -207,8 +207,22 @@ func (r *reconciler) reconcileKubevirtPassthroughServiceEndpointsByIPFamily(ctx 
 		endpointSlice.Labels[discoveryv1.LabelManagedBy] = managedByValue
 		endpointSlice.AddressType = discoveryv1.AddressType(ipFamily)
 		if len(machineAddresses) > 0 {
+			var nodeName *string
+			vmi := &kubevirtv1.VirtualMachineInstance{}
+			vmiKey := client.ObjectKey{Namespace: cpService.Namespace, Name: machine.Spec.InfrastructureRef.Name}
+			if err := r.kubevirtInfraClient.Get(ctx, vmiKey, vmi); err != nil {
+				if !apierrors.IsNotFound(err) {
+					return fmt.Errorf("failed to get VMI for endpoint locality: %w", err)
+				}
+			} else if vmi.Status.NodeName != "" {
+				// Keep nodeName while the VMI terminates: with
+				// externalTrafficPolicy=Local, kube-proxy can only fall back to
+				// a serving, terminating endpoint that is local to the node.
+				nodeName = ptr.To(vmi.Status.NodeName)
+			}
 			endpointSlice.Endpoints = []discoveryv1.Endpoint{{
 				Addresses:  machineAddresses,
+				NodeName:   nodeName,
 				Conditions: machineToEndpointConditions(machine),
 			}}
 		} else {

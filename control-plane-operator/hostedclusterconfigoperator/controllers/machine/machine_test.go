@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -13,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
@@ -22,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -922,4 +925,223 @@ func TestMachineToEndpointConditions(t *testing.T) {
 			g.Expect(*got.Terminating).To(Equal(tc.wantTerm), "Terminating")
 		})
 	}
+}
+
+func TestKubevirtEndpointNodeLocality(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(kubevirtv1.AddToScheme(scheme.Scheme)).To(Succeed())
+	g.Expect(discoveryv1.AddToScheme(scheme.Scheme)).To(Succeed())
+	vm := &kubevirtv1.VirtualMachine{
+		TypeMeta:   metav1.TypeMeta{Kind: "VirtualMachine", APIVersion: kubevirtv1.GroupVersion.String()},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "infra", Name: "worker", UID: "vm-uid"},
+	}
+	vmi := &kubevirtv1.VirtualMachineInstance{
+		ObjectMeta: metav1.ObjectMeta{Namespace: vm.Namespace, Name: vm.Name},
+		Status:     kubevirtv1.VirtualMachineInstanceStatus{NodeName: "infra-node-a"},
+	}
+	machine := &capiv1.Machine{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "management", Name: "machine"},
+		Spec: capiv1.MachineSpec{
+			InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: vm.Name},
+		},
+		Status: capiv1.MachineStatus{Phase: string(capiv1.MachinePhaseRunning)},
+	}
+	r := &reconciler{
+		kubevirtInfraClient:    fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(vm, vmi).Build(),
+		CreateOrUpdateProvider: &simpleCreateOrUpdater{},
+	}
+	for _, policy := range []corev1.ServiceExternalTrafficPolicy{corev1.ServiceExternalTrafficPolicyLocal, corev1.ServiceExternalTrafficPolicyCluster} {
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Namespace: vm.Namespace, Name: string(policy)},
+			Spec:       corev1.ServiceSpec{ExternalTrafficPolicy: policy},
+		}
+		check := func(want *string) {
+			t.Helper()
+			for _, family := range []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol} {
+				address := "192.0.2.1"
+				if family == corev1.IPv6Protocol {
+					address = "2001:db8::1"
+				}
+				g.Expect(r.reconcileKubevirtPassthroughServiceEndpointsByIPFamily(t.Context(), machine, svc, family, []string{address}, nil)).To(Succeed())
+				slice := &discoveryv1.EndpointSlice{}
+				key := client.ObjectKey{Namespace: svc.Namespace, Name: svc.Name + "-" + machine.Name + "-" + strings.ToLower(string(family))}
+				g.Expect(r.kubevirtInfraClient.Get(t.Context(), key, slice)).To(Succeed())
+				g.Expect(slice.Endpoints).To(HaveLen(1))
+				g.Expect(slice.Endpoints[0].NodeName).To(Equal(want))
+				g.Expect(slice.Endpoints[0].Addresses).To(Equal([]string{address}))
+				g.Expect(slice.Endpoints[0].Conditions.Ready).To(Equal(ptr.To(true)))
+			}
+		}
+		// The fake client cannot write VMIs (its managed fields tracking panics
+		// on uint64 fields), so rebuild it with the VMI at the new placement
+		// while carrying over the existing EndpointSlices.
+		setNodeName := func(nodeName string) {
+			t.Helper()
+			objects := []client.Object{vm, &kubevirtv1.VirtualMachineInstance{
+				ObjectMeta: metav1.ObjectMeta{Namespace: vmi.Namespace, Name: vmi.Name},
+				Status:     kubevirtv1.VirtualMachineInstanceStatus{NodeName: nodeName},
+			}}
+			slices := &discoveryv1.EndpointSliceList{}
+			g.Expect(r.kubevirtInfraClient.List(t.Context(), slices)).To(Succeed())
+			for i := range slices.Items {
+				slices.Items[i].ResourceVersion = ""
+				objects = append(objects, &slices.Items[i])
+			}
+			r.kubevirtInfraClient = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objects...).Build()
+		}
+		setNodeName("infra-node-a")
+		check(ptr.To("infra-node-a"))
+		setNodeName("infra-node-b")
+		check(ptr.To("infra-node-b"))
+		setNodeName("")
+		check(nil)
+	}
+}
+
+func TestMachinesForVMI(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(capiv1.AddToScheme(scheme.Scheme)).To(Succeed())
+	newMachine := func(namespace, name, infraName string) *capiv1.Machine {
+		return &capiv1.Machine{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			Spec: capiv1.MachineSpec{
+				InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: infraName},
+			},
+		}
+	}
+	matching := newMachine("management", "matching", "worker")
+	r := &reconciler{
+		client: fake.NewClientBuilder().WithScheme(scheme.Scheme).
+			WithIndex(&capiv1.Machine{}, machineInfraRefIndex, machineInfraRefKeys).WithObjects(
+			matching,
+			newMachine("management", "unrelated", "other-worker"),
+			newMachine("other-management", "other-cluster", "worker"),
+		).Build(),
+	}
+	mapVMI := r.machinesForVMI("management")
+	vmi := &kubevirtv1.VirtualMachineInstance{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "external-infra", Name: "worker"},
+	}
+	g.Expect(mapVMI(t.Context(), vmi)).To(Equal([]reconcile.Request{
+		{NamespacedName: client.ObjectKeyFromObject(matching)},
+	}))
+	vmi.Name = "unknown"
+	g.Expect(mapVMI(t.Context(), vmi)).To(BeEmpty())
+}
+
+func TestVMIPlacementChanged(t *testing.T) {
+	oldVMI := &kubevirtv1.VirtualMachineInstance{
+		Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "node-a"},
+	}
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name     string
+		node     string
+		deleting bool
+		want     bool
+	}{
+		{name: "unchanged", node: "node-a"},
+		{name: "migration", node: "node-b", want: true},
+		{name: "placement lost", want: true},
+		{name: "deletion starts on same node", node: "node-a", deleting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			newVMI := oldVMI.DeepCopy()
+			newVMI.Status.NodeName = tc.node
+			if tc.deleting {
+				newVMI.DeletionTimestamp = &now
+			}
+			g.Expect(vmiPlacementChanged(event.UpdateEvent{ObjectOld: oldVMI, ObjectNew: newVMI})).To(Equal(tc.want))
+		})
+	}
+	g := NewWithT(t)
+	unassigned := oldVMI.DeepCopy()
+	unassigned.Status.NodeName = ""
+	g.Expect(vmiPlacementChanged(event.UpdateEvent{ObjectOld: unassigned, ObjectNew: oldVMI})).To(BeTrue())
+	metadataOnly := oldVMI.DeepCopy()
+	metadataOnly.Labels = map[string]string{"test": "changed"}
+	g.Expect(vmiPlacementChanged(event.UpdateEvent{ObjectOld: oldVMI, ObjectNew: metadataOnly})).To(BeFalse())
+	p := vmiPlacementPredicate()
+	g.Expect(p.Create(event.CreateEvent{Object: oldVMI})).To(BeTrue())
+	g.Expect(p.Create(event.CreateEvent{Object: unassigned})).To(BeFalse())
+	g.Expect(p.Delete(event.DeleteEvent{Object: oldVMI})).To(BeTrue())
+	g.Expect(p.Delete(event.DeleteEvent{Object: unassigned})).To(BeFalse())
+}
+
+func BenchmarkMachinesForVMI(b *testing.B) {
+	for _, size := range []int{50, 100, 500, 1000, 5000} {
+		b.Run(fmt.Sprintf("Machines-%d", size), func(b *testing.B) {
+			localScheme := runtime.NewScheme()
+			if err := capiv1.AddToScheme(localScheme); err != nil {
+				b.Fatal(err)
+			}
+			objects := make([]client.Object, 0, size)
+			for i := 0; i < size; i++ {
+				name := fmt.Sprintf("worker-%d", i)
+				objects = append(objects, &capiv1.Machine{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "management", Name: name},
+					Spec: capiv1.MachineSpec{
+						InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: name},
+					},
+				})
+			}
+			r := &reconciler{
+				client: fake.NewClientBuilder().WithScheme(localScheme).
+					WithIndex(&capiv1.Machine{}, machineInfraRefIndex, machineInfraRefKeys).
+					WithObjects(objects...).Build(),
+			}
+			mapVMI := r.machinesForVMI("management")
+			vmi := &kubevirtv1.VirtualMachineInstance{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "infra", Name: fmt.Sprintf("worker-%d", size-1)},
+			}
+			ctx := context.Background()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if got := mapVMI(ctx, vmi); len(got) != 1 || got[0].Name != vmi.Name {
+					b.Fatalf("unexpected mapping: %v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestKubevirtEndpointNodeLocalityWhileVMITerminates(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(kubevirtv1.AddToScheme(scheme.Scheme)).To(Succeed())
+	g.Expect(discoveryv1.AddToScheme(scheme.Scheme)).To(Succeed())
+	now := metav1.Now()
+	vmi := &kubevirtv1.VirtualMachineInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:         "infra",
+			Name:              "worker",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"kubevirt.io/virtualMachineControllerFinalize"},
+		},
+		Status: kubevirtv1.VirtualMachineInstanceStatus{NodeName: "infra-node-a"},
+	}
+	machine := &capiv1.Machine{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "management", Name: "machine"},
+		Spec: capiv1.MachineSpec{
+			InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: vmi.Name},
+		},
+		Status: capiv1.MachineStatus{Phase: string(capiv1.MachinePhaseRunning)},
+	}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: vmi.Namespace, Name: "local"},
+		Spec:       corev1.ServiceSpec{ExternalTrafficPolicy: corev1.ServiceExternalTrafficPolicyLocal},
+	}
+	r := &reconciler{
+		kubevirtInfraClient: fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(&kubevirtv1.VirtualMachine{
+			TypeMeta:   metav1.TypeMeta{Kind: "VirtualMachine", APIVersion: kubevirtv1.GroupVersion.String()},
+			ObjectMeta: metav1.ObjectMeta{Namespace: vmi.Namespace, Name: vmi.Name, UID: "vm-uid"},
+		}, vmi).Build(),
+		CreateOrUpdateProvider: &simpleCreateOrUpdater{},
+	}
+	g.Expect(r.reconcileKubevirtPassthroughServiceEndpointsByIPFamily(t.Context(), machine, svc, corev1.IPv4Protocol, []string{"192.0.2.1"}, nil)).To(Succeed())
+	slice := &discoveryv1.EndpointSlice{}
+	g.Expect(r.kubevirtInfraClient.Get(t.Context(), client.ObjectKey{Namespace: svc.Namespace, Name: "local-machine-ipv4"}, slice)).To(Succeed())
+	g.Expect(slice.Endpoints).To(HaveLen(1))
+	g.Expect(slice.Endpoints[0].NodeName).To(Equal(ptr.To("infra-node-a")))
 }

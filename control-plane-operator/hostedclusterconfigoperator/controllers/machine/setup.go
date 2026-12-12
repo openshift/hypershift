@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -29,6 +30,7 @@ import (
 )
 
 const (
+	machineInfraRefIndex      = "spec.infrastructureRef.name"
 	tenantServiceNameLabelKey = "cluster.x-k8s.io/tenant-service-name"
 	clusterNameLabelKey       = "cluster.x-k8s.io/cluster-name"
 )
@@ -107,6 +109,10 @@ func Setup(ctx context.Context, opts *operator.HostedClusterConfigOperatorConfig
 		return fmt.Errorf("failed to construct controller: %w", err)
 	}
 
+	if err := opts.CPCluster.GetFieldIndexer().IndexField(ctx, &capiv1.Machine{}, machineInfraRefIndex, machineInfraRefKeys); err != nil {
+		return fmt.Errorf("failed to index machines by infrastructure reference: %w", err)
+	}
+
 	if err := c.Watch(source.Kind[client.Object](opts.CPCluster.GetCache(), &capiv1.Machine{}, &handler.EnqueueRequestForObject{})); err != nil {
 		return fmt.Errorf("failed to watch Machines: %w", err)
 	}
@@ -149,5 +155,55 @@ func Setup(ctx context.Context, opts *operator.HostedClusterConfigOperatorConfig
 		return fmt.Errorf("failed to watch kubevirt services: %w", err)
 	}
 
+	// Reconcile the corresponding Machine when its VMI changes placement.
+	if err := c.Watch(source.Kind[client.Object](kubevirtInfraCache, &kubevirtv1.VirtualMachineInstance{}, handler.EnqueueRequestsFromMapFunc(r.machinesForVMI(hcp.Namespace)), vmiPlacementPredicate())); err != nil {
+		return fmt.Errorf("failed to watch kubevirt VMIs: %w", err)
+	}
+
 	return nil
+}
+
+func (r *reconciler) machinesForVMI(namespace string) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		machineList := &capiv1.MachineList{}
+		if err := r.client.List(ctx, machineList, client.InNamespace(namespace), client.MatchingFields{machineInfraRefIndex: obj.GetName()}); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "failed listing machines at kubevirt VMI watch function")
+			return nil
+		}
+		var requests []reconcile.Request
+		for _, machine := range machineList.Items {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&machine)})
+		}
+		return requests
+	}
+}
+
+// vmiPlacementPredicate only passes VMI events that change the infra node
+// hosting the VMI, so EndpointSlices are not rewritten on every status update.
+func vmiPlacementPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool { return vmiNodeName(e.Object) != "" },
+		UpdateFunc: vmiPlacementChanged,
+		DeleteFunc: func(e event.DeleteEvent) bool { return vmiNodeName(e.Object) != "" },
+	}
+}
+
+func vmiPlacementChanged(e event.UpdateEvent) bool {
+	return vmiNodeName(e.ObjectOld) != vmiNodeName(e.ObjectNew)
+}
+
+func vmiNodeName(obj client.Object) string {
+	vmi, ok := obj.(*kubevirtv1.VirtualMachineInstance)
+	if !ok || vmi == nil {
+		return ""
+	}
+	return vmi.Status.NodeName
+}
+
+func machineInfraRefKeys(obj client.Object) []string {
+	machine, ok := obj.(*capiv1.Machine)
+	if !ok || machine.Spec.InfrastructureRef.Name == "" {
+		return nil
+	}
+	return []string{machine.Spec.InfrastructureRef.Name}
 }
