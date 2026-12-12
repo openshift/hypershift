@@ -106,6 +106,7 @@ nav:
       - 'Writing V2 Tests': how-to/ci/v2-testing/writing-tests.md
       - 'CI Pipeline Configuration': how-to/ci/v2-testing/ci-pipeline.md
       - 'Migrating from V1': how-to/ci/v2-testing/migration.md
+      - 'ARO HCP Presubmit Testing': how-to/ci/v2-testing/aro-hcp.md
   - 'Cluster Capabilities': how-to/cluster-capabilities.md
   - 'Common':
     - 'Deterministic LoadBalancer IPs': how-to/common/deterministic-loadbalancer-ip.md
