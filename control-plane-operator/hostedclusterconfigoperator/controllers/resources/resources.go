@@ -2200,6 +2200,17 @@ func (r *reconciler) reconcileOLM(ctx context.Context, hcp *hyperv1.HostedContro
 		errs = append(errs, fmt.Errorf("failed to delete deprecated redhat-marketplace CatalogSource: %w", err))
 	}
 
+	legacyPackageServerManagerServiceMonitor := &prometheusoperatorv1.ServiceMonitor{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "package-server-manager-metrics",
+			Namespace: "openshift-operator-lifecycle-manager",
+		},
+	}
+	if _, err := k8sutil.DeleteIfNeeded(ctx, r.uncachedClient, legacyPackageServerManagerServiceMonitor); err != nil {
+		errs = append(errs, fmt.Errorf("failed to delete legacy ServiceMonitor %s: %w",
+			client.ObjectKeyFromObject(legacyPackageServerManagerServiceMonitor), err))
+	}
+
 	rootCA := cpomanifests.RootCASecret(hcp.Namespace)
 	if err := r.cpClient.Get(ctx, client.ObjectKeyFromObject(rootCA), rootCA); err != nil {
 		errs = append(errs, fmt.Errorf("failed to get root ca cert from control plane namespace: %w", err))
