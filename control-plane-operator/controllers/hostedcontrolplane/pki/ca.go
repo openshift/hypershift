@@ -189,6 +189,97 @@ func ReconcileRootCAConfigMap(cm *corev1.ConfigMap, ownerRef config.OwnerRef, ro
 	return reconcileAggregateCA(cm, ownerRef, sources...)
 }
 
+// ReconcileCASecretMirror copies the public CA bundle from a CA ConfigMap into a
+// CA-only Secret. GMP TLS configuration accepts only Secret references, and the
+// signer Secrets that hold the same CA also hold its private key, so the GMP
+// collector must read this mirror rather than the signer. The mirror is
+// recomputed from the ConfigMap on every reconcile, so it follows CA rotation.
+//
+// The bundle is mirrored byte for byte so the collector trusts exactly what the
+// CoreOS path trusts. It is refused, not filtered, when it holds anything other
+// than certificates, so the mirror can never carry key material.
+//
+// Callers that must not let a rejected bundle stall other work can run
+// ValidateCAMirrorSource first and skip the mirror when it fails.
+func ReconcileCASecretMirror(secret *corev1.Secret, configMap *corev1.ConfigMap, ownerRef config.OwnerRef) error {
+	if err := ValidateCAMirrorSource(configMap); err != nil {
+		return err
+	}
+	caCert := configMap.Data[certs.CASignerCertMapKey]
+
+	ownerRef.ApplyTo(secret)
+	secret.Type = corev1.SecretTypeOpaque
+	// Replace the data instead of merging so a removed key cannot linger.
+	secret.Data = map[string][]byte{
+		certs.CASignerCertMapKey: []byte(caCert),
+	}
+	return nil
+}
+
+// ValidateCAMirrorSource reports whether the CA ConfigMap holds a bundle that
+// ReconcileCASecretMirror will mirror. It writes nothing. The error names the
+// ConfigMap and key and never includes the bundle contents.
+func ValidateCAMirrorSource(configMap *corev1.ConfigMap) error {
+	caCert, ok := configMap.Data[certs.CASignerCertMapKey]
+	if !ok || caCert == "" {
+		return fmt.Errorf("CA configmap %s/%s has no %q value to mirror", configMap.Namespace, configMap.Name, certs.CASignerCertMapKey)
+	}
+	if err := requireOnlyCertificates([]byte(caCert)); err != nil {
+		return fmt.Errorf("CA configmap %s/%s %q cannot be mirrored: %w", configMap.Namespace, configMap.Name, certs.CASignerCertMapKey, err)
+	}
+	return nil
+}
+
+// pemBeginMarker opens every PEM block.
+var pemBeginMarker = []byte("-----BEGIN ")
+
+// requireOnlyCertificates fails unless the bundle is a sequence of PEM
+// CERTIFICATE blocks that each parse as an X.509 certificate, separated only by
+// whitespace. Any other block type, such as a private key, and any other bytes
+// before, between or after the blocks is an error. The error never includes the
+// bundle contents.
+//
+// pem.Decode alone is not enough: it silently skips every byte before the next
+// valid block, including a malformed block of any type. The bundle is mirrored
+// byte for byte, so whatever it skips would be copied into the Secret. Each
+// block must therefore start where the previous one ended and consume exactly
+// one BEGIN marker.
+func requireOnlyCertificates(bundle []byte) error {
+	certificates := 0
+	rest := bundle
+	for {
+		rest = bytes.TrimLeft(rest, " \t\r\n")
+		if len(rest) == 0 {
+			break
+		}
+		block, remaining := pem.Decode(rest)
+		if block == nil {
+			return fmt.Errorf("bundle has data that is not a PEM certificate block")
+		}
+		consumed := rest[:len(rest)-len(remaining)]
+		if !bytes.HasPrefix(consumed, pemBeginMarker) || bytes.Count(consumed, pemBeginMarker) != 1 {
+			return fmt.Errorf("bundle has data that is not a PEM certificate block")
+		}
+		if block.Type != "CERTIFICATE" {
+			// Fixed messages throughout: the bundle is guest-observed data, and
+			// both the PEM block type and x509 parse errors can quote it.
+			return fmt.Errorf("bundle holds a PEM block that is not a CERTIFICATE block")
+		}
+		if len(block.Headers) > 0 {
+			return fmt.Errorf("bundle holds a PEM certificate block with headers")
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return fmt.Errorf("bundle holds a CERTIFICATE block that is not a valid X.509 certificate")
+		}
+		certificates++
+		rest = remaining
+	}
+	if certificates == 0 {
+		return fmt.Errorf("bundle holds no PEM certificate")
+	}
+	return nil
+}
+
 // FilterCACertificates parses a PEM bundle and returns only the certificates
 // that are valid CAs (IsCA=true). Malformed or non-CA certificates are
 // skipped.
