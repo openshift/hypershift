@@ -3,9 +3,11 @@ package backwardcompat
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/openshift/hypershift/api/hypershift/v1beta1"
+	hyperconfigv1alpha1 "github.com/openshift/hypershift/api/openshift/config/v1alpha1"
 	"github.com/openshift/hypershift/support/releaseinfo"
 	"github.com/openshift/hypershift/support/util"
 
@@ -293,13 +295,39 @@ func TestGetBackwardCompatibleConfigHash(t *testing.T) {
 			},
 			expectedHashedJSONE: `{"image":{"additionalTrustedCA":{"name":""},"registrySources":{"insecureRegistries":["registry.example.com"]}},"proxy":{"httpProxy":"http://proxy.example.com","trustedCA":{"name":""}}}`,
 		},
+		{
+			name: "When config has pki, it should hash as if pki was not set",
+			input: v1beta1.ClusterConfiguration{
+				Proxy: &v1.ProxySpec{
+					HTTPProxy: "http://proxy.example.com",
+				},
+				PKI: testPKISpec(),
+			},
+			expectedHashedJSONE: `{"proxy":{"httpProxy":"http://proxy.example.com","trustedCA":{"name":""}}}`,
+		},
+		{
+			name: "When config has only pki, it should hash as an empty config",
+			input: v1beta1.ClusterConfiguration{
+				PKI: testPKISpec(),
+			},
+			expectedHashedJSONE: `{}`,
+		},
+		{
+			name:                "When config is empty, it should preserve the legacy hash",
+			input:               v1beta1.ClusterConfiguration{},
+			expectedHashedJSONE: `{}`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			original := tt.input.DeepCopy()
 			withBackwardCompat, err := GetBackwardCompatibleConfigHash(&tt.input)
 			if err != nil {
 				t.Errorf("GetBackwardCompatibleConfigHash() error = %v", err)
 				return
+			}
+			if !reflect.DeepEqual(&tt.input, original) {
+				t.Errorf("GetBackwardCompatibleConfigHash() changed its input: got %+v, want %+v", tt.input, *original)
 			}
 			// The API now omits an empty imageStreamImportMode itself. Compare
 			// against the legacy JSON instead of requiring the mapper to change it.
@@ -312,5 +340,43 @@ func TestGetBackwardCompatibleConfigHash(t *testing.T) {
 				t.Errorf("GetBackwardCompatibleConfigHash() = %v, want %v", withBackwardCompat, want)
 			}
 		})
+	}
+
+	t.Run("When config is nil, it should hash it like before pki was added", func(t *testing.T) {
+		got, err := GetBackwardCompatibleConfigHash(nil)
+		if err != nil {
+			t.Fatalf("GetBackwardCompatibleConfigHash() error = %v", err)
+		}
+		want, err := util.HashStructWithJSONMapper((*v1beta1.ClusterConfiguration)(nil), util.NewOmitFieldIfEmptyJSONMapper(ImageStreamImportModeField))
+		if err != nil {
+			t.Fatalf("error hashing nil config: %v", err)
+		}
+		if got != want {
+			t.Errorf("GetBackwardCompatibleConfigHash() = %v, want %v", got, want)
+		}
+	})
+}
+
+// testPKISpec returns a pki configuration that sets every part of the policy
+// GetBackwardCompatibleConfigHash has to leave out of the hash.
+func testPKISpec() *hyperconfigv1alpha1.PKISpec {
+	rsa := hyperconfigv1alpha1.PKIKeyConfig{
+		Algorithm: hyperconfigv1alpha1.PKIKeyAlgorithmRSA,
+		RSA:       hyperconfigv1alpha1.PKIRSAKeyConfig{KeySize: 4096},
+	}
+	return &hyperconfigv1alpha1.PKISpec{
+		Certificates: hyperconfigv1alpha1.PKICertificatePolicy{
+			Defaults: hyperconfigv1alpha1.PKIDefaultCertificateConfig{Key: rsa},
+			NamedCertificates: []hyperconfigv1alpha1.PKINamedCertificateConfig{{
+				Name:                 "openshift.io/service-ca.service-serving-signer",
+				PKICertificateConfig: hyperconfigv1alpha1.PKICertificateConfig{Key: rsa},
+			}},
+		},
+		Keys: hyperconfigv1alpha1.PKIKeyPolicy{
+			NamedKeys: []hyperconfigv1alpha1.PKINamedKeyConfig{{
+				Name: "openshift.io/kube-apiserver.bound-service-account-token-signer",
+				Key:  rsa,
+			}},
+		},
 	}
 }
