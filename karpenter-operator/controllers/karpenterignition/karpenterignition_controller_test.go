@@ -15,6 +15,7 @@ import (
 	"github.com/openshift/hypershift/api/util/ipnet"
 	haproxy "github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/apiserver-haproxy"
 	"github.com/openshift/hypershift/support/api"
+	"github.com/openshift/hypershift/support/globalconfig"
 	"github.com/openshift/hypershift/support/images"
 	"github.com/openshift/hypershift/support/k8sutil"
 	karpenterutil "github.com/openshift/hypershift/support/karpenter"
@@ -2057,6 +2058,31 @@ func TestHostedClusterFromHCP(t *testing.T) {
 		})
 	}
 
+	t.Run("When the HCP sets image mirrors, it should carry imageContentSources and imageTagMirrors to the HostedCluster", func(t *testing.T) {
+		g := NewWithT(t)
+
+		contentSources := []hyperv1.ImageContentSource{{Source: "quay.io/team", Mirrors: []string{"mirror.example.com/team"}}}
+		tagMirrors := []hyperv1.ImageTagMirror{{Source: "quay.io/team", Mirrors: []string{"mirror-b.example.com/team", "mirror-a.example.com/team"}}}
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-hcp",
+				Namespace: testNamespace,
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				ReleaseImage:        "quay.io/openshift-release-dev/ocp-release:4.17.0-x86_64",
+				ImageContentSources: contentSources,
+				ImageTagMirrors:     tagMirrors,
+			},
+		}
+
+		hc, err := hostedClusterFromHCP(hcp, testIgnitionEndpoint)
+		g.Expect(err).NotTo(HaveOccurred())
+		// The config generator counts the core ignition configs it expects from these two
+		// fields, so dropping either one here would leave AutoNode waiting forever.
+		g.Expect(hc.Spec.ImageContentSources).To(Equal(contentSources))
+		g.Expect(hc.Spec.ImageTagMirrors).To(Equal(tagMirrors))
+	})
+
 	t.Run("When ControlPlaneVersion is empty, currentClusterRelease should fall back to spec release image", func(t *testing.T) {
 		g := NewWithT(t)
 
@@ -3289,6 +3315,134 @@ func TestBuildConfigGenerator(t *testing.T) {
 			}
 		})
 	}
+
+	// The HostedCluster that AutoNode rebuilds from the HostedControlPlane has no control plane
+	// operator image annotation, so resolving the image here names the release payload's. The
+	// image that runs is the one the hypershift-operator deployed, and it is the one that writes,
+	// or does not write, the image tag mirrors core config.
+	const (
+		payloadCPOImage  = "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:cpo"
+		deployedCPOImage = "quay.io/test/control-plane-operator@sha256:deployed"
+	)
+	skipsHAProxy := map[string]string{haproxy.ControlPlaneOperatorSkipsHAProxyConfigGenerationLabel: "true"}
+	supportsImageTagMirrors := map[string]string{
+		haproxy.ControlPlaneOperatorSkipsHAProxyConfigGenerationLabel: "true",
+		globalconfig.ControlPlaneOperatorSupportsImageTagMirrorsLabel: "true",
+	}
+	imageTagMirrorsConfig := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ignition-config-40-image-tag-mirrors", Namespace: testNamespace,
+			Labels: map[string]string{"hypershift.openshift.io/core-ignition-config": "true"},
+		},
+		Data: map[string]string{"config": `apiVersion: config.openshift.io/v1
+kind: ImageTagMirrorSet
+metadata:
+  name: cluster
+spec:
+  imageTagMirrors:
+  - mirrors:
+    - mirror.example.com/team
+    source: quay.io/team
+`},
+	}
+	imageTagMirrorsCases := map[string]struct {
+		labelsByImage        map[string]map[string]string
+		extraObjects         []client.Object
+		expectImageTagMirror bool
+	}{
+		"When only the deployed control plane operator image supports imageTagMirrors, it should include the image tag mirrors core config": {
+			labelsByImage:        map[string]map[string]string{payloadCPOImage: skipsHAProxy, deployedCPOImage: supportsImageTagMirrors},
+			extraObjects:         []client.Object{imageTagMirrorsConfig},
+			expectImageTagMirror: true,
+		},
+		"When only the release payload control plane operator image supports imageTagMirrors, it should not wait for the image tag mirrors core config": {
+			labelsByImage: map[string]map[string]string{payloadCPOImage: supportsImageTagMirrors, deployedCPOImage: skipsHAProxy},
+		},
+	}
+	for name, tc := range imageTagMirrorsCases {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			releaseImage := &releaseinfo.ReleaseImage{
+				ImageStream: &imagev1.ImageStream{
+					ObjectMeta: metav1.ObjectMeta{Name: "4.22.19"},
+					Spec: imagev1.ImageStreamSpec{
+						Tags: []imagev1.TagReference{
+							{Name: haproxy.HAProxyImageNames[0], From: &corev1.ObjectReference{Name: releasePayloadHAProxyImage}},
+							{Name: "hypershift", From: &corev1.ObjectReference{Name: payloadCPOImage}},
+						},
+					},
+				},
+			}
+			mockCtrl := gomock.NewController(t)
+			mockedReleaseProvider := releaseinfo.NewMockProvider(mockCtrl)
+			mockedReleaseProvider.EXPECT().Lookup(gomock.Any(), gomock.Any(), gomock.Any()).Return(releaseImage, nil).AnyTimes()
+
+			hostedCluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: testNamespace},
+				Spec: hyperv1.HostedClusterSpec{
+					Release:   hyperv1.Release{Image: releaseImagePullSpec},
+					ClusterID: "test-cluster-id",
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{Region: "us-east-1"},
+					},
+					Networking: hyperv1.ClusterNetworking{
+						ServiceNetwork: []hyperv1.ServiceNetworkEntry{{CIDR: *ipnet.MustParseCIDR("172.31.0.0/16")}},
+					},
+					PullSecret:      corev1.LocalObjectReference{Name: "pull-secret"},
+					ImageTagMirrors: []hyperv1.ImageTagMirror{{Source: "quay.io/team", Mirrors: []string{"mirror.example.com/team"}}},
+				},
+				Status: hyperv1.HostedClusterStatus{
+					KubeConfig: &corev1.LocalObjectReference{Name: "admin-kubeconfig"},
+				},
+			}
+			nodePool := &hyperv1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "karpenter-test", Namespace: testNamespace},
+				Spec: hyperv1.NodePoolSpec{
+					Release: hyperv1.Release{Image: releaseImagePullSpec},
+				},
+			}
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: hostedCluster.Name, Namespace: testNamespace},
+			}
+
+			r := &KarpenterIgnitionReconciler{
+				ManagementClient: fake.NewClientBuilder().
+					WithScheme(api.Scheme).
+					WithObjects(append(managementFixtures(), tc.extraObjects...)...).
+					Build(),
+				ReleaseProvider:           mockedReleaseProvider,
+				ImageMetadataProvider:     &labelsByImageMetadataProvider{labelsByImage: tc.labelsByImage},
+				HypershiftOperatorImage:   "test-hypershift-operator-image",
+				ControlPlaneOperatorImage: deployedCPOImage,
+			}
+
+			ctx := log.IntoContext(t.Context(), testr.New(t))
+			cg, err := r.buildConfigGenerator(ctx, hcp, hostedCluster, nodePool)
+			g.Expect(err).NotTo(HaveOccurred())
+
+			compressedConfig, err := cg.CompressedAndEncoded()
+			g.Expect(err).NotTo(HaveOccurred())
+			config, err := supportutil.DecodeAndDecompress(compressedConfig.Bytes())
+			g.Expect(err).NotTo(HaveOccurred())
+			if tc.expectImageTagMirror {
+				g.Expect(config.String()).To(ContainSubstring("kind: ImageTagMirrorSet"))
+			} else {
+				g.Expect(config.String()).NotTo(ContainSubstring("kind: ImageTagMirrorSet"))
+			}
+		})
+	}
+}
+
+// labelsByImageMetadataProvider serves image labels per image reference.
+type labelsByImageMetadataProvider struct {
+	fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider
+	labelsByImage map[string]map[string]string
+}
+
+func (p *labelsByImageMetadataProvider) ImageMetadata(_ context.Context, imageRef string, _ []byte) (*dockerv1client.DockerImageConfig, error) {
+	return &dockerv1client.DockerImageConfig{Config: &docker10.DockerConfig{Labels: p.labelsByImage[imageRef]}}, nil
 }
 
 // managementFixtures returns the management cluster objects shared by the ignition tests.

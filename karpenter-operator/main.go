@@ -211,13 +211,14 @@ func run(ctx context.Context) error {
 	imageMetaDataProvider.SetOpenShiftImageRegistryOverrides(imageRegistryOverrides)
 
 	kir := karpenterignition.KarpenterIgnitionReconciler{
-		NodeClassGVK:            nodeClassGVK,
-		ReleaseProvider:         releaseProvider,
-		VersionResolver:         releaseinfo.NewCincinnatiVersionResolver(),
-		ImageMetadataProvider:   imageMetaDataProvider,
-		HypershiftOperatorImage: hypershiftOperatorImage,
-		IgnitionEndpoint:        ignitionEndpoint,
-		Namespace:               namespace,
+		NodeClassGVK:              nodeClassGVK,
+		ReleaseProvider:           releaseProvider,
+		VersionResolver:           releaseinfo.NewCincinnatiVersionResolver(),
+		ImageMetadataProvider:     imageMetaDataProvider,
+		HypershiftOperatorImage:   hypershiftOperatorImage,
+		ControlPlaneOperatorImage: controlPlaneOperatorImage,
+		IgnitionEndpoint:          ignitionEndpoint,
+		Namespace:                 namespace,
 	}
 	if err := kir.SetupWithManager(mgr, managementCluster); err != nil {
 		return fmt.Errorf("failed to setup karpenter ignition controller with manager: %w", err)

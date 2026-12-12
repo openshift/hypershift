@@ -1758,6 +1758,23 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		})
 	}
 
+	// Version-skew detection for imageTagMirrors, with the same caveats as above:
+	// a control plane operator image that predates them ignores the field, so nodes
+	// get no tag mirrors until the image is upgraded.
+	// Removing the condition after the field is cleared needs no labels, so it must not
+	// wait for an image lookup that is failing.
+	if controlPlaneOperatorImageLabelsResolved || len(hcluster.Spec.ImageTagMirrors) == 0 {
+		report.execute("ImageTagMirrorsSupport", nonCritical, func() error {
+			if !setImageTagMirrorsSupportedCondition(hcluster, controlPlaneOperatorImageLabels) {
+				return nil
+			}
+			if err := r.Client.Status().Update(ctx, hcluster); err != nil {
+				return fmt.Errorf("failed to update %s condition: %w", hyperv1.ImageTagMirrorsSupported, err)
+			}
+			return nil
+		})
+	}
+
 	// Phase 7: Core HCP chain — sequential (HCP → InfraCR → CAPI Cluster).
 	// Always runs regardless of Phase 6a failures (these are K8s resource operations).
 	report.execute("CoreHCPChain", critical, func() error {
@@ -3517,6 +3534,7 @@ func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hype
 	hcp.Spec.Tolerations = hcluster.Spec.Tolerations
 	hcp.Spec.Labels = hcluster.Spec.Labels
 	hcp.Spec.ImageContentSources = hcluster.Spec.ImageContentSources
+	hcp.Spec.ImageTagMirrors = hcluster.Spec.ImageTagMirrors
 
 	// Pass through Platform spec.
 	hcp.Spec.Platform = *hcluster.Spec.Platform.DeepCopy()
@@ -3957,6 +3975,39 @@ func deterministicLBIPSupportedCondition(hc *hyperv1.HostedCluster, controlPlane
 	condition.Status = metav1.ConditionFalse
 	condition.Reason = hyperv1.UnsupportedControlPlaneOperatorReason
 	condition.Message = "HostedCluster specifies serviceAnnotations or loadBalancerClass but the control plane operator image does not support deterministic LB IP management; upgrade the control plane release image"
+	return condition
+}
+
+// setImageTagMirrorsSupportedCondition keeps the ImageTagMirrorsSupported condition in step with
+// the HostedCluster's imageTagMirrors and reports whether the conditions changed.
+// The condition only exists while imageTagMirrors is set, so a HostedCluster that does not use
+// the field gets no new condition.
+func setImageTagMirrorsSupportedCondition(hc *hyperv1.HostedCluster, controlPlaneOperatorImageLabels map[string]string) bool {
+	if len(hc.Spec.ImageTagMirrors) == 0 {
+		return meta.RemoveStatusCondition(&hc.Status.Conditions, string(hyperv1.ImageTagMirrorsSupported))
+	}
+	return meta.SetStatusCondition(&hc.Status.Conditions, imageTagMirrorsSupportedCondition(hc, controlPlaneOperatorImageLabels))
+}
+
+// imageTagMirrorsSupportedCondition reports whether the control plane operator image honors the
+// imageTagMirrors configured on the HostedCluster. The NodePool controller makes the same check
+// on the same label to decide whether to wait for the image tag mirrors ignition config.
+func imageTagMirrorsSupportedCondition(hc *hyperv1.HostedCluster, controlPlaneOperatorImageLabels map[string]string) metav1.Condition {
+	condition := metav1.Condition{
+		Type:               string(hyperv1.ImageTagMirrorsSupported),
+		ObservedGeneration: hc.Generation,
+		Status:             metav1.ConditionTrue,
+		Reason:             hyperv1.AsExpectedReason,
+		Message:            "The control plane operator supports image tag mirrors",
+	}
+
+	if _, supported := controlPlaneOperatorImageLabels[globalconfig.ControlPlaneOperatorSupportsImageTagMirrorsLabel]; supported {
+		return condition
+	}
+
+	condition.Status = metav1.ConditionFalse
+	condition.Reason = hyperv1.UnsupportedControlPlaneOperatorReason
+	condition.Message = "HostedCluster specifies imageTagMirrors but the control plane operator image does not support them, so nodes get no tag mirrors; upgrade the control plane release image"
 	return condition
 }
 

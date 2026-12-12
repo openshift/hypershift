@@ -6,6 +6,7 @@ import (
 
 	. "github.com/onsi/gomega"
 
+	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/capabilities"
 	"github.com/openshift/hypershift/support/releaseinfo"
@@ -364,4 +365,69 @@ func TestCommonRegistryProvider_Reconcile(t *testing.T) {
 		g.Expect(provider.ReleaseProvider.GetOpenShiftImageRegistryOverrides()).To(Equal(expected))
 		g.Expect(provider.MetadataProvider.GetOpenShiftImageRegistryOverrides()).To(Equal(expected))
 	})
+}
+
+func TestReconcileImageTagMirrors(t *testing.T) {
+	testCases := []struct {
+		name            string
+		existing        *configv1.ImageTagMirrorSet
+		imageTagMirrors []hyperv1.ImageTagMirror
+		expectedLabels  map[string]string
+		expectedSpec    configv1.ImageTagMirrorSetSpec
+	}{
+		{
+			name:     "When imageTagMirrors has several sources, it should keep the order of sources and mirrors",
+			existing: ImageTagMirrorSet(),
+			imageTagMirrors: []hyperv1.ImageTagMirror{
+				{Source: "quay.io/team", Mirrors: []string{"mirror-b.example.com/team", "mirror-a.example.com/team"}},
+				{Source: "*.example.org", Mirrors: []string{"mirror-a.example.com/example-org"}},
+			},
+			expectedLabels: map[string]string{"machineconfiguration.openshift.io/role": "worker"},
+			expectedSpec: configv1.ImageTagMirrorSetSpec{
+				ImageTagMirrors: []configv1.ImageTagMirrors{
+					{Source: "quay.io/team", Mirrors: []configv1.ImageMirror{"mirror-b.example.com/team", "mirror-a.example.com/team"}},
+					{Source: "*.example.org", Mirrors: []configv1.ImageMirror{"mirror-a.example.com/example-org"}},
+				},
+			},
+		},
+		{
+			name: "When the ImageTagMirrorSet already has other mirrors and labels, it should replace the mirrors and keep the labels",
+			existing: &configv1.ImageTagMirrorSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "cluster", Labels: map[string]string{"keep": "me"}},
+				Spec: configv1.ImageTagMirrorSetSpec{
+					ImageTagMirrors: []configv1.ImageTagMirrors{
+						{Source: "stale.example.com", Mirrors: []configv1.ImageMirror{"stale-mirror.example.com"}},
+					},
+				},
+			},
+			imageTagMirrors: []hyperv1.ImageTagMirror{
+				{Source: "quay.io/team", Mirrors: []string{"mirror-a.example.com/team"}},
+			},
+			expectedLabels: map[string]string{"keep": "me", "machineconfiguration.openshift.io/role": "worker"},
+			expectedSpec: configv1.ImageTagMirrorSetSpec{
+				ImageTagMirrors: []configv1.ImageTagMirrors{
+					{Source: "quay.io/team", Mirrors: []configv1.ImageMirror{"mirror-a.example.com/team"}},
+				},
+			},
+		},
+		{
+			name:            "When imageTagMirrors is empty, it should leave no mirrors",
+			existing:        ImageTagMirrorSet(),
+			imageTagMirrors: nil,
+			expectedLabels:  map[string]string{"machineconfiguration.openshift.io/role": "worker"},
+			expectedSpec:    configv1.ImageTagMirrorSetSpec{ImageTagMirrors: []configv1.ImageTagMirrors{}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+
+			ReconcileImageTagMirrors(tc.existing, tc.imageTagMirrors)
+
+			g.Expect(tc.existing.Name).To(Equal("cluster"))
+			g.Expect(tc.existing.Labels).To(Equal(tc.expectedLabels))
+			g.Expect(tc.existing.Spec).To(Equal(tc.expectedSpec))
+		})
+	}
 }

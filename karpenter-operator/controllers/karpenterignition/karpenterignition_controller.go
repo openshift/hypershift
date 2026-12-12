@@ -68,8 +68,11 @@ type KarpenterIgnitionReconciler struct {
 	VersionResolver         releaseinfo.VersionResolver
 	ImageMetadataProvider   imageregistry.ImageMetadataProvider
 	HypershiftOperatorImage string
-	IgnitionEndpoint        string
-	Namespace               string
+	// ControlPlaneOperatorImage is the control plane operator image that the
+	// hypershift-operator resolved for the HostedCluster and deployed.
+	ControlPlaneOperatorImage string
+	IgnitionEndpoint          string
+	Namespace                 string
 	upsert.CreateOrUpdateProvider
 }
 
@@ -771,7 +774,14 @@ func (r *KarpenterIgnitionReconciler) buildConfigGenerator(
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve RHEL stream for boot image: %w", err)
 	}
-	return nodepool.NewConfigGenerator(ctx, r.ManagementClient, hostedCluster, np, releaseImage, haproxyRawConfig, controlPlaneNamespace, sharedIngressEndpoint, resolvedRHELStream)
+	// Ask the image the hypershift-operator deployed, not one resolved here: hostedCluster is
+	// rebuilt from the HostedControlPlane and has no control plane operator image annotation,
+	// and this process has no control plane operator image overrides.
+	imageTagMirrorsSupported, err := nodepool.ControlPlaneOperatorImageSupportsImageTagMirrors(ctx, r.ManagementClient, hostedCluster, controlPlaneNamespace, r.ControlPlaneOperatorImage, r.ImageMetadataProvider)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve whether the control plane operator supports image tag mirrors: %w", err)
+	}
+	return nodepool.NewConfigGenerator(ctx, r.ManagementClient, hostedCluster, np, releaseImage, haproxyRawConfig, controlPlaneNamespace, sharedIngressEndpoint, resolvedRHELStream, imageTagMirrorsSupported)
 }
 
 // hostedClusterFromHCP creates a barebones in-memory HostedCluster from a HostedControlPlane.
@@ -804,6 +814,7 @@ func hostedClusterFromHCP(hcp *hyperv1.HostedControlPlane, ignitionEndpoint stri
 			Configuration:         hcp.Spec.Configuration,
 			AdditionalTrustBundle: hcp.Spec.AdditionalTrustBundle,
 			ImageContentSources:   hcp.Spec.ImageContentSources,
+			ImageTagMirrors:       hcp.Spec.ImageTagMirrors,
 			Capabilities:          hcp.Spec.Capabilities,
 			AutoNode:              hcp.Spec.AutoNode,
 		},

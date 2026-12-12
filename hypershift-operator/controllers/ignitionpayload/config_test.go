@@ -29,6 +29,19 @@ spec:
 `, name)
 }
 
+func itms() string {
+	return `apiVersion: config.openshift.io/v1
+kind: ImageTagMirrorSet
+metadata:
+  name: cluster
+spec:
+  imageTagMirrors:
+  - mirrors:
+    - mirror.example.com/team
+    source: quay.io/team
+`
+}
+
 func cfgMap(ns, name, cfg string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
@@ -70,6 +83,58 @@ func TestResolveAndValidate(t *testing.T) {
 		got2, err := resolveAndValidate(ctx, c, c, cr2)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(got2.RolloutManifests).To(Equal(got.RolloutManifests))
+	})
+
+	t.Run("When the image tag mirrors core config holds an ImageTagMirrorSet, it should be part of the rollout manifests", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+
+		itmsConfig := cfgMap("hcp", "ignition-config-40-image-tag-mirrors", itms())
+		itmsConfig.Labels = map[string]string{coreIgnitionConfigLabel: "true"}
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(
+			cfgMap("hcp", "core-fips", mc("00-core-fips")),
+			itmsConfig,
+		).Build()
+		cr := &hyperv1.IgnitionPayload{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "hcp", Name: "np-1"},
+			Spec: hyperv1.IgnitionPayloadSpec{
+				RolloutConfigMaps: []hyperv1.ConfigMapReference{{Name: "core-fips"}, {Name: "ignition-config-40-image-tag-mirrors"}},
+			},
+		}
+
+		got, err := resolveAndValidate(ctx, c, c, cr)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(got.RolloutManifests).To(ContainSubstring("kind: ImageTagMirrorSet"))
+		g.Expect(got.RolloutManifests).To(ContainSubstring("mirror.example.com/team"))
+		g.Expect(got.RolloutManifests).To(ContainSubstring("00-core-fips"))
+	})
+
+	t.Run("When a user config holds an ImageTagMirrorSet, it should fail validation", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+
+		// Neither a user copy, nor a ConfigMap that only borrows the core label or the core
+		// name, may bring an ImageTagMirrorSet in.
+		labelOnly := cfgMap("hcp", "user-b", itms())
+		labelOnly.Labels = map[string]string{coreIgnitionConfigLabel: "true"}
+		for _, cm := range []*corev1.ConfigMap{
+			cfgMap("hcp", "user-a", itms()),
+			labelOnly,
+			cfgMap("hcp", "ignition-config-40-image-tag-mirrors", itms()),
+		} {
+			c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(cm).Build()
+			cr := &hyperv1.IgnitionPayload{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "hcp", Name: "np-1"},
+				Spec: hyperv1.IgnitionPayloadSpec{
+					RolloutConfigMaps: []hyperv1.ConfigMapReference{{Name: cm.Name}},
+				},
+			}
+
+			_, err := resolveAndValidate(ctx, c, c, cr)
+			g.Expect(err).To(HaveOccurred(), "configmap %s", cm.Name)
+			g.Expect(err.Error()).To(ContainSubstring("unsupported config type: *v1.ImageTagMirrorSet"))
+			g.Expect(err.Error()).To(ContainSubstring(cm.Name)) // names the source ConfigMap
+		}
 	})
 
 	t.Run("an invalid manifest fails validation and names the source ConfigMap", func(t *testing.T) {
