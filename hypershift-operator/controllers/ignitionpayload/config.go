@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	cpomanifests "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/backwardcompat"
 
@@ -31,6 +32,10 @@ import (
 // configDataKey is the ConfigMap data key under which an ignition config-map
 // payload is stored. Matches the NodePool controller's TokenSecretConfigKey.
 const configDataKey = "config"
+
+// coreIgnitionConfigLabel marks the ConfigMaps that the control plane operator writes for every
+// NodePool of a HostedCluster. Matches the NodePool controller's nodePoolCoreIgnitionConfigLabel.
+const coreIgnitionConfigLabel = "hypershift.openshift.io/core-ignition-config"
 
 // ResolvedConfig is the validated, deterministic output of reading a CR's ConfigMaps.
 type ResolvedConfig struct {
@@ -112,7 +117,7 @@ func parse(configs []corev1.ConfigMap) (string, error) {
 				continue
 			}
 			if len(manifestRaw) != 0 && strings.TrimSpace(string(manifestRaw)) != "" {
-				manifest, err := defaultAndValidateConfigManifest(manifestRaw)
+				manifest, err := defaultAndValidateConfigManifest(manifestRaw, isImageTagMirrorsCoreConfig(&config))
 				if err != nil {
 					errors = append(errors, fmt.Errorf("configmap %q yaml document failed validation: %w", config.Name, err))
 					continue
@@ -130,9 +135,20 @@ func parse(configs []corev1.ConfigMap) (string, error) {
 	return strings.Join(allConfigPlainText, "\n---\n"), utilerrors.NewAggregate(errors)
 }
 
+// isImageTagMirrorsCoreConfig reports whether config is the core ignition config that the control
+// plane operator writes from the HostedCluster's imageTagMirrors. Copied user configs are named
+// with a reserved prefix, so they cannot take this name.
+func isImageTagMirrorsCoreConfig(config *corev1.ConfigMap) bool {
+	return config.Name == cpomanifests.ImageTagMirrorsIgnitionConfig(config.Namespace).Name &&
+		config.Labels[coreIgnitionConfigLabel] == "true"
+}
+
 // defaultAndValidateConfigManifest validates that a manifest is an MCO-consumable supported
 // API and defaults core labels/selectors. Ported from the NodePool ConfigGenerator.
-func defaultAndValidateConfigManifest(manifest []byte) ([]byte, error) {
+// An ImageTagMirrorSet applies to the whole cluster, so it is only accepted when
+// allowImageTagMirrorSet is true, which is the case for the core config generated from the
+// HostedCluster's imageTagMirrors. It stays unsupported in user configs.
+func defaultAndValidateConfigManifest(manifest []byte, allowImageTagMirrorSet bool) ([]byte, error) {
 	scheme := runtime.NewScheme()
 	_ = mcfgv1.Install(scheme)
 	_ = v1alpha1.Install(scheme)
@@ -163,6 +179,10 @@ func defaultAndValidateConfigManifest(manifest []byte) ([]byte, error) {
 		}
 	case *v1alpha1.ImageContentSourcePolicy:
 	case *configv1.ImageDigestMirrorSet:
+	case *configv1.ImageTagMirrorSet:
+		if !allowImageTagMirrorSet {
+			return nil, fmt.Errorf("unsupported config type: %T", obj)
+		}
 	case *configv1.ClusterImagePolicy:
 	case *mcfgv1.KubeletConfig:
 		obj.Spec.MachineConfigPoolSelector = &metav1.LabelSelector{

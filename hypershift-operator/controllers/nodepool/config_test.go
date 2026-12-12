@@ -147,12 +147,52 @@ spec:
 	}
 	kubeconfig := withKubeconfig(hostedCluster)
 
+	hostedClusterWithTagMirrors := hostedCluster.DeepCopy()
+	hostedClusterWithTagMirrors.Spec.ImageTagMirrors = []hyperv1.ImageTagMirror{
+		{Source: "quay.io/team", Mirrors: []string{"mirror-b.example.com/team", "mirror-a.example.com/team"}},
+	}
+	// imageTagMirrorSet is what the control plane operator stores in the image tag mirrors core config.
+	imageTagMirrorSet := `apiVersion: config.openshift.io/v1
+kind: ImageTagMirrorSet
+metadata:
+  labels:
+    machineconfiguration.openshift.io/role: worker
+  name: cluster
+spec:
+  imageTagMirrors:
+  - mirrors:
+    - mirror-b.example.com/team
+    - mirror-a.example.com/team
+    source: quay.io/team
+status: {}
+`
+	imageTagMirrorsCoreConfig := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      cpomanifests.ImageTagMirrorsIgnitionConfig("test-test").Name,
+			Namespace: "test-test",
+			Labels: map[string]string{
+				nodePoolCoreIgnitionConfigLabel: "true",
+			},
+		},
+		Data: map[string]string{
+			TokenSecretConfigKey: imageTagMirrorSet,
+		},
+	}
+	releaseImage418 := &releaseinfo.ReleaseImage{
+		ImageStream: &imageapi.ImageStream{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "4.18.0",
+			},
+		},
+	}
+
 	testCases := []struct {
 		name                       string
 		nodePool                   *hyperv1.NodePool
 		releaseImage               *releaseinfo.ReleaseImage
 		hostedCluster              *hyperv1.HostedCluster
 		config                     []crclient.Object
+		imageTagMirrorsSupported   bool
 		expectedMCORawConfig       string
 		expectedGlobalConfig       string
 		client                     bool
@@ -176,6 +216,84 @@ spec:
 			hostedCluster: hostedCluster,
 			client:        true,
 			error:         nil,
+		},
+		{
+			// Same hashes as the case above: supporting image tag mirrors must not roll out
+			// the NodePools of a HostedCluster that does not set them.
+			name:                       "When imageTagMirrors is not set and the control plane operator supports them, it should keep the hash unchanged",
+			expectedHash:               "83935368",
+			expectedHashWithoutVersion: "0db5756d",
+			expectedGlobalConfig:       expectedGlobalConfigString,
+			nodePool:                   &hyperv1.NodePool{},
+			releaseImage:               releaseImage418,
+			hostedCluster:              hostedCluster,
+			imageTagMirrorsSupported:   true,
+			client:                     true,
+		},
+		{
+			// Same hashes again: an older control plane operator never writes the image tag
+			// mirrors config, so the NodePool must neither wait for it nor change.
+			name:                       "When imageTagMirrors is set and the control plane operator does not support them, it should not wait for their config and keep the hash unchanged",
+			expectedHash:               "83935368",
+			expectedHashWithoutVersion: "0db5756d",
+			expectedGlobalConfig:       expectedGlobalConfigString,
+			nodePool:                   &hyperv1.NodePool{},
+			releaseImage:               releaseImage418,
+			hostedCluster:              hostedClusterWithTagMirrors,
+			imageTagMirrorsSupported:   false,
+			client:                     true,
+		},
+		{
+			name:                       "When imageTagMirrors is set and the control plane operator supports them, it should add the ImageTagMirrorSet to mcoRawConfig",
+			expectedHash:               "ddb31f72",
+			expectedHashWithoutVersion: "70f07ae7",
+			expectedGlobalConfig:       expectedGlobalConfigString,
+			nodePool:                   &hyperv1.NodePool{},
+			releaseImage:               releaseImage418,
+			hostedCluster:              hostedClusterWithTagMirrors,
+			config:                     []crclient.Object{imageTagMirrorsCoreConfig},
+			imageTagMirrorsSupported:   true,
+			expectedMCORawConfig:       imageTagMirrorSet,
+			client:                     true,
+		},
+		{
+			name:                     "When imageTagMirrors is set and supported but their config is not there yet, it should fail",
+			nodePool:                 &hyperv1.NodePool{},
+			releaseImage:             releaseImage418,
+			hostedCluster:            hostedClusterWithTagMirrors,
+			imageTagMirrorsSupported: true,
+			client:                   true,
+			error:                    &MissingCoreConfigError{Expected: 4, Got: 3},
+		},
+		{
+			name: "When a NodePool config holds an ImageTagMirrorSet, it should fail",
+			nodePool: &hyperv1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "test",
+				},
+				Spec: hyperv1.NodePoolSpec{
+					Config: []corev1.LocalObjectReference{
+						{
+							Name: "config-1",
+						},
+					},
+				},
+			},
+			config: []crclient.Object{
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "config-1",
+						Namespace: "test",
+					},
+					Data: map[string]string{
+						TokenSecretConfigKey: imageTagMirrorSet,
+					},
+				},
+			},
+			releaseImage:  releaseImage418,
+			hostedCluster: hostedCluster,
+			client:        true,
+			error:         fmt.Errorf("configmap \"config-1\" yaml document failed validation: unsupported config type: *v1.ImageTagMirrorSet"),
 		},
 		{
 			name:          "When client is missing it should return an error",
@@ -490,7 +608,7 @@ spec:
 					resolvedStream = s
 				}
 			}
-			cg, err := NewConfigGenerator(t.Context(), client, tc.hostedCluster, tc.nodePool, tc.releaseImage, "", "test-test", hyperv1.APIEndpoint{}, resolvedStream)
+			cg, err := NewConfigGenerator(t.Context(), client, tc.hostedCluster, tc.nodePool, tc.releaseImage, "", "test-test", hyperv1.APIEndpoint{}, resolvedStream, tc.imageTagMirrorsSupported)
 			if tc.error != nil {
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(Equal(tc.error.Error()))
@@ -2215,13 +2333,90 @@ func TestMissingCoreConfigError(t *testing.T) {
 func TestGetCoreConfigs(t *testing.T) {
 	namespace := "test"
 	testCases := []struct {
-		name                   string
-		hostedCluster          *hyperv1.HostedCluster
-		haproxyRawConfig       string
-		existingConfigMaps     []crclient.Object
-		expectedConfigMapCount int
-		expectedError          error
+		name                     string
+		hostedCluster            *hyperv1.HostedCluster
+		haproxyRawConfig         string
+		imageTagMirrorsSupported bool
+		existingConfigMaps       []crclient.Object
+		expectedConfigMapCount   int
+		expectedError            error
 	}{
+		{
+			name: "When there are ImageTagMirrors in HC and the control plane operator supports them it should return 4 core configs",
+			hostedCluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					ImageTagMirrors: []hyperv1.ImageTagMirror{{Source: "test", Mirrors: []string{"mirror"}}},
+				},
+			},
+			imageTagMirrorsSupported: true,
+			existingConfigMaps: []crclient.Object{
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config1", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config2", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config3", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config4", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+			},
+			expectedConfigMapCount: 4,
+		},
+		{
+			name: "When there are ImageTagMirrors in HC and the control plane operator supports them but the config is missing it should fail",
+			hostedCluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					ImageTagMirrors: []hyperv1.ImageTagMirror{{Source: "test", Mirrors: []string{"mirror"}}},
+				},
+			},
+			imageTagMirrorsSupported: true,
+			existingConfigMaps: []crclient.Object{
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config1", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config2", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config3", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+			},
+			expectedConfigMapCount: 3,
+			expectedError:          &MissingCoreConfigError{Got: 3, Expected: 4},
+		},
+		{
+			name: "When there are ImageTagMirrors in HC and the control plane operator does not support them it should return 3 core configs",
+			hostedCluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					ImageTagMirrors: []hyperv1.ImageTagMirror{{Source: "test", Mirrors: []string{"mirror"}}},
+				},
+			},
+			imageTagMirrorsSupported: false,
+			existingConfigMaps: []crclient.Object{
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config1", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config2", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config3", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+			},
+			expectedConfigMapCount: 3,
+		},
+		{
+			name: "When there are ImageContentSources and ImageTagMirrors in HC it should return 5 core configs",
+			hostedCluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					ImageContentSources: []hyperv1.ImageContentSource{{Source: "test"}},
+					ImageTagMirrors:     []hyperv1.ImageTagMirror{{Source: "test", Mirrors: []string{"mirror"}}},
+				},
+			},
+			imageTagMirrorsSupported: true,
+			existingConfigMaps: []crclient.Object{
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config1", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config2", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config3", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config4", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config5", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+			},
+			expectedConfigMapCount: 5,
+		},
+		{
+			name:                     "When there are no ImageTagMirrors in HC and the control plane operator supports them it should still return 3 core configs",
+			hostedCluster:            &hyperv1.HostedCluster{},
+			imageTagMirrorsSupported: true,
+			existingConfigMaps: []crclient.Object{
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config1", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config2", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "config3", Namespace: namespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}}},
+			},
+			expectedConfigMapCount: 3,
+		},
 		{
 			name:          "When there are 3 core configs it should return them",
 			hostedCluster: &hyperv1.HostedCluster{},
@@ -2278,9 +2473,10 @@ func TestGetCoreConfigs(t *testing.T) {
 
 			fakeClient := fake.NewClientBuilder().WithObjects(tc.existingConfigMaps...).Build()
 			cg := &ConfigGenerator{
-				Client:                fakeClient,
-				hostedCluster:         tc.hostedCluster,
-				controlplaneNamespace: namespace,
+				Client:                   fakeClient,
+				hostedCluster:            tc.hostedCluster,
+				controlplaneNamespace:    namespace,
+				imageTagMirrorsSupported: tc.imageTagMirrorsSupported,
 				rolloutConfig: &rolloutConfig{
 					haproxyRawConfig: tc.haproxyRawConfig,
 				},
@@ -2414,12 +2610,37 @@ func TestGetUserConfigs(t *testing.T) {
 }
 
 func TestDefaultAndValidateConfigManifest(t *testing.T) {
+	imageTagMirrorSet := []byte(`
+apiVersion: config.openshift.io/v1
+kind: ImageTagMirrorSet
+metadata:
+  labels:
+    machineconfiguration.openshift.io/role: worker
+  name: cluster
+spec:
+  imageTagMirrors:
+  - mirrors:
+    - mirror.example.com/team
+    source: quay.io/team
+`)
 	testCases := []struct {
-		name           string
-		input          []byte
-		expectedOutput []byte
-		error          error
+		name                   string
+		input                  []byte
+		allowImageTagMirrorSet bool
+		expectedOutput         []byte
+		error                  error
 	}{
+		{
+			name:                   "When an ImageTagMirrorSet is provided and allowed, it should return it unchanged",
+			input:                  imageTagMirrorSet,
+			allowImageTagMirrorSet: true,
+			expectedOutput:         imageTagMirrorSet,
+		},
+		{
+			name:  "When an ImageTagMirrorSet is provided and not allowed, it should fail with unsupported type",
+			input: imageTagMirrorSet,
+			error: fmt.Errorf("unsupported config type: *v1.ImageTagMirrorSet"),
+		},
 		{
 			name: "When a valid MachineConfig is provided, it should return the defaulted config",
 			input: []byte(`
@@ -2476,7 +2697,7 @@ spec:
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			cg := &ConfigGenerator{}
-			output, err := cg.defaultAndValidateConfigManifest(tc.input)
+			output, err := cg.defaultAndValidateConfigManifest(tc.input, tc.allowImageTagMirrorSet)
 			if tc.error != nil {
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(ContainSubstring(tc.error.Error()))

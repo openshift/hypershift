@@ -20,6 +20,12 @@ import (
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// ControlPlaneOperatorSupportsImageTagMirrorsLabel is set on control plane operator images that
+// reconcile the HostedControlPlane's imageTagMirrors into the hosted cluster and into the core
+// ignition config of its NodePools. The hypershift-operator only expects that config from an image
+// that carries the label.
+const ControlPlaneOperatorSupportsImageTagMirrorsLabel = "io.openshift.hypershift.control-plane-operator-supports-image-tag-mirrors"
+
 func ImageContentSourcePolicy() *operatorv1alpha1.ImageContentSourcePolicy {
 	return &operatorv1alpha1.ImageContentSourcePolicy{
 		TypeMeta: metav1.TypeMeta{
@@ -84,6 +90,41 @@ func ReconcileImageDigestMirrors(idms *configv1.ImageDigestMirrorSet, hcp *hyper
 		})
 	}
 	return nil
+}
+
+// ImageTagMirrorSet returns the ImageTagMirrorSet that carries the HostedCluster's imageTagMirrors.
+func ImageTagMirrorSet() *configv1.ImageTagMirrorSet {
+	return &configv1.ImageTagMirrorSet{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "ImageTagMirrorSet",
+			APIVersion: configv1.GroupVersion.String(),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "cluster",
+		},
+	}
+}
+
+// ReconcileImageTagMirrors reconciles the imageTagMirrors of an HCP spec into an ImageTagMirrorSet.
+// Mirrors keep their order, which is the order nodes try them in.
+func ReconcileImageTagMirrors(itms *configv1.ImageTagMirrorSet, imageTagMirrors []hyperv1.ImageTagMirror) {
+	if itms.Labels == nil {
+		itms.Labels = map[string]string{}
+	}
+
+	itms.Labels["machineconfiguration.openshift.io/role"] = "worker"
+	itms.Spec.ImageTagMirrors = make([]configv1.ImageTagMirrors, 0, len(imageTagMirrors))
+	for _, tagMirror := range imageTagMirrors {
+		mirrors := make([]configv1.ImageMirror, 0, len(tagMirror.Mirrors))
+		for _, mirror := range tagMirror.Mirrors {
+			mirrors = append(mirrors, configv1.ImageMirror(mirror))
+		}
+
+		itms.Spec.ImageTagMirrors = append(itms.Spec.ImageTagMirrors, configv1.ImageTagMirrors{
+			Source:  tagMirror.Source,
+			Mirrors: mirrors,
+		})
+	}
 }
 
 // GetAllImageRegistryMirrors returns any image registry mirrors from any ImageDigestMirrorSet or ImageContentSourcePolicy

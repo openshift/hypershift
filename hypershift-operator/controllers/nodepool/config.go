@@ -55,6 +55,10 @@ type ConfigGenerator struct {
 	// This field is intentionally outside rolloutConfig because it does not
 	// participate in the config hash that drives rollouts.
 	resolvedRHELStreamForBootImage string
+	// imageTagMirrorsSupported reports whether the control plane operator of the HostedCluster
+	// writes the core ignition config that carries hostedCluster.spec.imageTagMirrors.
+	// It is not part of the rollout hash itself: it only decides whether that config is expected.
+	imageTagMirrorsSupported bool
 	*rolloutConfig
 }
 
@@ -100,7 +104,8 @@ type rolloutConfig struct {
 }
 
 // NewConfigGenerator is the contract to create a new ConfigGenerator.
-func NewConfigGenerator(ctx context.Context, client client.Client, hostedCluster *hyperv1.HostedCluster, nodePool *hyperv1.NodePool, releaseImage *releaseinfo.ReleaseImage, haproxyRawConfig string, controlPlaneNamespace string, sharedIngressWorkerAPIEndpoint hyperv1.APIEndpoint, resolvedRHELStream string) (*ConfigGenerator, error) {
+// imageTagMirrorsSupported must be the result of ControlPlaneOperatorSupportsImageTagMirrors for the hostedCluster.
+func NewConfigGenerator(ctx context.Context, client client.Client, hostedCluster *hyperv1.HostedCluster, nodePool *hyperv1.NodePool, releaseImage *releaseinfo.ReleaseImage, haproxyRawConfig string, controlPlaneNamespace string, sharedIngressWorkerAPIEndpoint hyperv1.APIEndpoint, resolvedRHELStream string, imageTagMirrorsSupported bool) (*ConfigGenerator, error) {
 	if client == nil {
 		return nil, fmt.Errorf("client can't be nil")
 	}
@@ -153,6 +158,7 @@ func NewConfigGenerator(ctx context.Context, client client.Client, hostedCluster
 		nodePool:                       nodePool,
 		controlplaneNamespace:          controlPlaneNamespace,
 		resolvedRHELStreamForBootImage: resolvedRHELStream,
+		imageTagMirrorsSupported:       imageTagMirrorsSupported,
 		rolloutConfig: &rolloutConfig{
 			releaseImage:        releaseImage,
 			pullSecretName:      hostedCluster.Spec.PullSecret.Name,
@@ -332,12 +338,20 @@ func (cg *ConfigGenerator) getUserConfigs(ctx context.Context) ([]corev1.ConfigM
 // getCoreConfigs returns a slice with all the configMaps containing MachineConfigs managed by the CPO
 // and necessary for the node pool to function.
 func (cg *ConfigGenerator) getCoreConfigs(ctx context.Context) ([]corev1.ConfigMap, error) {
-	// Generic core config resources: fips, ssh, haproxy for old cpo releases and optionally ImageContentSources.
+	// Generic core config resources: fips, ssh, haproxy for old cpo releases and optionally ImageContentSources
+	// and ImageTagMirrors.
 	// TODO (alberto): consider moving the expectedCoreConfigResources check
 	// into the token Secret controller so we don't block Machine infra creation on this.
 	expectedCoreConfigResources := 3
 	if len(cg.hostedCluster.Spec.ImageContentSources) > 0 {
 		// additional core config resource created when image content source specified.
+		expectedCoreConfigResources += 1
+	}
+	if len(cg.hostedCluster.Spec.ImageTagMirrors) > 0 && cg.imageTagMirrorsSupported {
+		// additional core config resource created when image tag mirrors are specified.
+		// A control plane operator that predates image tag mirrors never creates it, so
+		// it is only expected from one that supports them. Otherwise the NodePool would
+		// wait for it forever.
 		expectedCoreConfigResources += 1
 	}
 	if cg.haproxyRawConfig != "" {
@@ -404,7 +418,7 @@ func (cg *ConfigGenerator) doParse(configs []corev1.ConfigMap, managementSideCon
 				continue
 			}
 			if len(manifestRaw) != 0 && strings.TrimSpace(string(manifestRaw)) != "" {
-				manifest, err := cg.defaultAndValidateConfigManifest(manifestRaw)
+				manifest, err := cg.defaultAndValidateConfigManifest(manifestRaw, cg.isImageTagMirrorsCoreConfig(&config))
 				if err != nil {
 					errors = append(errors, fmt.Errorf("configmap %q yaml document failed validation: %w", config.Name, err))
 					continue
@@ -423,9 +437,20 @@ func (cg *ConfigGenerator) doParse(configs []corev1.ConfigMap, managementSideCon
 	return strings.Join(allConfigPlainText, "\n---\n"), utilerrors.NewAggregate(errors)
 }
 
+// isImageTagMirrorsCoreConfig reports whether config is the core ignition config that the control plane
+// operator writes from the HostedCluster's imageTagMirrors.
+func (cg *ConfigGenerator) isImageTagMirrorsCoreConfig(config *corev1.ConfigMap) bool {
+	return config.Namespace == cg.controlplaneNamespace &&
+		config.Name == cpomanifests.ImageTagMirrorsIgnitionConfig(cg.controlplaneNamespace).Name &&
+		config.Labels[nodePoolCoreIgnitionConfigLabel] == "true"
+}
+
 // defaultAndValidateConfigManifest validates a manifest is a MCO consumabled supported API
 // and default core labels.
-func (cg *ConfigGenerator) defaultAndValidateConfigManifest(manifest []byte) ([]byte, error) {
+// An ImageTagMirrorSet applies to the whole cluster, so it is only accepted when allowImageTagMirrorSet
+// is true, which is the case for the core config generated from the HostedCluster's imageTagMirrors.
+// It stays unsupported in the configs referenced by NodePool.spec.config.
+func (cg *ConfigGenerator) defaultAndValidateConfigManifest(manifest []byte, allowImageTagMirrorSet bool) ([]byte, error) {
 	scheme := runtime.NewScheme()
 	_ = mcfgv1.Install(scheme)
 	_ = v1alpha1.Install(scheme)
@@ -456,6 +481,10 @@ func (cg *ConfigGenerator) defaultAndValidateConfigManifest(manifest []byte) ([]
 		}
 	case *v1alpha1.ImageContentSourcePolicy:
 	case *configv1.ImageDigestMirrorSet:
+	case *configv1.ImageTagMirrorSet:
+		if !allowImageTagMirrorSet {
+			return nil, fmt.Errorf("unsupported config type: %T", obj)
+		}
 	case *configv1.ClusterImagePolicy:
 	case *mcfgv1.KubeletConfig:
 		obj.Spec.MachineConfigPoolSelector = &metav1.LabelSelector{

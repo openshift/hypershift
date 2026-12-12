@@ -2668,6 +2668,11 @@ func (r *HostedControlPlaneReconciler) reconcileCoreIgnitionConfig(ctx context.C
 		return fmt.Errorf("failed to reconcile ssh key ignition config: %w", err)
 	}
 
+	// Reconcile the imageTagMirrorSet configmap before the imageDigestMirrorSet one, whose handling returns early.
+	if err := r.reconcileImageTagMirrorsIgnitionConfig(ctx, hcp, p, createOrUpdate); err != nil {
+		return err
+	}
+
 	// Ensure the imageDigestMirrorSet configmap has been removed if no longer needed
 	imageContentPolicyIgnitionConfig := manifests.ImageContentPolicyIgnitionConfig(hcp.GetNamespace())
 	if !p.HasImageMirrorPolicies {
@@ -2692,6 +2697,29 @@ func (r *HostedControlPlaneReconciler) reconcileCoreIgnitionConfig(ctx context.C
 		return fmt.Errorf("failed to reconcile image content source policy ignition config: %w", err)
 	}
 
+	return nil
+}
+
+// reconcileImageTagMirrorsIgnitionConfig keeps the core ignition configmap that carries the ImageTagMirrorSet
+// in step with the HostedControlPlane's imageTagMirrors: it exists only while the field has entries.
+// The NodePool controller counts the core ignition configmaps it expects, so the configmap must not exist
+// for a HostedControlPlane that does not set the field.
+func (r *HostedControlPlaneReconciler) reconcileImageTagMirrorsIgnitionConfig(ctx context.Context, hcp *hyperv1.HostedControlPlane, p *ignition.IgnitionConfigParams, createOrUpdate upsert.CreateOrUpdateFN) error {
+	imageTagMirrorsIgnitionConfig := manifests.ImageTagMirrorsIgnitionConfig(hcp.GetNamespace())
+	if !p.HasImageTagMirrors {
+		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, imageTagMirrorsIgnitionConfig); err != nil {
+			return fmt.Errorf("failed to delete image tag mirrors ignition config: %w", err)
+		}
+		return nil
+	}
+
+	imageTagMirrorSet := globalconfig.ImageTagMirrorSet()
+	globalconfig.ReconcileImageTagMirrors(imageTagMirrorSet, hcp.Spec.ImageTagMirrors)
+	if _, err := createOrUpdate(ctx, r, imageTagMirrorsIgnitionConfig, func() error {
+		return ignition.ReconcileImageTagMirrorsIgnitionConfig(imageTagMirrorsIgnitionConfig, p.OwnerRef, imageTagMirrorSet)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile image tag mirrors ignition config: %w", err)
+	}
 	return nil
 }
 

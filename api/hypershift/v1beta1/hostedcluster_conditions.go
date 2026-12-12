@@ -355,6 +355,15 @@ const (
 	// ignored. Upgrading the control plane release image resolves it; the
 	// HostedCluster keeps reconciling in the meantime.
 	DeterministicLBIPSupported ConditionType = "DeterministicLBIPSupported"
+
+	// ImageTagMirrorsSupported indicates whether the HostedCluster's
+	// imageTagMirrors are honored by the control plane operator image in use.
+	// A False condition means the HostedCluster sets imageTagMirrors and the
+	// control plane operator image predates them, so the field is ignored and
+	// nodes get no tag mirrors. Upgrading the control plane release image
+	// resolves it, and rolls out all NodePools to apply the mirrors; the
+	// HostedCluster keeps reconciling in the meantime.
+	ImageTagMirrorsSupported ConditionType = "ImageTagMirrorsSupported"
 )
 
 // Reasons.
@@ -373,8 +382,9 @@ const (
 	WaitingForGracePeriodReason        = "WaitingForGracePeriod"
 	BlockedReason                      = "Blocked"
 	// UnsupportedControlPlaneOperatorReason is used with the
-	// DeterministicLBIPSupported condition when the control plane operator image
-	// does not implement a feature the HostedCluster has configured.
+	// DeterministicLBIPSupported and ImageTagMirrorsSupported conditions when the
+	// control plane operator image does not implement a feature the HostedCluster
+	// has configured.
 	UnsupportedControlPlaneOperatorReason = "UnsupportedControlPlaneOperator"
 
 	InfraStatusFailureReason           = "InfraStatusFailure"

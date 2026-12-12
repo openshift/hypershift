@@ -47,6 +47,7 @@ import (
 	fakecapabilities "github.com/openshift/hypershift/support/capabilities/fake"
 	"github.com/openshift/hypershift/support/config"
 	controlplanecomponent "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/globalconfig"
 	"github.com/openshift/hypershift/support/imageregistry"
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/metrics"
@@ -495,7 +496,18 @@ func TestReconcileWhenPullSecretMissingAndNodePoolListFails(t *testing.T) {
 		"When NodePool list fails during pull secret recovery it should default to keeping the autoscaler enabled")
 }
 
-func TestReconcileHostedControlPlaneAdditionalTrustBundle(t *testing.T) {
+func TestReconcileHostedControlPlane(t *testing.T) {
+	t.Parallel()
+	t.Run("When the HostedCluster has an additional trust bundle, it should reconcile it on the HostedControlPlane", testReconcileHostedControlPlaneAdditionalTrustBundle)
+	t.Run("When the HostedCluster has image tag mirrors, it should reconcile them on the HostedControlPlane", testReconcileHostedControlPlaneImageTagMirrors)
+	t.Run("When the HostedCluster has api.openshift.com labels, it should sync them to the HostedControlPlane", testReconcileHostedControlPlaneLabelSync)
+	t.Run("When the HostedCluster release changes, it should reconcile the upgrade on the HostedControlPlane", testReconcileHostedControlPlaneUpgrades)
+	t.Run("When the HostedCluster has API networking, it should reconcile it on the HostedControlPlane", testReconcileHostedControlPlaneAPINetwork)
+	t.Run("When the HostedCluster has a cluster configuration, it should reconcile it on the HostedControlPlane", testReconcileHostedControlPlaneConfiguration)
+	t.Run("When the HostedCluster has monitoring settings, it should reconcile them on the HostedControlPlane", testReconcileHostedControlPlaneMonitoring)
+}
+
+func testReconcileHostedControlPlaneAdditionalTrustBundle(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name                          string
@@ -553,7 +565,68 @@ func TestReconcileHostedControlPlaneAdditionalTrustBundle(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneLabelSync(t *testing.T) {
+func testReconcileHostedControlPlaneImageTagMirrors(t *testing.T) {
+	t.Parallel()
+	tagMirrors := []hyperv1.ImageTagMirror{
+		{Source: "quay.io/team", Mirrors: []string{"mirror-b.example.com/team", "mirror-a.example.com/team"}},
+	}
+	tests := []struct {
+		name                    string
+		cluster                 hyperv1.HostedCluster
+		controlPlane            hyperv1.HostedControlPlane
+		expectedImageTagMirrors []hyperv1.ImageTagMirror
+	}{
+		{
+			name:                    "When no image tag mirrors are set it should not set them on HCP",
+			cluster:                 hyperv1.HostedCluster{},
+			controlPlane:            hyperv1.HostedControlPlane{},
+			expectedImageTagMirrors: nil,
+		},
+		{
+			name: "When image tag mirrors are set it should copy them to HCP",
+			cluster: hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{ImageTagMirrors: tagMirrors},
+			},
+			controlPlane:            hyperv1.HostedControlPlane{},
+			expectedImageTagMirrors: tagMirrors,
+		},
+		{
+			name: "When image tag mirrors change it should replace them on HCP",
+			cluster: hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{ImageTagMirrors: tagMirrors},
+			},
+			controlPlane: hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{
+					ImageTagMirrors: []hyperv1.ImageTagMirror{{Source: "stale.example.com", Mirrors: []string{"stale-mirror.example.com"}}},
+				},
+			},
+			expectedImageTagMirrors: tagMirrors,
+		},
+		{
+			name:    "When image tag mirrors are removed it should clear them on HCP",
+			cluster: hyperv1.HostedCluster{},
+			controlPlane: hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{ImageTagMirrors: tagMirrors},
+			},
+			expectedImageTagMirrors: nil,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			updated := test.controlPlane.DeepCopy()
+			err := reconcileHostedControlPlane(updated, &test.cluster, true, true, func() (map[string]string, error) { return nil, nil })
+			if err != nil {
+				t.Error(err)
+			}
+			if !equality.Semantic.DeepEqual(test.expectedImageTagMirrors, updated.Spec.ImageTagMirrors) {
+				t.Error(cmp.Diff(test.expectedImageTagMirrors, updated.Spec.ImageTagMirrors))
+			}
+		})
+	}
+}
+
+func testReconcileHostedControlPlaneLabelSync(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name           string
@@ -611,7 +684,7 @@ func TestReconcileHostedControlPlaneLabelSync(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneUpgrades(t *testing.T) {
+func testReconcileHostedControlPlaneUpgrades(t *testing.T) {
 	t.Parallel()
 	// TODO: the spec/status comparison of control plane is a weak check; the
 	// conditions should give us more information about e.g. whether that
@@ -799,7 +872,7 @@ func TestComputeHostedClusterAvailability(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneAPINetwork(t *testing.T) {
+func testReconcileHostedControlPlaneAPINetwork(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name                        string
@@ -860,7 +933,7 @@ func TestReconcileHostedControlPlaneAPINetwork(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
+func testReconcileHostedControlPlaneConfiguration(t *testing.T) {
 	t.Parallel()
 	idp := configv1.IdentityProvider{
 		Name: "htpasswd",
@@ -911,7 +984,7 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 	}
 }
 
-func TestReconcileHostedControlPlaneMonitoring(t *testing.T) {
+func testReconcileHostedControlPlaneMonitoring(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -12886,6 +12959,139 @@ func TestDeterministicLBIPSupportedCondition(t *testing.T) {
 			g.Expect(condition.Status).To(Equal(tt.expectedStatus))
 			g.Expect(condition.Reason).To(Equal(tt.expectedReason))
 			g.Expect(condition.ObservedGeneration).To(Equal(tt.hc.Generation))
+		})
+	}
+}
+
+func TestImageTagMirrorsSupportedCondition(t *testing.T) {
+	hc := &hyperv1.HostedCluster{
+		ObjectMeta: metav1.ObjectMeta{Generation: 7},
+		Spec: hyperv1.HostedClusterSpec{
+			ImageTagMirrors: []hyperv1.ImageTagMirror{{Source: "quay.io/team", Mirrors: []string{"mirror.example.com/team"}}},
+		},
+	}
+	tests := []struct {
+		name           string
+		labels         map[string]string
+		expectedStatus metav1.ConditionStatus
+		expectedReason string
+	}{
+		{
+			name:           "When the control plane operator image carries the support label, it should report True",
+			labels:         map[string]string{globalconfig.ControlPlaneOperatorSupportsImageTagMirrorsLabel: "true"},
+			expectedStatus: metav1.ConditionTrue,
+			expectedReason: hyperv1.AsExpectedReason,
+		},
+		{
+			name:           "When the control plane operator image lacks the support label, it should report False",
+			labels:         map[string]string{controlPlaneOperatorSupportsDeterministicLBLabel: "true"},
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: hyperv1.UnsupportedControlPlaneOperatorReason,
+		},
+		{
+			name:           "When image labels are unavailable, it should report False",
+			labels:         nil,
+			expectedStatus: metav1.ConditionFalse,
+			expectedReason: hyperv1.UnsupportedControlPlaneOperatorReason,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			condition := imageTagMirrorsSupportedCondition(hc, tt.labels)
+			g.Expect(condition.Type).To(Equal(string(hyperv1.ImageTagMirrorsSupported)))
+			g.Expect(condition.Status).To(Equal(tt.expectedStatus))
+			g.Expect(condition.Reason).To(Equal(tt.expectedReason))
+			g.Expect(condition.ObservedGeneration).To(Equal(hc.Generation))
+		})
+	}
+}
+
+func TestSetImageTagMirrorsSupportedCondition(t *testing.T) {
+	supportLabels := map[string]string{globalconfig.ControlPlaneOperatorSupportsImageTagMirrorsLabel: "true"}
+	tagMirrors := []hyperv1.ImageTagMirror{{Source: "quay.io/team", Mirrors: []string{"mirror.example.com/team"}}}
+	otherCondition := metav1.Condition{Type: string(hyperv1.HostedClusterAvailable), Status: metav1.ConditionTrue, Reason: hyperv1.AsExpectedReason}
+	staleCondition := metav1.Condition{Type: string(hyperv1.ImageTagMirrorsSupported), Status: metav1.ConditionFalse, Reason: hyperv1.UnsupportedControlPlaneOperatorReason}
+
+	tests := []struct {
+		name            string
+		imageTagMirrors []hyperv1.ImageTagMirror
+		conditions      []metav1.Condition
+		labels          map[string]string
+		expectedChanged bool
+		expectedStatus  *metav1.ConditionStatus
+	}{
+		{
+			// A HostedCluster that does not use the field must not gain a condition.
+			name:            "When imageTagMirrors is not set and there is no condition, it should not add one",
+			conditions:      []metav1.Condition{otherCondition},
+			labels:          supportLabels,
+			expectedChanged: false,
+			expectedStatus:  nil,
+		},
+		{
+			name:            "When imageTagMirrors is cleared, it should remove the condition",
+			conditions:      []metav1.Condition{otherCondition, staleCondition},
+			labels:          supportLabels,
+			expectedChanged: true,
+			expectedStatus:  nil,
+		},
+		{
+			// The image labels may be unknown because their lookup failed. Removal must not need them.
+			name:            "When imageTagMirrors is cleared and the image labels are unknown, it should remove the condition",
+			conditions:      []metav1.Condition{otherCondition, staleCondition},
+			labels:          nil,
+			expectedChanged: true,
+			expectedStatus:  nil,
+		},
+		{
+			name:            "When imageTagMirrors is set and supported, it should set the condition to True",
+			imageTagMirrors: tagMirrors,
+			conditions:      []metav1.Condition{otherCondition},
+			labels:          supportLabels,
+			expectedChanged: true,
+			expectedStatus:  ptr.To(metav1.ConditionTrue),
+		},
+		{
+			name:            "When imageTagMirrors is set and not supported, it should set the condition to False",
+			imageTagMirrors: tagMirrors,
+			conditions:      []metav1.Condition{otherCondition},
+			labels:          nil,
+			expectedChanged: true,
+			expectedStatus:  ptr.To(metav1.ConditionFalse),
+		},
+		{
+			name:            "When the control plane is upgraded to a supporting image, it should flip the condition to True",
+			imageTagMirrors: tagMirrors,
+			conditions:      []metav1.Condition{otherCondition, staleCondition},
+			labels:          supportLabels,
+			expectedChanged: true,
+			expectedStatus:  ptr.To(metav1.ConditionTrue),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			hc := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Generation: 7},
+				Spec:       hyperv1.HostedClusterSpec{ImageTagMirrors: tt.imageTagMirrors},
+				Status:     hyperv1.HostedClusterStatus{Conditions: append([]metav1.Condition{}, tt.conditions...)},
+			}
+
+			g.Expect(setImageTagMirrorsSupportedCondition(hc, tt.labels)).To(Equal(tt.expectedChanged))
+
+			condition := meta.FindStatusCondition(hc.Status.Conditions, string(hyperv1.ImageTagMirrorsSupported))
+			if tt.expectedStatus == nil {
+				g.Expect(condition).To(BeNil())
+			} else {
+				g.Expect(condition).ToNot(BeNil())
+				g.Expect(condition.Status).To(Equal(*tt.expectedStatus))
+			}
+			// Other conditions are left alone.
+			g.Expect(meta.FindStatusCondition(hc.Status.Conditions, string(hyperv1.HostedClusterAvailable))).ToNot(BeNil())
+
+			// A second call with the same input changes nothing.
+			g.Expect(setImageTagMirrorsSupportedCondition(hc, tt.labels)).To(BeFalse())
 		})
 	}
 }

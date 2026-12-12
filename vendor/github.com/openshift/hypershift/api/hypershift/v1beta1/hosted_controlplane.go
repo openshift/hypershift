@@ -200,6 +200,18 @@ type HostedControlPlaneSpec struct {
 	// +kubebuilder:validation:MaxItems=255
 	ImageContentSources []ImageContentSource `json:"imageContentSources,omitempty"`
 
+	// imageTagMirrors specifies image mirrors that cluster nodes can use to pull
+	// images that are referenced by tag. It is the tag counterpart of
+	// imageContentSources, which only applies to images referenced by digest.
+	// When omitted, no tag mirrors are configured.
+	// +optional
+	// +listType=map
+	// +listMapKey=source
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=255
+	// +openshift:enable:FeatureGate=ImageTagMirrors
+	ImageTagMirrors []ImageTagMirror `json:"imageTagMirrors,omitempty"`
+
 	// additionalTrustBundle references a ConfigMap containing a PEM-encoded X.509 certificate bundle
 	// +optional
 	AdditionalTrustBundle *corev1.LocalObjectReference `json:"additionalTrustBundle,omitempty"`

@@ -89,6 +89,14 @@ const (
 	// owner: @muraee
 	// alpha: v0.1.84
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
+
+	// ImageTagMirrors enables the imageTagMirrors field on HostedCluster and HostedControlPlane.
+	// When the field is set, nodes pull images referenced by tag from the listed mirrors, the
+	// same way imageContentSources does for images referenced by digest.
+	// The gate only selects the CRD variant that carries the field; no controller reads it at
+	// runtime, because the field cannot be set when the CRD does not have it.
+	// alpha: v0.1.84
+	ImageTagMirrors featuregate.Feature = "ImageTagMirrors"
 )
 
 // Initialize new features here
@@ -106,6 +114,7 @@ var (
 	awsManagedDNSFeature           = featuregates.NewFeature(AWSManagedDNS, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	kubeletHAProxyRoutingFeature   = featuregates.NewFeature(KubeletHAProxyRouting, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	ignitionPayloadSystemFeature   = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	imageTagMirrorsFeature         = featuregates.NewFeature(ImageTagMirrors, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -121,6 +130,7 @@ func init() {
 	allFeatures.AddFeature(awsManagedDNSFeature)
 	allFeatures.AddFeature(kubeletHAProxyRoutingFeature)
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
+	allFeatures.AddFeature(imageTagMirrorsFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
