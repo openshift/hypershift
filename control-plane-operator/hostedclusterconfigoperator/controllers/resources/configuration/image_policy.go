@@ -25,3 +25,25 @@ func ReconcileImagePolicy(ctx context.Context, hosted HostedCluster, sources []h
 
 	return nil
 }
+
+// ReconcileImageTagMirrorSet keeps the hosted cluster's ImageTagMirrorSet in step with the
+// HostedControlPlane's imageTagMirrors. Unlike the ImageDigestMirrorSet, it only exists while
+// the field has entries, so a hosted cluster that does not use tag mirrors gains no object.
+func ReconcileImageTagMirrorSet(ctx context.Context, hosted HostedCluster, imageTagMirrors []hyperv1.ImageTagMirror) error {
+	itms := globalconfig.ImageTagMirrorSet()
+	if len(imageTagMirrors) == 0 {
+		if _, err := hosted.deleteIfNeeded(ctx, itms); err != nil {
+			return fmt.Errorf("failed to delete image tag mirror set: %w", err)
+		}
+		return nil
+	}
+
+	if _, err := hosted.upsert(ctx, itms, func() error {
+		globalconfig.ReconcileImageTagMirrors(itms, imageTagMirrors)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile image tag mirror set: %w", err)
+	}
+
+	return nil
+}

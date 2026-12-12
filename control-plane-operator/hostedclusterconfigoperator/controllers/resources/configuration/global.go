@@ -92,6 +92,10 @@ func ReconcileGlobal(ctx context.Context, hosted HostedCluster, controlPlane Con
 		errs = append(errs, err)
 	}
 
+	if err := ReconcileImageTagMirrorSet(ctx, hosted, hcp.Spec.ImageTagMirrors); err != nil {
+		errs = append(errs, err)
+	}
+
 	installConfigCM := manifests.InstallConfigConfigMap()
 	if _, err := hosted.upsert(ctx, installConfigCM, func() error {
 		installConfigCM.Data = map[string]string{

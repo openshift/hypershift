@@ -59,6 +59,12 @@ func ReconcileImageSourceMirrorsIgnitionConfigFromIDMS(cm *corev1.ConfigMap, own
 	return reconcileImageContentTypeIgnitionConfigMap(cm, imageDigestMirrorSet, ownerRef)
 }
 
+// ReconcileImageTagMirrorsIgnitionConfig stores the ImageTagMirrorSet built from the HostedControlPlane's
+// imageTagMirrors in a core ignition ConfigMap, so that it is part of the ignition payload of every NodePool.
+func ReconcileImageTagMirrorsIgnitionConfig(cm *corev1.ConfigMap, ownerRef config.OwnerRef, imageTagMirrorSet *configv1.ImageTagMirrorSet) error {
+	return reconcileImageContentTypeIgnitionConfigMap(cm, imageTagMirrorSet, ownerRef)
+}
+
 func workerSSHConfig(sshKey string) ([]byte, error) {
 	config := &igntypes.Config{}
 	config.Ignition.Version = ignitionVersion

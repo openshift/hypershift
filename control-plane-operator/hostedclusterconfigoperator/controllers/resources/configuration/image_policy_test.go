@@ -147,3 +147,87 @@ func withICS(hcp *hyperv1.HostedControlPlane) *hyperv1.HostedControlPlane {
 
 	return hcpOriginal
 }
+
+func TestReconcileImageTagMirrorSet(t *testing.T) {
+	t.Parallel()
+
+	tagMirrors := []hyperv1.ImageTagMirror{
+		{Source: "example.com/test", Mirrors: []string{"mirror2.example.com/test", "mirror1.example.com/test"}},
+		{Source: "*.sample.com", Mirrors: []string{"mirror1.example.com/sample"}},
+	}
+	expectedMirrors := []configv1.ImageTagMirrors{
+		{Source: "example.com/test", Mirrors: []configv1.ImageMirror{"mirror2.example.com/test", "mirror1.example.com/test"}},
+		{Source: "*.sample.com", Mirrors: []configv1.ImageMirror{"mirror1.example.com/sample"}},
+	}
+	staleITMS := func() *configv1.ImageTagMirrorSet {
+		itms := globalconfig.ImageTagMirrorSet()
+		itms.Spec.ImageTagMirrors = []configv1.ImageTagMirrors{{Source: "stale.example.com", Mirrors: []configv1.ImageMirror{"stale-mirror.example.com"}}}
+		return itms
+	}
+
+	testCases := []struct {
+		name            string
+		existing        []client.Object
+		imageTagMirrors []hyperv1.ImageTagMirror
+		expectedMirrors []configv1.ImageTagMirrors
+		expectITMS      bool
+	}{
+		{
+			name:       "When imageTagMirrors is not set and no ImageTagMirrorSet exists, it should not create one",
+			expectITMS: false,
+		},
+		{
+			name:            "When imageTagMirrors is set, it should create an ImageTagMirrorSet with the same content",
+			imageTagMirrors: tagMirrors,
+			expectedMirrors: expectedMirrors,
+			expectITMS:      true,
+		},
+		{
+			name:            "When imageTagMirrors is set and a stale ImageTagMirrorSet exists, it should replace its mirrors",
+			existing:        []client.Object{staleITMS()},
+			imageTagMirrors: tagMirrors,
+			expectedMirrors: expectedMirrors,
+			expectITMS:      true,
+		},
+		{
+			name:       "When imageTagMirrors is cleared, it should delete the ImageTagMirrorSet",
+			existing:   []client.Object{staleITMS()},
+			expectITMS: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			// The ImageDigestMirrorSet must be left alone whatever happens to the tag mirrors.
+			idms := globalconfig.ImageDigestMirrorSet()
+			idms.Spec.ImageDigestMirrors = []configv1.ImageDigestMirrors{{Source: "digest.example.com", Mirrors: []configv1.ImageMirror{"digest-mirror.example.com"}}}
+
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(append(tc.existing, idms)...).Build()
+			r := &configurationTestClients{
+				client:                 fakeClient,
+				CreateOrUpdateProvider: &simpleCreateOrUpdater{},
+			}
+
+			// Reconcile twice: the result must be stable.
+			for range 2 {
+				g.Expect(ReconcileImageTagMirrorSet(t.Context(), r.hosted(), tc.imageTagMirrors)).To(Succeed())
+
+				itms := globalconfig.ImageTagMirrorSet()
+				err := fakeClient.Get(t.Context(), client.ObjectKeyFromObject(itms), itms)
+				if tc.expectITMS {
+					g.Expect(err).ToNot(HaveOccurred(), "error getting ITMS")
+					g.Expect(itms.Spec.ImageTagMirrors).To(Equal(tc.expectedMirrors))
+					g.Expect(itms.Labels["machineconfiguration.openshift.io/role"]).To(Equal("worker"))
+				} else {
+					g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected no ITMS, got error %v", err)
+				}
+
+				gotIDMS := globalconfig.ImageDigestMirrorSet()
+				g.Expect(fakeClient.Get(t.Context(), client.ObjectKeyFromObject(gotIDMS), gotIDMS)).To(Succeed())
+				g.Expect(gotIDMS.Spec).To(Equal(idms.Spec))
+			}
+		})
+	}
+}

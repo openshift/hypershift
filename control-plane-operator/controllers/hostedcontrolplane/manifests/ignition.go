@@ -49,3 +49,12 @@ func ImageContentPolicyIgnitionConfig(ns string) *corev1.ConfigMap {
 		},
 	}
 }
+
+func ImageTagMirrorsIgnitionConfig(ns string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ignition-config-40-image-tag-mirrors",
+			Namespace: ns,
+		},
+	}
+}
