@@ -454,7 +454,7 @@ type MachineSpec struct {
 	NodeVolumeDetachTimeout *metav1.Duration `json:"nodeVolumeDetachTimeout,omitempty"`
 
 	// nodeDeletionTimeout defines how long the controller will attempt to delete the Node that the Machine
-	// hosts after the Machine is marked for deletion. A duration of 0 will retry deletion indefinitely.
+	// hosts, measured from when the deletion of the Node started. A duration of 0 will retry deletion indefinitely.
 	// Defaults to 10 seconds.
 	// +optional
 	NodeDeletionTimeout *metav1.Duration `json:"nodeDeletionTimeout,omitempty"`
@@ -508,6 +508,13 @@ type MachineStatus struct {
 	// More info: https://kubernetes.io/docs/concepts/nodes/node/#info
 	// +optional
 	NodeInfo *corev1.NodeSystemInfo `json:"nodeInfo,omitempty"`
+
+	// version is the Kubernetes version of the Machine.
+	// It is identical to the Node's status.nodeInfo.kubeletVersion field.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Version string `json:"version,omitempty"`
 
 	// lastUpdated identifies when the phase of the Machine last transitioned.
 	// +optional
@@ -643,6 +650,12 @@ type MachineDeletionStatus struct {
 	// Only present when the Machine has a deletionTimestamp and waiting for pre-terminate hooks had been started.
 	// +optional
 	WaitForPreTerminateHookStartTime *metav1.Time `json:"waitForPreTerminateHookStartTime,omitempty"`
+
+	// nodeDeletionStartTime is the time when the deletion of the Node started and is used to determine
+	// if the NodeDeletionTimeout is exceeded.
+	// Only present when the Machine has a deletionTimestamp and deleting the Node had been started.
+	// +optional
+	NodeDeletionStartTime *metav1.Time `json:"nodeDeletionStartTime,omitempty"`
 }
 
 // SetTypedPhase sets the Phase field to the string representation of MachinePhase.

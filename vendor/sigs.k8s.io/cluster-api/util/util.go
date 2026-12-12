@@ -20,10 +20,13 @@ package util
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,7 +67,7 @@ var (
 
 	// ErrUnstructuredFieldNotFound determines that a field
 	// in an unstructured object could not be found.
-	ErrUnstructuredFieldNotFound = fmt.Errorf("field not found")
+	ErrUnstructuredFieldNotFound = errors.New("field not found")
 )
 
 // RandomString returns a random alphanumeric string.
@@ -238,6 +241,26 @@ func ClusterToInfrastructureMapFunc(ctx context.Context, gvk schema.GroupVersion
 	}
 }
 
+// ClusterToControlPlaneMapFunc maps a Cluster event onto its control plane object,
+// ignoring clusters whose controlPlaneRef points at a different GroupKind.
+func ClusterToControlPlaneMapFunc(gk schema.GroupKind) handler.MapFunc {
+	return func(_ context.Context, o client.Object) []reconcile.Request {
+		cluster, ok := o.(*clusterv1.Cluster)
+		if !ok {
+			return nil
+		}
+
+		ref := cluster.Spec.ControlPlaneRef
+		if !ref.IsDefined() || ref.GroupKind() != gk {
+			return nil
+		}
+
+		return []reconcile.Request{{
+			NamespacedName: client.ObjectKey{Namespace: cluster.Namespace, Name: ref.Name},
+		}}
+	}
+}
+
 // GetOwnerMachine returns the Machine object owning the current resource.
 func GetOwnerMachine(ctx context.Context, c client.Client, obj metav1.ObjectMeta) (*clusterv1.Machine, error) {
 	for _, ref := range obj.GetOwnerReferences() {
@@ -378,7 +401,7 @@ func IsControlledBy(obj metav1.Object, owner client.Object, ownerGK schema.Group
 	return refersTo(controllerRef, owner, ownerGK)
 }
 
-// Returns true if a and b point to the same object based on Group, Kind and Name.
+// referSameObject returns true if a and b point to the same object based on Group, Kind and Name.
 func referSameObject(a, b metav1.OwnerReference) bool {
 	aGV, err := schema.ParseGroupVersion(a.APIVersion)
 	if err != nil {
@@ -393,7 +416,7 @@ func referSameObject(a, b metav1.OwnerReference) bool {
 	return aGV.Group == bGV.Group && a.Kind == b.Kind && a.Name == b.Name
 }
 
-// Returns true if ref refers to obj based on Group, Kind and Name.
+// refersTo returns true if ref refers to obj based on Group, Kind and Name.
 func refersTo(ref *metav1.OwnerReference, obj client.Object, objGK schema.GroupKind) bool {
 	refGv, err := schema.ParseGroupVersion(ref.APIVersion)
 	if err != nil {
@@ -405,7 +428,7 @@ func refersTo(ref *metav1.OwnerReference, obj client.Object, objGK schema.GroupK
 
 // UnstructuredUnmarshalField is a wrapper around json and unstructured objects to decode and copy a specific field
 // value into an object.
-func UnstructuredUnmarshalField(obj *unstructured.Unstructured, v interface{}, fields ...string) error {
+func UnstructuredUnmarshalField(obj *unstructured.Unstructured, v any, fields ...string) error {
 	if obj == nil || obj.Object == nil {
 		return pkgerrors.Errorf("failed to unmarshal unstructured object: object is nil")
 	}
@@ -724,7 +747,7 @@ func LowestNonZeroInt32(i, j int32) int32 {
 }
 
 // IsNil returns an error if the passed interface is equal to nil or if it has an interface value of nil.
-func IsNil(i interface{}) bool {
+func IsNil(i any) bool {
 	if i == nil {
 		return true
 	}
@@ -737,12 +760,10 @@ func IsNil(i interface{}) bool {
 
 // MergeMap merges maps.
 // NOTE: In case a key exists in multiple maps, the value of the first map is preserved.
-func MergeMap(maps ...map[string]string) map[string]string {
+func MergeMap(mapss ...map[string]string) map[string]string {
 	m := make(map[string]string)
-	for i := len(maps) - 1; i >= 0; i-- {
-		for k, v := range maps[i] {
-			m[k] = v
-		}
+	for _, m0 := range slices.Backward(mapss) {
+		maps.Copy(m, m0)
 	}
 
 	// Nil the result if the map is empty, thus avoiding triggering infinite reconcile
