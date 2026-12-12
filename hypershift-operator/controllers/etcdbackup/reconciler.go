@@ -10,6 +10,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	supportconfig "github.com/openshift/hypershift/support/config"
+	controlplanecomponent "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/imageregistry"
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/pullsecret"
@@ -934,6 +935,11 @@ func (r *HCPEtcdBackupReconciler) createBackupJob(ctx context.Context, backup *h
 					ServiceAccountName: jobServiceAccountName,
 					RestartPolicy:      corev1.RestartPolicyNever,
 					Volumes:            r.buildJobVolumes(creds),
+					// Use the HCP nodeSelector and the control plane isolation tolerations for the HCP
+					// namespace, followed by the HCP tolerations, so the backup pod can schedule on
+					// management cluster Nodes reserved for hosted control planes or dedicated to this one.
+					NodeSelector: hcp.Spec.NodeSelector,
+					Tolerations:  append(controlplanecomponent.ControlPlaneIsolationTolerations(backup.Namespace), hcp.Spec.Tolerations...),
 					InitContainers: []corev1.Container{
 						{
 							Name:  "fetch-certs",
