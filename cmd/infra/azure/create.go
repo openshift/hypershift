@@ -360,6 +360,10 @@ func (o *CreateInfraOptions) Validate() error {
 		return fmt.Errorf("--dns-zone-rg-name is required when --assign-identity-roles or --assign-custom-hcp-roles is set")
 	}
 
+	if err := util.ValidateDisabledClusterCapabilities(o.DisableClusterCapabilities); err != nil {
+		return err
+	}
+
 	return nil
 }
 
