@@ -1477,7 +1477,7 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 	// Reconcile PKI
 	if _, exists := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; !exists {
 		r.Log.Info("Reconciling PKI")
-		if err := r.reconcilePKI(ctx, hcp, infraStatus, createOrUpdate); err != nil {
+		if err := r.reconcilePKI(ctx, hcp, infraStatus, releaseImageProvider.Version(), createOrUpdate); err != nil {
 			return fmt.Errorf("failed to reconcile PKI: %w", err)
 		}
 	}
@@ -1937,7 +1937,7 @@ func (r *HostedControlPlaneReconciler) reconcileOAuthCerts(ctx context.Context, 
 	return nil
 }
 
-func (r *HostedControlPlaneReconciler) reconcileOLMAndMiscCerts(ctx context.Context, hcp *hyperv1.HostedControlPlane, p *pki.PKIParams, createOrUpdate upsert.CreateOrUpdateFN, rootCASecret *corev1.Secret) error {
+func (r *HostedControlPlaneReconciler) reconcileOLMAndMiscCerts(ctx context.Context, hcp *hyperv1.HostedControlPlane, p *pki.PKIParams, releaseVersion string, createOrUpdate upsert.CreateOrUpdateFN, rootCASecret *corev1.Secret) error {
 	if capabilities.IsNodeTuningCapabilityEnabled(hcp.Spec.Capabilities) {
 		NodeTuningOperatorServingCert := manifests.ClusterNodeTuningOperatorServingCertSecret(hcp.Namespace)
 		NodeTuningOperatorService := manifests.ClusterNodeTuningOperatorMetricsService(hcp.Namespace)
@@ -1971,6 +1971,17 @@ func (r *HostedControlPlaneReconciler) reconcileOLMAndMiscCerts(ctx context.Cont
 		return pki.ReconcileOLMOperatorServingCertSecret(olmOperatorServingCert, rootCASecret, p.OwnerRef)
 	}); err != nil {
 		return fmt.Errorf("failed to reconcile olm operator serving cert: %w", err)
+	}
+
+	if machineapproverv2.MetricsSupported(releaseVersion) {
+		if _, disabled := hcp.Annotations[hyperv1.DisableMachineManagement]; !disabled {
+			servingCert := manifests.MachineApproverServingCertSecret(hcp.Namespace)
+			if _, err := createOrUpdate(ctx, r, servingCert, func() error {
+				return pki.ReconcileMachineApproverServingCertSecret(servingCert, rootCASecret, p.OwnerRef)
+			}); err != nil {
+				return fmt.Errorf("failed to reconcile machine approver metrics serving cert: %w", err)
+			}
+		}
 	}
 
 	if capabilities.IsImageRegistryCapabilityEnabled(hcp.Spec.Capabilities) {
@@ -2262,7 +2273,7 @@ func (r *HostedControlPlaneReconciler) reconcileAzurePlatformCerts(ctx context.C
 	return nil
 }
 
-func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hyperv1.HostedControlPlane, infraStatus infra.InfrastructureStatus, createOrUpdate upsert.CreateOrUpdateFN) error {
+func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hyperv1.HostedControlPlane, infraStatus infra.InfrastructureStatus, releaseVersion string, createOrUpdate upsert.CreateOrUpdateFN) error {
 	p := pki.NewPKIParams(hcp, infraStatus.APIHost, infraStatus.OAuthHost, infraStatus.KonnectivityHost)
 
 	rootCASecret := manifests.RootCASecret(hcp.Namespace)
@@ -2349,7 +2360,7 @@ func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hy
 		}
 	}
 
-	if err := r.reconcileOLMAndMiscCerts(ctx, hcp, p, createOrUpdate, rootCASecret); err != nil {
+	if err := r.reconcileOLMAndMiscCerts(ctx, hcp, p, releaseVersion, createOrUpdate, rootCASecret); err != nil {
 		return err
 	}
 
