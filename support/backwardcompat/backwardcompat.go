@@ -35,6 +35,13 @@ func GetBackwardCompatibleConfigHash(config *v1beta1.ClusterConfiguration) (stri
 	// This results in our mashaling transparently changing. This produces a different configuration Hash.
 	// We need to drop the field when it shows up as empty in the marshaled string to keep backward compatibility.
 	// Implementing this at the marshal operation level might result in undesired impact as we might potentially modify other fields and ordering is not deterministic
+	// Strip pki unconditionally — it is not part of the ignition payload identity
+	// and must not cause hash skew between new HO and older CPO. Do it on the
+	// struct (preserving field order) instead of via a JSON map which sorts keys.
+	if config != nil {
+		config = config.DeepCopy()
+		config.PKI = nil
+	}
 	return supportutil.HashStructWithJSONMapper(config, supportutil.NewOmitFieldIfEmptyJSONMapper(ImageStreamImportModeField))
 }
 

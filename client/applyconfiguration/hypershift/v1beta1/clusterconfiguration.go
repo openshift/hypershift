@@ -19,6 +19,7 @@ package v1beta1
 
 import (
 	v1 "github.com/openshift/api/config/v1"
+	v1alpha1 "github.com/openshift/api/config/v1alpha1"
 )
 
 // ClusterConfigurationApplyConfiguration represents a declarative configuration of the ClusterConfiguration type for use
@@ -34,6 +35,7 @@ type ClusterConfigurationApplyConfiguration struct {
 	OperatorHub    *v1.OperatorHubSpec    `json:"operatorhub,omitempty"`
 	Scheduler      *v1.SchedulerSpec      `json:"scheduler,omitempty"`
 	Proxy          *v1.ProxySpec          `json:"proxy,omitempty"`
+	PKI            *v1alpha1.PKISpec      `json:"pki,omitempty"`
 }
 
 // ClusterConfigurationApplyConfiguration constructs a declarative configuration of the ClusterConfiguration type for use with
@@ -119,5 +121,13 @@ func (b *ClusterConfigurationApplyConfiguration) WithScheduler(value v1.Schedule
 // If called multiple times, the Proxy field is set to the value of the last call.
 func (b *ClusterConfigurationApplyConfiguration) WithProxy(value v1.ProxySpec) *ClusterConfigurationApplyConfiguration {
 	b.Proxy = &value
+	return b
+}
+
+// WithPKI sets the PKI field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PKI field is set to the value of the last call.
+func (b *ClusterConfigurationApplyConfiguration) WithPKI(value v1alpha1.PKISpec) *ClusterConfigurationApplyConfiguration {
+	b.PKI = &value
 	return b
 }

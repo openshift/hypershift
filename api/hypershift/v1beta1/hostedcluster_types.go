@@ -7,6 +7,7 @@ import (
 	"github.com/openshift/hypershift/api/util/ipnet"
 
 	configv1 "github.com/openshift/api/config/v1"
+	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -3046,6 +3047,12 @@ type ClusterConfiguration struct {
 	// +rollout
 	// +optional
 	Proxy *configv1.ProxySpec `json:"proxy,omitempty"`
+
+	// pki specifies the cluster's PKI policy for internally-generated certificates.
+	// When omitted, each operator's built-in defaults apply (absent = each component's built-in defaults).
+	// +optional
+	// +openshift:enable:FeatureGate=ConfigurablePKI
+	PKI *configv1alpha1.PKISpec `json:"pki,omitempty,omitzero"`
 }
 
 // OperatorConfiguration specifies configuration for individual OCP operators in the cluster.
