@@ -37,6 +37,9 @@ spec:
     value: "true"
   - name: hermetic
     value: "true"
+  - name: build-args
+    value:
+    - COMMIT_HASH={{revision}}
   pipelineRef:
     resolver: git
     params:

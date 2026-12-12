@@ -3,7 +3,36 @@ ARG COMMIT_HASH
 
 WORKDIR /hypershift
 
-COPY . .
+COPY go.mod go.sum Makefile ./
+COPY vendor/ vendor/
+COPY product-cli/ product-cli/
+COPY cmd/cluster/agent/ cmd/cluster/agent/
+COPY cmd/cluster/aws/ cmd/cluster/aws/
+COPY cmd/cluster/azure/ cmd/cluster/azure/
+COPY cmd/cluster/core/ cmd/cluster/core/
+COPY cmd/cluster/kubevirt/ cmd/cluster/kubevirt/
+COPY cmd/cluster/none/ cmd/cluster/none/
+COPY cmd/cluster/openstack/ cmd/cluster/openstack/
+COPY cmd/infra/aws/ cmd/infra/aws/
+COPY cmd/infra/azure/ cmd/infra/azure/
+COPY cmd/kubeconfig/ cmd/kubeconfig/
+COPY cmd/log/ cmd/log/
+COPY cmd/nodepool/agent/ cmd/nodepool/agent/
+COPY cmd/nodepool/aws/ cmd/nodepool/aws/
+COPY cmd/nodepool/azure/ cmd/nodepool/azure/
+COPY cmd/nodepool/core/ cmd/nodepool/core/
+COPY cmd/nodepool/kubevirt/ cmd/nodepool/kubevirt/
+COPY cmd/nodepool/openstack/ cmd/nodepool/openstack/
+COPY cmd/oadp/ cmd/oadp/
+COPY cmd/util/ cmd/util/
+COPY cmd/version/ cmd/version/
+COPY pkg/featuregates/ pkg/featuregates/
+COPY pkg/manifests/ pkg/manifests/
+COPY support/ support/
+COPY control-plane-operator/controllers/hostedcontrolplane/cloud/openstack/ control-plane-operator/controllers/hostedcontrolplane/cloud/openstack/
+COPY control-plane-operator/controllers/hostedcontrolplane/manifests/ control-plane-operator/controllers/hostedcontrolplane/manifests/
+COPY hypershift-operator/controlplaneoperator-overrides/ hypershift-operator/controlplaneoperator-overrides/
+COPY hypershift-operator/featuregate/ hypershift-operator/featuregate/
 
 RUN make product-cli-release && \
     # Create tar.gz files for Linux architectures \
