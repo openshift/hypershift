@@ -97,6 +97,7 @@ func TestHostedControlPlaneReconciler_ReconcileEtcdVolumeSize(t *testing.T) {
 		expectedStatus  metav1.ConditionStatus // empty means the condition is absent
 		expectedReason  string
 		expectedMessage []string
+		expectedSuffix  string
 		absentMessage   []string
 		expectedSizes   map[string]string
 		expectUntouched bool // the pre-existing condition is left as is
@@ -386,6 +387,19 @@ func TestHostedControlPlaneReconciler_ReconcileEtcdVolumeSize(t *testing.T) {
 			expectedReason: hyperv1.StatusUnknownReason,
 		},
 		{
+			name: "When the resize progress is huge, it should truncate the condition message",
+			objects: []client.Object{etcdResizeTestSTS("etcd", 1), etcdResizeTestPVC("data-etcd-0", "16Gi", "8Gi", func(pvc *corev1.PersistentVolumeClaim) {
+				pvc.Status.Conditions = []corev1.PersistentVolumeClaimCondition{
+					{Type: corev1.PersistentVolumeClaimResizing, Status: corev1.ConditionTrue, Message: strings.Repeat("y", 40000)},
+				}
+			})},
+			expectedStatus:  metav1.ConditionFalse,
+			expectedReason:  hyperv1.EtcdVolumeResizingReason,
+			expectedMessage: []string{"data-etcd-0: capacity 8Gi, waiting for 16Gi"},
+			expectedSuffix:  "...",
+			expectedSizes:   map[string]string{"data-etcd-0": "16Gi"},
+		},
+		{
 			name: "When a claim ordinal is not in canonical form, it should leave the claim alone",
 			objects: []client.Object{etcdResizeTestSTS("etcd", 1), etcdResizeTestPVC("data-etcd-0", "16Gi", "16Gi"),
 				etcdResizeTestPVC("data-etcd-007", "8Gi", "8Gi"), etcdResizeTestPVC("data-etcd-+1", "8Gi", "8Gi")},
@@ -456,6 +470,7 @@ func TestHostedControlPlaneReconciler_ReconcileEtcdVolumeSize(t *testing.T) {
 				g.Expect(condition.Reason).To(Equal(tc.expectedReason))
 				g.Expect(condition.ObservedGeneration).To(Equal(int64(2)))
 				g.Expect(len(condition.Message)).To(BeNumerically("<=", 32768))
+				g.Expect(condition.Message).To(HaveSuffix(tc.expectedSuffix))
 				for _, message := range tc.expectedMessage {
 					g.Expect(condition.Message).To(ContainSubstring(message))
 				}
