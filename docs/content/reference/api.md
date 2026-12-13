@@ -6929,6 +6929,23 @@ recovery job was triggered.</p>
 </td>
 </tr><tr><td><p>&#34;EtcdSnapshotRestored&#34;</p></td>
 <td></td>
+</tr><tr><td><p>&#34;EtcdStorageClassUpToDate&#34;</p></td>
+<td><p>EtcdStorageClassUpToDate bubbles up the same condition from HCP. It signals if every etcd
+PersistentVolumeClaim uses the StorageClass requested in spec.etcd.managed.storage.persistentVolume.storageClassName,
+or in the storageClassName of a PersistentVolume shard.
+True (AsExpected): every etcd PersistentVolumeClaim uses the requested StorageClass. After a migration
+this is only reported once the replaced members are ready.
+False (Migrating): the new StorageClass has not reached the control plane yet, or members are being replaced
+or are syncing.
+False (MigrationBlocked): the StorageClass does not exist, or a member cannot be replaced safely now.
+False (MigrationStalled): a replaced member did not become ready in time.
+False (SingleMemberUnsupported): etcd has a single member, which cannot be replaced without losing its data.
+False (UnsupportedControlPlaneOperator): the control plane operator image cannot migrate etcd storage, so the previous StorageClass is kept.
+False (FeatureGateDisabled): the EtcdStorageClassMigration feature gate is not enabled, so the previous StorageClass is kept.
+Unknown (StatusUnknown): the state of the etcd volumes could not be read.
+Absent: etcd is unmanaged, no storageClassName is set, or the control plane operator does not
+report the condition and no change is waiting to be applied.</p>
+</td>
 </tr><tr><td><p>&#34;EtcdVolumeSizeUpToDate&#34;</p></td>
 <td><p>EtcdVolumeSizeUpToDate bubbles up the same condition from HCP. It signals if every etcd
 PersistentVolumeClaim has reached the size requested in spec.etcd.managed.storage.persistentVolume.size.
@@ -14898,6 +14915,9 @@ string
 <em>(Optional)</em>
 <p>storageClassName overrides the StorageClass for this shard&rsquo;s PVCs.
 If not specified, the parent ManagedEtcdSpec&rsquo;s storageClassName is used.
+With the EtcdStorageClassMigration feature gate it can be changed or added
+on an existing shard that sets storage, which migrates the shard like the
+parent StorageClass.
 Must be a valid DNS1123 subdomain (lowercase alphanumeric, hyphens, or
 dots, starting and ending with an alphanumeric character), max 253
 characters.</p>
@@ -14972,7 +14992,10 @@ ManagedEtcdShardStorageSpec
 <em>(Optional)</em>
 <p>storage configures the storage backend for this shard.
 If not specified, the shard inherits PersistentVolume storage from
-the parent ManagedEtcdSpec.Storage. Immutable once set.</p>
+the parent ManagedEtcdSpec.Storage, and follows its StorageClass. storage
+cannot be added after creation. Immutable once set, except that
+persistentVolume.storageClassName can be changed or added when the
+EtcdStorageClassMigration feature gate is enabled. It cannot be removed.</p>
 </td>
 </tr>
 <tr>
@@ -15221,7 +15244,8 @@ etcd member (either 1 or 3 depending on the HostedCluster control plane
 availability configuration).
 persistentVolume cannot be removed once set. When it is added after creation,
 size must be 8Gi, or at least 8Gi when the EtcdVolumeExpansion feature gate
-is enabled, and storageClassName cannot be set. When omitted,
+is enabled, and storageClassName cannot be set unless the
+EtcdStorageClassMigration feature gate is enabled. When omitted,
 each etcd member gets an 8Gi volume from the default StorageClass of the
 management cluster.</p>
 </td>
@@ -17840,9 +17864,15 @@ string
 <em>(Optional)</em>
 <p>storageClassName is the StorageClass of the data volume for each etcd member.
 See <a href="https://kubernetes.io/docs/concepts/storage/persistent-volumes#class-1">https://kubernetes.io/docs/concepts/storage/persistent-volumes#class-1</a>.
-storageClassName can only be set when the HostedCluster is created. It cannot be
-changed, added or removed afterwards, and it cannot be set when persistentVolume
-is added after creation.
+storageClassName cannot be removed once set, and an empty string can only be
+set when the HostedCluster is created. Without the
+EtcdStorageClassMigration feature gate it can only be set when the
+HostedCluster is created, and it cannot be changed or added afterwards.
+With the gate it can be changed or added on an existing HostedCluster. The
+control plane operator then replaces the etcd members one at a time, each
+with a new volume of the new StorageClass, and reports progress in the
+EtcdStorageClassUpToDate condition. Etcd with a single member is not
+migrated.
 TODO(alberto): This shouldn&rsquo;t really be a pointer. There&rsquo;s no real different semantic for nil and empty string. Revisit all pointer vs non-pointer choices.</p>
 </td>
 </tr>

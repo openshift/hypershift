@@ -26,9 +26,9 @@ PersistentVolumeClaims (PVCs).
 - The control plane operator of the hosted cluster's release supports etcd volume
   expansion.
 
-`storageClassName` can only be set when the cluster is created. It cannot be
-changed, added or removed later, and a `persistentVolume` added after creation
-cannot set it.
+`storageClassName` can only be set when the cluster is created, unless the
+`EtcdStorageClassMigration` feature gate is enabled. See
+[Migrate etcd to another StorageClass](etcd-storageclass-migration.md).
 
 Your storage provider can add its own limits, such as a minimum time between two
 modifications of the same volume.

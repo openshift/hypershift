@@ -161,6 +161,7 @@ nav:
   - how-to/feature-gates.md
   - 'HyperShift Operator Install':
     - how-to/install/index.md
+  - 'Migrate Etcd to Another StorageClass': how-to/etcd-storageclass-migration.md
   - how-to/pause-reconciliation.md
   - 'PKI and Certificates':
     - how-to/pki/index.md
