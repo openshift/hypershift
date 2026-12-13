@@ -10,6 +10,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	etcdv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/etcd"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
+	"github.com/openshift/hypershift/support/statuspatching"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -46,13 +47,32 @@ func (r *HostedControlPlaneReconciler) reconcileEtcdVolumeSize(ctx context.Conte
 		// An earlier True must not outlive a state that can no longer be observed. The text is fixed
 		// because error text can differ on each retry, and every status write triggers a reconcile.
 		condition = metav1.Condition{Status: metav1.ConditionUnknown, Reason: hyperv1.StatusUnknownReason,
-			Message: "failed to read the etcd StatefulSets or PVCs, see the control plane operator logs"}
+			Message: etcdVolumeSizeReadFailedMessage}
 	}
 	condition.Type = string(hyperv1.EtcdVolumeSizeUpToDate)
 	condition.ObservedGeneration = hcp.Generation
 	condition.Message = truncateConditionMessage(condition.Message)
 	meta.SetStatusCondition(&hcp.Status.Conditions, condition)
 	return err
+}
+
+const etcdVolumeSizeReadFailedMessage = "failed to read the etcd StatefulSets or PVCs, see the control plane operator logs"
+
+// markEtcdVolumeSizeUnknown persists Unknown over an earlier True, for a reconcile that fails before
+// reconcileEtcdVolumeSize and the status update. It only logs, so the caller keeps its own error.
+func (r *HostedControlPlaneReconciler) markEtcdVolumeSizeUnknown(ctx context.Context, hcp *hyperv1.HostedControlPlane) {
+	if !meta.IsStatusConditionTrue(hcp.Status.Conditions, string(hyperv1.EtcdVolumeSizeUpToDate)) {
+		return
+	}
+	if err := statuspatching.PatchStatusCondition(ctx, r.Client, hcp, &hcp.Status.Conditions, metav1.Condition{
+		Type:               string(hyperv1.EtcdVolumeSizeUpToDate),
+		Status:             metav1.ConditionUnknown,
+		Reason:             hyperv1.StatusUnknownReason,
+		Message:            etcdVolumeSizeReadFailedMessage,
+		ObservedGeneration: hcp.Generation,
+	}); err != nil {
+		r.Log.Error(err, "failed to mark etcd volume size as unknown")
+	}
 }
 
 // etcdVolumeSizeCondition grows the PVCs and returns the resulting status, reason and message.

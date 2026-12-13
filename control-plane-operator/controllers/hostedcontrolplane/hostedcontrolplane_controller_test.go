@@ -1567,6 +1567,7 @@ func TestHostedControlPlaneReconciler_Reconcile(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		listError      error
+		stsError       error
 		expectedReason string
 	}{
 		{
@@ -1576,6 +1577,11 @@ func TestHostedControlPlaneReconciler_Reconcile(t *testing.T) {
 		{
 			name:           "When etcd volumes cannot be listed, it should still succeed and replace an earlier True with Unknown",
 			listError:      fmt.Errorf("boom"),
+			expectedReason: hyperv1.StatusUnknownReason,
+		},
+		{
+			name:           "When the etcd StatefulSet cannot be read, it should fail and persist Unknown over an earlier True",
+			stsError:       fmt.Errorf("boom"),
 			expectedReason: hyperv1.StatusUnknownReason,
 		},
 	} {
@@ -1612,6 +1618,12 @@ func TestHostedControlPlaneReconciler_Reconcile(t *testing.T) {
 				}).
 				WithStatusSubresource(&hyperv1.HostedControlPlane{}).
 				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*appsv1.StatefulSet); ok && key.Name == "etcd" && tc.stsError != nil {
+							return tc.stsError
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
 					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 						if _, ok := list.(*corev1.PersistentVolumeClaimList); ok && tc.listError != nil {
 							return tc.listError
@@ -1650,12 +1662,19 @@ func TestHostedControlPlaneReconciler_Reconcile(t *testing.T) {
 
 			ctx := ctrl.LoggerInto(t.Context(), zapr.NewLogger(zaptest.NewLogger(t)))
 			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(hcp)})
-			g.Expect(err).ToNot(HaveOccurred())
-			g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			if tc.stsError != nil {
+				g.Expect(err).To(MatchError(tc.stsError))
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			}
 
 			updated := &hyperv1.HostedControlPlane{}
 			g.Expect(c.Get(ctx, client.ObjectKeyFromObject(hcp), updated)).To(Succeed())
-			g.Expect(meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.EtcdAvailable))).ToNot(BeNil())
+			// EtcdAvailable is only persisted by the status update at the end, which an early error skips.
+			if tc.stsError == nil {
+				g.Expect(meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.EtcdAvailable))).ToNot(BeNil())
+			}
 			condition := meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.EtcdVolumeSizeUpToDate))
 			g.Expect(condition).ToNot(BeNil())
 			g.Expect(condition.Reason).To(Equal(tc.expectedReason))
