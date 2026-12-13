@@ -19,6 +19,9 @@
                         "name": "EtcdVolumeExpansion"
                     },
                     {
+                        "name": "EtcdStorageClassMigration"
+                    },
+                    {
                       "name": "AROHCPManagedIdentities"
                     },
                     {
@@ -57,6 +60,11 @@
                     # Disable it here when EtcdVolumeExpansion is enabled in this feature set.
                     {
                         "name": "EtcdVolumeSizeImmutable"
+                    },
+                    # Inverse of EtcdStorageClassMigration: carries the "storageClassName is immutable" CRD rules.
+                    # Disable it here when EtcdStorageClassMigration is enabled in this feature set.
+                    {
+                        "name": "EtcdStorageClassImmutable"
                     },
                     # We enable all OCP feature gates only so the CRD contains the fields.
                     # Each HostedCluster can configure their specific feature gate CR at creation time via spec.configuration.

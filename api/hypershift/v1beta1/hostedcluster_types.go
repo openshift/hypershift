@@ -2212,7 +2212,8 @@ var DefaultPersistentVolumeEtcdStorageSize resource.Quantity = resource.MustPars
 // ManagedEtcdStorageSpec describes the storage configuration for etcd data.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistentVolume) || has(self.persistentVolume)",message="persistentVolume cannot be removed once set"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.size) || quantity(string(self.persistentVolume.size)).compareTo(quantity('8Gi')) >= 0",message="persistentVolume.size must be at least 8Gi when persistentVolume is added after creation"
-// +kubebuilder:validation:XValidation:rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.storageClassName)",message="persistentVolume.storageClassName cannot be set when persistentVolume is added after creation"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdStorageClassImmutable,rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.storageClassName)",message="persistentVolume.storageClassName cannot be set when persistentVolume is added after creation"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.storageClassName) || size(self.persistentVolume.storageClassName) > 0",message="persistentVolume.storageClassName cannot be an empty string when persistentVolume is added after creation"
 // +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdVolumeSizeImmutable,rule="has(oldSelf.persistentVolume) || !has(self.persistentVolume) || !has(self.persistentVolume.size) || quantity(string(self.persistentVolume.size)).compareTo(quantity('8Gi')) == 0",message="persistentVolume.size must be 8Gi when persistentVolume is added after creation"
 type ManagedEtcdStorageSpec struct {
 	// type is the kind of persistent storage implementation to use for etcd.
@@ -2228,7 +2229,8 @@ type ManagedEtcdStorageSpec struct {
 	// availability configuration).
 	// persistentVolume cannot be removed once set. When it is added after creation,
 	// size must be 8Gi, or at least 8Gi when the EtcdVolumeExpansion feature gate
-	// is enabled, and storageClassName cannot be set. When omitted,
+	// is enabled, and storageClassName cannot be set unless the
+	// EtcdStorageClassMigration feature gate is enabled. When omitted,
 	// each etcd member gets an 8Gi volume from the default StorageClass of the
 	// management cluster.
 	//
@@ -2254,16 +2256,23 @@ type ManagedEtcdStorageSpec struct {
 
 // PersistentVolumeEtcdStorageSpec is the configuration for PersistentVolume
 // etcd storage.
-// +kubebuilder:validation:XValidation:rule="has(oldSelf.storageClassName) == has(self.storageClassName)",message="storageClassName cannot be added or removed after creation"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.storageClassName) || size(oldSelf.storageClassName) == 0 || has(self.storageClassName)",message="storageClassName cannot be removed once set"
+// +kubebuilder:validation:XValidation:rule="!has(self.storageClassName) || size(self.storageClassName) > 0 || (has(oldSelf.storageClassName) && size(oldSelf.storageClassName) == 0)",message="storageClassName cannot be set to an empty string after creation"
+// +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdStorageClassImmutable,rule="has(oldSelf.storageClassName) == has(self.storageClassName)",message="storageClassName cannot be added or removed after creation"
 type PersistentVolumeEtcdStorageSpec struct {
 	// storageClassName is the StorageClass of the data volume for each etcd member.
 	// See https://kubernetes.io/docs/concepts/storage/persistent-volumes#class-1.
-	// storageClassName can only be set when the HostedCluster is created. It cannot be
-	// changed, added or removed afterwards, and it cannot be set when persistentVolume
-	// is added after creation.
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf", message="storageClassName is immutable"
+	// storageClassName cannot be removed once set, and an empty string can only be
+	// set when the HostedCluster is created. Without the
+	// EtcdStorageClassMigration feature gate it can only be set when the
+	// HostedCluster is created, and it cannot be changed or added afterwards.
+	// With the gate it can be changed or added on an existing HostedCluster. The
+	// control plane operator then replaces the etcd members one at a time, each
+	// with a new volume of the new StorageClass, and reports progress in the
+	// EtcdStorageClassUpToDate condition. Etcd with a single member is not
+	// migrated.
+	// +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdStorageClassImmutable,rule="self == oldSelf",message="storageClassName is immutable"
 	// +optional
-	// +immutable
 	// +kubebuilder:validation:MaxLength=255
 	// TODO(alberto): This shouldn't really be a pointer. There's no real different semantic for nil and empty string. Revisit all pointer vs non-pointer choices.
 	StorageClassName *string `json:"storageClassName,omitempty"`
@@ -2410,9 +2419,14 @@ type ManagedEtcdShardSpec struct {
 
 	// storage configures the storage backend for this shard.
 	// If not specified, the shard inherits PersistentVolume storage from
-	// the parent ManagedEtcdSpec.Storage. Immutable once set.
+	// the parent ManagedEtcdSpec.Storage, and follows its StorageClass. storage
+	// cannot be added after creation. Immutable once set, except that
+	// persistentVolume.storageClassName can be changed or added when the
+	// EtcdStorageClassMigration feature gate is enabled. It cannot be removed.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storage is immutable"
+	// +openshift:validation:FeatureGateAwareXValidation:featureGate=EtcdStorageClassImmutable,rule="self == oldSelf",message="storage is immutable"
+	// +kubebuilder:validation:XValidation:rule="self.type == oldSelf.type",message="storage type is immutable"
+	// +kubebuilder:validation:XValidation:rule="!has(oldSelf.persistentVolume) || !has(oldSelf.persistentVolume.storageClassName) || (has(self.persistentVolume) && has(self.persistentVolume.storageClassName))",message="persistentVolume.storageClassName cannot be removed once set"
 	Storage ManagedEtcdShardStorageSpec `json:"storage,omitzero"`
 
 	// replicas is the number of etcd replicas for this shard. Must be 1 or 3.
@@ -2474,6 +2488,9 @@ type ManagedEtcdShardStorageSpec struct {
 type ManagedEtcdShardPersistentVolumeSpec struct {
 	// storageClassName overrides the StorageClass for this shard's PVCs.
 	// If not specified, the parent ManagedEtcdSpec's storageClassName is used.
+	// With the EtcdStorageClassMigration feature gate it can be changed or added
+	// on an existing shard that sets storage, which migrates the shard like the
+	// parent StorageClass.
 	// Must be a valid DNS1123 subdomain (lowercase alphanumeric, hyphens, or
 	// dots, starting and ending with an alphanumeric character), max 253
 	// characters.

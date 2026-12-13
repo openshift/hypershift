@@ -41,6 +41,22 @@ const (
 	// Absent: etcd is unmanaged, spec.etcd.managed.storage.persistentVolume is not set, or the control plane
 	// operator does not report the condition and no increase is waiting to be applied.
 	EtcdVolumeSizeUpToDate ConditionType = "EtcdVolumeSizeUpToDate"
+	// EtcdStorageClassUpToDate bubbles up the same condition from HCP. It signals if every etcd
+	// PersistentVolumeClaim uses the StorageClass requested in spec.etcd.managed.storage.persistentVolume.storageClassName,
+	// or in the storageClassName of a PersistentVolume shard.
+	// True (AsExpected): every etcd PersistentVolumeClaim uses the requested StorageClass. After a migration
+	// this is only reported once the replaced members are ready.
+	// False (Migrating): the new StorageClass has not reached the control plane yet, or members are being replaced
+	// or are syncing.
+	// False (MigrationBlocked): the StorageClass does not exist, or a member cannot be replaced safely now.
+	// False (MigrationStalled): a replaced member did not become ready in time.
+	// False (SingleMemberUnsupported): etcd has a single member, which cannot be replaced without losing its data.
+	// False (UnsupportedControlPlaneOperator): the control plane operator image cannot migrate etcd storage, so the previous StorageClass is kept.
+	// False (FeatureGateDisabled): the EtcdStorageClassMigration feature gate is not enabled, so the previous StorageClass is kept.
+	// Unknown (StatusUnknown): the state of the etcd volumes could not be read.
+	// Absent: etcd is unmanaged, no storageClassName is set, or the control plane operator does not
+	// report the condition and no change is waiting to be applied.
+	EtcdStorageClassUpToDate ConditionType = "EtcdStorageClassUpToDate"
 	// ValidHostedControlPlaneConfiguration bubbles up the same condition from HCP. It signals if the hostedControlPlane input is valid and
 	// supported by the underlying management cluster.
 	// A failure here is unlikely to resolve without the changing user input.
@@ -384,7 +400,7 @@ const (
 	WaitingForGracePeriodReason        = "WaitingForGracePeriod"
 	BlockedReason                      = "Blocked"
 	// UnsupportedControlPlaneOperatorReason is used with the
-	// DeterministicLBIPSupported and EtcdVolumeSizeUpToDate conditions when the
+	// DeterministicLBIPSupported, EtcdVolumeSizeUpToDate and EtcdStorageClassUpToDate conditions when the
 	// control plane operator image does not implement a feature the HostedCluster
 	// has configured.
 	UnsupportedControlPlaneOperatorReason = "UnsupportedControlPlaneOperator"
@@ -399,6 +415,24 @@ const (
 	// condition when an increase is requested but the EtcdVolumeExpansion feature
 	// gate is not enabled on the HyperShift Operator.
 	EtcdVolumeExpansionDisabledReason = "FeatureGateDisabled"
+	// EtcdStorageClassMigratingReason is used with the EtcdStorageClassUpToDate
+	// condition while etcd members are moved to the requested StorageClass.
+	EtcdStorageClassMigratingReason = "Migrating"
+	// EtcdStorageClassMigrationBlockedReason is used with the EtcdStorageClassUpToDate
+	// condition when the migration cannot start or continue safely, for example
+	// because the StorageClass does not exist or another etcd member is not ready.
+	EtcdStorageClassMigrationBlockedReason = "MigrationBlocked"
+	// EtcdStorageClassMigrationStalledReason is used with the EtcdStorageClassUpToDate
+	// condition when a replaced etcd member did not become ready in time.
+	EtcdStorageClassMigrationStalledReason = "MigrationStalled"
+	// EtcdStorageClassSingleMemberReason is used with the EtcdStorageClassUpToDate
+	// condition when etcd has a single member, which cannot be replaced without
+	// losing its data.
+	EtcdStorageClassSingleMemberReason = "SingleMemberUnsupported"
+	// EtcdStorageClassMigrationDisabledReason is used with the EtcdStorageClassUpToDate
+	// condition when a new StorageClass is requested but the EtcdStorageClassMigration
+	// feature gate is not enabled on the HyperShift Operator.
+	EtcdStorageClassMigrationDisabledReason = "FeatureGateDisabled"
 
 	InfraStatusFailureReason           = "InfraStatusFailure"
 	WaitingOnInfrastructureReadyReason = "WaitingOnInfrastructureReady"
