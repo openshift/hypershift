@@ -1558,6 +1558,11 @@ func (o HyperShiftOperatorClusterRole) Build() *rbacv1.ClusterRole {
 				Resources: []string{"volumesnapshots"},
 				Verbs:     []string{"get", "create", "delete"},
 			},
+			{ // This allows hypershift operator to check that a requested etcd StorageClass exists before migrating etcd to it.
+				APIGroups: []string{"storage.k8s.io"},
+				Resources: []string{"storageclasses"},
+				Verbs:     []string{"get"},
+			},
 			{
 				APIGroups: []string{"extensions.hive.openshift.io"},
 				Resources: []string{"agentclusterinstalls"},
