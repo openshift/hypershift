@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/imageregistry"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -45,6 +46,10 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:EtcdVolumeResize] Et
 			}
 			if !etcdVolumeExpansionEnabled(tc) {
 				Skip("test requires the EtcdVolumeExpansion feature gate, enabled by TechPreviewNoUpgrade on the HyperShift Operator")
+			}
+			// Also before the size changes: it would stay held on the HostedCluster and cannot be lowered.
+			if !controlPlaneOperatorSupportsEtcdVolumeExpansion(tc, hc) {
+				Skip("test requires a control plane operator image with the " + etcdVolumeExpansionLabel + " label")
 			}
 
 			sts, pods := getEtcdStsAndPods(tc.Context, tc.MgmtClient, tc.ControlPlaneNamespace)
@@ -187,6 +192,27 @@ func etcdVolumeExpansionEnabled(tc *internal.TestContext) bool {
 	return slices.ContainsFunc(operator.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
 		return slices.Contains(c.Env, corev1.EnvVar{Name: "HYPERSHIFT_FEATURESET", Value: string(configv1.TechPreviewNoUpgrade)})
 	})
+}
+
+const etcdVolumeExpansionLabel = "io.openshift.hypershift.control-plane-operator-supports-etcd-volume-expansion"
+
+// controlPlaneOperatorSupportsEtcdVolumeExpansion reports whether the running control plane operator
+// image has the label the HyperShift Operator requires before it propagates a larger etcd size.
+func controlPlaneOperatorSupportsEtcdVolumeExpansion(tc *internal.TestContext, hc *hyperv1.HostedCluster) bool {
+	GinkgoHelper()
+	operator := &appsv1.Deployment{}
+	Expect(tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: "control-plane-operator"}, operator)).To(Succeed(), "failed to get the control plane operator deployment")
+	i := slices.IndexFunc(operator.Spec.Template.Spec.Containers, func(c corev1.Container) bool { return c.Name == "control-plane-operator" })
+	Expect(i).To(BeNumerically(">=", 0), "the deployment should have a control-plane-operator container")
+
+	pullSecret := &corev1.Secret{}
+	Expect(tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{Namespace: hc.Namespace, Name: hc.Spec.PullSecret.Name}, pullSecret)).To(Succeed(), "failed to get the pull secret")
+
+	image := operator.Spec.Template.Spec.Containers[i].Image
+	labels, err := imageregistry.GetControlPlaneOperatorImageLabels(tc.Context, hc, image, pullSecret.Data[corev1.DockerConfigJsonKey], &imageregistry.RegistryClientImageMetadataProvider{})
+	Expect(err).NotTo(HaveOccurred(), "failed to read the labels of %s", image)
+	_, found := labels[etcdVolumeExpansionLabel]
+	return found
 }
 
 // containerInstances identifies the running etcd container of every pod, keyed by pod name, and
