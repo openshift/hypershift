@@ -367,8 +367,8 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		_, hcpErr := createOrUpdate(ctx, r.Client, hcp, func() error {
 			// Skip cert annotation resolution during pull secret recovery — it requires
 			// the pull secret to resolve the CPO image, which is unavailable here.
-			// CPO image labels are unavailable here, so etcd volume expansion is held back.
-			return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, false,
+			// CPO image labels are unavailable here, so etcd volume expansion and StorageClass migration are held back.
+			return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, false, false,
 				func() (map[string]string, error) { return nil, nil })
 		})
 		if hcpErr != nil {
@@ -571,6 +571,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 			meta.SetStatusCondition(&hcluster.Status.Conditions, *condition)
 		}
 		propagateEtcdVolumeSizeCondition(hcluster, hcp)
+		propagateEtcdStorageClassCondition(hcluster, hcp)
 	}
 
 	// Aggregate deprecated-configuration warnings from the HostedCluster and the HCP.
@@ -1142,6 +1143,14 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		log.Error(err, "failed to report pending etcd volume expansion")
 	}
 
+	_, cpoSupportsEtcdStorageClassMigration := controlPlaneOperatorImageLabels[controlPlaneOperatorSupportsEtcdStorageClassMigrationLabel]
+	allowEtcdStorageClassChange, etcdStorageClassRecheckAfter, err := r.etcdStorageClassChangeAllowed(ctx, hcluster, hcp,
+		controlPlaneNamespace.Name, controlPlaneOperatorImage, cpoSupportsEtcdStorageClassMigration)
+	if err != nil {
+		// The StorageClass stays held back, so the control plane is not blocked.
+		log.Error(err, "failed to check whether the etcd StorageClass can be changed")
+	}
+
 	// Reconcile the hosted cluster namespace
 	_, err = createOrUpdate(ctx, r.Client, controlPlaneNamespace, func() error {
 		if controlPlaneNamespace.Labels == nil {
@@ -1606,7 +1615,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	}
 	hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace.Name, hcluster.Name)
 	_, err = createOrUpdate(ctx, r.Client, hcp, func() error {
-		return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, r.EnableEtcdVolumeExpansion && cpoSupportsEtcdVolumeExpansion && cpoRolledOut,
+		return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, r.EnableEtcdVolumeExpansion && cpoSupportsEtcdVolumeExpansion && cpoRolledOut, allowEtcdStorageClassChange,
 			annotationsForCertRenewal(log,
 				hcp,
 				shouldCheckForStaleCerts(hcluster, defaultToControlPlaneV2),
@@ -1907,6 +1916,9 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	result := ctrl.Result{}
 	if recheck := controlPlaneOperatorRolloutRecheck; waitingForCPORollout && (requeueAfter == nil || recheck < *requeueAfter) {
 		requeueAfter = &recheck
+	}
+	if recheck := etcdStorageClassRecheckAfter; recheck != nil && (requeueAfter == nil || *recheck < *requeueAfter) {
+		requeueAfter = recheck
 	}
 	if requeueAfter != nil {
 		result.RequeueAfter = *requeueAfter

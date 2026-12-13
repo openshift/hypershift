@@ -132,6 +132,9 @@ func (p *applyProvider) update(ctx context.Context, c crclient.Client, obj crcli
 		// volumeClaimTemplates are immutable. This happens before hashing so that a size
 		// change alone does not trigger an update.
 		preserveVolumeClaimResources(existingTyped, obj.(*appsv1.StatefulSet))
+		// The same for a StorageClass change. The etcd StorageClass migration deletes the
+		// StatefulSet, so that it is created again with the new StorageClass.
+		preserveVolumeClaimStorageClass(existingTyped, obj.(*appsv1.StatefulSet))
 	}
 
 	// Compute desired hash BEFORE preserveOriginalMetadata merges existing
@@ -270,6 +273,17 @@ func preserveVolumeClaimResources(original, mutated *appsv1.StatefulSet) {
 		for _, existing := range original.Spec.VolumeClaimTemplates {
 			if existing.Name == claim.Name {
 				claim.Spec.Resources = *existing.Spec.Resources.DeepCopy()
+			}
+		}
+	}
+}
+
+func preserveVolumeClaimStorageClass(original, mutated *appsv1.StatefulSet) {
+	for i := range mutated.Spec.VolumeClaimTemplates {
+		claim := &mutated.Spec.VolumeClaimTemplates[i]
+		for _, existing := range original.Spec.VolumeClaimTemplates {
+			if existing.Name == claim.Name {
+				claim.Spec.StorageClassName = existing.Spec.StorageClassName
 			}
 		}
 	}

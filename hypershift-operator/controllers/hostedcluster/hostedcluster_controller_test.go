@@ -545,7 +545,7 @@ func TestReconcileHostedControlPlaneAdditionalTrustBundle(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			updated := test.controlPlane.DeepCopy()
-			err := reconcileHostedControlPlane(updated, &test.cluster, true, true, false, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(updated, &test.cluster, true, true, false, false, func() (map[string]string, error) { return nil, nil })
 			if err != nil {
 				t.Error(err)
 			}
@@ -599,7 +599,7 @@ func TestReconcileHostedControlPlaneLabelSync(t *testing.T) {
 			hcp := &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Labels: test.hcpLabels},
 			}
-			err := reconcileHostedControlPlane(hcp, hc, false, false, false, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(hcp, hc, false, false, false, false, func() (map[string]string, error) { return nil, nil })
 			g.Expect(err).ToNot(HaveOccurred())
 
 			for key, val := range test.expectedLabels {
@@ -706,7 +706,7 @@ func TestReconcileHostedControlPlaneUpgrades(t *testing.T) {
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			updated := test.ControlPlane.DeepCopy()
-			err := reconcileHostedControlPlane(updated, &test.Cluster, true, true, false, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(updated, &test.Cluster, true, true, false, false, func() (map[string]string, error) { return nil, nil })
 			if err != nil {
 				t.Error(err)
 			}
@@ -846,7 +846,7 @@ func TestReconcileHostedControlPlaneAPINetwork(t *testing.T) {
 			hostedCluster := &hyperv1.HostedCluster{}
 			hostedCluster.Spec.Networking.APIServer = test.networking
 			hostedControlPlane := &hyperv1.HostedControlPlane{}
-			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, false, func() (map[string]string, error) { return nil, nil })
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -905,7 +905,7 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 			hostedControlPlane := &hyperv1.HostedControlPlane{}
 			g := NewGomegaWithT(t)
 
-			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, false, func() (map[string]string, error) { return nil, nil })
 			g.Expect(err).ToNot(HaveOccurred())
 
 			// DeepEqual to check that all ClusterConfiguration fields are deep copied to HostedControlPlane
@@ -1011,7 +1011,7 @@ func TestReconcileHostedControlPlaneMonitoring(t *testing.T) {
 			hostedCluster.Spec.Monitoring = test.monitoring
 			hostedControlPlane := &hyperv1.HostedControlPlane{}
 
-			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, func() (map[string]string, error) { return nil, nil })
+			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, false, false, func() (map[string]string, error) { return nil, nil })
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(hostedControlPlane.Spec.Monitoring).To(Equal(test.expectedMonitoring))
 			if test.expectAnnotationOnHCP {
@@ -13654,7 +13654,7 @@ func TestHostedClusterReconciler_ReconcileCoreHCPChain(t *testing.T) {
 			c := builder.Build()
 			r := &HostedClusterReconciler{Client: c}
 			hcp, err := r.reconcileCoreHCPChain(t.Context(), logr.Discard(), etcdSizeHostedCluster("32Gi"), nil,
-				upsert.New(false).CreateOrUpdate, existing.Namespace, true, tc.supports, none.None{})
+				upsert.New(false).CreateOrUpdate, existing.Namespace, true, tc.supports, false, none.None{})
 			g.Expect(err).ToNot(HaveOccurred())
 
 			persisted := &hyperv1.HostedControlPlane{}

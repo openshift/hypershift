@@ -982,3 +982,38 @@ func TestPreserveVolumeClaimResources(t *testing.T) {
 		}
 	})
 }
+
+func TestPreserveVolumeClaimStorageClass(t *testing.T) {
+	statefulSet := func(name string, storageClass *string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: storageClass,
+				Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("16Gi")}},
+			},
+		}}}}
+	}
+
+	for _, tc := range []struct {
+		name          string
+		original      *appsv1.StatefulSet
+		expectedClass *string
+	}{
+		{name: "When a claim template with the same name exists, it should keep its StorageClass", original: statefulSet("data", ptr.To("gp2-csi")), expectedClass: ptr.To("gp2-csi")},
+		{name: "When the live claim template has no StorageClass, it should keep none", original: statefulSet("data", nil)},
+		{name: "When no claim template has the same name, it should keep the desired StorageClass", original: statefulSet("other", ptr.To("gp2-csi")), expectedClass: ptr.To("gp3-csi")},
+		{name: "When the live object has no claim templates, it should keep the desired StorageClass", original: &appsv1.StatefulSet{}, expectedClass: ptr.To("gp3-csi")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := statefulSet("data", ptr.To("gp3-csi"))
+			preserveVolumeClaimStorageClass(tc.original, mutated)
+			claim := mutated.Spec.VolumeClaimTemplates[0]
+			if !ptr.Equal(claim.Spec.StorageClassName, tc.expectedClass) {
+				t.Errorf("expected storageClassName %v, got %v", ptr.Deref(tc.expectedClass, "<nil>"), ptr.Deref(claim.Spec.StorageClassName, "<nil>"))
+			}
+			if got := claim.Spec.Resources.Requests.Storage().String(); got != "16Gi" {
+				t.Errorf("expected resources to be untouched, got %s", got)
+			}
+		})
+	}
+}

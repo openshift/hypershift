@@ -244,3 +244,21 @@ func TestEtcdVolumeExpansionFeatureGate(t *testing.T) {
 		})
 	}
 }
+
+//nolint:hypershiftlinter // testfuncstructure: behavioral test of the EtcdStorageClassMigration gate wiring across ConfigureFeatureSet/Gate, not one production function
+func TestEtcdStorageClassMigrationFeatureGate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		featureSet configv1.FeatureSet
+		expected   bool
+	}{
+		{name: "When the feature set is Default, it should be disabled", featureSet: configv1.Default},
+		{name: "When the feature set is TechPreviewNoUpgrade, it should be enabled", featureSet: configv1.TechPreviewNoUpgrade, expected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregate.ConfigureFeatureSet(string(tc.featureSet))
+			defer featuregate.ConfigureFeatureSet(string(configv1.Default))
+			assert.Equal(t, tc.expected, featuregate.Gate().Enabled(featuregate.EtcdStorageClassMigration))
+		})
+	}
+}

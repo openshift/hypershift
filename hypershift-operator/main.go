@@ -686,6 +686,7 @@ func setupHostedClusterController(ctx context.Context, mgr ctrl.Manager, opts *S
 		RegistryProvider:                        registryProvider,
 		EnableOCPClusterMonitoring:              opts.EnableOCPClusterMonitoring,
 		EnableEtcdVolumeExpansion:               featuregate.Gate().Enabled(featuregate.EtcdVolumeExpansion),
+		EnableEtcdStorageClassMigration:         featuregate.Gate().Enabled(featuregate.EtcdStorageClassMigration),
 		EnableCIDebugOutput:                     opts.EnableCIDebugOutput,
 		MetricsSet:                              metricsSet,
 		EnableGMPMonitoring:                     opts.EnableGMPMonitoring,

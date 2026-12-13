@@ -208,6 +208,9 @@ type HostedClusterReconciler struct {
 	// EnableEtcdVolumeExpansion reflects the EtcdVolumeExpansion feature gate.
 	EnableEtcdVolumeExpansion bool
 
+	// EnableEtcdStorageClassMigration reflects the EtcdStorageClassMigration feature gate.
+	EnableEtcdStorageClassMigration bool
+
 	createOrUpdate func(reconcile.Request) upsert.CreateOrUpdateFN
 
 	EnableCIDebugOutput bool
@@ -1051,6 +1054,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 			meta.SetStatusCondition(&hcluster.Status.Conditions, *condition)
 		}
 		propagateEtcdVolumeSizeCondition(hcluster, hcp)
+		propagateEtcdStorageClassCondition(hcluster, hcp)
 	}
 
 	// Aggregate deprecated-configuration warnings from the HostedCluster and the HCP.
@@ -1785,12 +1789,26 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return errors.Join(rolloutErr, r.reconcilePendingEtcdVolumeExpansionCondition(ctx, hcluster, hcp, cpoSupportsEtcdVolumeExpansion, cpoRolledOut))
 	})
 
+	_, cpoSupportsEtcdStorageClassMigration := controlPlaneOperatorImageLabels[controlPlaneOperatorSupportsEtcdStorageClassMigrationLabel]
+	allowEtcdStorageClassChange := false
+	report.execute("EtcdStorageClassMigrationSupport", nonCritical, func() error {
+		var recheck *time.Duration
+		var err error
+		allowEtcdStorageClassChange, recheck, err = r.etcdStorageClassChangeAllowed(ctx, hcluster, hcp,
+			controlPlaneNamespace.Name, controlPlaneOperatorImage, cpoSupportsEtcdStorageClassMigration)
+		if recheck != nil {
+			report.requestRequeue(recheck)
+		}
+		return err
+	})
+
 	// Phase 7: Core HCP chain — sequential (HCP → InfraCR → CAPI Cluster).
 	// Always runs regardless of Phase 6a failures (these are K8s resource operations).
 	report.execute("CoreHCPChain", critical, func() error {
 		var chainErr error
 		hcp, chainErr = r.reconcileCoreHCPChain(ctx, log, hcluster, hcp, createOrUpdate,
-			controlPlaneNamespace.Name, defaultToControlPlaneV2, r.EnableEtcdVolumeExpansion && cpoSupportsEtcdVolumeExpansion && cpoRolledOut, p)
+			controlPlaneNamespace.Name, defaultToControlPlaneV2, r.EnableEtcdVolumeExpansion && cpoSupportsEtcdVolumeExpansion && cpoRolledOut,
+			allowEtcdStorageClassChange, p)
 		if chainErr != nil {
 			return chainErr
 		}
@@ -1956,7 +1974,7 @@ func (r *HostedClusterReconciler) reconcileDeprecatedConfigurationStatus(hcluste
 func (r *HostedClusterReconciler) reconcileCoreHCPChain(
 	ctx context.Context, log logr.Logger, hcluster *hyperv1.HostedCluster,
 	hcp *hyperv1.HostedControlPlane, createOrUpdate upsert.CreateOrUpdateFN,
-	controlPlaneNamespace string, defaultToControlPlaneV2, cpoSupportsEtcdVolumeExpansion bool,
+	controlPlaneNamespace string, defaultToControlPlaneV2, cpoSupportsEtcdVolumeExpansion, allowEtcdStorageClassChange bool,
 	p platform.Platform,
 ) (*hyperv1.HostedControlPlane, error) {
 	isAutoscalingNeeded, err := r.isAutoscalingNeeded(ctx, hcluster)
@@ -1971,7 +1989,7 @@ func (r *HostedClusterReconciler) reconcileCoreHCPChain(
 
 	hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace, hcluster.Name)
 	_, err = createOrUpdate(ctx, r.Client, hcp, func() error {
-		return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, cpoSupportsEtcdVolumeExpansion,
+		return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, cpoSupportsEtcdVolumeExpansion, allowEtcdStorageClassChange,
 			annotationsForCertRenewal(log,
 				hcp,
 				shouldCheckForStaleCerts(hcluster, defaultToControlPlaneV2),
@@ -3462,7 +3480,7 @@ func reconcileHostedControlPlaneAnnotations(hcp *hyperv1.HostedControlPlane, hcl
 
 // reconcileHostedControlPlane reconciles the given HostedControlPlane, which
 // will be mutated.
-func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hyperv1.HostedCluster, isAutoscalingNeeded bool, isAWSNodeTerminationHandlerNeeded bool, cpoSupportsEtcdVolumeExpansion bool, certRenewalAnnotations func() (map[string]string, error)) error {
+func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hyperv1.HostedCluster, isAutoscalingNeeded bool, isAWSNodeTerminationHandlerNeeded bool, cpoSupportsEtcdVolumeExpansion, allowEtcdStorageClassChange bool, certRenewalAnnotations func() (map[string]string, error)) error {
 	if err := reconcileHostedControlPlaneAnnotations(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, certRenewalAnnotations); err != nil {
 		return err
 	}
@@ -3524,6 +3542,7 @@ func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hype
 		existing := hcp.Spec.Etcd.Managed
 		hcp.Spec.Etcd.Managed = hcluster.Spec.Etcd.Managed.DeepCopy()
 		preserveEtcdVolumeSize(existing, hcp.Spec.Etcd.Managed, cpoSupportsEtcdVolumeExpansion)
+		preserveEtcdStorageClass(existing, hcp.Spec.Etcd.Managed, allowEtcdStorageClassChange)
 	}
 	if hcluster.Spec.ImageContentSources != nil {
 		hcp.Spec.ImageContentSources = hcluster.Spec.ImageContentSources
