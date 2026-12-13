@@ -549,6 +549,35 @@ func TestAdaptStatefulSetForShard(t *testing.T) {
 		g.Expect(sts.Spec.Template.Spec.Volumes[0].EmptyDir.SizeLimit.String()).To(Equal("8Gi"))
 		g.Expect(sts.Spec.Template.Spec.Containers[0].Resources.Limits.Memory().String()).To(Equal("8704Mi"))
 	})
+
+	t.Run("When the shard StorageClass changed after the component was created, it should render the current StorageClass", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		sts, err := assets.LoadStatefulSetManifestTemplated(ComponentName, etcdTemplateData("etcd-events"))
+		g.Expect(err).NotTo(HaveOccurred())
+		shardOn := func(class string) hyperv1.ManagedEtcdShardSpec {
+			return hyperv1.ManagedEtcdShardSpec{Name: "events", Replicas: 3, Storage: hyperv1.ManagedEtcdShardStorageSpec{
+				Type:             hyperv1.PersistentVolumeEtcdShardStorage,
+				PersistentVolume: hyperv1.ManagedEtcdShardPersistentVolumeSpec{StorageClassName: class},
+			}}
+		}
+		cpContext := component.WorkloadContext{
+			HCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "test-ns"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Networking: hyperv1.ClusterNetworking{ClusterNetwork: []hyperv1.ClusterNetworkEntry{{CIDR: mustParseCIDR("10.0.0.0/16")}}},
+					Etcd: hyperv1.EtcdSpec{Managed: &hyperv1.ManagedEtcdSpec{
+						Storage: hyperv1.ManagedEtcdStorageSpec{PersistentVolume: &hyperv1.PersistentVolumeEtcdStorageSpec{StorageClassName: ptr.To("main")}},
+						Shards:  []hyperv1.ManagedEtcdShardSpec{shardOn("fast")},
+					}},
+				},
+			},
+		}
+
+		g.Expect(adaptStatefulSetForShard(cpContext, sts, shardOn("slow"))).To(Succeed())
+
+		g.Expect(sts.Spec.VolumeClaimTemplates[0].Spec.StorageClassName).To(HaveValue(Equal("fast")))
+	})
 }
 
 func TestAdaptStatefulSetForShard_IPv6WithDefrag(t *testing.T) {

@@ -129,6 +129,7 @@ func NewShardComponent(shard hyperv1.ManagedEtcdShardSpec) component.ControlPlan
 // helpers as the default StatefulSet to configure etcd startup and metrics listeners.
 func adaptStatefulSetForShard(cpContext component.WorkloadContext, sts *appsv1.StatefulSet, shard hyperv1.ManagedEtcdShardSpec) error {
 	hcp := cpContext.HCP
+	shard = currentShard(hcp, shard)
 	clusterNetwork := hcp.Spec.Networking.ClusterNetwork
 	containers := sts.Spec.Template.Spec.Containers
 	shardName := fmt.Sprintf("etcd-%s", shard.Name)
@@ -239,6 +240,19 @@ fi
 	adaptShardScheduling(sts, shard)
 
 	return nil
+}
+
+// currentShard returns the spec of shard in the current HostedControlPlane. The component keeps the
+// shard spec from the time it was registered, but the StorageClass of a shard can change after that.
+func currentShard(hcp *hyperv1.HostedControlPlane, shard hyperv1.ManagedEtcdShardSpec) hyperv1.ManagedEtcdShardSpec {
+	if hcp.Spec.Etcd.Managed != nil {
+		for _, s := range hcp.Spec.Etcd.Managed.Shards {
+			if s.Name == shard.Name {
+				return s
+			}
+		}
+	}
+	return shard
 }
 
 // existingDataSizeLimit returns the size of the data emptyDir of the live StatefulSet, or nil

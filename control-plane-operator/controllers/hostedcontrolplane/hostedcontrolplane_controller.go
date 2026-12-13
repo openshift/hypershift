@@ -796,14 +796,10 @@ func (r *HostedControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	if err := r.reconcileEtcdStatus(ctx, hostedControlPlane); err != nil {
-		r.markEtcdVolumeSizeUnknown(ctx, hostedControlPlane)
+		r.markEtcdVolumesUnknown(ctx, hostedControlPlane)
 		return ctrl.Result{}, err
 	}
-	// Not fatal: a volume resize must not block the status update or the rest of the reconcile.
-	// The periodic requeue retries and tracks progress.
-	if err := r.reconcileEtcdVolumeSize(ctx, hostedControlPlane); err != nil {
-		r.Log.Error(err, "failed to reconcile etcd volume size")
-	}
+	r.reconcileEtcdVolumes(ctx, hostedControlPlane)
 
 	switch hostedControlPlane.Spec.Platform.Type {
 	case hyperv1.AWSPlatform:
@@ -1570,12 +1566,16 @@ func (r *HostedControlPlaneReconciler) reconcileCPOV2(ctx context.Context, hcp *
 	}
 
 	var errs []error
+	applied := sets.New[string]()
 	for _, c := range r.components {
 		r.Log.Info("Reconciling component", "component_name", c.Name())
 		if err := c.Reconcile(cpContext); err != nil {
 			errs = append(errs, err)
+		} else {
+			applied.Insert(c.Name())
 		}
 	}
+	r.recreateEtcdStatefulSets(ctx, hcp, applied)
 
 	return utilerrors.NewAggregate(errs)
 }
