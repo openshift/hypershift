@@ -1,0 +1,627 @@
+apiVersion: apiextensions.k8s.io/v1
+name: "HostedCluster etcd shard StorageClass migration"
+crdName: hostedclusters.hypershift.openshift.io
+featureGates:
+  - EtcdStorageClassMigration
+  - EtcdSharding
+version: v1beta1
+tests:
+  onUpdate:
+  - name: When a shard's storageClassName is changed, it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+                persistentVolume:
+                  storageClassName: fast
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+                persistentVolume:
+                  storageClassName: faster
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expected: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+                persistentVolume:
+                  storageClassName: faster
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        infrastructureAvailabilityPolicy: SingleReplica
+        olmCatalogPlacement: management
+        issuerURL: https://kubernetes.default.svc
+        networking:
+          clusterNetwork:
+          - cidr: 10.132.0.0/14
+          networkType: OVNKubernetes
+          serviceNetwork:
+          - cidr: 172.31.0.0/16
+  - name: When a shard's storageClassName is added, it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+                persistentVolume:
+                  storageClassName: faster
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expected: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+                persistentVolume:
+                  storageClassName: faster
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        infrastructureAvailabilityPolicy: SingleReplica
+        olmCatalogPlacement: management
+        issuerURL: https://kubernetes.default.svc
+        networking:
+          clusterNetwork:
+          - cidr: 10.132.0.0/14
+          networkType: OVNKubernetes
+          serviceNetwork:
+          - cidr: 172.31.0.0/16
+  - name: When a shard's storageClassName is removed, it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+                persistentVolume:
+                  storageClassName: fast
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "persistentVolume.storageClassName cannot be removed once set"
+  - name: When a shard's storage type is changed, it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: EmptyDir
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "storage type is immutable"
+  - name: When storage is added to a shard that inherits it, it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedCluster
+      spec:
+        etcd:
+          managementType: Managed
+          managed:
+            storage:
+              type: PersistentVolume
+              persistentVolume: {size: 8Gi, storageClassName: fast}
+            shards:
+            - name: leases
+              replicas: 3
+              resources:
+              - apiGroup: coordination.k8s.io
+                resource: leases
+              storage:
+                type: PersistentVolume
+                persistentVolume:
+                  storageClassName: faster
+        dns:
+          baseDomain: example.com
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        release:
+          image: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        secretEncryption:
+          type: aescbc
+          aescbc:
+            activeKey:
+              name: key
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+    expectedError: "storage cannot be added or removed after creation"
