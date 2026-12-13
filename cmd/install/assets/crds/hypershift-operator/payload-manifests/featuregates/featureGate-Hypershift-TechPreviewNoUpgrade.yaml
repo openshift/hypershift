@@ -17,10 +17,16 @@
                 "disabled": [
                     {
                         "name": "EtcdVolumeSizeImmutable"
+                    },
+                    {
+                        "name": "EtcdStorageClassImmutable"
                     }],
                 "enabled": [
                     {
                         "name": "EtcdVolumeExpansion"
+                    },
+                    {
+                        "name": "EtcdStorageClassMigration"
                     },
                     {
                         "name": "ExternalOIDC"
