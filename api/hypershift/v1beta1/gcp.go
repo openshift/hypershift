@@ -137,7 +137,14 @@ type GCPNetworkConfig struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Network is immutable"
 	Network GCPResourceReference `json:"network,omitzero"`
 
-	// privateServiceConnectSubnet is the subnet for Private Service Connect endpoints
+	// privateServiceConnectSubnet is a regular subnet in the cluster's
+	// network where the Private Service Connect endpoint addresses are
+	// reserved. It must NOT be a Private Service Connect-purpose subnet
+	// (one created with --purpose=PRIVATE_SERVICE_CONNECT): those are
+	// producer-side constructs GCP reserves automatically for service
+	// attachments, and they cannot host the consumer endpoints this field
+	// describes. The endpoint IPs are reserved in this subnet when the
+	// endpoints are created.
 	// +required
 	// +immutable
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="Private Service Connect subnet is immutable"

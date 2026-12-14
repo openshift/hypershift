@@ -1,0 +1,23 @@
+apiVersion: v1
+data:
+  controller-config.yaml: |
+    apiVersion: operator.openshift.io/v1alpha1
+    kind: GenericOperatorConfig
+    leaderElection:
+      namespace: openshift-console-operator
+    servingInfo:
+      bindNetwork: "tcp"
+kind: ConfigMap
+metadata:
+  annotations:
+    hypershift.openshift.io/desired-state-hash: 35f2ee8dc4b410e2bbae6c864b29fc55ad1a72aa3662593cdda41bbafb7e9e06
+  name: console-operator-config
+  namespace: hcp-namespace
+  ownerReferences:
+  - apiVersion: hypershift.openshift.io/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: HostedControlPlane
+    name: hcp
+    uid: ""
+  resourceVersion: "1"

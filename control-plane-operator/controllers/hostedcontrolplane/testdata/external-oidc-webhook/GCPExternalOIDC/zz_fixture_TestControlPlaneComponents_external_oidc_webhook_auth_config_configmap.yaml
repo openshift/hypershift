@@ -1,0 +1,17 @@
+apiVersion: v1
+data:
+  auth-config.json: '{"kind":"AuthenticationConfiguration","apiVersion":"authentication.openshift.io/v1alpha1","jwt":[{"issuer":{"url":"https://accounts.example.com","audiences":["test-audience"],"audienceMatchPolicy":"MatchAny"},"claimMappings":{"username":{"claim":"email","prefix":""},"groups":{"prefix":""},"uid":{"claim":"sub"}}}]}'
+kind: ConfigMap
+metadata:
+  annotations:
+    hypershift.openshift.io/desired-state-hash: 449bc081ff33b73ba9d2f6f8f6287b165369a01e548870f15f8014cd912e5434
+  name: external-oidc-webhook-auth-config
+  namespace: hcp-namespace
+  ownerReferences:
+  - apiVersion: hypershift.openshift.io/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: HostedControlPlane
+    name: hcp
+    uid: ""
+  resourceVersion: "1"

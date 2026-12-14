@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: console-operator-config
+data:
+  # Upstream manifests/05-config.yaml. Leader election happens over the guest
+  # client (the --kubeconfig the deployment passes), so the namespace stays
+  # the guest openshift-console-operator where the payload RBAC for leases
+  # already exists.
+  controller-config.yaml: |
+    apiVersion: operator.openshift.io/v1alpha1
+    kind: GenericOperatorConfig
+    leaderElection:
+      namespace: openshift-console-operator
+    servingInfo:
+      bindNetwork: "tcp"

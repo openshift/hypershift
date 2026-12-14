@@ -110,6 +110,15 @@ const (
 	// e.g. the user-provided IDP configuration provided is invalid or the IDP is not reachable.
 	ValidIDPConfiguration ConditionType = "ValidIDPConfiguration"
 
+	// ValidConsoleConfiguration indicates if the requested console placement
+	// configuration is valid. It is set on the HostedControlPlane by the
+	// control plane operator once spec.console is set, and propagated to the
+	// HostedCluster.
+	// A failure here requires external user intervention to resolve
+	// e.g. the console hostname cannot be derived from the API endpoint
+	// hostname and spec.console.hostname is not set.
+	ValidConsoleConfiguration ConditionType = "ValidConsoleConfiguration"
+
 	// ValidReleaseImage indicates if the release image set in the spec is valid
 	// for the HostedCluster. For example, this can be set false if the
 	// HostedCluster itself attempts an unsupported version before 4.9 or an

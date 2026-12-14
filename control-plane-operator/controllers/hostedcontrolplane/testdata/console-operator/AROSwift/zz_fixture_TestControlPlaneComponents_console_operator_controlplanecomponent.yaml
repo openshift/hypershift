@@ -1,0 +1,33 @@
+apiVersion: hypershift.openshift.io/v1beta1
+kind: ControlPlaneComponent
+metadata:
+  name: console-operator
+  namespace: hcp-namespace
+  resourceVersion: "1"
+spec: {}
+status:
+  conditions:
+  - lastTransitionTime: null
+    message: console-operator Deployment Available condition not found
+    reason: NotFound
+    status: "False"
+    type: Available
+  - lastTransitionTime: null
+    message: 'Waiting for deployment console-operator rollout to finish: 0 out of
+      1 new replicas have been updated'
+    reason: WaitingForRolloutComplete
+    status: "False"
+    type: RolloutComplete
+  resources:
+  - group: ""
+    kind: ConfigMap
+    name: console-operator-config
+  - group: rbac.authorization.k8s.io
+    kind: Role
+    name: console-operator
+  - group: rbac.authorization.k8s.io
+    kind: RoleBinding
+    name: console-operator
+  - group: ""
+    kind: ServiceAccount
+    name: console-operator

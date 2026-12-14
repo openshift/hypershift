@@ -9,6 +9,8 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/common"
+	consoleoperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/consoleoperator"
+	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	hyperapi "github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/awsutil"
 	"github.com/openshift/hypershift/support/capabilities"
@@ -19,6 +21,7 @@ import (
 	"github.com/openshift/hypershift/support/rhobsmonitoring"
 
 	configv1 "github.com/openshift/api/config/v1"
+	routev1 "github.com/openshift/api/route/v1"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -63,6 +66,16 @@ func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadC
 		return fmt.Errorf("failed to parse control plane release version: %w", err)
 	}
 
+	// The console-operator deployment is omitted and its guest operands are
+	// removed only when the shared placement gate says the console-operator
+	// will run as a control-plane component; otherwise a pre-existing cluster
+	// must be a no-op and keeps its in-guest console-operator.
+	var consolePlacementEnabled bool
+	if consoleoperatorv2.ConsolePlacementRequested(cpContext.HCP) {
+		gateEnabled := featuregates.Gate().Enabled(featuregates.ConsolePlacement)
+		consolePlacementEnabled = consoleoperatorv2.EvaluateConsolePlacement(cpContext.HCP, cpContext.UserReleaseImageProvider.Version(), gateEnabled, cpContext.ImageOverrides).Enabled
+	}
+
 	// The CVO prepare-payload script needs the ReleaseImage digest for disconnected environments.
 	// The payload manifests must always come from the data plane (spec.release) payload:
 	// they are applied to the hosted cluster data plane, which must not follow
@@ -77,7 +90,7 @@ func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadC
 	podspec.UpdateContainer("prepare-payload", deployment.Spec.Template.Spec.InitContainers, func(c *corev1.Container) {
 		c.Args = []string{
 			"-c",
-			preparePayloadScript(cpContext.HCP.Spec.Platform.Type, reconcilerpolicy.HCPOAuthEnabled(cpContext.HCP), featureSetForPayloadFilter),
+			preparePayloadScript(cpContext.HCP.Spec.Platform.Type, reconcilerpolicy.HCPOAuthEnabled(cpContext.HCP), featureSetForPayloadFilter, consolePlacementEnabled),
 		}
 		c.Image = dataPlaneReleaseImage
 	})
@@ -218,9 +231,20 @@ var (
 		// From that point the HCCO will use the OperatorHub object in the HostedCluster as a source of truth.
 		"0000_03_marketplace-operator_02_operatorhub.cr.yaml",
 	}
+
+	// consoleOperatorDeploymentManifest is the in-guest console-operator
+	// deployment omitted from the payload when the console-operator runs as
+	// a hosted control-plane component instead. It is not part of
+	// manifestsToOmit because the omit is gated on the shared console
+	// placement gate: a cluster that has not opted into console placement
+	// keeps the in-guest console-operator. Console placement currently
+	// requires a GCP hosted control plane, but the omit itself is not
+	// restricted to GCP: should the gate later pass on other platforms, the
+	// in-guest operator must already be omitted there too.
+	consoleOperatorDeploymentManifest = "0000_50_console-operator_07-operator-ibm-cloud-managed.yaml"
 )
 
-func preparePayloadScript(platformType hyperv1.PlatformType, oauthEnabled bool, featureSet configv1.FeatureSet) string {
+func preparePayloadScript(platformType hyperv1.PlatformType, oauthEnabled bool, featureSet configv1.FeatureSet, consolePlacementEnabled bool) string {
 	payloadDir := "/var/payload"
 	var stmts []string
 
@@ -275,7 +299,10 @@ done`, payloadDir, featureSet))
 	if !oauthEnabled {
 		stmts = append(stmts, fmt.Sprintf("rm -f %s", path.Join(payloadDir, "release-manifests", "0000_50_console-operator_01-oauth.yaml")))
 	}
-	toRemove := resourcesToRemove(platformType)
+	if consolePlacementEnabled {
+		stmts = append(stmts, fmt.Sprintf("rm -f %s", path.Join(payloadDir, "release-manifests", consoleOperatorDeploymentManifest)))
+	}
+	toRemove := resourcesToRemove(platformType, consolePlacementEnabled)
 	if len(toRemove) > 0 {
 		// NOTE: the name of the cleanup file indicates the CVO runlevel for the cleanup.
 		// A level of 0000_01 forces the cleanup to happen first without waiting for any cluster operators to
@@ -309,25 +336,42 @@ done`, payloadDir, featureSet))
 	return strings.Join(stmts, "\n")
 }
 
-func resourcesToRemove(platformType hyperv1.PlatformType) []client.Object {
+func resourcesToRemove(platformType hyperv1.PlatformType, consolePlacementEnabled bool) []client.Object {
+	resources := []client.Object{
+		&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "packageserver-pdb", Namespace: "openshift-operator-lifecycle-manager"}},
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "network-operator", Namespace: "openshift-network-operator"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "default-account-cluster-network-operator"}},
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-node-tuning-operator", Namespace: "openshift-cluster-node-tuning-operator"}},
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-image-registry-operator", Namespace: "openshift-image-registry"}},
+	}
+	if consolePlacementEnabled {
+		// The console-operator moves from the guest to the control plane, so
+		// both the operator deployment and its orphaned guest operands are
+		// removed: the operator deployment (no longer in the payload, kept
+		// here for upgrades), the console and downloads operands with their
+		// services, routes, PDBs and the console-redirect service (kept for
+		// upgrades from custom-hostname clusters), which the omitted operator
+		// can no longer manage.
+		resources = append(resources,
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "console-operator", Namespace: "openshift-console-operator"}},
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "openshift-console"}},
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "downloads", Namespace: "openshift-console"}},
+			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "openshift-console"}},
+			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "downloads", Namespace: "openshift-console"}},
+			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "console-redirect", Namespace: "openshift-console"}},
+			&routev1.Route{ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "openshift-console"}},
+			&routev1.Route{ObjectMeta: metav1.ObjectMeta{Name: "downloads", Namespace: "openshift-console"}},
+			&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: "openshift-console"}},
+			&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "downloads", Namespace: "openshift-console"}},
+		)
+	}
 	switch platformType {
 	case hyperv1.IBMCloudPlatform, hyperv1.PowerVSPlatform:
-		return []client.Object{
-			&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "packageserver-pdb", Namespace: "openshift-operator-lifecycle-manager"}},
-			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "network-operator", Namespace: "openshift-network-operator"}},
-			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "default-account-cluster-network-operator"}},
-			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-node-tuning-operator", Namespace: "openshift-cluster-node-tuning-operator"}},
-			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-image-registry-operator", Namespace: "openshift-image-registry"}},
-		}
+		return resources
 	default:
-		return []client.Object{
-			&policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "packageserver-pdb", Namespace: "openshift-operator-lifecycle-manager"}},
+		return append(resources,
 			&apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "machineconfigs.machineconfiguration.openshift.io"}},
 			&apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "machineconfigpools.machineconfiguration.openshift.io"}},
-			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "network-operator", Namespace: "openshift-network-operator"}},
-			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "default-account-cluster-network-operator"}},
-			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-node-tuning-operator", Namespace: "openshift-cluster-node-tuning-operator"}},
-			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-image-registry-operator", Namespace: "openshift-image-registry"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-storage-operator", Namespace: "openshift-cluster-storage-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "csi-snapshot-controller-operator", Namespace: "openshift-cluster-storage-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "aws-ebs-csi-driver-operator", Namespace: "openshift-cluster-csi-drivers"}},
@@ -337,7 +381,7 @@ func resourcesToRemove(platformType hyperv1.PlatformType) []client.Object {
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "csi-snapshot-controller", Namespace: "openshift-cluster-storage-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "kube-storage-version-migrator-operator", Namespace: "openshift-kube-storage-version-migrator-operator"}},
 			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "migrator", Namespace: "openshift-kube-storage-version-migrator"}},
-		}
+		)
 	}
 }
 

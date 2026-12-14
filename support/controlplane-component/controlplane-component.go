@@ -21,6 +21,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -62,6 +63,10 @@ type ControlPlaneContext struct {
 	ReleaseImageProvider imageprovider.ReleaseImageProvider
 	// UserReleaseImageProvider contains the version and component images related to data-plane release image.
 	UserReleaseImageProvider imageprovider.ReleaseImageProvider
+	// ImageOverrides contains the component names whose images this operator overrides
+	// through --image-overrides (the HostedCluster's hypershift.openshift.io/image-overrides
+	// annotation). It lets components detect operands that do not come from the release payload.
+	ImageOverrides sets.Set[string]
 	// ImageMetadataProvider returns metadata for a given release image using the given pull secret.
 	ImageMetadataProvider imageregistry.ImageMetadataProvider
 
@@ -105,7 +110,11 @@ type WorkloadContext struct {
 	HCP                      *hyperv1.HostedControlPlane
 	ReleaseImageProvider     imageprovider.ReleaseImageProvider
 	UserReleaseImageProvider imageprovider.ReleaseImageProvider
-	ImageMetadataProvider    imageregistry.ImageMetadataProvider
+	// ImageOverrides contains the component names whose images this operator overrides
+	// through --image-overrides (the HostedCluster's hypershift.openshift.io/image-overrides
+	// annotation). It lets components detect operands that do not come from the release payload.
+	ImageOverrides        sets.Set[string]
+	ImageMetadataProvider imageregistry.ImageMetadataProvider
 
 	InfraStatus               infra.InfrastructureStatus
 	SetDefaultSecurityContext bool
@@ -125,6 +134,7 @@ func (cp *ControlPlaneContext) workloadContext() WorkloadContext {
 		HCP:                       cp.HCP,
 		ReleaseImageProvider:      cp.ReleaseImageProvider,
 		UserReleaseImageProvider:  cp.UserReleaseImageProvider,
+		ImageOverrides:            cp.ImageOverrides,
 		InfraStatus:               cp.InfraStatus,
 		SetDefaultSecurityContext: cp.SetDefaultSecurityContext,
 		DefaultSecurityContextUID: cp.DefaultSecurityContextUID,
@@ -291,6 +301,15 @@ func (c *controlPlaneWorkload[T]) delete(cpContext ControlPlaneContext) error {
 			if !accessible {
 				return nil
 			}
+		}
+
+		if adapter, exist := c.manifestsAdapters[manifestName]; exist && adapter.deleteOnlyIfApplied {
+			// A DeleteOnlyIfApplied manifest (e.g. a fallback-name serving
+			// certificate secret a user can legitimately own under): the
+			// component-wide delete path must honor the same ownership
+			// discipline as the manifest's own predicate-false cleanup, so an
+			// object that merely shares the manifest's name survives.
+			return adapter.deleteOwnedObject(cpContext, obj)
 		}
 
 		_, err = k8sutil.DeleteIfNeeded(cpContext, cpContext.Client, obj)

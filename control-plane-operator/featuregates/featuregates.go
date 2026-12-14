@@ -20,6 +20,11 @@ const (
 	// same-named ignition-server / ignition-server-proxy components, and it removes its core ignition
 	// ConfigMaps, which IgnitionPayload consumers render per pool instead.
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
+	// ConsolePlacement mirrors the HyperShift Operator gate of the same name: when
+	// active (TechPreviewNoUpgrade, propagated via HYPERSHIFT_FEATURESET), spec.console
+	// exists and the console-operator may run as a control-plane component on GCP
+	// hosted control planes. Checked by the shared console placement gate.
+	ConsolePlacement featuregate.Feature = "ConsolePlacement"
 )
 
 // Initialize new features here
@@ -35,6 +40,7 @@ var (
 	// anywhere would make the CPO stand its ignition components down with nothing serving them. A later
 	// change adds it to a feature set once the operator side is merged.
 	ignitionPayloadSystemFeature = featuregates.NewFeature(IgnitionPayloadSystem)
+	consolePlacementFeature      = featuregates.NewFeature(ConsolePlacement, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -44,6 +50,7 @@ func init() {
 	allFeatures.AddFeature(kubeletHAProxyRoutingFeature)
 	allFeatures.AddFeature(externalOIDCAsWebhook)
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
+	allFeatures.AddFeature(consolePlacementFeature)
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
 }

@@ -911,6 +911,43 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 	}
 }
 
+//nolint:hypershiftlinter // testfuncstructure: consolidate-under-TestReconcileHostedControlPlane is impossible while the legacy allowlisted per-topic tests (AdditionalTrustBundle, LabelSync, ...) exist; this follows their shape
+func TestReconcileHostedControlPlaneConsole(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		console hyperv1.ConsoleConfig
+	}{
+		{
+			name:    "When console is not specified it should leave HCP console empty",
+			console: hyperv1.ConsoleConfig{},
+		},
+		{
+			name: "When console is specified it should copy it to HCP",
+			console: hyperv1.ConsoleConfig{
+				Hostname:              "console.example.com",
+				ServingCertSecretName: "my-console-cert",
+				DownloadsHostname:     "downloads.example.com",
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			hostedCluster := &hyperv1.HostedCluster{}
+			hostedCluster.Spec.Console = test.console
+			hostedControlPlane := &hyperv1.HostedControlPlane{}
+			g := NewGomegaWithT(t)
+
+			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, func() (map[string]string, error) { return nil, nil })
+			g.Expect(err).ToNot(HaveOccurred())
+
+			g.Expect(hostedControlPlane.Spec.Console).To(BeEquivalentTo(test.console))
+		})
+	}
+}
+
 func TestReconcileHostedControlPlaneMonitoring(t *testing.T) {
 	t.Parallel()
 
@@ -6754,6 +6791,7 @@ func TestEnsureHostedResourcesAreEmpty(t *testing.T) {
 	testCases := []struct {
 		name          string
 		setAROHCP     bool
+		platform      *hyperv1.PlatformSpec
 		annotations   map[string]string
 		secretContent map[string][]byte
 		expectError   bool
@@ -6787,6 +6825,28 @@ func TestEnsureHostedResourcesAreEmpty(t *testing.T) {
 			secretContent: map[string][]byte{"key": []byte("value")},
 			expectError:   true,
 			errorMessage:  "secret test-secret is not empty. Secrets annotated with hypershift.openshift.io/hosted-cluster-sourced must be empty",
+		},
+		{
+			name:          "When GCP has annotation but empty secret, it should pass",
+			platform:      &hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+			annotations:   map[string]string{hyperv1.HostedClusterSourcedAnnotation: "true"},
+			secretContent: map[string][]byte{},
+			expectError:   false,
+		},
+		{
+			name:          "When GCP has annotation and non-empty secret, it should fail",
+			platform:      &hyperv1.PlatformSpec{Type: hyperv1.GCPPlatform},
+			annotations:   map[string]string{hyperv1.HostedClusterSourcedAnnotation: "true"},
+			secretContent: map[string][]byte{"key": []byte("value")},
+			expectError:   true,
+			errorMessage:  "secret test-secret is not empty. Secrets annotated with hypershift.openshift.io/hosted-cluster-sourced must be empty",
+		},
+		{
+			name:          "When AWS has annotation and non-empty secret, it should pass",
+			platform:      &hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+			annotations:   map[string]string{hyperv1.HostedClusterSourcedAnnotation: "true"},
+			secretContent: map[string][]byte{"key": []byte("value")},
+			expectError:   false,
 		},
 	}
 
@@ -6823,6 +6883,9 @@ func TestEnsureHostedResourcesAreEmpty(t *testing.T) {
 				}
 			}
 
+			if tc.platform != nil {
+				hcluster.Spec.Platform = *tc.platform
+			}
 			// Create a Secret that would exist in the cluster
 			secret := &corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{

@@ -1,0 +1,199 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: console-operator
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      name: console-operator
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        target.workload.openshift.io/management: '{"effect": "PreferredDuringScheduling"}'
+      labels:
+        app: console-operator
+        name: console-operator
+    spec:
+      containers:
+      # The operator runs in dual-API mode: the guest cluster serves the
+      # config API (custom resources and cluster configuration, read
+      # through the minted guest token) while the console operand workloads
+      # land in the management cluster's HCP namespace via the
+      # deployment-kubeconfig. The control-plane placement flags
+      # (--placement, --serving-cert-secret, --downloads-serving-cert-secret,
+      # --console-url, --downloads-url) are appended by adaptDeployment once
+      # the console configuration resolves; until then the component is
+      # gated off entirely.
+      - command:
+        - console
+        - operator
+        args:
+        - --config=/var/run/configmaps/config/controller-config.yaml
+        - --terminate-on-files=/var/run/configmaps/config/controller-config.yaml
+        - --kubeconfig=/configs/hosted
+        - --config-kubeconfig=/configs/hosted
+        - --deployment-kubeconfig=/configs/management
+        env:
+        - name: CONSOLE_IMAGE
+          value: ""
+        - name: DOWNLOADS_IMAGE
+          value: ""
+        - name: OAUTH_PROXY_IMAGE
+          value: ""
+        - name: RELEASE_VERSION
+          value: ""
+        - name: OPERATOR_IMAGE_VERSION
+          value: ""
+        - name: OPERATOR_NAME
+          value: console-operator
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        # The operand lands in the operator's own namespace with no flag:
+        # the operator resolves the env var, then falls back to the
+        # openshift-console constant.
+        - name: OPERAND_NAMESPACE
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.namespace
+        image: console-operator
+        imagePullPolicy: IfNotPresent
+        name: console-operator
+        resources:
+          requests:
+            cpu: 10m
+            memory: 140Mi
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /configs
+          name: configs
+        - mountPath: /var/run/configmaps/config
+          name: config
+        - mountPath: /var/run/secrets/kubernetes.io/hosted
+          name: client-token
+        - mountPath: /etc/certificate/ca
+          name: ca-bundle
+      - args:
+        - --service-account-namespace
+        - openshift-console-operator
+        - --service-account-name
+        - console-operator
+        - --token-file
+        - /var/client-token/token
+        - --kubeconfig
+        - /etc/kubernetes/kubeconfig
+        command:
+        - /usr/bin/control-plane-operator
+        - token-minter
+        image: token-minter
+        imagePullPolicy: IfNotPresent
+        name: client-token-minter
+        resources:
+          requests:
+            cpu: 10m
+            memory: 30Mi
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/client-token
+          name: client-token
+        - mountPath: /etc/kubernetes
+          name: hosted-etc-kube
+      dnsPolicy: ClusterFirst
+      initContainers:
+      - args:
+        - --service-account-namespace
+        - openshift-console-operator
+        - --service-account-name
+        - console-operator
+        - --token-file
+        - /var/client-token/token
+        - --kubeconfig
+        - /etc/kubernetes/kubeconfig
+        - --oneshot
+        command:
+        - /usr/bin/control-plane-operator
+        - token-minter
+        image: token-minter
+        imagePullPolicy: IfNotPresent
+        name: init-client-token-minter
+        resources:
+          requests:
+            cpu: 10m
+            memory: 10Mi
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/client-token
+          name: client-token
+        - mountPath: /etc/kubernetes
+          name: hosted-etc-kube
+      - args:
+        - -c
+        - |
+          #!/bin/bash
+          set -xeuo pipefail
+
+          kc=/configs/management
+          # Use brackets only for IPv6 addresses (contain colons), not for IPv4 or hostnames
+          # This is required for CVE-2025-47912 compliance: Go's net/url rejects IPv4 in brackets
+          case "${KUBERNETES_SERVICE_HOST}" in
+            *:*) server="https://[${KUBERNETES_SERVICE_HOST}]:${KUBERNETES_SERVICE_PORT}" ;;
+            *)   server="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}" ;;
+          esac
+          kubectl --kubeconfig $kc config set clusters.default.server "$server"
+          kubectl --kubeconfig $kc config set clusters.default.certificate-authority /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          kubectl --kubeconfig $kc config set users.admin.tokenFile /var/run/secrets/kubernetes.io/serviceaccount/token
+          kubectl --kubeconfig $kc config set contexts.default.cluster default
+          kubectl --kubeconfig $kc config set contexts.default.user admin
+          kubectl --kubeconfig $kc config set contexts.default.namespace $(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+          kubectl --kubeconfig $kc config use-context default
+
+          kc=/configs/hosted
+          kubectl --kubeconfig $kc config set clusters.default.server "https://kube-apiserver:${KUBE_APISERVER_SERVICE_PORT}"
+          kubectl --kubeconfig $kc config set clusters.default.certificate-authority /etc/certificate/ca/ca.crt
+          kubectl --kubeconfig $kc config set users.admin.tokenFile /var/run/secrets/kubernetes.io/hosted/token
+          kubectl --kubeconfig $kc config set contexts.default.cluster default
+          kubectl --kubeconfig $kc config set contexts.default.user admin
+          kubectl --kubeconfig $kc config set contexts.default.namespace openshift-console-operator
+          kubectl --kubeconfig $kc config use-context default
+        command:
+        - /bin/bash
+        image: cli
+        imagePullPolicy: IfNotPresent
+        name: rewrite-config
+        resources:
+          requests:
+            cpu: 10m
+            memory: 50Mi
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /configs
+          name: configs
+        - mountPath: /var/run/secrets/kubernetes.io/hosted
+          name: client-token
+        - mountPath: /etc/certificate/ca
+          name: ca-bundle
+      serviceAccount: console-operator
+      serviceAccountName: console-operator
+      volumes:
+      - name: hosted-etc-kube
+        secret:
+          defaultMode: 420
+          secretName: service-network-admin-kubeconfig
+      - emptyDir: {}
+        name: configs
+      - emptyDir: {}
+        name: client-token
+      - name: ca-bundle
+        secret:
+          defaultMode: 416
+          secretName: root-ca
+      - configMap:
+          name: console-operator-config
+        name: config

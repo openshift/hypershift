@@ -1,0 +1,279 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    hypershift.openshift.io/desired-state-hash: 16794c0085ce7e4c588458ce64d6033596cc5e8b220764359c96fbe34eaada47
+  labels:
+    hypershift.openshift.io/managed-by: control-plane-operator
+  name: console-operator
+  namespace: hcp-namespace
+  ownerReferences:
+  - apiVersion: hypershift.openshift.io/v1beta1
+    blockOwnerDeletion: true
+    controller: true
+    kind: HostedControlPlane
+    name: hcp
+    uid: ""
+  resourceVersion: "1"
+spec:
+  replicas: 1
+  revisionHistoryLimit: 2
+  selector:
+    matchLabels:
+      name: console-operator
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: configs,client-token,tmp-dir
+        component.hypershift.openshift.io/config-hash: 5c21996787ecf31a
+        hypershift.openshift.io/release-image: quay.io/openshift-release-dev/ocp-release:4.16.10-x86_64
+        target.workload.openshift.io/management: '{"effect": "PreferredDuringScheduling"}'
+      labels:
+        app: console-operator
+        hypershift.openshift.io/control-plane-component: console-operator
+        hypershift.openshift.io/hosted-control-plane: hcp-namespace
+        hypershift.openshift.io/need-management-kas-access: "true"
+        name: console-operator
+    spec:
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - preference:
+              matchExpressions:
+              - key: hypershift.openshift.io/control-plane
+                operator: In
+                values:
+                - "true"
+            weight: 50
+          - preference:
+              matchExpressions:
+              - key: hypershift.openshift.io/cluster
+                operator: In
+                values:
+                - hcp-namespace
+            weight: 100
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  hypershift.openshift.io/hosted-control-plane: hcp-namespace
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      automountServiceAccountToken: true
+      containers:
+      - args:
+        - --config=/var/run/configmaps/config/controller-config.yaml
+        - --terminate-on-files=/var/run/configmaps/config/controller-config.yaml
+        - --kubeconfig=/configs/hosted
+        - --config-kubeconfig=/configs/hosted
+        - --deployment-kubeconfig=/configs/management
+        command:
+        - console
+        - operator
+        env:
+        - name: CONSOLE_IMAGE
+          value: console
+        - name: DOWNLOADS_IMAGE
+          value: cli-artifacts
+        - name: OAUTH_PROXY_IMAGE
+          value: oauth-proxy
+        - name: RELEASE_VERSION
+          value: 4.18.0
+        - name: OPERATOR_IMAGE_VERSION
+          value: 4.18.0
+        - name: OPERATOR_NAME
+          value: console-operator
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: OPERAND_NAMESPACE
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.namespace
+        image: console-operator
+        imagePullPolicy: IfNotPresent
+        name: console-operator
+        resources:
+          requests:
+            cpu: 10m
+            memory: 140Mi
+        securityContext:
+          readOnlyRootFilesystem: true
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /configs
+          name: configs
+        - mountPath: /var/run/configmaps/config
+          name: config
+        - mountPath: /var/run/secrets/kubernetes.io/hosted
+          name: client-token
+        - mountPath: /etc/certificate/ca
+          name: ca-bundle
+        - mountPath: /tmp
+          name: tmp-dir
+      - args:
+        - --service-account-namespace
+        - openshift-console-operator
+        - --service-account-name
+        - console-operator
+        - --token-file
+        - /var/client-token/token
+        - --kubeconfig
+        - /etc/kubernetes/kubeconfig
+        - --token-audience
+        - https://test-oidc-bucket.s3.us-east-1.amazonaws.com/test-cluster
+        command:
+        - /usr/bin/control-plane-operator
+        - token-minter
+        image: token-minter
+        imagePullPolicy: IfNotPresent
+        name: client-token-minter
+        resources:
+          requests:
+            cpu: 10m
+            memory: 30Mi
+        securityContext:
+          readOnlyRootFilesystem: true
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/client-token
+          name: client-token
+        - mountPath: /etc/kubernetes
+          name: hosted-etc-kube
+        - mountPath: /tmp
+          name: tmp-dir
+      dnsPolicy: ClusterFirst
+      initContainers:
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:6443/readyz
+        - --kubeconfig=/var/kubeconfig/kubeconfig
+        - --required-api=operator.openshift.io,v1,Console
+        - --required-api=config.openshift.io,v1,OAuth
+        - --required-api=config.openshift.io,v1,Infrastructure
+        - --required-api=config.openshift.io,v1,Ingress
+        - --required-api=console.openshift.io,v1,ConsolePlugin
+        - --wait-for-infrastructure-resource
+        - --wait-for-cluster-rolebinding=console-operator
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/kubeconfig
+          name: hosted-etc-kube
+      - args:
+        - --service-account-namespace
+        - openshift-console-operator
+        - --service-account-name
+        - console-operator
+        - --token-file
+        - /var/client-token/token
+        - --kubeconfig
+        - /etc/kubernetes/kubeconfig
+        - --oneshot
+        - --token-audience
+        - https://test-oidc-bucket.s3.us-east-1.amazonaws.com/test-cluster
+        command:
+        - /usr/bin/control-plane-operator
+        - token-minter
+        image: token-minter
+        imagePullPolicy: IfNotPresent
+        name: init-client-token-minter
+        resources:
+          requests:
+            cpu: 10m
+            memory: 10Mi
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/client-token
+          name: client-token
+        - mountPath: /etc/kubernetes
+          name: hosted-etc-kube
+      - args:
+        - -c
+        - |
+          #!/bin/bash
+          set -xeuo pipefail
+
+          kc=/configs/management
+          # Use brackets only for IPv6 addresses (contain colons), not for IPv4 or hostnames
+          # This is required for CVE-2025-47912 compliance: Go's net/url rejects IPv4 in brackets
+          case "${KUBERNETES_SERVICE_HOST}" in
+            *:*) server="https://[${KUBERNETES_SERVICE_HOST}]:${KUBERNETES_SERVICE_PORT}" ;;
+            *)   server="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}" ;;
+          esac
+          kubectl --kubeconfig $kc config set clusters.default.server "$server"
+          kubectl --kubeconfig $kc config set clusters.default.certificate-authority /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          kubectl --kubeconfig $kc config set users.admin.tokenFile /var/run/secrets/kubernetes.io/serviceaccount/token
+          kubectl --kubeconfig $kc config set contexts.default.cluster default
+          kubectl --kubeconfig $kc config set contexts.default.user admin
+          kubectl --kubeconfig $kc config set contexts.default.namespace $(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+          kubectl --kubeconfig $kc config use-context default
+
+          kc=/configs/hosted
+          kubectl --kubeconfig $kc config set clusters.default.server "https://kube-apiserver:${KUBE_APISERVER_SERVICE_PORT}"
+          kubectl --kubeconfig $kc config set clusters.default.certificate-authority /etc/certificate/ca/ca.crt
+          kubectl --kubeconfig $kc config set users.admin.tokenFile /var/run/secrets/kubernetes.io/hosted/token
+          kubectl --kubeconfig $kc config set contexts.default.cluster default
+          kubectl --kubeconfig $kc config set contexts.default.user admin
+          kubectl --kubeconfig $kc config set contexts.default.namespace openshift-console-operator
+          kubectl --kubeconfig $kc config use-context default
+        command:
+        - /bin/bash
+        image: cli
+        imagePullPolicy: IfNotPresent
+        name: rewrite-config
+        resources:
+          requests:
+            cpu: 10m
+            memory: 50Mi
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /configs
+          name: configs
+        - mountPath: /var/run/secrets/kubernetes.io/hosted
+          name: client-token
+        - mountPath: /etc/certificate/ca
+          name: ca-bundle
+      priorityClassName: hypershift-control-plane
+      serviceAccount: console-operator
+      serviceAccountName: console-operator
+      tolerations:
+      - effect: NoSchedule
+        key: hypershift.openshift.io/control-plane
+        operator: Equal
+        value: "true"
+      - effect: NoSchedule
+        key: hypershift.openshift.io/cluster
+        operator: Equal
+        value: hcp-namespace
+      volumes:
+      - name: hosted-etc-kube
+        secret:
+          defaultMode: 416
+          secretName: service-network-admin-kubeconfig
+      - emptyDir: {}
+        name: configs
+      - emptyDir: {}
+        name: client-token
+      - name: ca-bundle
+        secret:
+          defaultMode: 416
+          secretName: root-ca
+      - configMap:
+          defaultMode: 420
+          name: console-operator-config
+        name: config
+      - emptyDir: {}
+        name: tmp-dir
+status: {}

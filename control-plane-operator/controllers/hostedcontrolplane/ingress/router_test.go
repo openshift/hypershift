@@ -8,9 +8,84 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/netutil"
 
+	routev1 "github.com/openshift/api/route/v1"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
+
+// When a Route's spec.host changes while the router canonical hostname stays
+// the same, the status writer must rewrite the admitted status.ingress[].host
+// to the new spec.host: external-dns's openshift-route source publishes the
+// admitted status host, so a stale host would keep publishing the previous
+// (possibly customer-owned) hostname indefinitely after a console hostname
+// revert.
+func TestReconcileRouteStatus_WhenSpecHostChangesWithUnchangedCanonicalHostname_ItShouldAdmitTheNewHost(t *testing.T) {
+	const canonicalHost = "router-default.apps.example.com"
+
+	admittedAt := func(host string) *routev1.Route {
+		route := &routev1.Route{}
+		route.Spec.Host = host
+		route.Status.Ingress = []routev1.RouteIngress{{
+			Host:                    host,
+			RouterName:              "router",
+			RouterCanonicalHostname: canonicalHost,
+			Conditions: []routev1.RouteIngressCondition{{
+				Type:   routev1.RouteAdmitted,
+				Status: corev1.ConditionTrue,
+			}},
+		}}
+		return route
+	}
+
+	t.Run("When spec.host changes with an unchanged canonical hostname it should rewrite the admitted status host", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		// Given a Route admitted at the old (customer) hostname
+		route := admittedAt("old-customer.example.com")
+
+		// And a spec.host change with the canonical hostname unchanged
+		route.Spec.Host = "reverted-console.example.com"
+
+		// When reconciling the route status
+		ReconcileRouteStatus(route, canonicalHost, "router-internal.example.com")
+
+		// Then the admitted status host must converge to the new spec.host
+		g.Expect(route.Status.Ingress).To(HaveLen(1))
+		g.Expect(route.Status.Ingress[0].Host).To(Equal("reverted-console.example.com"))
+		g.Expect(route.Status.Ingress[0].RouterCanonicalHostname).To(Equal(canonicalHost))
+		g.Expect(route.Status.Ingress[0].Conditions).To(HaveLen(1))
+		g.Expect(route.Status.Ingress[0].Conditions[0].Type).To(Equal(routev1.RouteAdmitted))
+		g.Expect(route.Status.Ingress[0].Conditions[0].Status).To(Equal(corev1.ConditionTrue))
+
+		// And a second reconcile with no further host change is stable
+		before := route.DeepCopy()
+		ReconcileRouteStatus(route, canonicalHost, "router-internal.example.com")
+		g.Expect(route.Status.Ingress).To(Equal(before.Status.Ingress))
+	})
+
+	t.Run("When neither the spec.host nor the canonical hostname changed it should leave the status untouched", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		route := admittedAt("console.example.com")
+
+		ReconcileRouteStatus(route, canonicalHost, "router-internal.example.com")
+
+		g.Expect(route.Status.Ingress).To(HaveLen(1))
+		g.Expect(route.Status.Ingress[0].Host).To(Equal("console.example.com"))
+	})
+
+	t.Run("When the router canonical hostname is not yet known it should not overwrite a previously admitted status", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		route := admittedAt("console.example.com")
+
+		ReconcileRouteStatus(route, "", "")
+
+		g.Expect(route.Status.Ingress).To(HaveLen(1))
+		g.Expect(route.Status.Ingress[0].Host).To(Equal("console.example.com"))
+	})
+}
 
 // When HCP has AWSLoadBalancerSubnetsAnnotation it should NOT set Service subnets annotation.
 // When HCP has AWSLoadBalancerTargetNodesAnnotation it should set Service target node labels annotation.

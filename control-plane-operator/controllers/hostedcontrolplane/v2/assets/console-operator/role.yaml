@@ -1,0 +1,221 @@
+# Management-cluster (deployment API) permissions for the console-operator's
+# in-cluster identity: everything it needs to apply and observe the console
+# operand in this namespace (the HCP namespace, which is also the operand
+# namespace via the OPERAND_NAMESPACE downward API). CPO owns the default
+# console and downloads Routes in control-plane placement mode; the operator
+# owns only the custom Routes (console-custom/downloads-custom, created while
+# a custom hostname is active), whose writes are granted here — the same
+# shape as the example placement Role in the console-operator checkout
+# (examples/placement/role.yaml). The OAuthClients and CLI-downloads
+# controllers also watch Routes for hostname discovery, and a controller whose
+# informer cannot sync exits the process after its cache-sync timeout. The
+# guest-side permissions for the minted token (CRs, cluster config, leader
+# election, events) come from the guest payload RBAC and are not repeated here.
+#
+# The contract for this Role is the console-operator checkout's
+# examples/placement/role.yaml: the rendered Role may exceed it (the
+# placement-specific additions below), never undercut it.
+#
+# The shape follows the operand's fixed names (see pkg/api/api.go in the
+# console-operator checkout):
+#   - create cannot be name-restricted (the object name is not in the request
+#     URL), so it stays unscoped; update/patch/delete are name-scoped through
+#     resourceNames to the operand's objects.
+#   - get/list/watch stay unscoped: the operator's name-scoped operand
+#     informers list with metadata.name field selectors, which only authorize
+#     against resourceNames on clusters running AuthorizeWithSelectors
+#     (kubernetes 1.34); unscoped reads keep the informers working everywhere.
+#   - ConfigMaps stay wide: the OIDC provider CA and custom-logo copies land
+#     in the operand namespace under guest-chosen names, and event names are
+#     generated.
+#   - The operand ServiceAccount controllers are skipped in placement mode
+#     (the pods run on the namespace default SA and the token-minter owns the
+#     guest identity ServiceAccount), so no serviceaccounts permissions.
+#   - The serving-cert secrets (the cpo-*-serving-cert fallbacks or the
+#     user-provided spec.console.servingCertSecretName and
+#     spec.console.downloadsCertSecretName) carry get plus the example
+#     contract's write verbs: the adapter in component.go rewrites that
+#     rule's resourceNames to the resolved names.
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: console-operator
+rules:
+# wide: guest-chosen names (OIDC provider CA, custom-logo copies)
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - delete
+  - patch
+# wide: generated names
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+# the operand OAuth client secret, the session secret, and the staged and
+# effective custom-certificate carries the operator writes after validation
+# (deleted when the guest clears the reference or removes the source)
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  resourceNames:
+  - console-oauth-config
+  - session-secret
+  - console-custom-serving-cert
+  - console-custom-serving-cert-staged
+  - downloads-custom-serving-cert
+  - downloads-custom-serving-cert-staged
+  verbs:
+  - update
+  - patch
+  - delete
+# the console and downloads serving certificates; the resourceNames are
+# rewritten to the resolved secret names by the manifest adapter (see
+# adaptRole in component.go). The operator itself only reads them, but the
+# example contract grants update/patch/delete on the serving-cert names
+# too, so the verbs stay
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  resourceNames:
+  - cpo-console-serving-cert
+  - cpo-downloads-serving-cert
+  verbs:
+  - get
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - services
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+# the console and downloads Services, and the redirect Service: the console
+# service controller deletes console-redirect whenever no custom hostname
+# is active, and RBAC authorizes the delete before the not-found check
+- apiGroups:
+  - ""
+  resources:
+  - services
+  resourceNames:
+  - console
+  - downloads
+  - console-redirect
+  verbs:
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+# the ReplicaSet informer reads (the placement route controller's
+# rollout gate); ReplicaSets are created by the Deployment controller,
+# never by the operator
+- apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
+  - watch
+# the console and downloads Deployments
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  resourceNames:
+  - console
+  - downloads
+  verbs:
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+# the custom Routes only (console-custom/downloads-custom, managed by
+# the placement route controller while a custom hostname is active;
+# the default Routes are CPO-owned). The resourceNames follow the
+# rendered customRoutes contract — see the loud comment in the
+# console-operator's examples/placement/role.yaml
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  resourceNames:
+  - console-custom
+  - downloads-custom
+  verbs:
+  - update
+  - patch
+  - delete
+# native OpenShift management clusters enforce the routes/custom-host
+# subresource for explicit Route host creation and host changes (library-go
+# route hostassignment); the operator sets explicit hosts on the console and
+# downloads Routes, so its Route writes must also pass this subresource check
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes/custom-host
+  verbs:
+  - create
+  - update
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+# the console and downloads PodDisruptionBudgets
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  resourceNames:
+  - console
+  - downloads
+  verbs:
+  - update
+  - patch
+  - delete
