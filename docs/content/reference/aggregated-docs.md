@@ -17227,6 +17227,15 @@ intent, including informing status. Choose feature identities that represent
 distinct capabilities and check existing names before adding one. Preserve test
 names after Sippy import because renaming loses history and requires remapping.
 
+In an `Ordered` informing container, a failed Gomega assertion in an `It`
+becomes a skip, and a skipped `It` does not stop the later specs. A spec that
+depends on an earlier stage must check the state that stage leaves behind and
+skip when it is missing. Otherwise it fails on empty state, for example by
+indexing an empty slice, and the panic fails the suite even though the spec is
+informing. A skip in `BeforeAll` stops the later specs. A direct Ginkgo
+`Fail()` call stops them too, unless the outermost `Ordered` container is
+decorated with `ContinueOnFailure`.
+
 Informing assertion failures are reported without failing the process; genuine
 precondition skips remain skipped. A successful exit therefore does not mean all
 assertions passed. Use `--e2e.junit-report` for the suite's custom reporting.
