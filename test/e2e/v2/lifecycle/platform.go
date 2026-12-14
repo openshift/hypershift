@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -72,6 +73,15 @@ type SequentialGroup struct {
 type TestMatrix struct {
 	Parallel   []TestGroup       `json:"parallel,omitempty"`
 	Sequential []SequentialGroup `json:"sequential,omitempty"`
+}
+
+func (m *TestMatrix) removeVariant(variant string) {
+	matchesVariant := func(group TestGroup) bool { return group.Variant == variant }
+	m.Parallel = slices.DeleteFunc(m.Parallel, matchesVariant)
+	for i := range m.Sequential {
+		m.Sequential[i].Steps = slices.DeleteFunc(m.Sequential[i].Steps, matchesVariant)
+	}
+	m.Sequential = slices.DeleteFunc(m.Sequential, func(group SequentialGroup) bool { return len(group.Steps) == 0 })
 }
 
 // Validate checks that all group names within the matrix are unique and safe

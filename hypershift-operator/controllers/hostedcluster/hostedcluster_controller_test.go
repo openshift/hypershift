@@ -57,6 +57,7 @@ import (
 	"github.com/openshift/hypershift/support/testutil"
 	"github.com/openshift/hypershift/support/thirdparty/library-go/pkg/image/dockerv1client"
 	"github.com/openshift/hypershift/support/upsert"
+	hyperutil "github.com/openshift/hypershift/support/util"
 	"github.com/openshift/hypershift/support/util/fakeimagemetadataprovider"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -298,11 +299,60 @@ func TestReconcileWhenPullSecretUnavailable(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
-		extraObjects []crclient.Object
+		name                  string
+		extraObjects          []crclient.Object
+		consoleWithoutIngress bool
+		legacy                bool
+		changeRelease         bool
+		noAppliedRelease      bool
+		nodePoolListFails     bool
 	}{
 		{
 			name: "When the pull secret is missing it should still reconcile the HCP",
+		},
+		{
+			name:                  "When the pull secret is missing it should still update placement for an applied Console-compatible release",
+			consoleWithoutIngress: true,
+		},
+		{
+			name:                  "When the pull secret is missing legacy reconciliation should still update placement for an applied Console-compatible release",
+			consoleWithoutIngress: true,
+			legacy:                true,
+		},
+		{
+			name:                  "When the pull secret is missing it should update placement while holding a pending Console guest release",
+			consoleWithoutIngress: true,
+			changeRelease:         true,
+		},
+		{
+			name:                  "When the pull secret is missing legacy reconciliation should update placement while holding a pending Console guest release",
+			consoleWithoutIngress: true,
+			legacy:                true,
+			changeRelease:         true,
+		},
+		{
+			name:                  "When the pull secret and NodePool listing are unavailable it should report the lookup error and keep HCP settings",
+			consoleWithoutIngress: true,
+			changeRelease:         true,
+			nodePoolListFails:     true,
+		},
+		{
+			name:                  "When the pull secret and NodePool listing are unavailable legacy reconciliation should update placement with the autoscaler enabled",
+			consoleWithoutIngress: true,
+			legacy:                true,
+			changeRelease:         true,
+			nodePoolListFails:     true,
+		},
+		{
+			name:                  "When the pull secret is missing it should block a new Console guest",
+			consoleWithoutIngress: true,
+			noAppliedRelease:      true,
+		},
+		{
+			name:                  "When the pull secret is missing legacy reconciliation should block a new Console guest",
+			consoleWithoutIngress: true,
+			legacy:                true,
+			noAppliedRelease:      true,
 		},
 		{
 			name: "When the pull secret is corrupted it should still reconcile the HCP",
@@ -355,11 +405,32 @@ func TestReconcileWhenPullSecretUnavailable(t *testing.T) {
 
 			hcpNs := hcpmanifests.HostedControlPlaneNamespace(hcluster.Namespace, hcluster.Name)
 			hcp := controlplaneoperator.HostedControlPlane(hcpNs, hcluster.Name)
+			if tc.consoleWithoutIngress {
+				hcluster.Spec.Release.Image = testSourceReleaseDigest1
+				hcluster.Spec.Capabilities = &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.IngressCapability}}
+				hcp.Spec.ReleaseImage = hcluster.Spec.Release.Image
+				hcp.Spec.Capabilities = hcluster.Spec.Capabilities
+				if tc.changeRelease {
+					hcluster.Spec.Release.Image = testSourceReleaseDigest2
+					hcp.Spec.ControlPlaneReleaseImage = ptr.To(testSourceReleaseDigest1)
+				}
+			}
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: hcpNs}}
 
-			objects := append([]crclient.Object{hcp, hcluster, ns}, tc.extraObjects...)
+			objects := append([]crclient.Object{hcluster, ns}, tc.extraObjects...)
+			if !tc.noAppliedRelease {
+				objects = append(objects, hcp)
+			}
 			client := fake.NewClientBuilder().WithScheme(api.Scheme).
-				WithObjects(objects...).WithStatusSubresource(hcluster).Build()
+				WithObjects(objects...).WithStatusSubresource(hcluster).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, client crclient.WithWatch, list crclient.ObjectList, opts ...crclient.ListOption) error {
+						if _, ok := list.(*hyperv1.NodePoolList); ok && tc.nodePoolListFails {
+							return fmt.Errorf("simulated NodePool list failure")
+						}
+						return client.List(ctx, list, opts...)
+					},
+				}).Build()
 
 			mockCtrl := gomock.NewController(t)
 			defer mockCtrl.Finish()
@@ -371,6 +442,7 @@ func TestReconcileWhenPullSecretUnavailable(t *testing.T) {
 				CertRotationScale:             24 * time.Hour,
 				createOrUpdate:                func(reconcile.Request) upsert.CreateOrUpdateFN { return ctrl.CreateOrUpdate },
 				ManagementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+				ReconcileLegacy:               tc.legacy,
 				RegistryProvider: fakeReleaseProvider{
 					releaseProvider: mockedProvider,
 					metadataProvider: fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{
@@ -387,12 +459,25 @@ func TestReconcileWhenPullSecretUnavailable(t *testing.T) {
 			// framework (PullSecretSync and CPOImageAndNamespace record critical errors).
 			g.Expect(err).To(HaveOccurred(), "it should return an error")
 			g.Expect(err.Error()).To(ContainSubstring("pull secret"), "the error should mention pull secret")
+			if tc.nodePoolListFails && !tc.legacy {
+				g.Expect(err.Error()).To(ContainSubstring("failed to determine if autoscaler is needed"))
+			}
 
 			// CoreHCPChain should still run — HCP spec fields must be propagated
 			// even during a pull secret outage.
 			updatedHCP := controlplaneoperator.HostedControlPlane(hcpNs, hcluster.Name)
 			err = client.Get(ctx, crclient.ObjectKeyFromObject(updatedHCP), updatedHCP)
+			if tc.noAppliedRelease {
+				g.Expect(errors2.IsNotFound(err)).To(BeTrue(), "it should block initial HCP creation")
+				return
+			}
 			g.Expect(err).ToNot(HaveOccurred(), "it should still be able to get the HCP")
+
+			if tc.nodePoolListFails && !tc.legacy {
+				g.Expect(updatedHCP.Spec.ReleaseImage).To(Equal(hcp.Spec.ReleaseImage))
+				g.Expect(updatedHCP.Spec.NodeSelector).To(Equal(hcp.Spec.NodeSelector))
+				return
+			}
 
 			g.Expect(updatedHCP.Spec.NodeSelector).To(Equal(hcluster.Spec.NodeSelector),
 				"it should still propagate NodeSelector to HCP")
@@ -400,11 +485,23 @@ func TestReconcileWhenPullSecretUnavailable(t *testing.T) {
 				hyperv1.RequestServingNodeAdditionalSelectorAnnotation,
 				hcluster.Annotations[hyperv1.RequestServingNodeAdditionalSelectorAnnotation]),
 				"it should still propagate RequestServingNodeAdditionalSelector to HCP")
-			g.Expect(updatedHCP.Spec.ReleaseImage).To(Equal(hcluster.Spec.Release.Image),
-				"it should still propagate ReleaseImage to HCP")
-			g.Expect(updatedHCP.Annotations).To(HaveKeyWithValue(
-				hyperv1.DisableClusterAutoscalerAnnotation, "true"),
-				"it should disable the cluster autoscaler when no NodePools exist")
+			if tc.changeRelease {
+				g.Expect(updatedHCP.Spec.ReleaseImage).To(Equal(hcp.Spec.ReleaseImage))
+				g.Expect(updatedHCP.Spec.ControlPlaneReleaseImage).To(Equal(hcp.Spec.ControlPlaneReleaseImage))
+				g.Expect(client.Get(ctx, crclient.ObjectKeyFromObject(hcluster), hcluster)).To(Succeed())
+				g.Expect(hcluster.Spec.Release.Image).To(Equal(testSourceReleaseDigest2), "the requested upgrade should remain pending")
+			} else {
+				g.Expect(updatedHCP.Spec.ReleaseImage).To(Equal(hcluster.Spec.Release.Image),
+					"it should still propagate ReleaseImage to HCP")
+			}
+			if tc.nodePoolListFails {
+				g.Expect(updatedHCP.Annotations).NotTo(HaveKey(hyperv1.DisableClusterAutoscalerAnnotation),
+					"legacy recovery should default to keeping the autoscaler enabled")
+			} else {
+				g.Expect(updatedHCP.Annotations).To(HaveKeyWithValue(
+					hyperv1.DisableClusterAutoscalerAnnotation, "true"),
+					"it should disable the cluster autoscaler when no NodePools exist")
+			}
 		})
 	}
 }
@@ -2649,6 +2746,9 @@ func (c *createTypeTrackingClient) Create(ctx context.Context, obj crclient.Obje
 func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 	t.Parallel()
 
+	const guestRelease = testSourceReleaseDigest1
+	consoleWithoutIngress := &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.IngressCapability}}
+
 	// For network test below.
 	clusterNet := make([]hyperv1.ClusterNetworkEntry, 2)
 	cidr, _ := ipnet.ParseCIDR("192.168.1.0/24")
@@ -2667,6 +2767,7 @@ func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 	testCases := []struct {
 		name                          string
 		hostedCluster                 *hyperv1.HostedCluster
+		hostedControlPlane            *hyperv1.HostedControlPlane
 		other                         []crclient.Object
 		managementClusterCapabilities capabilities.CapabiltyChecker
 		expectedResult                error
@@ -2679,10 +2780,10 @@ func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 			hostedCluster: &hyperv1.HostedCluster{
 				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{hyperv1.SkipReleaseImageValidation: "true"}},
 				Spec: hyperv1.HostedClusterSpec{
-					Release:             hyperv1.Release{Image: "guest-release"},
+					Release:             hyperv1.Release{Image: guestRelease},
 					ControlPlaneRelease: &hyperv1.Release{Image: "control-plane-release"},
 					PullSecret:          corev1.LocalObjectReference{Name: "guest-pull-secret"},
-					Capabilities:        &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.IngressCapability}},
+					Capabilities:        consoleWithoutIngress,
 					Networking:          hyperv1.ClusterNetworking{ClusterNetwork: clusterNet},
 				},
 			},
@@ -2691,7 +2792,33 @@ func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 				Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
 			}},
 			guestReleaseVersion: "4.20.0",
-			expectedResult:      errors.New(`guest release 4.20.0 (image "guest-release") is not verified to support Console with Ingress disabled; use a guest release that contains the fix, keep Ingress enabled, or disable both Ingress and Console`),
+			expectedResult:      fmt.Errorf("guest release 4.20.0 (image %q) is not verified to support Console with Ingress disabled; use a guest release that contains the fix, keep Ingress enabled, or disable both Ingress and Console", guestRelease),
+		},
+		{
+			name: "Ingress disabled with Console enabled requires a digest",
+			hostedCluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Release:      hyperv1.Release{Image: "quay.io/example/release:latest"},
+					Capabilities: consoleWithoutIngress,
+					Networking:   hyperv1.ClusterNetworking{ClusterNetwork: clusterNet},
+				},
+			},
+			expectedResult: errors.New(`guest release image "quay.io/example/release:latest" must be pinned by digest to use Console with Ingress disabled`),
+		},
+		{
+			name: "A changed digest requires a pull secret before rollout",
+			hostedCluster: &hyperv1.HostedCluster{
+				Spec: hyperv1.HostedClusterSpec{
+					Release:      hyperv1.Release{Image: guestRelease},
+					Capabilities: consoleWithoutIngress,
+					PullSecret:   corev1.LocalObjectReference{Name: "guest-pull-secret"},
+					Networking:   hyperv1.ClusterNetworking{ClusterNetwork: clusterNet},
+				},
+			},
+			hostedControlPlane: &hyperv1.HostedControlPlane{
+				Spec: hyperv1.HostedControlPlaneSpec{ReleaseImage: testSourceReleaseDigest2},
+			},
+			expectedResult: fmt.Errorf("checking whether the guest release supports Console with Ingress disabled: %w: secrets %q not found", hyperutil.ErrPullSecretUnavailable, "guest-pull-secret"),
 		},
 		{
 			name: "Ingress and Console can both be disabled",
@@ -2882,36 +3009,14 @@ func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 			r.KubevirtInfraClients = kvinfra.NewMockKubevirtInfraClientMap(r.Client, tc.infraKubeVirtVersion, tc.infraK8sVersion)
 			if tc.guestReleaseVersion != "" {
 				provider := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(gomock.NewController(t))
-				provider.EXPECT().Lookup(gomock.Any(), "guest-release", []byte(`{"auths":{}}`)).Return(testutils.InitReleaseImageOrDie(tc.guestReleaseVersion), nil)
+				provider.EXPECT().Lookup(gomock.Any(), guestRelease, []byte(`{"auths":{}}`)).Return(testutils.InitReleaseImageOrDie(tc.guestReleaseVersion), nil)
 				r.RegistryProvider = fakeReleaseProvider{releaseProvider: provider}
 			}
 
 			ctx := t.Context()
-			actual := r.validateConfigAndClusterCapabilities(ctx, tc.hostedCluster)
+			actual := r.validateConfigAndClusterCapabilities(ctx, tc.hostedCluster, tc.hostedControlPlane)
 			if diff := cmp.Diff(actual, tc.expectedResult, equateErrorMessage); diff != "" {
 				t.Errorf("actual validation result differs from expected: %s", diff)
-			}
-		})
-	}
-}
-
-func TestSupportsConsoleWithoutIngress(t *testing.T) {
-	firstFixed := []semver.Version{semver.MustParse("4.20.10"), semver.MustParse("5.0.2")}
-	for _, tc := range []struct {
-		version string
-		want    bool
-	}{
-		{version: "4.20.9"},
-		{version: "4.20.10-0.ci"},
-		{version: "4.20.10", want: true},
-		{version: "4.20.11", want: true},
-		{version: "4.21.0"},
-		{version: "5.0.1"},
-		{version: "5.0.2", want: true},
-	} {
-		t.Run(tc.version, func(t *testing.T) {
-			if got := supportsConsoleWithoutIngress(semver.MustParse(tc.version), firstFixed); got != tc.want {
-				t.Errorf("supportsConsoleWithoutIngress(%s) = %t, want %t", tc.version, got, tc.want)
 			}
 		})
 	}

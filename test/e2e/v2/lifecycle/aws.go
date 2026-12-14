@@ -14,6 +14,10 @@ import (
 
 	awsutil "github.com/openshift/hypershift/cmd/infra/aws/util"
 	supportawsutil "github.com/openshift/hypershift/support/awsutil"
+	"github.com/openshift/hypershift/support/imageregistry"
+	"github.com/openshift/hypershift/support/releaseinfo"
+	"github.com/openshift/hypershift/support/supportedversion"
+	"github.com/openshift/hypershift/support/thirdparty/library-go/pkg/image/reference"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
 	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
 	"github.com/openshift/hypershift/test/e2e/v2/util/mirrorregistry"
@@ -28,7 +32,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/blang/semver"
 )
+
+const ingressDisabledVariant = "ingress-disabled"
 
 type AWSPlatformConfig struct {
 	region         string
@@ -199,7 +207,7 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 			CreateArgs:  clusterArgs(publicArgs...),
 		},
 		{
-			Variant:                 "ingress-disabled",
+			Variant:                 ingressDisabledVariant,
 			DestroyArgs:             destroyArgs,
 			InitialNodePoolReplicas: &oneInitialReplica,
 			CreateArgs:              clusterArgs("--public-only", "--disable-cluster-capabilities=Ingress"),
@@ -366,7 +374,7 @@ func (a *AWSPlatformConfig) PostCreate(ctx context.Context, cl crclient.WithWatc
 }
 
 func (a *AWSPlatformConfig) PostAvailable(ctx context.Context, cl crclient.WithWatch, namespace string, clusterNames map[string]string) error {
-	name, ok := clusterNames["ingress-disabled"]
+	name, ok := clusterNames[ingressDisabledVariant]
 	if !ok {
 		return nil
 	}
@@ -418,12 +426,85 @@ func (a *AWSPlatformConfig) DefaultTestPlan() TestPlan {
 	}
 }
 
+// PrepareTestPlan selects the Ingress-disabled variant only when its guest
+// payload supports Console without Ingress.
+func (a *AWSPlatformConfig) PrepareTestPlan(ctx context.Context, plan *TestPlan, specs []ClusterSpec, releaseImage, pullSecretPath string) error {
+	return prepareAWSTestPlan(plan, specs, releaseImage, func(image string) (string, error) {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		return verifiedIngressDisabledRelease(ctx, image, pullSecretPath)
+	})
+}
+
+func prepareAWSTestPlan(plan *TestPlan, specs []ClusterSpec, releaseImage string, verify func(string) (string, error)) error {
+	if !slices.Contains(plan.TestMatrix.Variants(), ingressDisabledVariant) {
+		return nil
+	}
+	index := slices.IndexFunc(specs, func(spec ClusterSpec) bool { return spec.Variant == ingressDisabledVariant })
+	if index < 0 {
+		return fmt.Errorf("test plan %q references missing AWS variant %q", plan.Name, ingressDisabledVariant)
+	}
+	spec := &specs[index]
+	image := spec.ReleaseImage
+	if image == "" {
+		image = releaseImage
+	}
+	pinnedImage, err := verify(image)
+	if err == nil {
+		spec.ReleaseImage = pinnedImage
+		log.Printf("Selected AWS variant %q for verified payload %s", spec.Variant, pinnedImage)
+		return nil
+	}
+	plan.TestMatrix.removeVariant(spec.Variant)
+	if len(plan.TestMatrix.Variants()) == 0 {
+		return fmt.Errorf("test plan %q has no remaining variants: cannot select %q for payload %s: %w", plan.Name, spec.Variant, image, err)
+	}
+	log.Printf("Skipping AWS variant %q for payload %s: %v", spec.Variant, image, err)
+	return nil
+}
+
+func verifiedIngressDisabledRelease(ctx context.Context, image, pullSecretPath string) (string, error) {
+	pullSecret, err := os.ReadFile(pullSecretPath)
+	if err != nil {
+		return "", fmt.Errorf("reading guest pull secret: %w", err)
+	}
+	ref, err := reference.Parse(image)
+	if err != nil {
+		return "", fmt.Errorf("parsing guest payload reference: %w", err)
+	}
+	if ref.ID == "" {
+		metadata := &imageregistry.RegistryClientImageMetadataProvider{}
+		_, pinnedRef, err := metadata.GetDigest(ctx, ref.DockerClientDefaults().String(), pullSecret)
+		if err != nil {
+			return "", fmt.Errorf("resolving guest payload digest: %w", err)
+		}
+		ref = *pinnedRef
+	}
+	if ref.ID == "" {
+		return "", fmt.Errorf("guest payload %s did not resolve to a digest", image)
+	}
+	pinnedImage := ref.String()
+	provider := &releaseinfo.RegistryClientProvider{}
+	release, err := provider.Lookup(ctx, pinnedImage, pullSecret)
+	if err != nil {
+		return "", fmt.Errorf("looking up guest payload %s: %w", pinnedImage, err)
+	}
+	version, err := semver.Parse(release.Version())
+	if err != nil {
+		return "", fmt.Errorf("parsing guest payload %s version %q: %w", pinnedImage, release.Version(), err)
+	}
+	if !supportedversion.SupportsConsoleWithoutIngress(version) {
+		return "", fmt.Errorf("guest release %s (%s) is not verified to support Console with Ingress disabled", version, pinnedImage)
+	}
+	return pinnedImage, nil
+}
+
 func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 	return TestMatrix{
 		Parallel: []TestGroup{
 			{
-				Name:        "ingress-disabled",
-				Variant:     "ingress-disabled",
+				Name:        ingressDisabledVariant,
+				Variant:     ingressDisabledVariant,
 				LabelFilter: "hosted-cluster-ingress-disabled",
 			},
 			{

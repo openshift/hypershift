@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"strings"
+	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	manifests "github.com/openshift/hypershift/hypershift-operator/controllers/manifests/supportedversion"
@@ -39,6 +40,51 @@ var (
 	// different major versions at the same time.
 	prevLatestSupportedMajor = semver.MustParse("4.23.0")
 )
+
+// consoleWithoutIngressFixedReleases lists the first guest payload verified
+// to include the fix in openshift/console-operator#1263 for each minor version
+// and release family (CI, nightly, or stable).
+var consoleWithoutIngressFixedReleases = []semver.Version{
+	semver.MustParse("5.2.0-0.ci-2026-12-15-204934"),
+}
+
+// SupportsConsoleWithoutIngress reports whether the guest payload is in a
+// verified release stream and is at or above its first fixed version.
+func SupportsConsoleWithoutIngress(version semver.Version) bool {
+	return supportsConsoleWithoutIngress(version, consoleWithoutIngressFixedReleases)
+}
+
+func supportsConsoleWithoutIngress(version semver.Version, firstFixedReleases []semver.Version) bool {
+	family := consoleReleaseFamily(version)
+	if family == "" {
+		return false
+	}
+	for _, firstFixed := range firstFixedReleases {
+		if version.Major == firstFixed.Major && version.Minor == firstFixed.Minor &&
+			family == consoleReleaseFamily(firstFixed) && version.GTE(firstFixed) {
+			return true
+		}
+	}
+	return false
+}
+
+func consoleReleaseFamily(version semver.Version) string {
+	if len(version.Pre) == 0 {
+		return "stable"
+	}
+	if len(version.Pre) != 2 || !version.Pre[0].IsNum || version.Pre[0].VersionNum != 0 {
+		return ""
+	}
+	family, timestamp, _ := strings.Cut(version.Pre[1].VersionStr, "-")
+	if family != "ci" && family != "nightly" {
+		return ""
+	}
+	// Only release-controller builds use this exact timestamp format.
+	if _, err := time.Parse("2006-01-02-150405", timestamp); err != nil {
+		return ""
+	}
+	return family
+}
 
 // ocpVersionToKubeVersion maps OCP versions to their corresponding Kubernetes versions.
 // This mapping is used to determine the Kubernetes version for a given OCP version.

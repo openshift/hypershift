@@ -191,11 +191,25 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 }
 
 func TestAWSPlatformConfigTestMatrix(t *testing.T) {
-	t.Run("When the default AWS plan is built, it should select the Ingress-disabled test on its own guest", func(t *testing.T) {
-		matrix := (&AWSPlatformConfig{}).TestMatrix()
+	t.Run("When the default AWS plan is built, it should include the Ingress-disabled candidate", func(t *testing.T) {
+		plan := (&AWSPlatformConfig{}).DefaultTestPlan()
+		if !slices.Contains(plan.TestMatrix.Variants(), ingressDisabledVariant) {
+			t.Fatal("default AWS plan does not include the Ingress-disabled candidate")
+		}
+	})
+
+	t.Run("When the Ingress-disabled plan is selected, it should use the dedicated guest", func(t *testing.T) {
+		plan, err := ReadTestPlan(filepath.Join("plans", "ingress-disabled.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		specs := (&AWSPlatformConfig{}).ClusterSpecs(t.Context(), "current", "previous")
+		if err := plan.Validate(specs); err != nil {
+			t.Fatal(err)
+		}
 		want := TestGroup{Name: "ingress-disabled", Variant: "ingress-disabled", LabelFilter: "hosted-cluster-ingress-disabled"}
-		if !slices.Contains(matrix.Parallel, want) {
-			t.Fatalf("TestMatrix parallel group missing %+v", want)
+		if got := plan.TestMatrix.Parallel; !reflect.DeepEqual(got, []TestGroup{want}) {
+			t.Fatalf("Ingress-disabled plan has groups %+v, want %+v", got, want)
 		}
 	})
 
@@ -258,6 +272,52 @@ func TestAWSPlatformConfigTestMatrix(t *testing.T) {
 		if !reflect.DeepEqual(lanes[0], want) {
 			t.Fatalf("got %+v, want %+v", lanes[0], want)
 		}
+	})
+}
+
+func TestPrepareAWSTestPlan(t *testing.T) {
+	const latest = "quay.io/example/release:latest"
+	const pinned = "quay.io/example/release@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	unverified := errors.New("payload has no verified cutoff")
+
+	t.Run("When the payload qualifies, keep the variant and provision the verified digest", func(t *testing.T) {
+		cfg := &AWSPlatformConfig{}
+		plan := cfg.DefaultTestPlan()
+		specs := cfg.ClusterSpecs(t.Context(), latest, "previous")
+		err := prepareAWSTestPlan(&plan, specs, latest, func(image string) (string, error) {
+			if image != latest {
+				t.Fatalf("verified %q, want %q", image, latest)
+			}
+			return pinned, nil
+		})
+		g := NewWithT(t)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(plan.FilterClusterSpecs(specs)).To(ContainElement(And(
+			HaveField("Variant", ingressDisabledVariant),
+			HaveField("ReleaseImage", pinned),
+		)))
+	})
+
+	t.Run("When the payload is unverified, retain the rest of the AWS plan", func(t *testing.T) {
+		cfg := &AWSPlatformConfig{}
+		plan := cfg.DefaultTestPlan()
+		specs := cfg.ClusterSpecs(t.Context(), latest, "previous")
+		before := plan.FilterClusterSpecs(specs)
+		err := prepareAWSTestPlan(&plan, specs, latest, func(string) (string, error) { return "", unverified })
+		g := NewWithT(t)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(plan.FilterClusterSpecs(specs)).To(ConsistOf(slices.DeleteFunc(before, func(spec ClusterSpec) bool {
+			return spec.Variant == ingressDisabledVariant
+		})))
+	})
+
+	t.Run("When an unverified payload is the only variant in a dedicated plan, report the reason", func(t *testing.T) {
+		plan, err := ReadTestPlan(filepath.Join("plans", "ingress-disabled.yaml"))
+		g := NewWithT(t)
+		g.Expect(err).NotTo(HaveOccurred())
+		specs := (&AWSPlatformConfig{}).ClusterSpecs(t.Context(), latest, "previous")
+		err = prepareAWSTestPlan(plan, specs, latest, func(string) (string, error) { return "", unverified })
+		g.Expect(errors.Is(err, unverified)).To(BeTrue())
 	})
 }
 

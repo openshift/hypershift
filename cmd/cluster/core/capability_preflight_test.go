@@ -45,6 +45,7 @@ func testCreateClusterCapabilityPreflight(t *testing.T) {
 		discoveryError bool
 		consoleOff     bool
 		render         bool
+		releaseImage   string
 		wantError      string
 	}{
 		{name: "schema with the restriction rejects before provisioning", validation: legacyRule, wantError: "update HyperShift on the management cluster or disable Console too"},
@@ -52,6 +53,7 @@ func testCreateClusterCapabilityPreflight(t *testing.T) {
 		{name: "discovery failure stops provisioning", discoveryError: true, wantError: "cannot verify management cluster support"},
 		{name: "schema with the restriction permits disabling both capabilities", validation: legacyRule, consoleOff: true},
 		{name: "offline render skips discovery", discoveryError: true, render: true},
+		{name: "tagged guest release rejects before provisioning", releaseImage: "quay.io/example/release:latest", wantError: "must be pinned by digest"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			serve := func(w http.ResponseWriter, r *http.Request) {
@@ -92,6 +94,7 @@ func testCreateClusterCapabilityPreflight(t *testing.T) {
 			opts.Name = "test"
 			opts.PullSecretFile = "unused"
 			opts.Render = tc.render
+			opts.ReleaseImage = tc.releaseImage
 			opts.DisableClusterCapabilities = []string{string(hyperv1.IngressCapability)}
 			if tc.consoleOff {
 				opts.DisableClusterCapabilities = append(opts.DisableClusterCapabilities, string(hyperv1.ConsoleCapability))

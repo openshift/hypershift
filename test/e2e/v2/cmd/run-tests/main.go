@@ -66,10 +66,14 @@ func main() {
 	// Let the platform set up any env vars it needs for tests.
 	platform.SetupTestEnv(sharedDir)
 
-	testPlanPath := os.Getenv("TEST_PLAN")
-	plan, err := lifecycle.ResolveTestPlan(testPlanPath, platform)
-	if err != nil {
-		log.Fatalf("Failed to resolve test plan: %v", err)
+	plan := manifest.TestPlan
+	if plan == nil {
+		// Manifests from older create-guests binaries do not carry the plan.
+		var err error
+		plan, err = lifecycle.ResolveTestPlan(os.Getenv("TEST_PLAN"), platform)
+		if err != nil {
+			log.Fatalf("Failed to resolve test plan: %v", err)
+		}
 	}
 	log.Printf("Using test plan %q", plan.Name)
 

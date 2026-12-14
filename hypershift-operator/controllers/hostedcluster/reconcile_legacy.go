@@ -2,6 +2,7 @@ package hostedcluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -351,26 +352,25 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	pullSecretBytes, err := hyperutil.GetPullSecretBytes(ctx, r.Client, hcluster)
 	if err != nil {
 		log.Error(err, "failed to get pull secret")
-		// Ensure even with a bad pull secret we process pod placement decisions
-		// before returning the pull secret error for requeue.
-		hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace.Name, hcluster.Name)
-		isAutoscalingNeeded, autoscaleErr := r.isAutoscalingNeeded(ctx, hcluster)
+		validationErr := r.validateConsoleWithoutIngress(ctx, hcluster, hcp)
+		if validationErr != nil &&
+			(!errors.Is(validationErr, hyperutil.ErrPullSecretUnavailable) || !canKeepAppliedConsoleRelease(hcluster, hcp)) {
+			return ctrl.Result{}, validationErr
+		}
+
+		// Process pod placement decisions before returning the pull secret error for requeue.
+		autoscalingNeeded, autoscaleErr := r.isAutoscalingNeeded(ctx, hcluster)
 		if autoscaleErr != nil {
 			log.Error(autoscaleErr, "failed to determine if autoscaler is needed during pull secret recovery, defaulting to true")
-			isAutoscalingNeeded = true
+			autoscalingNeeded = true
 		}
-		isAWSNodeTerminationHandlerNeeded, nthErr := r.isAWSNodeTerminationHandlerNeeded(ctx, hcluster)
-		if nthErr != nil {
-			log.Error(nthErr, "failed to determine if AWS node termination handler is needed during pull secret recovery, defaulting to true")
-			isAWSNodeTerminationHandlerNeeded = true
+		terminationHandlerNeeded, terminationHandlerErr := r.isAWSNodeTerminationHandlerNeeded(ctx, hcluster)
+		if terminationHandlerErr != nil {
+			log.Error(terminationHandlerErr, "failed to determine if AWS node termination handler is needed during pull secret recovery, defaulting to true")
+			terminationHandlerNeeded = true
 		}
-		_, hcpErr := createOrUpdate(ctx, r.Client, hcp, func() error {
-			// Skip cert annotation resolution during pull secret recovery — it requires
-			// the pull secret to resolve the CPO image, which is unavailable here.
-			return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded,
-				func() (map[string]string, error) { return nil, nil })
-		})
-		if hcpErr != nil {
+		if hcpErr := r.reconcileHCPWithoutPullSecret(ctx, hcluster, controlPlaneNamespace.Name, createOrUpdate,
+			autoscalingNeeded, terminationHandlerNeeded, validationErr != nil); hcpErr != nil {
 			log.Error(hcpErr, "failed to reconcile hostedcontrolplane during pull secret recovery")
 		}
 		return ctrl.Result{}, fmt.Errorf("failed to get pull secret: %w", err)
@@ -745,7 +745,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 			Type:               string(hyperv1.ValidHostedClusterConfiguration),
 			ObservedGeneration: hcluster.Generation,
 		}
-		if err := r.validateConfigAndClusterCapabilities(ctx, hcluster); err != nil {
+		if err := r.validateConfigAndClusterCapabilities(ctx, hcluster, hcp); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Message = err.Error()
 			condition.Reason = hyperv1.InvalidConfigurationReason

@@ -7,14 +7,29 @@ import (
 	"slices"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/thirdparty/library-go/pkg/image/reference"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/discovery"
 )
 
+func (opts *RawCreateOptions) consoleWithoutIngress() bool {
+	return slices.Contains(opts.DisableClusterCapabilities, string(hyperv1.IngressCapability)) &&
+		!slices.Contains(opts.DisableClusterCapabilities, string(hyperv1.ConsoleCapability))
+}
+
+func (opts *RawCreateOptions) validateConsoleReleaseImage() error {
+	if opts.consoleWithoutIngress() && opts.ReleaseImage != "" {
+		ref, err := reference.Parse(opts.ReleaseImage)
+		if err != nil || ref.ID == "" {
+			return fmt.Errorf("--release-image %q must be pinned by digest to use Console with Ingress disabled", opts.ReleaseImage)
+		}
+	}
+	return nil
+}
+
 func (opts *CreateOptions) validateManagementClusterCapabilities(ctx context.Context, clientProvider *ClientProvider) error {
-	if opts.Render || !slices.Contains(opts.DisableClusterCapabilities, string(hyperv1.IngressCapability)) ||
-		slices.Contains(opts.DisableClusterCapabilities, string(hyperv1.ConsoleCapability)) {
+	if !opts.consoleWithoutIngress() {
 		return nil
 	}
 

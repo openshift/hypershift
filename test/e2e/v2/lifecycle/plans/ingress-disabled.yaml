@@ -1,0 +1,9 @@
+# Set RELEASE_IMAGE_LATEST to a digest-pinned guest payload verified to
+# support Console with Ingress disabled before selecting this plan.
+name: ingress-disabled
+platform: aws
+testMatrix:
+  parallel:
+    - name: ingress-disabled
+      variant: ingress-disabled
+      labelFilter: hosted-cluster-ingress-disabled

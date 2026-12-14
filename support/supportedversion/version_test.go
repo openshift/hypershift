@@ -25,6 +25,43 @@ import (
 	"github.com/blang/semver"
 )
 
+func TestSupportsConsoleWithoutIngress(t *testing.T) {
+	firstFixed := []semver.Version{
+		semver.MustParse("4.20.10"),
+		semver.MustParse("5.0.2"),
+		semver.MustParse("5.1.0-0.ci-2026-01-10-120000"),
+		semver.MustParse("5.1.0-0.nightly-2026-01-12-120000"),
+	}
+	for _, tc := range []struct {
+		version string
+		want    bool
+	}{
+		{version: "4.20.9"},
+		{version: "4.20.10-0.ci"},
+		{version: "4.20.10", want: true},
+		{version: "4.20.11", want: true},
+		{version: "4.21.0"},
+		{version: "5.0.1"},
+		{version: "5.0.2", want: true},
+		{version: "5.1.0-0.ci-2026-01-10-115959"},
+		{version: "5.1.0-0.ci-2026-01-10-120000", want: true},
+		{version: "5.1.0-0.ci-2026-01-10-120001", want: true},
+		{version: "5.1.0-0.nightly-2026-01-11-120000"},
+		{version: "5.1.0-0.nightly-2026-01-12-120000", want: true},
+		{version: "5.1.0-0.nightly-2026-01-12-120001", want: true},
+		{version: "5.1.0-0.ci-2026-01-10-120001-test-ci-op-latest"},
+		{version: "5.1.0-rc.1"},
+		{version: "5.1.0"},
+		{version: "5.2.0-0.ci-2026-01-13-120000"},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			if got := supportsConsoleWithoutIngress(semver.MustParse(tc.version), firstFixed); got != tc.want {
+				t.Errorf("supportsConsoleWithoutIngress(%s) = %t, want %t", tc.version, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSupportedVersions(t *testing.T) {
 	g := NewGomegaWithT(t)
 	g.Expect(Supported()).To(Equal([]string{"5.2", "5.1", "5.0", "4.23", "4.22", "4.21", "4.20", "4.19", "4.18", "4.17", "4.16", "4.15", "4.14"}))

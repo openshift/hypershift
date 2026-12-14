@@ -15,10 +15,17 @@ func TestManifestRoundTrip(t *testing.T) {
 		want *ClusterManifest
 	}{
 		{
-			name: "When written with a single cluster, it should deserialize identically",
+			name: "When written with a single cluster and resolved plan, it should deserialize identically",
 			want: &ClusterManifest{
 				Clusters: []ClusterEntry{
 					{Variant: "public", Name: "public-abc1234567", InfraID: "public-abc1234567", Namespace: "clusters"},
+				},
+				TestPlan: &TestPlan{
+					Name:     "aws",
+					Platform: "aws",
+					TestMatrix: TestMatrix{
+						Parallel: []TestGroup{{Name: "public", Variant: "public", LabelFilter: "aws-platform"}},
+					},
 				},
 			},
 		},

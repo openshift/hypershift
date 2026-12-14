@@ -94,6 +94,11 @@ type envConfig struct {
 	waitTimeout      time.Duration
 }
 
+// testPlanPreparer allows platforms to select variants based on runtime prerequisites.
+type testPlanPreparer interface {
+	PrepareTestPlan(ctx context.Context, plan *lifecycle.TestPlan, specs []lifecycle.ClusterSpec, releaseImage, pullSecretPath string) error
+}
+
 func main() {
 	cfg := loadEnvConfig()
 
@@ -151,6 +156,11 @@ func run(ctx context.Context, cfg envConfig) error {
 	if err := plan.Validate(allSpecs); err != nil {
 		return err
 	}
+	if preparer, ok := cfg.platform.(testPlanPreparer); ok {
+		if err := preparer.PrepareTestPlan(ctx, plan, allSpecs, cfg.releaseImage, cfg.pullSecret); err != nil {
+			return fmt.Errorf("preparing test plan: %w", err)
+		}
+	}
 	specs := plan.FilterClusterSpecs(allSpecs)
 	if azure, ok := cfg.platform.(*lifecycle.AzurePlatformConfig); ok {
 		if err := azure.ValidateDeterministicLBInput(plan.TestMatrix.Variants()); err != nil {
@@ -182,6 +192,7 @@ func run(ctx context.Context, cfg envConfig) error {
 
 	manifest := &lifecycle.ClusterManifest{
 		Clusters: entries,
+		TestPlan: plan,
 	}
 	if err := lifecycle.WriteManifest(cfg.sharedDir, manifest); err != nil {
 		return fmt.Errorf("writing cluster manifest: %w", err)

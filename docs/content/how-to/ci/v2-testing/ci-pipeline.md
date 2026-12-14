@@ -30,12 +30,17 @@ For registry conventions and workflow, chain, and ref definitions, follow the
 
 ## Lifecycle handoff
 
-Creation records cluster identities and teardown inputs in a
+Creation records the resolved test plan, cluster identities, and teardown inputs in a
 [shared manifest](https://github.com/openshift/hypershift/blob/main/test/e2e/v2/lifecycle/manifest.go)
 before provisioning. Execution, collection, and teardown consume that manifest,
 allowing cleanup after partial provisioning. Preserve this handoff when changing
 orchestration, and ensure the CI workflow schedules diagnostic collection and
 teardown after failures.
+
+The default AWS plan includes the Ingress-disabled Console variant when the guest
+payload from `RELEASE_IMAGE_LATEST` meets the shared Console release cutoff.
+Guest creation logs the selected digest or the reason the variant was skipped.
+Use the variant's test report to confirm coverage in a successful AWS run.
 
 ## Add or change a job
 

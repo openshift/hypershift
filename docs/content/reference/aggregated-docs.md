@@ -17002,12 +17002,17 @@ OpenShift CI step registry documentation.
 
 ## Lifecycle handoff
 
-Creation records cluster identities and teardown inputs in a
+Creation records the resolved test plan, cluster identities, and teardown inputs in a
 shared manifest
 before provisioning. Execution, collection, and teardown consume that manifest,
 allowing cleanup after partial provisioning. Preserve this handoff when changing
 orchestration, and ensure the CI workflow schedules diagnostic collection and
 teardown after failures.
+
+The default AWS plan includes the Ingress-disabled Console variant when the guest
+payload from `RELEASE_IMAGE_LATEST` meets the shared Console release cutoff.
+Guest creation logs the selected digest or the reason the variant was skipped.
+Use the variant's test report to confirm coverage in a successful AWS run.
 
 ## Add or change a job
 
@@ -17578,7 +17583,7 @@ spec:
 
 ### Console access without the default router
 
-Keeping Console enabled with Ingress disabled requires a compatible guest release. Publish the guest Console `Service` through a load balancer or reverse proxy with a reachable HTTPS hostname and a trusted certificate. If you offer CLI downloads, publish the downloads `Service` through its own HTTPS endpoint. The Console operator's AWS ALB guide for ROSA HCP has a worked example using the AWS Load Balancer Operator.
+Keeping Console enabled with Ingress disabled requires a compatible guest release. Pin the guest release image in `HostedCluster.spec.release.image` or `--release-image` to its digest (for example, `quay.io/example/release@sha256:…`) so HyperShift verifies the same payload that the guest rolls out. Publish the guest Console `Service` through a load balancer or reverse proxy with a reachable HTTPS hostname and a trusted certificate. If you offer CLI downloads, publish the downloads `Service` through its own HTTPS endpoint. The Console operator's AWS ALB guide for ROSA HCP has a worked example using the AWS Load Balancer Operator.
 
 Use the guest kubeconfig to set `spec.ingress.consoleURL` and, if applicable, `spec.ingress.clientDownloadsURL` on `consoles.operator.openshift.io/cluster`. Set `consoleURL` before waiting for Console rollout. Verify the setup by signing in through the Console hostname and, if configured, downloading a CLI binary.
 
