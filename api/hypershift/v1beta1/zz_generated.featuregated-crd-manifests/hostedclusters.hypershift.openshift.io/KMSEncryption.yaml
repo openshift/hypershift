@@ -3787,6 +3787,30 @@ spec:
                         required:
                         - name
                         type: object
+                      defaultIngressControllerPolicy:
+                        default: Deployed
+                        description: |-
+                          defaultIngressControllerPolicy controls whether HyperShift deploys the
+                          default catch-all IngressController in the hosted cluster.
+
+                          When Deployed (the default), HyperShift creates and reconciles the default
+                          catch-all IngressController. When None, HyperShift does not create a
+                          default IngressController; the Ingress capability must still be enabled
+                          for the guest ingress operator to run, and customers can create their own
+                          IngressControllers. None does not delete an existing default
+                          IngressController.
+
+                          The field is a creation-time decision for the platform that creates the
+                          HostedCluster: once the policy is Deployed (or unset), it cannot be
+                          changed to None anymore, because the existing default IngressController
+                          may already accept customer routes and its reconciliation (including the
+                          default certificate) must continue. It may only change from None to
+                          Deployed, which deploys the default IngressController if it does not
+                          exist yet.
+                        enum:
+                        - Deployed
+                        - None
+                        type: string
                       endpointPublishingStrategy:
                         description: |-
                           endpointPublishingStrategy is used to publish the default ingress controller endpoints.
@@ -7300,6 +7324,11 @@ spec:
                 || !has(self.platform.aws) || self.operatorConfiguration.csiDriverOperator.aws.initialKMSKeyARN.split('':'').size()
                 < 4 || self.operatorConfiguration.csiDriverOperator.aws.initialKMSKeyARN.split('':'')[3]
                 == self.platform.aws.region'
+            - message: defaultIngressControllerPolicy cannot change to None once Deployed;
+                it may only change from None to Deployed
+              rule: self.?operatorConfiguration.?ingressOperator.?defaultIngressControllerPolicy.orValue('Deployed')
+                != 'None' || oldSelf.?operatorConfiguration.?ingressOperator.?defaultIngressControllerPolicy.orValue('Deployed')
+                == 'None'
           status:
             description: status is the latest observed status of the HostedCluster.
             properties:
