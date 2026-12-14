@@ -160,9 +160,9 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 		return slices.Concat(commonArgs, args, extraArgs)
 	}
 
-	var publicExtraArgs []string
+	var kmsExtraArgs []string
 	if a.encryptionKeyID != "" {
-		publicExtraArgs = append(publicExtraArgs, "--encryption-key-id="+a.encryptionKeyID)
+		kmsExtraArgs = append(kmsExtraArgs, "--encryption-key-id="+a.encryptionKeyID)
 	}
 
 	oneInitialReplica := 1
@@ -173,7 +173,7 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 		{
 			Variant:                 "public",
 			DestroyArgs:             destroyArgs,
-			CreateArgs:              clusterArgs(publicExtraArgs...),
+			CreateArgs:              clusterArgs(kmsExtraArgs...),
 			DumpArgs:                []string{"--azure-creds=" + a.creds},
 			InitialNodePoolReplicas: &twoInitialReplicas,
 		},
@@ -209,11 +209,11 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 			DestroyArgs:             destroyArgs,
 			DumpArgs:                []string{"--azure-creds=" + a.creds},
 			InitialNodePoolReplicas: &oneInitialReplica,
-			CreateArgs: clusterArgs(
+			CreateArgs: clusterArgs(append(kmsExtraArgs,
 				"--endpoint-access=Private",
 				"--endpoint-access-private-nat-subnet-id="+a.privateNATSubnetID,
 				"--oauth-publishing-strategy=LoadBalancer",
-			),
+			)...),
 		},
 		{
 			Variant:                 "upgrade",
@@ -324,11 +324,6 @@ func (a *AzurePlatformConfig) TestMatrix() TestMatrix {
 				Variant:     "private",
 				LabelFilter: "self-managed-azure-private || hosted-cluster-compliance || azure-machine-diagnostics",
 			},
-			{
-				Name:        "oauth-lb-private",
-				Variant:     "oauth-lb-private",
-				LabelFilter: "self-managed-azure-oauth-lb-private",
-			},
 		},
 		Sequential: []SequentialGroup{
 			{
@@ -337,7 +332,7 @@ func (a *AzurePlatformConfig) TestMatrix() TestMatrix {
 					{
 						Name:        "public",
 						Variant:     "public",
-						LabelFilter: "azure-machine-diagnostics || self-managed-azure-public || hosted-cluster-node-communication || hosted-cluster-cpo || nodepool-arm64 || secret-encryption || control-plane-workloads || hosted-cluster-security || nodepool-osimagestream || hosted-cluster-ingress || etcd-encryption-reencryption || installation-diagnostics",
+						LabelFilter: "azure-machine-diagnostics || self-managed-azure-public || hosted-cluster-node-communication || hosted-cluster-cpo || nodepool-arm64 || secret-encryption || control-plane-workloads || hosted-cluster-security || nodepool-osimagestream || hosted-cluster-ingress || installation-diagnostics",
 						Skip:        "KAS allowed CIDRs",
 					},
 					{
@@ -367,6 +362,27 @@ func (a *AzurePlatformConfig) TestMatrix() TestMatrix {
 						Name:        "oauth-lb-autoscaling",
 						Variant:     "oauth-lb",
 						LabelFilter: "nodepool-autoscaling-balancing",
+					},
+				},
+			},
+			{
+				Name: "oauth-lb-private",
+				Steps: []TestGroup{
+					{
+						Name:        "oauth-lb-private",
+						Variant:     "oauth-lb-private",
+						LabelFilter: "self-managed-azure-oauth-lb-private",
+					},
+					{
+						// KMS rotation tests run after oauth-lb-private specs so they do not
+						// disrupt the existing tests. oauth-lb-private is provisioned with
+						// --encryption-key-id so the HostedCluster has KMS configured from
+						// creation, which is required by the re-encryption test.
+						// This lane finishes in ~14s today, so adding ~21min here does not
+						// affect the critical path or approach the 150-minute job timeout.
+						Name:        "oauth-lb-private-kms-reencryption",
+						Variant:     "oauth-lb-private",
+						LabelFilter: "etcd-encryption-reencryption",
 					},
 				},
 			},
