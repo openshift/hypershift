@@ -2638,6 +2638,14 @@ func (r *HostedControlPlaneReconciler) reconcileManagedTrustedCABundle(ctx conte
 }
 
 func (r *HostedControlPlaneReconciler) reconcileCoreIgnitionConfig(ctx context.Context, hcp *hyperv1.HostedControlPlane, createOrUpdate upsert.CreateOrUpdateFN) error {
+	// With the re-architected ignition system, each IgnitionPayload consumer renders the core
+	// MachineConfigs (FIPS, worker SSH, image digest mirrors) per pool, so a control-plane upgrade
+	// never changes a pool's rollout inputs. The CPO's per-HostedControlPlane copies have no reader
+	// then; stand them down, the same feature-set mutual exclusion as the ignition-server components.
+	if featuregates.Gate().Enabled(featuregates.IgnitionPayloadSystem) {
+		return r.removeCoreIgnitionConfig(ctx, hcp.Namespace)
+	}
+
 	sshKey := ""
 	if len(hcp.Spec.SSHKey.Name) > 0 {
 		var sshKeySecret corev1.Secret
@@ -2692,6 +2700,20 @@ func (r *HostedControlPlaneReconciler) reconcileCoreIgnitionConfig(ctx context.C
 		return fmt.Errorf("failed to reconcile image content source policy ignition config: %w", err)
 	}
 
+	return nil
+}
+
+// removeCoreIgnitionConfig deletes the CPO's core ignition ConfigMaps, if present.
+func (r *HostedControlPlaneReconciler) removeCoreIgnitionConfig(ctx context.Context, namespace string) error {
+	for _, cm := range []*corev1.ConfigMap{
+		manifests.IgnitionFIPSConfig(namespace),
+		manifests.IgnitionWorkerSSHConfig(namespace),
+		manifests.ImageContentPolicyIgnitionConfig(namespace),
+	} {
+		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, cm); err != nil {
+			return fmt.Errorf("failed to delete core ignition config %s: %w", cm.Name, err)
+		}
+	}
 	return nil
 }
 

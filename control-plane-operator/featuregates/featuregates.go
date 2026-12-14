@@ -15,9 +15,10 @@ const (
 	KubeletHAProxyRouting                    featuregate.Feature = "KubeletHAProxyRouting"
 	ExternalOIDCAsWebhook                    featuregate.Feature = "ExternalOIDCAsWebhook"
 	// IgnitionPayloadSystem mirrors the HyperShift Operator gate of the same name. The CPO reads it
-	// (propagated via HYPERSHIFT_FEATURESET) only to stand its ignition components down: when the gate
-	// is active the HO owns the re-architected ignition system, so the CPO must not also reconcile the
-	// same-named ignition-server / ignition-server-proxy components.
+	// (propagated via HYPERSHIFT_FEATURESET) only to stand its ignition pieces down: when the gate is
+	// active the HO owns the re-architected ignition system, so the CPO must not also reconcile the
+	// same-named ignition-server / ignition-server-proxy components, and it removes its core ignition
+	// ConfigMaps, which IgnitionPayload consumers render per pool instead.
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
 )
 

@@ -24,10 +24,10 @@ import (
 // IgnitionPayloadStatusApplyConfiguration represents a declarative configuration of the IgnitionPayloadStatus type for use
 // with apply.
 type IgnitionPayloadStatusApplyConfiguration struct {
-	Conditions         []v1.ConditionApplyConfiguration    `json:"conditions,omitempty"`
-	Current            *PayloadReferenceApplyConfiguration `json:"current,omitempty"`
-	Previous           *PayloadReferenceApplyConfiguration `json:"previous,omitempty"`
-	RolloutHashVersion *int64                              `json:"rolloutHashVersion,omitempty"`
+	Conditions                      []v1.ConditionApplyConfiguration    `json:"conditions,omitempty"`
+	Current                         *PayloadReferenceApplyConfiguration `json:"current,omitempty"`
+	OldestRetainedRolloutGeneration *int64                              `json:"oldestRetainedRolloutGeneration,omitempty"`
+	RolloutHashVersion              *int64                              `json:"rolloutHashVersion,omitempty"`
 }
 
 // IgnitionPayloadStatusApplyConfiguration constructs a declarative configuration of the IgnitionPayloadStatus type for use with
@@ -57,11 +57,11 @@ func (b *IgnitionPayloadStatusApplyConfiguration) WithCurrent(value *PayloadRefe
 	return b
 }
 
-// WithPrevious sets the Previous field in the declarative configuration to the given value
+// WithOldestRetainedRolloutGeneration sets the OldestRetainedRolloutGeneration field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the Previous field is set to the value of the last call.
-func (b *IgnitionPayloadStatusApplyConfiguration) WithPrevious(value *PayloadReferenceApplyConfiguration) *IgnitionPayloadStatusApplyConfiguration {
-	b.Previous = value
+// If called multiple times, the OldestRetainedRolloutGeneration field is set to the value of the last call.
+func (b *IgnitionPayloadStatusApplyConfiguration) WithOldestRetainedRolloutGeneration(value int64) *IgnitionPayloadStatusApplyConfiguration {
+	b.OldestRetainedRolloutGeneration = &value
 	return b
 }
 
