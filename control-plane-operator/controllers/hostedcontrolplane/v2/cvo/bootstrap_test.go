@@ -2,16 +2,11 @@ package cvo
 
 import (
 	"bytes"
-	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
 	. "github.com/onsi/gomega"
-
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/yaml"
 )
 
 const ordinaryManifest = `apiVersion: v1
@@ -32,68 +27,106 @@ metadata:
 
 func TestFilterBootstrapManifests(t *testing.T) {
 	t.Parallel()
-	const after = `apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: after
+
+	const formatted = "# retained comment\r\n--- # retained separator comment\r\n" +
+		"apiVersion: v1\r\nkind: ConfigMap\r\nmetadata:\r\n  name: formatted\r\n" +
+		"data:\r\n  body: |-\r\n    line one\r\n    --- still inside scalar\r\n"
+	const after = "---\napiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: after"
+	const invalid = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: invalid\n"
+	const annotation = invalid + "  annotations:\n    release.openshift.io/delete: "
+	const list = `apiVersion: v1
+kind: List
+items:
+- kind: ConfigMap
+  apiVersion: v1
+  metadata:
+    name: obsolete-item
+    annotations:
+      release.openshift.io/delete: "true"
 `
+	const ordinaryJSON = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"keep"}}`
+	const deleteJSON = `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"delete","annotations":{"release.openshift.io/delete":"true"}}}`
+
 	tests := []struct {
 		name    string
 		input   string
-		want    []string
-		wantErr string
+		want    string
+		warning string
 	}{
 		{
-			name:  "When ordinary and delete-marked documents share a file, it should retain ordinary documents in order",
-			input: "# comment\n---\n" + ordinaryManifest + "---\n" + deleteManifest + "---\n---\n" + after,
-			want:  []string{"ordinary", "after"},
+			name:  "When documents include a delete marker, it should retain the other source bytes verbatim and in order",
+			input: formatted + "---\n" + deleteManifest + after,
+			want:  formatted + after,
 		},
 		{
 			name:  "When every document is delete-marked, it should emit no output",
-			input: deleteManifest,
+			input: deleteManifest + "---\n" + deleteManifest,
 		},
 		{
-			name: "When a file is empty, it should emit no output",
+			name:  "When documents are empty or null, it should emit no output",
+			input: "# empty\n---\nnull\n---\n",
 		},
 		{
-			name:    "When a delete annotation is false, it should report invalid deletion metadata",
-			input:   ordinaryManifest + "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: invalid\n  annotations:\n    release.openshift.io/delete: 'false'\n",
-			wantErr: `invalid delete annotation "release.openshift.io/delete" value: "false"`,
+			name:    "When a delete annotation is false, it should warn and retain the document",
+			input:   annotation + "'false'\n",
+			want:    annotation + "'false'\n",
+			warning: "document 1: ConfigMap \"invalid\" has an unsupported value",
 		},
 		{
-			name:    "When a delete annotation has a non-string value, it should report invalid metadata",
-			input:   "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: invalid\n  annotations:\n    release.openshift.io/delete: true\n",
-			wantErr: "document 1 metadata",
+			name:    "When a delete annotation is capitalized, it should warn and retain the document",
+			input:   annotation + "\"True\"\n",
+			want:    annotation + "\"True\"\n",
+			warning: "document 1: ConfigMap \"invalid\" has an unsupported value",
 		},
 		{
-			name:    "When a document is malformed, it should identify the document",
-			input:   ordinaryManifest + "---\nmetadata: [\n",
-			wantErr: "document 2",
+			name:    "When a delete annotation is a quoted number, it should warn and retain the document",
+			input:   annotation + "\"1\"\n",
+			want:    annotation + "\"1\"\n",
+			warning: "document 1: ConfigMap \"invalid\" has an unsupported value",
+		},
+		{
+			name:    "When a delete annotation is an unquoted boolean, it should warn and retain the document",
+			input:   annotation + "true\n",
+			want:    annotation + "true\n",
+			warning: "metadata.annotations",
+		},
+		{
+			name:    "When the labels contain a non-string value, it should warn and retain the document",
+			input:   annotation + "\"true\"\n  labels:\n    version: 1.0\n",
+			want:    annotation + "\"true\"\n  labels:\n    version: 1.0\n",
+			warning: "metadata.labels",
+		},
+		{
+			name:  "When a List item has a delete annotation, it should retain the List without filtering its items",
+			input: list,
+			want:  list,
+		},
+		{
+			name:    "When the middle document is malformed, it should warn, retain it, and continue filtering",
+			input:   ordinaryManifest + "---\nmetadata: [\n---\n" + deleteManifest + after,
+			want:    ordinaryManifest + "---\nmetadata: [\n" + after,
+			warning: "document 2:",
+		},
+		{
+			name:  "When input is a JSON stream, it should retain each unmarked object with its source formatting",
+			input: deleteJSON + "\n" + ordinaryJSON + "\n",
+			want:  "\n" + ordinaryJSON + "\n",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
-			output, err := filterBootstrapManifests([]byte(tt.input))
-			if tt.wantErr != "" {
-				g.Expect(err).To(MatchError(ContainSubstring(tt.wantErr)))
-				g.Expect(output).To(BeEmpty())
+			var warnings bytes.Buffer
+			output := filterBootstrapManifests([]byte(tt.input), "input.yaml", &warnings)
+			g.Expect(string(output)).To(Equal(tt.want))
+			if tt.warning == "" {
+				g.Expect(warnings.String()).To(BeEmpty())
 				return
 			}
-			g.Expect(err).To(Succeed())
-			decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(output), 4096)
-			var names []string
-			for {
-				var obj metav1.PartialObjectMetadata
-				err := decoder.Decode(&obj)
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				g.Expect(err).To(Succeed())
-				names = append(names, obj.Name)
-			}
-			g.Expect(names).To(Equal(tt.want))
+			g.Expect(warnings.String()).To(ContainSubstring("Warning: bootstrap manifest input.yaml, document "))
+			g.Expect(warnings.String()).To(ContainSubstring(tt.warning))
+			g.Expect(warnings.String()).To(ContainSubstring("keeping document"))
 		})
 	}
 }
@@ -101,12 +134,16 @@ metadata:
 func TestNewPrepareBootstrapManifestsCommand(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)
-	dir := t.TempDir()
-	inputDir := filepath.Join(dir, "manifests")
-	outputDir := filepath.Join(dir, "bootstrap-manifests")
+	payload := t.TempDir()
+	inputDir := filepath.Join(payload, "manifests")
+	releaseDir := filepath.Join(payload, "release-manifests")
+	outputDir := t.TempDir()
 	g.Expect(os.Mkdir(inputDir, 0755)).To(Succeed())
-	g.Expect(os.Mkdir(outputDir, 0755)).To(Succeed())
-	g.Expect(os.WriteFile(filepath.Join(outputDir, "stale.yaml"), []byte(ordinaryManifest), 0644)).To(Succeed())
+	g.Expect(os.Mkdir(releaseDir, 0755)).To(Succeed())
+	g.Expect(os.Mkdir(filepath.Join(outputDir, "stale"), 0755)).To(Succeed())
+	g.Expect(os.WriteFile(filepath.Join(outputDir, "stale", "old.yaml"), []byte(ordinaryManifest), 0644)).To(Succeed())
+	outputBefore, err := os.Stat(outputDir)
+	g.Expect(err).To(Succeed())
 
 	const crdName = "0000_00_cluster-version-operator_01_clusterversions.crd.yaml"
 	const crd = `apiVersion: apiextensions.k8s.io/v1
@@ -115,6 +152,7 @@ metadata:
   name: clusterversions.config.openshift.io
 `
 	const obsoleteName = "0000_00_cluster-version-operator_90_roles-default.yaml"
+	const cleanupName = "0000_01_cleanup.yaml"
 	for name, content := range map[string]string{
 		crdName:         crd,
 		obsoleteName:    deleteManifest,
@@ -123,9 +161,15 @@ metadata:
 	} {
 		g.Expect(os.WriteFile(filepath.Join(inputDir, name), []byte(content), 0644)).To(Succeed())
 	}
+	g.Expect(os.WriteFile(filepath.Join(releaseDir, cleanupName), []byte(deleteManifest), 0644)).To(Succeed())
+
 	cmd := NewPrepareBootstrapManifestsCommand()
-	cmd.SetArgs([]string{dir})
+	cmd.SetArgs([]string{payload, outputDir})
 	g.Expect(cmd.Execute()).To(Succeed())
+
+	outputAfter, err := os.Stat(outputDir)
+	g.Expect(err).To(Succeed())
+	g.Expect(os.SameFile(outputBefore, outputAfter)).To(BeTrue())
 
 	files, err := os.ReadDir(outputDir)
 	g.Expect(err).To(Succeed())
@@ -133,15 +177,19 @@ metadata:
 	g.Expect(files[0].Name()).To(Equal(crdName))
 	g.Expect(files[1].Name()).To(Equal("ordinary.yaml"))
 
-	original, err := os.ReadFile(filepath.Join(inputDir, obsoleteName))
-	g.Expect(err).To(Succeed())
-	g.Expect(string(original)).To(Equal(deleteManifest))
+	for _, path := range []string{filepath.Join(inputDir, obsoleteName), filepath.Join(releaseDir, cleanupName)} {
+		original, err := os.ReadFile(path)
+		g.Expect(err).To(Succeed())
+		g.Expect(string(original)).To(Equal(deleteManifest))
+	}
+	_, err = os.Stat(filepath.Join(payload, "bootstrap-manifests"))
+	g.Expect(err).To(MatchError(os.ErrNotExist))
 
 	t.Run("When the manifests directory is missing, it should return a not-exist error", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 		cmd := NewPrepareBootstrapManifestsCommand()
-		cmd.SetArgs([]string{t.TempDir()})
+		cmd.SetArgs([]string{t.TempDir(), t.TempDir()})
 		g.Expect(cmd.Execute()).To(MatchError(os.ErrNotExist))
 	})
 
@@ -149,6 +197,7 @@ metadata:
 		t.Parallel()
 		g := NewWithT(t)
 		dir := t.TempDir()
+		outputDir := t.TempDir()
 		inputDir := filepath.Join(dir, "manifests")
 		for _, name := range []string{"nested", "nested.yaml"} {
 			nestedDir := filepath.Join(inputDir, name)
@@ -158,26 +207,62 @@ metadata:
 		g.Expect(os.WriteFile(filepath.Join(inputDir, "ordinary.yaml"), []byte(ordinaryManifest), 0644)).To(Succeed())
 
 		cmd := NewPrepareBootstrapManifestsCommand()
-		cmd.SetArgs([]string{dir})
+		cmd.SetArgs([]string{dir, outputDir})
 		g.Expect(cmd.Execute()).To(Succeed())
 
-		files, err := os.ReadDir(filepath.Join(dir, "bootstrap-manifests"))
+		files, err := os.ReadDir(outputDir)
 		g.Expect(err).To(Succeed())
 		g.Expect(files).To(HaveLen(1))
 		g.Expect(files[0].Name()).To(Equal("ordinary.yaml"))
 	})
 
-	t.Run("When filtering a manifest fails, it should identify the source filename", func(t *testing.T) {
+	t.Run("When a manifest cannot be parsed, it should warn with its filename and write it unchanged", func(t *testing.T) {
 		t.Parallel()
 		g := NewWithT(t)
 		dir := t.TempDir()
+		outputDir := t.TempDir()
 		inputDir := filepath.Join(dir, "manifests")
 		const name = "malformed.yaml"
+		const malformed = "metadata: [\n"
 		g.Expect(os.Mkdir(inputDir, 0755)).To(Succeed())
-		g.Expect(os.WriteFile(filepath.Join(inputDir, name), []byte("metadata: [\n"), 0644)).To(Succeed())
+		g.Expect(os.WriteFile(filepath.Join(inputDir, name), []byte(malformed), 0644)).To(Succeed())
+
+		var warnings bytes.Buffer
+		cmd := NewPrepareBootstrapManifestsCommand()
+		cmd.SetArgs([]string{dir, outputDir})
+		cmd.SetErr(&warnings)
+		g.Expect(cmd.Execute()).To(Succeed())
+		g.Expect(warnings.String()).To(ContainSubstring("malformed.yaml, document 1"))
+		output, err := os.ReadFile(filepath.Join(outputDir, name))
+		g.Expect(err).To(Succeed())
+		g.Expect(string(output)).To(Equal(malformed))
+	})
+
+	t.Run("When every manifest is filtered, it should succeed with an empty output directory", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		dir := t.TempDir()
+		output := t.TempDir()
+		input := filepath.Join(dir, "manifests")
+		g.Expect(os.Mkdir(input, 0755)).To(Succeed())
+		g.Expect(os.WriteFile(filepath.Join(input, obsoleteName), []byte(deleteManifest), 0644)).To(Succeed())
 
 		cmd := NewPrepareBootstrapManifestsCommand()
-		cmd.SetArgs([]string{dir})
-		g.Expect(cmd.Execute()).To(MatchError(ContainSubstring("filter bootstrap manifest " + name + ": document 1")))
+		cmd.SetArgs([]string{dir, output})
+		g.Expect(cmd.Execute()).To(Succeed())
+		files, err := os.ReadDir(output)
+		g.Expect(err).To(Succeed())
+		g.Expect(files).To(BeEmpty())
+	})
+
+	t.Run("When the output aliases the payload, it should reject the destination before removing files", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		alias := filepath.Join(t.TempDir(), "output")
+		g.Expect(os.Symlink(payload, alias)).To(Succeed())
+		cmd := NewPrepareBootstrapManifestsCommand()
+		cmd.SetArgs([]string{payload, alias})
+		g.Expect(cmd.Execute()).To(MatchError(ContainSubstring("must be separate from payload directory")))
+		g.Expect(filepath.Join(inputDir, crdName)).To(BeAnExistingFile())
 	})
 }
