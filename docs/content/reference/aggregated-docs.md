@@ -52502,6 +52502,34 @@ string
 </tr>
 </tbody>
 </table>
+###DefaultIngressControllerPolicy { #hypershift.openshift.io/v1beta1.DefaultIngressControllerPolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.IngressOperatorSpec">IngressOperatorSpec</a>)
+</p>
+<p>
+<p>DefaultIngressControllerPolicy describes how the default catch-all
+IngressController is managed in the hosted cluster.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Deployed&#34;</p></td>
+<td><p>DefaultIngressControllerPolicyDeployed means HyperShift creates and
+reconciles the default catch-all IngressController in the hosted cluster.</p>
+</td>
+</tr><tr><td><p>&#34;None&#34;</p></td>
+<td><p>DefaultIngressControllerPolicyNone means HyperShift does not create a
+default IngressController. The Ingress capability must still be enabled
+for the guest ingress operator to run; IngressControllers are created by
+the customer.</p>
+</td>
+</tr></tbody>
+</table>
 ###Diagnostics { #hypershift.openshift.io/v1beta1.Diagnostics }
 <p>
 (<em>Appears on:</em>
@@ -57623,6 +57651,34 @@ signed by the cluster&rsquo;s root CA.</p>
 <p>Note: a cluster-admin in the hosted cluster can override the default ingress
 controller&rsquo;s certificate directly. That override takes precedence and the
 certificate referenced here is no longer served.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>defaultIngressControllerPolicy</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.DefaultIngressControllerPolicy">
+DefaultIngressControllerPolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>defaultIngressControllerPolicy controls whether HyperShift deploys the
+default catch-all IngressController in the hosted cluster.</p>
+<p>When Deployed (the default), HyperShift creates and reconciles the default
+catch-all IngressController. When None, HyperShift does not create a
+default IngressController; the Ingress capability must still be enabled
+for the guest ingress operator to run, and customers can create their own
+IngressControllers. None does not delete an existing default
+IngressController.</p>
+<p>The field is a creation-time decision for the platform that creates the
+HostedCluster: once the policy is Deployed (or unset), it cannot be
+changed to None anymore, because the existing default IngressController
+may already accept customer routes and its reconciliation (including the
+default certificate) must continue. It may only change from None to
+Deployed, which deploys the default IngressController if it does not
+exist yet.</p>
 </td>
 </tr>
 </tbody>
