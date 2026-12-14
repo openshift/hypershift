@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -88,13 +89,61 @@ items:
 			name:    "When a delete annotation is an unquoted boolean, it should warn and retain the document",
 			input:   annotation + "true\n",
 			want:    annotation + "true\n",
-			warning: "metadata.annotations",
+			warning: "field .annotations",
 		},
 		{
 			name:    "When the labels contain a non-string value, it should warn and retain the document",
 			input:   annotation + "\"true\"\n  labels:\n    version: 1.0\n",
 			want:    annotation + "\"true\"\n  labels:\n    version: 1.0\n",
-			warning: "metadata.labels",
+			warning: "field .labels",
+		},
+		{
+			name:    "When the metadata field uses the wrong case, it should warn and retain the document",
+			input:   strings.Replace(deleteManifest, "metadata:", "Metadata:", 1),
+			want:    strings.Replace(deleteManifest, "metadata:", "Metadata:", 1),
+			warning: `unexpected metadata field "Metadata"`,
+		},
+		{
+			name:    "When the annotations field uses the wrong case, it should warn and retain the document",
+			input:   strings.Replace(deleteManifest, "annotations:", "Annotations:", 1),
+			want:    strings.Replace(deleteManifest, "annotations:", "Annotations:", 1),
+			warning: `unexpected metadata field "Annotations"`,
+		},
+		{
+			name:    "When a marked object's namespace is malformed, it should warn and retain the document",
+			input:   deleteManifest + "  namespace: [bad]\n",
+			want:    deleteManifest + "  namespace: [bad]\n",
+			warning: ".namespace of type string",
+		},
+		{
+			name:    "When a marked object has a null annotation, it should warn and retain the document",
+			input:   deleteManifest + "    other: null\n",
+			want:    deleteManifest + "    other: null\n",
+			warning: `metadata.annotations "other" must be a string`,
+		},
+		{
+			name:    "When a marked object has a null label, it should warn and retain the document",
+			input:   deleteManifest + "  labels:\n    other: null\n",
+			want:    deleteManifest + "  labels:\n    other: null\n",
+			warning: `metadata.labels "other" must be a string`,
+		},
+		{
+			name:    "When the marker appears twice, it should warn and retain the document",
+			input:   deleteManifest + "    release.openshift.io/delete: 'false'\n",
+			want:    deleteManifest + "    release.openshift.io/delete: 'false'\n",
+			warning: "already set in map",
+		},
+		{
+			name:    "When malformed content follows a document end marker without a new separator, it should warn and retain the source bytes",
+			input:   deleteManifest + "...\nmetadata: [\n",
+			want:    deleteManifest + "...\nmetadata: [\n",
+			warning: "document 1:",
+		},
+		{
+			name:    "When an unmarked YAML document follows a document end marker without a new separator, it should warn and retain the source bytes",
+			input:   deleteManifest + "...\n" + ordinaryManifest,
+			want:    deleteManifest + "...\n" + ordinaryManifest,
+			warning: "expected <document start>",
 		},
 		{
 			name:  "When a List item has a delete annotation, it should retain the List without filtering its items",

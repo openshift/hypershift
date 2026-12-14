@@ -3,6 +3,7 @@ package cvo
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -10,11 +11,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kjson "k8s.io/apimachinery/pkg/util/json"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"sigs.k8s.io/yaml"
 
 	"github.com/spf13/cobra"
+	yamlv2 "gopkg.in/yaml.v2"
 )
 
 const deleteAnnotation = "release.openshift.io/delete"
@@ -124,6 +128,25 @@ func filterBootstrapManifests(input []byte, filename string, warnings io.Writer)
 }
 
 func bootstrapDeleteMarker(raw []byte) (remove, empty bool, err error) {
+	// YAMLToJSONStrict only decodes the first document. Check the entire slice
+	// before trusting its marker, including any content after a YAML end marker.
+	decoder := yamlv2.NewDecoder(bytes.NewReader(raw))
+	decoder.SetStrict(true)
+	var document any
+	var trailing any
+	if err := decoder.Decode(&document); err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, true, nil
+		}
+		return false, false, err
+	}
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("multiple YAML documents without a recognized separator")
+		}
+		return false, false, err
+	}
+
 	// Decode through untyped JSON so an unquoted YAML boolean never becomes a string.
 	data, err := yaml.YAMLToJSONStrict(raw)
 	if err != nil {
@@ -132,25 +155,61 @@ func bootstrapDeleteMarker(raw []byte) (remove, empty bool, err error) {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return false, true, nil
 	}
-	var obj struct {
-		Kind     string `json:"kind"`
-		Metadata struct {
-			Name        string            `json:"name"`
-			Annotations map[string]string `json:"annotations"`
-			Labels      map[string]string `json:"labels"`
-		} `json:"metadata"`
-	}
+	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(data, &obj); err != nil {
 		return false, false, err
 	}
+	for field := range obj {
+		if field != "metadata" && strings.EqualFold(field, "metadata") {
+			return false, false, fmt.Errorf("unexpected metadata field %q", field)
+		}
+	}
+	if _, present := obj["metadata"]; !present {
+		return false, false, nil
+	}
+	fields, _ := document.(map[any]any)
+	metadataFields, _ := fields["metadata"].(map[any]any)
+	for key := range metadataFields {
+		field, ok := key.(string)
+		if !ok || (field != "annotations" && strings.EqualFold(field, "annotations")) || (field != "labels" && strings.EqualFold(field, "labels")) {
+			return false, false, fmt.Errorf("unexpected metadata field %q", fmt.Sprint(key))
+		}
+	}
+	var metadata struct {
+		metav1.ObjectMeta
+		Annotations map[string]*string `json:"annotations"`
+		Labels      map[string]*string `json:"labels"`
+	}
+	if err := kjson.Unmarshal(obj["metadata"], &metadata); err != nil {
+		return false, false, fmt.Errorf("metadata: %w", err)
+	}
+	for _, field := range []struct {
+		name   string
+		values map[string]*string
+	}{
+		{name: "annotations", values: metadata.Annotations},
+		{name: "labels", values: metadata.Labels},
+	} {
+		for key, value := range field.values {
+			if value == nil {
+				return false, false, fmt.Errorf("metadata.%s %q must be a string", field.name, key)
+			}
+		}
+	}
 	// Inspect only the top-level object. List items are passed through unchanged.
-	value, present := obj.Metadata.Annotations[deleteAnnotation]
+	value, present := metadata.Annotations[deleteAnnotation]
 	if !present {
 		return false, false, nil
 	}
 	// CVO's resourcedelete.ValidDeleteAnnotation recognizes the exact string "true".
-	if value != "true" {
-		return false, false, fmt.Errorf("%s %q has an unsupported value for %s (only the string %q is honored)", obj.Kind, obj.Metadata.Name, deleteAnnotation, "true")
+	var kind string
+	if rawKind, present := obj["kind"]; present {
+		if err := json.Unmarshal(rawKind, &kind); err != nil {
+			return false, false, err
+		}
+	}
+	if *value != "true" {
+		return false, false, fmt.Errorf("%s %q has an unsupported value for %s (only the string %q is honored)", kind, metadata.Name, deleteAnnotation, "true")
 	}
 	return true, false, nil
 }
