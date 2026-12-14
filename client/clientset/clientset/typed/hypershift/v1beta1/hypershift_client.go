@@ -29,6 +29,7 @@ type HypershiftV1beta1Interface interface {
 	RESTClient() rest.Interface
 	AzurePrivateLinkServicesGetter
 	CertificateSigningRequestApprovalsGetter
+	DataPlaneDiagnosticsReportsGetter
 	GCPPrivateServiceConnectsGetter
 	HCPEtcdBackupsGetter
 	HostedClustersGetter
@@ -48,6 +49,10 @@ func (c *HypershiftV1beta1Client) AzurePrivateLinkServices(namespace string) Azu
 
 func (c *HypershiftV1beta1Client) CertificateSigningRequestApprovals(namespace string) CertificateSigningRequestApprovalInterface {
 	return newCertificateSigningRequestApprovals(c, namespace)
+}
+
+func (c *HypershiftV1beta1Client) DataPlaneDiagnosticsReports(namespace string) DataPlaneDiagnosticsReportInterface {
+	return newDataPlaneDiagnosticsReports(c, namespace)
 }
 
 func (c *HypershiftV1beta1Client) GCPPrivateServiceConnects(namespace string) GCPPrivateServiceConnectInterface {

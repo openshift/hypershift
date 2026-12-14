@@ -127,6 +127,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               true,
 				"DeterministicLBIP":       false,
 				"KubeletHAProxyRouting":   false,
+				"ClusterDiagnostics":      false,
 			},
 		},
 		{
@@ -141,6 +142,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               true,
 				"DeterministicLBIP":       true,
 				"KubeletHAProxyRouting":   true,
+				"ClusterDiagnostics":      true,
 			},
 		},
 		{
@@ -155,6 +157,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               false,
 				"DeterministicLBIP":       false,
 				"KubeletHAProxyRouting":   false,
+				"ClusterDiagnostics":      false,
 			},
 		},
 	}

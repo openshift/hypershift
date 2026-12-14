@@ -123,6 +123,29 @@ controlplanecomponents.hypershift.openshift.io:
   TopLevelFeatureGates: []
   Version: v1beta1
 
+dataplanediagnosticsreports.hypershift.openshift.io:
+  Annotations: {}
+  ApprovedPRNumber: ""
+  CRDName: dataplanediagnosticsreports.hypershift.openshift.io
+  Capability: ""
+  Category: ""
+  FeatureGates:
+  - ClusterDiagnostics
+  FilenameOperatorName: ""
+  FilenameOperatorOrdering: ""
+  FilenameRunLevel: ""
+  GroupName: hypershift.openshift.io
+  HasStatus: true
+  KindName: DataPlaneDiagnosticsReport
+  Labels: {}
+  PluralName: dataplanediagnosticsreports
+  PrinterColumns: []
+  Scope: Namespaced
+  ShortNames: null
+  TopLevelFeatureGates:
+  - ClusterDiagnostics
+  Version: v1beta1
+
 gcpprivateserviceconnects.hypershift.openshift.io:
   Annotations: {}
   ApprovedPRNumber: ""

@@ -89,6 +89,14 @@ const (
 	// owner: @muraee
 	// alpha: v0.1.84
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
+
+	// ClusterDiagnostics gates observation by the management-side diagnostics
+	// controller. When disabled, the controller removes previously deployed
+	// observers and their access. When enabled, HostedControlPlanes still opt in
+	// through the hypershift.openshift.io/cluster-diagnostics annotation.
+	// owner: @aliceh
+	// alpha: v0.1.89
+	ClusterDiagnostics featuregate.Feature = "ClusterDiagnostics"
 )
 
 // Initialize new features here
@@ -106,6 +114,7 @@ var (
 	awsManagedDNSFeature           = featuregates.NewFeature(AWSManagedDNS, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	kubeletHAProxyRoutingFeature   = featuregates.NewFeature(KubeletHAProxyRouting, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	ignitionPayloadSystemFeature   = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	clusterDiagnosticsFeature      = featuregates.NewFeature(ClusterDiagnostics, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -121,6 +130,7 @@ func init() {
 	allFeatures.AddFeature(awsManagedDNSFeature)
 	allFeatures.AddFeature(kubeletHAProxyRoutingFeature)
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
+	allFeatures.AddFeature(clusterDiagnosticsFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
