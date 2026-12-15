@@ -1,10 +1,9 @@
 package mirrorregistry
 
 import (
-	"crypto/rsa"
+	"crypto"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/pem"
 	"fmt"
 	"strings"
 	"time"
@@ -32,9 +31,13 @@ func generateCA() (KeyPair, error) {
 	if err != nil {
 		return KeyPair{}, fmt.Errorf("generate mirror registry CA: %w", err)
 	}
+	keyPEM, err := certs.PrivateKeyToPem(key)
+	if err != nil {
+		return KeyPair{}, fmt.Errorf("encode mirror registry CA private key: %w", err)
+	}
 	return KeyPair{
 		CertPEM: certs.CertToPem(certificate),
-		KeyPEM:  certs.PrivateKeyToPem(key),
+		KeyPEM:  keyPEM,
 	}, nil
 }
 
@@ -71,9 +74,13 @@ func servingCert(ca KeyPair, cn string, dnsNames []string) (KeyPair, error) {
 	if err != nil {
 		return KeyPair{}, fmt.Errorf("generate mirror registry serving certificate: %w", err)
 	}
+	keyPEM, err := certs.PrivateKeyToPem(key)
+	if err != nil {
+		return KeyPair{}, fmt.Errorf("encode mirror registry serving private key: %w", err)
+	}
 	return KeyPair{
 		CertPEM: certs.CertToPem(certificate),
-		KeyPEM:  certs.PrivateKeyToPem(key),
+		KeyPEM:  keyPEM,
 	}, nil
 }
 
@@ -113,7 +120,7 @@ func tlsMaterial(opts Options, host string) (ca KeyPair, serving KeyPair, err er
 	return ca, serving, nil
 }
 
-func parseCA(ca KeyPair) (*rsa.PrivateKey, *x509.Certificate, error) {
+func parseCA(ca KeyPair) (crypto.Signer, *x509.Certificate, error) {
 	key, err := parsePrivateKey(ca.KeyPEM)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse mirror registry CA private key: %w", err)
@@ -122,9 +129,9 @@ func parseCA(ca KeyPair) (*rsa.PrivateKey, *x509.Certificate, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse mirror registry CA certificate: %w", err)
 	}
-	publicKey, ok := certificate.PublicKey.(*rsa.PublicKey)
-	if !ok || publicKey.N.Cmp(key.N) != 0 || publicKey.E != key.E {
-		return nil, nil, fmt.Errorf("mirror registry CA certificate does not match its RSA private key")
+	equalPub, ok := key.Public().(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !equalPub.Equal(certificate.PublicKey) {
+		return nil, nil, fmt.Errorf("mirror registry CA certificate does not match its private key")
 	}
 	if !certificate.IsCA || !certificate.BasicConstraintsValid || certificate.KeyUsage&x509.KeyUsageCertSign == 0 {
 		return nil, nil, fmt.Errorf("mirror registry CA certificate is not valid for certificate signing")
@@ -136,22 +143,6 @@ func parseCA(ca KeyPair) (*rsa.PrivateKey, *x509.Certificate, error) {
 	return key, certificate, nil
 }
 
-func parsePrivateKey(keyPEM []byte) (*rsa.PrivateKey, error) {
-	key, err := certs.PemToPrivateKey(keyPEM)
-	if err == nil {
-		return key, nil
-	}
-	block, _ := pem.Decode(keyPEM)
-	if block == nil || block.Type != "PRIVATE KEY" {
-		return nil, err
-	}
-	parsedKey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse PKCS#8 private key: %w", err)
-	}
-	rsaKey, ok := parsedKey.(*rsa.PrivateKey)
-	if !ok {
-		return nil, fmt.Errorf("PKCS#8 private key has type %T, expected RSA", parsedKey)
-	}
-	return rsaKey, nil
+func parsePrivateKey(keyPEM []byte) (crypto.Signer, error) {
+	return certs.PemToPrivateKey(keyPEM)
 }

@@ -374,10 +374,14 @@ func componentsFakeObjects() ([]client.Object, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate self signed CA: %w", err)
 	}
+	keyPEM, err := certs.PrivateKeyToPem(key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode self signed CA private key: %w", err)
+	}
 	csrSigner := manifests.CSRSignerCASecret(testComponentNamespace)
 	csrSigner.Data = map[string][]byte{
 		certs.CASignerCertMapKey: certs.CertToPem(cert),
-		certs.CASignerKeyMapKey:  certs.PrivateKeyToPem(key),
+		certs.CASignerKeyMapKey:  keyPEM,
 	}
 
 	fakeObjects := []client.Object{

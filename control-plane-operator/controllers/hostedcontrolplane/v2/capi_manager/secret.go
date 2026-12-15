@@ -70,11 +70,15 @@ func adaptWebhookTLSSecret(cpContext component.WorkloadContext, secret *corev1.S
 	if err != nil {
 		return fmt.Errorf("failed to generate CA (cn=%s,ou=%s): %w", cn, ou, err)
 	}
+	keyBytes, err := certs.PrivateKeyToPem(key)
+	if err != nil {
+		return fmt.Errorf("failed to encode CA private key (cn=%s,ou=%s): %w", cn, ou, err)
+	}
 	if secret.Data == nil {
 		secret.Data = map[string][]byte{}
 	}
 	secret.Data[corev1.TLSCertKey] = certs.CertToPem(crt)
-	secret.Data[corev1.TLSPrivateKeyKey] = certs.PrivateKeyToPem(key)
+	secret.Data[corev1.TLSPrivateKeyKey] = keyBytes
 	return nil
 }
 

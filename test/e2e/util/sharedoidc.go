@@ -96,7 +96,10 @@ func setupSharedOIDCProviderWithClients(ctx context.Context, opts *Options, arti
 		return fmt.Errorf("failed generating a private key: %w", err)
 	}
 
-	keyBytes := certs.PrivateKeyToPem(key)
+	keyBytes, err := certs.PrivateKeyToPem(key)
+	if err != nil {
+		return fmt.Errorf("failed to encode private key to PEM: %w", err)
+	}
 	publicKeyBytes, err := certs.PublicKeyToPem(&key.PublicKey)
 	if err != nil {
 		return fmt.Errorf("failed to generate public key from private key: %w", err)
