@@ -1051,6 +1051,18 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	// failure, so a failed refresh is only returned by the gates below that end
 	// the reconcile without an error before that sync runs.
 
+	// Reconcile apiServer encryption configuration after the pause gate so a paused cluster's
+	// spec is never mutated. Kept in sync with the non-legacy reconcile so rollback mode also
+	// honors spec.configuration.apiServer.encryption.
+	specBeforeEncryption := hcluster.Spec.DeepCopy()
+	if err := r.reconcileAPIServerEncryptionConfig(ctx, hcluster, createOrUpdate, log); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !equality.Semantic.DeepEqual(&hcluster.Spec, specBeforeEncryption) {
+		log.Info("Persisting auto-provisioned apiServer encryption configuration")
+		return ctrl.Result{}, r.Client.Update(ctx, hcluster)
+	}
+
 	if err := r.defaultClusterIDsIfNeeded(ctx, hcluster); err != nil {
 		return ctrl.Result{}, err
 	}
