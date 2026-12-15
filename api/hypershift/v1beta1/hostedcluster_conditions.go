@@ -355,6 +355,20 @@ const (
 	// ignored. Upgrading the control plane release image resolves it; the
 	// HostedCluster keeps reconciling in the meantime.
 	DeterministicLBIPSupported ConditionType = "DeterministicLBIPSupported"
+
+	// APIServerEncryptionApplied reflects how spec.configuration.apiServer.encryption
+	// was honored for this HostedCluster. It is only set when the user requests
+	// apiServer encryption (spec.configuration.apiServer.encryption.type: aescbc); it is
+	// absent for clusters that do not use this field.
+	// True: AESCBC etcd encryption was auto-provisioned into spec.secretEncryption
+	// (reason AESCBCEncryptionEnabled).
+	// False: the request was deliberately not applied, either because the cluster had
+	// already served the API server so encryption was not enabled automatically
+	// (reason NotEnabledOnRunningCluster), or because spec.secretEncryption was already
+	// configured with a different type and takes precedence
+	// (reason OverriddenBySecretEncryption). The message explains the operator action
+	// required to enable encryption.
+	APIServerEncryptionApplied ConditionType = "APIServerEncryptionApplied"
 )
 
 // Reasons.
@@ -496,6 +510,11 @@ const (
 	ReEncryptionCompletedReason     = "ReEncryptionCompleted"
 	ReEncryptionFailedReason        = "ReEncryptionFailed"
 	ReEncryptionWaitingForKASReason = "ReEncryptionWaitingForKASConvergence"
+
+	// Reasons for the APIServerEncryptionApplied condition.
+	AESCBCEncryptionEnabledReason      = "AESCBCEncryptionEnabled"
+	NotEnabledOnRunningClusterReason   = "NotEnabledOnRunningCluster"
+	OverriddenBySecretEncryptionReason = "OverriddenBySecretEncryption"
 
 	PodSchedulingFailedReason              = "PodSchedulingFailed"
 	CrashLoopBackOffReason                 = "CrashLoopBackOff"
