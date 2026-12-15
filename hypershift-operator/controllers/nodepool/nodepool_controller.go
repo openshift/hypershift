@@ -1628,20 +1628,14 @@ func (r *NodePoolReconciler) reconcileScaleFromZeroAnnotations(ctx context.Conte
 	if !isAutoscalingEnabled(nodePool) {
 		return nil
 	}
-	// Resolve the region/location this NodePool's instances are actually created in from
-	// the owning HostedCluster, rather than relying on a single operator-wide region. This
+	// Resolve the region this NodePool's instances are actually created in from the
+	// owning HostedCluster, rather than relying on a single operator-wide region. This
 	// lets one hypershift-operator instance correctly serve HostedClusters in different
-	// regions.
+	// regions. Only AWS's instance-type provider is region-scoped per call; Azure's
+	// provider is constructed once with a fixed location and ignores this argument.
 	var region string
-	switch nodePool.Spec.Platform.Type {
-	case hyperv1.AWSPlatform:
-		if hcluster.Spec.Platform.AWS != nil {
-			region = hcluster.Spec.Platform.AWS.Region
-		}
-	case hyperv1.AzurePlatform:
-		if hcluster.Spec.Platform.Azure != nil {
-			region = hcluster.Spec.Platform.Azure.Location
-		}
+	if nodePool.Spec.Platform.Type == hyperv1.AWSPlatform && hcluster.Spec.Platform.AWS != nil {
+		region = hcluster.Spec.Platform.AWS.Region
 	}
 	// Get the platform-specific machine template
 	var machineTemplate interface{}

@@ -345,15 +345,28 @@ func TestGetInstanceTypeInfo(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewGomegaWithT(t)
 			mockEC2 := awsapi.NewMockEC2API(gomock.NewController(t))
+			var appliedRegion string
 			if tt.expectAPICall {
-				mockEC2.EXPECT().DescribeInstanceTypes(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&ec2.DescribeInstanceTypesOutput{InstanceTypes: tt.instanceTypes},
-					tt.describeErr,
+				mockEC2.EXPECT().DescribeInstanceTypes(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, _ *ec2.DescribeInstanceTypesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeInstanceTypesOutput, error) {
+						// Apply the options callbacks the way the real SDK client would,
+						// so we catch a regression that stops forwarding the region.
+						opts := &ec2.Options{}
+						for _, fn := range optFns {
+							fn(opts)
+						}
+						appliedRegion = opts.Region
+						return &ec2.DescribeInstanceTypesOutput{InstanceTypes: tt.instanceTypes}, tt.describeErr
+					},
 				)
 			}
 
 			provider := NewProvider(mockEC2)
 			result, err := provider.GetInstanceTypeInfo(context.Background(), tt.instanceType, tt.region)
+
+			if tt.expectAPICall {
+				g.Expect(appliedRegion).To(Equal(tt.region), "GetInstanceTypeInfo must forward its region argument to the EC2 call via o.Region")
+			}
 
 			if tt.expectedError != "" {
 				g.Expect(err).To(HaveOccurred())

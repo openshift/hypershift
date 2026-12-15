@@ -186,6 +186,58 @@ func TestReconcileScaleFromZeroAnnotations(t *testing.T) {
 	}
 }
 
+// TestReconcileScaleFromZeroAnnotationsResolvesRegionPerHostedCluster guards against the
+// region getting hardcoded or cached from a previous reconcile: it reconciles two
+// NodePools owned by HostedClusters in different regions through the same
+// NodePoolReconciler/provider and asserts the provider saw each HostedCluster's own region.
+func TestReconcileScaleFromZeroAnnotationsResolvesRegionPerHostedCluster(t *testing.T) {
+	g := NewWithT(t)
+	provider := &mockProvider{info: &instancetype.InstanceTypeInfo{VCPU: 4, MemoryMb: 16384}}
+	r := &NodePoolReconciler{InstanceTypeProvider: provider, ScaleFromZeroPlatform: hyperv1.AWSPlatform}
+
+	reconcileOnce := func(region, instanceType string) {
+		np := &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "workers", Namespace: "clusters"},
+			Spec: hyperv1.NodePoolSpec{
+				Arch:        "amd64",
+				Platform:    hyperv1.NodePoolPlatform{Type: hyperv1.AWSPlatform},
+				AutoScaling: &hyperv1.NodePoolAutoScaling{Min: ptr.To[int32](0), Max: 1},
+				Management:  hyperv1.NodePoolManagement{UpgradeType: hyperv1.UpgradeTypeReplace},
+			},
+		}
+		template := &infrav1.AWSMachineTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "workers-template", Namespace: "clusters-zone-check"},
+			Spec: infrav1.AWSMachineTemplateSpec{
+				Template: infrav1.AWSMachineTemplateResource{Spec: infrav1.AWSMachineSpec{InstanceType: instanceType}},
+			},
+		}
+		object := &capiv1.MachineDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: np.Name, Namespace: template.Namespace},
+			Spec: capiv1.MachineDeploymentSpec{
+				Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+					InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: template.Name},
+					Bootstrap:         capiv1.Bootstrap{DataSecretName: ptr.To("workers-existing-user-data")},
+				}},
+				Replicas: ptr.To[int32](0),
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(object, template).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{
+			Client: c, nodePool: np, controlplaneNamespace: template.Namespace,
+		}}}
+		hcluster := &hyperv1.HostedCluster{Spec: hyperv1.HostedClusterSpec{
+			Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform, AWS: &hyperv1.AWSPlatformSpec{Region: region}},
+		}}
+		g.Expect(r.reconcileScaleFromZeroAnnotations(t.Context(), np, hcluster, capi)).To(Succeed())
+	}
+
+	reconcileOnce("us-east-1", "m5.large")
+	reconcileOnce("ap-south-1", "m5.xlarge")
+
+	g.Expect(provider.regions).To(Equal([]string{"us-east-1", "ap-south-1"}),
+		"the region passed to the provider must come from each reconcile's own HostedCluster, not a hardcoded or previously-used value")
+}
+
 func TestTaintsToAnnotation(t *testing.T) {
 	tests := []struct {
 		name     string
