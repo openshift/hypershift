@@ -78,7 +78,7 @@ Run a reporting-only scan with the supported Go toolchain from the repository ro
 make deadcode ARTIFACT_DIR="$PWD/.work/deadcode"
 ```
 
-The target builds `golang.org/x/tools/cmd/deadcode` pinned to v0.48.0 from the
+The target builds `golang.org/x/tools/cmd/deadcode` pinned to v0.53.0 from the
 vendored tools module, builds the report helper, and runs `generate` for ignored
 mocks. It does not modify tracked source files or delete candidates. `make
 deadcode` remains reporting-only; `make verify-deadcode` runs the same scan and
@@ -160,7 +160,7 @@ parent directories/symlink targets, checkout, Go/Git tools, and inherited
 environment must remain trusted for the entire run.
 
 The helper converts the sibling path to an absolute filename and checks its Go
-build metadata for the analyzer's command/module identity and v0.48.0 version.
+build metadata for the analyzer's command/module identity and v0.53.0 version.
 Those checks catch incompatible tools; they are **not** signature verification,
 a cryptographic authenticity guarantee, or protection against concurrent
 replacement. Execution uses `exec.CommandContext` directly with separate
