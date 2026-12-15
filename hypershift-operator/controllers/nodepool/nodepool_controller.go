@@ -147,6 +147,10 @@ var capiRelatedNodePoolManagedResourcesToWatch = []client.Object{
 }
 
 func (r *NodePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return r.setupWithManager(mgr, r.managedResources())
+}
+
+func (r *NodePoolReconciler) setupWithManager(mgr ctrl.Manager, managedResources []client.Object) error {
 	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&hyperv1.NodePool{}, builder.WithPredicates(reconcilerpolicy.PredicatesForHostedClusterAnnotationScoping(mgr.GetClient()))).
 		// We want to reconcile when the HostedCluster IgnitionEndpoint is available.
@@ -166,7 +170,7 @@ func (r *NodePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			RateLimiter:             workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](1*time.Second, 1*time.Minute),
 			MaxConcurrentReconciles: 10,
 		})
-	for _, managedResource := range r.managedResources() {
+	for _, managedResource := range managedResources {
 		bldr.Watches(managedResource, handler.EnqueueRequestsFromMapFunc(enqueueParentNodePool), builder.WithPredicates(reconcilerpolicy.PredicatesForHostedClusterAnnotationScoping(mgr.GetClient())))
 	}
 	if err := bldr.Complete(r); err != nil {

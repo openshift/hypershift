@@ -1,5 +1,7 @@
 # `kind`-Based Integration Testing
 
+For new local HCP integration specs, see the [HCP simulator suite](hcp/README.md).
+
 This test framework has a two-fold goal: provide a short iterating cycle for work on HyperShift operators locally
 as well as a quick validation harness for features that do not require cloud-provider-specific functionality.
 

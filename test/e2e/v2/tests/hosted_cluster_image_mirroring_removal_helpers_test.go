@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/test/internal/mirroring"
 
 	configv1 "github.com/openshift/api/config/v1"
 
@@ -28,7 +29,7 @@ func TestImageMirroringCheckEmptyIDMS(t *testing.T) {
 		Mirrors: []configv1.ImageMirror{"mirror.apps.ci.hypershift.dev/libpod/registry"},
 	}
 	withWorkerLabel := idms("cluster", "")
-	withWorkerLabel.Labels = map[string]string{imageMirroringWorkerLabel: "worker"}
+	withWorkerLabel.Labels = map[string]string{mirroring.WorkerLabel: "worker"}
 	tests := []struct {
 		name       string
 		objects    []*configv1.ImageDigestMirrorSet
@@ -46,7 +47,7 @@ func TestImageMirroringCheckEmptyIDMS(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			done, reason := imageMirroringCheckEmptyIDMS(tt.objects)
+			done, reason := mirroring.CheckEmptyIDMS(tt.objects)
 			if done != tt.wantDone || !strings.Contains(reason, tt.wantReason) {
 				t.Fatalf("got %v %q, want %v containing %q", done, reason, tt.wantDone, tt.wantReason)
 			}

@@ -8,6 +8,7 @@ run:
     - e2ev2
     - backuprestore
     - envtest
+    - hcpsim
 linters:
   enable:
     - dupword

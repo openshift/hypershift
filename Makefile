@@ -460,6 +460,40 @@ setup-envtest: $(SETUP_ENVTEST) ## Setup envtest binaries (etcd, kube-apiserver)
 NUM_CORES := $(shell getconf _NPROCESSORS_ONLN || echo 1)
 GO_TEST_FLAGS ?= -race
 
+.PHONY: hcpsim-capi
+hcpsim-capi: ## Prepare the pinned local CAPI binary and CRDs for the HCP simulator
+	@bash hack/setup-hcpsim-capi.sh "$(abspath $(TOOLS_BIN_DIR)/hcpsim-capi)"
+
+.PHONY: test-hcpsim test-hcpsim-workers test-hcpsim-aws
+test-hcpsim: ## Run the local HCP simulator scenarios without CAPI
+test-hcpsim-workers: ## Run the local HCP simulator worker scenarios with CAPI
+test-hcpsim-aws: ## Run HCP simulator scenarios against a local AWS Emulator
+test-hcpsim test-hcpsim-workers test-hcpsim-aws: export HCP_SIM_FOCUS = $(FOCUS)
+test-hcpsim test-hcpsim-workers test-hcpsim-aws: $(SETUP_ENVTEST)
+	@set -eu; \
+	HCP_SIM_LANE=base; \
+	if [ "$@" = test-hcpsim-workers ]; then \
+		if [ -z "$${HCP_SIM_CAPI_BIN:-}$${HCP_SIM_CAPI_CRD_DIR:-}" ]; then \
+			capi_assets="$$(bash hack/setup-hcpsim-capi.sh "$(abspath $(TOOLS_BIN_DIR)/hcpsim-capi)")"; \
+			HCP_SIM_CAPI_BIN="$$capi_assets/core"; \
+			HCP_SIM_CAPI_CRD_DIR="$$capi_assets/crds"; \
+		fi; \
+		export HCP_SIM_CAPI_BIN HCP_SIM_CAPI_CRD_DIR; \
+		HCP_SIM_LANE=workers; \
+	elif [ "$@" = test-hcpsim-aws ]; then \
+		HCP_SIM_LANE=aws; \
+	fi; \
+	if [ -z "$${KUBEBUILDER_ASSETS:-}" ]; then \
+		KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use --bin-dir "$(ENVTEST_ASSETS_DIR)" -p path "$(KUBEBUILDER_ENVTEST_KUBERNETES_VERSION)")"; \
+	fi; \
+	if [ -z "$${HCP_SIM_OPENSHIFT_API_DIR:-}" ]; then \
+		HCP_SIM_OPENSHIFT_API_DIR="$$($(GO) mod download -json github.com/openshift/api | jq -er .Dir)"; \
+	fi; \
+	test_timeout=45m; \
+	if [ "$${HCP_SIM_DEMO:-}" = 1 ]; then test_timeout=0; fi; \
+	export HCP_SIM_LANE KUBEBUILDER_ASSETS HCP_SIM_OPENSHIFT_API_DIR; \
+	$(GO) test $(GO_TEST_FLAGS) -tags hcpsim -count=1 -timeout="$$test_timeout" ./test/integration/hcp $(HCP_SIM_GINKGO_ARGS)
+
 test: generate test-e2ev2-unit
 	@echo "Running tests with $(NUM_CORES) parallel jobs..."
 	$(GO) test $(GO_TEST_FLAGS) -parallel=$(NUM_CORES) -count=1 -timeout=30m ./... -coverprofile cover.out

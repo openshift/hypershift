@@ -1,0 +1,9 @@
+apiVersion: operator.openshift.io/v1alpha1
+kind: ImageContentSourcePolicy
+metadata:
+  name: cluster
+spec:
+  repositoryDigestMirrors:
+    - source: legacy-source.example.invalid/release
+      mirrors:
+        - legacy-mirror.example.invalid/release

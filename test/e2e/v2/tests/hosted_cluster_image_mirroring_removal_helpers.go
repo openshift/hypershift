@@ -8,28 +8,9 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 
-	configv1 "github.com/openshift/api/config/v1"
-
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
-
-// imageMirroringCheckEmptyIDMS is done when the hosted ImageDigestMirrorSet/cluster
-// still exists and carries no mappings. The HCCO keeps the object and empties it
-// when imageContentSources is removed; its labels are not part of this check.
-func imageMirroringCheckEmptyIDMS(objects []*configv1.ImageDigestMirrorSet) (bool, string) {
-	if len(objects) != 1 || objects[0] == nil {
-		return false, "expected exactly one nonnil ImageDigestMirrorSet/cluster"
-	}
-	object := objects[0]
-	if object.Name != "cluster" || object.Namespace != "" {
-		return false, fmt.Sprintf("expected cluster-scoped ImageDigestMirrorSet/cluster, got %s/%s", object.Namespace, object.Name)
-	}
-	if len(object.Spec.ImageDigestMirrors) != 0 {
-		return false, fmt.Sprintf("ImageDigestMirrorSet/cluster still has mappings after imageContentSources removal: %+v", object.Spec.ImageDigestMirrors)
-	}
-	return true, "ImageDigestMirrorSet/cluster has no mappings"
-}
 
 // imageMirroringNodePoolCurrentConfigAnnotation mirrors the NodePool controller
 // annotation that records the config hash of the last completed rollout. The

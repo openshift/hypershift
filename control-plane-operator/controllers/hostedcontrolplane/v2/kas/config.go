@@ -76,6 +76,9 @@ func kubernetesVersionForFeatureGates(featureGates []string, releaseImageProvide
 	if !slices.Contains(featureGates, "DRADeviceTaintRules=true") {
 		return "", nil
 	}
+	if releaseImageProvider == nil {
+		return "", fmt.Errorf("release image provider is required for DRADeviceTaintRules")
+	}
 	componentVersions, err := releaseImageProvider.ComponentVersions()
 	if err != nil {
 		return "", fmt.Errorf("failed to get control plane component versions: %w", err)
