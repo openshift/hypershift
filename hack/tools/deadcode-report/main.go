@@ -156,8 +156,8 @@ func analyzerVersion(tool string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("reading analyzer build information: %w", err)
 	}
-	if info.Path != "golang.org/x/tools/cmd/deadcode" || info.Main.Path != "golang.org/x/tools" || info.Main.Replace != nil || info.Main.Version != "v0.48.0" {
-		return "", fmt.Errorf("analyzer must be golang.org/x/tools/cmd/deadcode v0.48.0, got %s %+v", info.Path, info.Main)
+	if info.Path != "golang.org/x/tools/cmd/deadcode" || info.Main.Path != "golang.org/x/tools" || info.Main.Replace != nil || info.Main.Version != "v0.53.0" {
+		return "", fmt.Errorf("analyzer must be golang.org/x/tools/cmd/deadcode v0.53.0, got %s %+v", info.Path, info.Main)
 	}
 	return info.Main.Version, nil
 }

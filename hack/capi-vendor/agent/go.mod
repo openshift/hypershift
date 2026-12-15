@@ -1,6 +1,6 @@
 module github.com/openshift/hypershift/hack/capi-vendor/agent
 
-go 1.26.0
+go 1.27.0
 
 require github.com/openshift/cluster-api-provider-agent/api v0.0.0-20260120122324-898e638ec7d1
 
