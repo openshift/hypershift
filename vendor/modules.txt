@@ -1191,7 +1191,7 @@ github.com/openshift/cloud-credential-operator/pkg/cmd/provisioning
 github.com/openshift/cloud-credential-operator/pkg/cmd/provisioning/ibmcloud
 github.com/openshift/cloud-credential-operator/pkg/ibmcloud
 # github.com/openshift/cluster-api-provider-agent/api v0.0.0-20260120122324-898e638ec7d1 => ./pkg/capi/agent
-## explicit; go 1.26.0
+## explicit; go 1.27.0
 github.com/openshift/cluster-api-provider-agent/api/capicore/api/core/v1beta1
 github.com/openshift/cluster-api-provider-agent/api/capicore/errors
 github.com/openshift/cluster-api-provider-agent/api/v1beta1
@@ -1210,7 +1210,7 @@ github.com/openshift/cluster-node-tuning-operator/pkg/performanceprofile/control
 ## explicit; go 1.12
 github.com/openshift/custom-resource-status/conditions/v1
 # github.com/openshift/hypershift/api v0.0.0-20260824191009-a7f22d5ea3e5 => ./api
-## explicit; go 1.26.0
+## explicit; go 1.27.0
 github.com/openshift/hypershift/api/auditlogpersistence
 github.com/openshift/hypershift/api/auditlogpersistence/v1alpha1
 github.com/openshift/hypershift/api/certificates
@@ -2689,29 +2689,29 @@ sigs.k8s.io/cluster-api/util/conversion
 sigs.k8s.io/cluster-api/util/labels/format
 sigs.k8s.io/cluster-api/util/patch
 # sigs.k8s.io/cluster-api-provider-aws/v2 v2.13.1 => ./pkg/capi/aws
-## explicit; go 1.26.0
+## explicit; go 1.27.0
 sigs.k8s.io/cluster-api-provider-aws/v2/api/v1beta2
 sigs.k8s.io/cluster-api-provider-aws/v2/capicore/api/core/v1beta1
 # sigs.k8s.io/cluster-api-provider-azure v1.27.0 => ./pkg/capi/azure
-## explicit; go 1.26.0
+## explicit; go 1.27.0
 sigs.k8s.io/cluster-api-provider-azure/api/v1beta1
 sigs.k8s.io/cluster-api-provider-azure/capicore/api/core/v1beta1
 sigs.k8s.io/cluster-api-provider-azure/util/azure
 # sigs.k8s.io/cluster-api-provider-gcp v1.13.1 => ./pkg/capi/gcp
-## explicit; go 1.26.0
+## explicit; go 1.27.0
 sigs.k8s.io/cluster-api-provider-gcp/api/v1beta1
 sigs.k8s.io/cluster-api-provider-gcp/capicore/api/core/v1beta1
 # sigs.k8s.io/cluster-api-provider-ibmcloud v0.13.1 => ./pkg/capi/ibmcloud
-## explicit; go 1.26.0
+## explicit; go 1.27.0
 sigs.k8s.io/cluster-api-provider-ibmcloud/api/v1beta2
 sigs.k8s.io/cluster-api-provider-ibmcloud/capicore/api/core/v1beta1
 # sigs.k8s.io/cluster-api-provider-kubevirt v0.11.2 => ./pkg/capi/kubevirt
-## explicit; go 1.26.0
+## explicit; go 1.27.0
 sigs.k8s.io/cluster-api-provider-kubevirt/api/v1alpha1
 sigs.k8s.io/cluster-api-provider-kubevirt/capicore/api/core/v1beta2
 sigs.k8s.io/cluster-api-provider-kubevirt/capicore/errors
 # sigs.k8s.io/cluster-api-provider-openstack v0.15.1 => ./pkg/capi/openstack
-## explicit; go 1.26.0
+## explicit; go 1.27.0
 sigs.k8s.io/cluster-api-provider-openstack/api/v1alpha1
 sigs.k8s.io/cluster-api-provider-openstack/api/v1beta1
 sigs.k8s.io/cluster-api-provider-openstack/api/v1beta2
