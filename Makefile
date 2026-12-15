@@ -330,6 +330,20 @@ product-cli-release:
 		done; \
 	done
 
+# Types copied from the openshift/api vendored by the api module. hack/ocp-api-gen/types.yaml lists them and
+# hack/ocp-api-gen/main.go documents the tool. hypershift-api also regenerates them.
+.PHONY: ocp-api-types
+ocp-api-types: ## Regenerate the types copied from openshift/api, with their HyperShift patches applied.
+	$(GO) run ./hack/ocp-api-gen
+
+.PHONY: ocp-api-types-patches
+ocp-api-types-patches: ## Record hand edits to the types copied from openshift/api as their HyperShift patches.
+	$(GO) run ./hack/ocp-api-gen --update-patches
+
+.PHONY: ocp-api-types-upstream
+ocp-api-types-upstream: ## Write the types copied from openshift/api without their HyperShift patches.
+	$(GO) run ./hack/ocp-api-gen --write-upstream
+
 # Run this when updating any of the types in the api package to regenerate the
 # deepcopy code and CRD manifest files.
 .PHONY: api
@@ -342,6 +356,9 @@ hypershift-api: workspace-sync $(CONTROLLER_GEN) $(CODE_GEN)
 	rm -rf ./api/hypershift/v1beta1/zz_generated.featuregated-crd-manifests.yaml
 	# Clean generated assets but preserve tests/ (envtest suites).
 	find cmd/install/assets/crds/hypershift-operator/ -maxdepth 1 -not -name 'hypershift-operator' -not -name 'tests' -not -name 'doc.go' | xargs rm -rf
+
+	# Refresh the types copied from the vendored openshift/api, before generating from them.
+	$(GO) run ./hack/ocp-api-gen
 
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./api/..."
 
