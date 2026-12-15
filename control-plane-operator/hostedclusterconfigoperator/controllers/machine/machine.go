@@ -15,7 +15,6 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -48,9 +47,20 @@ func (r *reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			if err != nil {
 				return reconcile.Result{}, fmt.Errorf("failed finding kubevirt passthrough services: %w", err)
 			}
-			for _, kubevirtPassthroughService := range kubevirtPassthroughServices {
-				if err := r.reconcileKubevirtPassthroughService(ctx, hcp, req.NamespacedName, &kubevirtPassthroughService); err != nil {
-					return reconcile.Result{}, fmt.Errorf("failed reconciling kubevirt infra passthrough service endpoint slices: %w", err)
+			if len(kubevirtPassthroughServices) > 0 {
+				machine := &capiv1.Machine{}
+				if err := r.apiReader.Get(ctx, req.NamespacedName, machine); err != nil {
+					if apierrors.IsNotFound(err) {
+						log.Info("not found", "Machine", req.NamespacedName)
+					} else {
+						return reconcile.Result{}, fmt.Errorf("failed to get Machine: %w", err)
+					}
+				} else {
+					for _, kubevirtPassthroughService := range kubevirtPassthroughServices {
+						if err := r.reconcileKubevirtPassthroughService(ctx, machine, &kubevirtPassthroughService); err != nil {
+							return reconcile.Result{}, fmt.Errorf("failed reconciling kubevirt infra passthrough service endpoint slices: %w", err)
+						}
+					}
 				}
 			}
 			if err := r.removeOrphanKubevirtPassthroughEndpointSlices(ctx, hcp); err != nil {
@@ -94,7 +104,7 @@ func (r *reconciler) findKubevirtPassthroughServices(ctx context.Context, hcp *h
 	return kubevirtPassthroughServices, nil
 }
 
-func (r *reconciler) reconcileKubevirtPassthroughService(ctx context.Context, _ *hyperv1.HostedControlPlane, machineKey types.NamespacedName, cpService *corev1.Service) error {
+func (r *reconciler) reconcileKubevirtPassthroughService(ctx context.Context, machine *capiv1.Machine, cpService *corev1.Service) error {
 	log := ctrl.LoggerFrom(ctx)
 
 	// If there is a selector endpoints should not be generated
@@ -104,15 +114,6 @@ func (r *reconciler) reconcileKubevirtPassthroughService(ctx context.Context, _ 
 
 	if len(cpService.Spec.Ports) == 0 {
 		return fmt.Errorf("missing default ingress passthrough Service %s/%s ports", cpService.Namespace, cpService.Name)
-	}
-
-	machine := &capiv1.Machine{}
-	if err := r.client.Get(ctx, client.ObjectKey(machineKey), machine); err != nil {
-		if apierrors.IsNotFound(err) {
-			log.Info("not found", "Machine", r)
-			return nil
-		}
-		return fmt.Errorf("failed to get Machine: %w", err)
 	}
 
 	ipv4MachineAddresses := []string{}
@@ -270,36 +271,27 @@ func machineToEndpointConditions(machine *capiv1.Machine) discoveryv1.EndpointCo
 	// Either signal marks the machine as going away: the DeletionTimestamp may be
 	// set before the phase transitions to Deleting.
 	deleting := machine.DeletionTimestamp != nil || machine.Status.GetTypedPhase() == capiv1.MachinePhaseDeleting
-	ready := isMachineReady(machine)
+	ready := isMachineReady(machine) && !deleting
 	return discoveryv1.EndpointConditions{
-		Ready:       ptr.To(ready && !deleting),
+		Ready:       ptr.To(ready),
 		Serving:     ptr.To(ready),
 		Terminating: ptr.To(deleting),
 	}
 }
 
-// isMachineReady determines if the machine is ready to serve traffic.
-// It checks structured conditions first (the canonical signal in CAPI v1beta2),
-// then falls back to phase for backward compatibility with v1beta1-era controllers
-// that may not populate conditions.
+// isMachineReady determines whether the machine conditions establish data-plane
+// readiness. Missing conditions fail closed. MachineReady is the canonical CAPI
+// aggregate readiness signal, so it is authoritative when present. The
+// InfrastructureReady and NodeHealthy pair is a fallback for controllers that do
+// not yet populate MachineReady.
 func isMachineReady(machine *capiv1.Machine) bool {
-	if ready, found := getMachineConditionStatus(machine, capiv1.MachineReadyCondition); found {
+	ready, readyFound := getMachineConditionStatus(machine, capiv1.MachineReadyCondition)
+	if readyFound {
 		return ready
 	}
-	infraReady, infraFound := getMachineConditionStatus(machine, capiv1.MachineInfrastructureReadyCondition)
-	nodeHealthy, nodeFound := getMachineConditionStatus(machine, capiv1.MachineNodeHealthyCondition)
-	// A secondary condition that is present but not true means the machine is not
-	// ready, even if its companion condition has not been written yet (which can
-	// happen during provisioning). Only fall through to the phase check when no
-	// present secondary condition contradicts readiness; otherwise the phase
-	// fallback could advertise a not-yet-ready machine as ready.
-	if (infraFound && !infraReady) || (nodeFound && !nodeHealthy) {
-		return false
-	}
-	if infraFound && nodeFound {
-		return infraReady && nodeHealthy
-	}
-	return machine.Status.GetTypedPhase() == capiv1.MachinePhaseRunning
+	infraReady, _ := getMachineConditionStatus(machine, capiv1.MachineInfrastructureReadyCondition)
+	nodeHealthy, _ := getMachineConditionStatus(machine, capiv1.MachineNodeHealthyCondition)
+	return infraReady && nodeHealthy
 }
 
 func getMachineConditionStatus(machine *capiv1.Machine, conditionType string) (status bool, found bool) {

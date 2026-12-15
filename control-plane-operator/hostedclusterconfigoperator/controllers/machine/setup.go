@@ -35,6 +35,7 @@ const (
 
 type reconciler struct {
 	client              client.Client
+	apiReader           client.Reader
 	kubevirtInfraClient client.Client
 	hcpKey              client.ObjectKey
 	upsert.CreateOrUpdateProvider
@@ -98,6 +99,7 @@ func Setup(ctx context.Context, opts *operator.HostedClusterConfigOperatorConfig
 	}
 	r := &reconciler{
 		client:                 opts.CPCluster.GetClient(),
+		apiReader:              opts.CPCluster.GetAPIReader(),
 		kubevirtInfraClient:    kubevirtInfraClient,
 		hcpKey:                 hcpKey,
 		CreateOrUpdateProvider: opts.TargetCreateOrUpdateProvider,
