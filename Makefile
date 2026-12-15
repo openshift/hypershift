@@ -477,9 +477,15 @@ setup-envtest: $(SETUP_ENVTEST) ## Setup envtest binaries (etcd, kube-apiserver)
 NUM_CORES := $(shell getconf _NPROCESSORS_ONLN || echo 1)
 GO_TEST_FLAGS ?= -race
 
-test: generate test-e2ev2-unit
+test: generate test-e2ev2-unit test-api
 	@echo "Running tests with $(NUM_CORES) parallel jobs..."
 	$(GO) test $(GO_TEST_FLAGS) -parallel=$(NUM_CORES) -count=1 -timeout=30m ./... -coverprofile cover.out
+
+# Unit tests of the api module. api/ is a separate Go module, so the plain
+# `go test ./...` in `test` does not reach it.
+.PHONY: test-api
+test-api:
+	cd api && $(GO) test $(GO_TEST_FLAGS) -count=1 -timeout=10m ./...
 
 # Unit tests for the v2 e2e framework itself. These packages are entirely
 # behind the e2ev2 build tag, so the plain `go test ./...` in `test` skips
