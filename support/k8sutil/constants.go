@@ -6,6 +6,8 @@ const (
 	DebugDeploymentsAnnotation = "hypershift.openshift.io/debug-deployments"
 	// HostedClusterAnnotation is the annotation key that links a resource to its owning HostedCluster (namespace/name).
 	HostedClusterAnnotation = "hypershift.openshift.io/cluster"
+	// NodePoolAnnotation is the annotation key that links a resource to its owning NodePool (namespace/name).
+	NodePoolAnnotation = "hypershift.openshift.io/nodePool"
 
 	// GCPLabelCluster is the GCP resource label key used to identify the HostedCluster name.
 	GCPLabelCluster = "hypershift-openshift-io-cluster"

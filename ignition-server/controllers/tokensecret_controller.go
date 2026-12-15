@@ -9,6 +9,7 @@ import (
 	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/util"
 
 	corev1 "k8s.io/api/core/v1"
@@ -43,6 +44,7 @@ const (
 	// to avoid a dependency from ignition-server → hypershift-operator.
 	TokenSecretOSStreamKey         = "os-stream"
 	TokenSecretAnnotation          = "hypershift.openshift.io/ignition-config"
+	TokenSecretNodePoolAnnotation  = k8sutil.NodePoolAnnotation
 	TokenSecretNodePoolUpgradeType = "hypershift.openshift.io/node-pool-upgrade-type"
 	TokenSecretTokenGenerationTime = "hypershift.openshift.io/last-token-generation-time"
 	// Set the ttl 1h above the reconcile resync period so every existing
@@ -323,7 +325,12 @@ func (r *TokenSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	log.Info("IgnitionProvider generated payload")
-	cacheValue := CacheValue{Payload: payload, SecretName: tokenSecret.Name, CloudConfigHash: cloudConfigHash}
+	cacheValue := CacheValue{
+		Payload:         payload,
+		SecretName:      tokenSecret.Name,
+		CloudConfigHash: cloudConfigHash,
+		NodePool:        tokenSecret.Annotations[TokenSecretNodePoolAnnotation],
+	}
 	r.PayloadStore.Set(token, cacheValue)
 	oldToken, ok = tokenSecret.Data[TokenSecretOldTokenKey]
 	if ok {

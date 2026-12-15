@@ -6,9 +6,12 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	"github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/api"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/releaseinfo"
+
+	configv1 "github.com/openshift/api/config/v1"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -50,6 +53,50 @@ func TestAdaptDeployment(t *testing.T) {
 		},
 	}
 
+	newAdaptTestFixture := func(t *testing.T, overrides map[string][]string) (*ignitionServer, component.WorkloadContext, *appsv1.Deployment) {
+		t.Helper()
+		if overrides == nil {
+			overrides = map[string][]string{}
+		}
+		ctrl := gomock.NewController(t)
+		mockRelease := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(ctrl)
+		mockRelease.EXPECT().GetOpenShiftImageRegistryOverrides().Return(overrides).AnyTimes()
+		mockRelease.EXPECT().GetRegistryOverrides().Return(map[string]string{}).AnyTimes()
+
+		c := crfake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-hcp",
+				Namespace: "test-namespace",
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				Platform:     hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				ReleaseImage: "quay.io/openshift-release-dev/ocp-release:4.18.18-x86_64",
+			},
+		}
+		cpContext := component.WorkloadContext{
+			Context: t.Context(),
+			Client:  c,
+			HCP:     hcp,
+		}
+		deployment := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      ComponentName,
+				Namespace: hcp.Namespace,
+			},
+			Spec: appsv1.DeploymentSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{Name: ComponentName},
+						},
+					},
+				},
+			},
+		}
+		return &ignitionServer{releaseProvider: mockRelease}, cpContext, deployment
+	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -58,52 +105,7 @@ func TestAdaptDeployment(t *testing.T) {
 				tt.setupEnv(t)
 			}
 
-			overrides := tt.imageRegistryOverrides
-			if overrides == nil {
-				overrides = map[string][]string{}
-			}
-
-			ctrl := gomock.NewController(t)
-
-			mockRelease := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(ctrl)
-			mockRelease.EXPECT().GetOpenShiftImageRegistryOverrides().Return(overrides).AnyTimes()
-			mockRelease.EXPECT().GetRegistryOverrides().Return(map[string]string{}).AnyTimes()
-
-			client := crfake.NewClientBuilder().WithScheme(api.Scheme).Build()
-
-			hcp := &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-hcp",
-					Namespace: "test-namespace",
-				},
-				Spec: hyperv1.HostedControlPlaneSpec{
-					ReleaseImage: "quay.io/openshift-release-dev/ocp-release:4.18.18-x86_64",
-				},
-			}
-
-			cpContext := component.WorkloadContext{
-				Context: t.Context(),
-				Client:  client,
-				HCP:     hcp,
-			}
-
-			ign := &ignitionServer{releaseProvider: mockRelease}
-
-			deployment := &appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      ComponentName,
-					Namespace: hcp.Namespace,
-				},
-				Spec: appsv1.DeploymentSpec{
-					Template: corev1.PodTemplateSpec{
-						Spec: corev1.PodSpec{
-							Containers: []corev1.Container{
-								{Name: ComponentName},
-							},
-						},
-					},
-				},
-			}
+			ign, cpContext, deployment := newAdaptTestFixture(t, tt.imageRegistryOverrides)
 
 			err := ign.adaptDeployment(cpContext, deployment)
 			g.Expect(err).ToNot(HaveOccurred())
@@ -115,6 +117,43 @@ func TestAdaptDeployment(t *testing.T) {
 							"MIRRORED_RELEASE_IMAGE should not be set — it is dead code that caused flapping (OCPBUGS-60185)")
 					}
 				}
+			}
+		})
+	}
+
+	featureGateTests := []struct {
+		name           string
+		featureSet     configv1.FeatureSet
+		expectArgAdded bool
+	}{
+		{
+			name:           "When FeatureSet is Default, it should not pass --enable-node-attestation",
+			featureSet:     configv1.Default,
+			expectArgAdded: false,
+		},
+		{
+			name:           "When FeatureSet is TechPreviewNoUpgrade, it should pass --enable-node-attestation",
+			featureSet:     configv1.TechPreviewNoUpgrade,
+			expectArgAdded: true,
+		},
+	}
+
+	for _, tc := range featureGateTests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			featuregates.ConfigureFeatureSet(string(tc.featureSet))
+			t.Cleanup(func() {
+				featuregates.ConfigureFeatureSet(string(configv1.Default))
+			})
+
+			ign, cpContext, deployment := newAdaptTestFixture(t, nil)
+			g.Expect(ign.adaptDeployment(cpContext, deployment)).To(Succeed())
+
+			args := deployment.Spec.Template.Spec.Containers[0].Args
+			if tc.expectArgAdded {
+				g.Expect(args).To(ContainElement("--enable-node-attestation"))
+			} else {
+				g.Expect(args).ToNot(ContainElement("--enable-node-attestation"))
 			}
 		})
 	}
