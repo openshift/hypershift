@@ -310,22 +310,22 @@ def check_pair(orig_path, from_main_path):
 
 def main():
     pairs = find_pairs()
-    if not pairs:
-        print("WARNING: no PipelineRun pairs found in .tekton/", file=sys.stderr)
-        sys.exit(1)
+    orphaned_from_main = find_orphaned_from_main()
+    orphaned_prs = find_orphaned_pull_requests()
+
+    if not pairs and not orphaned_from_main and not orphaned_prs:
+        print("No PipelineRun pairs in .tekton/; nothing to check.")
+        sys.exit(0)
 
     all_errors = []
 
-    # Detect orphaned -from-main files without a matching pull-request file.
-    for orphan in find_orphaned_from_main():
+    for orphan in orphaned_from_main:
         all_errors.append(
             f"{orphan}: orphaned -from-main file with no matching "
             f"-pull-request.yaml"
         )
 
-    # Detect pull-request files (with local pipeline annotation) that are
-    # missing a matching -from-main counterpart.
-    for orphan in find_orphaned_pull_requests():
+    for orphan in orphaned_prs:
         all_errors.append(
             f"{orphan}: pull-request file with local pipeline annotation "
             f"has no matching -from-main.yaml counterpart"
