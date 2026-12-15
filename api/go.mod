@@ -1,6 +1,6 @@
 module github.com/openshift/hypershift/api
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/openshift/api v0.0.0-20261209011803-933acd433154
