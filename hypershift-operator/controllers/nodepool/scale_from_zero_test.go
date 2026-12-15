@@ -71,6 +71,7 @@ func (c *schedulingMetadataClient) Patch(ctx context.Context, obj client.Object,
 
 func TestReconcileScaleFromZeroAnnotations(t *testing.T) {
 	t.Run("When capacity sources change, it should persist compatible metadata without rolling out workers", testScaleFromZeroCapacityTransitions)
+	t.Run("When HostedClusters are in different regions, it should resolve the region from each one rather than a hardcoded or previously-used value", testScaleFromZeroRegionPerHostedCluster)
 	tests := []struct {
 		name             string
 		upgradeType      hyperv1.UpgradeType
@@ -186,11 +187,11 @@ func TestReconcileScaleFromZeroAnnotations(t *testing.T) {
 	}
 }
 
-// TestReconcileScaleFromZeroAnnotationsResolvesRegionPerHostedCluster guards against the
-// region getting hardcoded or cached from a previous reconcile: it reconciles two
-// NodePools owned by HostedClusters in different regions through the same
-// NodePoolReconciler/provider and asserts the provider saw each HostedCluster's own region.
-func TestReconcileScaleFromZeroAnnotationsResolvesRegionPerHostedCluster(t *testing.T) {
+// testScaleFromZeroRegionPerHostedCluster guards against the region getting hardcoded or
+// cached from a previous reconcile: it reconciles two NodePools owned by HostedClusters in
+// different regions through the same NodePoolReconciler/provider and asserts the provider
+// saw each HostedCluster's own region.
+func testScaleFromZeroRegionPerHostedCluster(t *testing.T) {
 	g := NewWithT(t)
 	provider := &mockProvider{info: &instancetype.InstanceTypeInfo{VCPU: 4, MemoryMb: 16384}}
 	r := &NodePoolReconciler{InstanceTypeProvider: provider, ScaleFromZeroPlatform: hyperv1.AWSPlatform}
