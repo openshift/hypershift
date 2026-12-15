@@ -422,9 +422,6 @@ var allowlist = map[string]map[string][]string{
 		"ValidateMetricsTest/When(\"HyperShift operator is running\")#1/It(\"should expose expected metrics at the metrics endpoint\")#1": {
 			"GetConfig",
 		},
-		"fetchMetricsViaPortForward": {
-			"GetConfig",
-		},
 	},
 	"test/e2e/v2/tests/hosted_cluster_node_communication_test.go": {
 		"EnsureGCPWorkerFirewallTest/When(\"the hosted cluster is on GCP\")#1/It(\"should reconcile the worker firewall rule and allow cross-node worker traffic\")#1": {

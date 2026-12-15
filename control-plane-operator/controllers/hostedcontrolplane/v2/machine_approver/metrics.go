@@ -7,14 +7,29 @@ import (
 	"github.com/blang/semver"
 )
 
-// MetricsSupported gates flags on the control plane payload, which supplies the
-// machine-approver image. Pre-release 5.2 builds are excluded until 5.2.0.
+// MetricsSupported reports whether the control plane payload, which supplies the
+// machine-approver image, understands the metrics serving flags. Pre-release builds
+// of an eligible minor carry the same machine-approver, so nightlies and release
+// candidates are eligible too.
 func MetricsSupported(releaseVersion string) bool {
 	version, err := semver.Parse(releaseVersion)
-	return err == nil && version.GE(semver.Version{Major: 5, Minor: 2})
+	if err != nil {
+		return false
+	}
+	return version.Major > 5 || (version.Major == 5 && version.Minor >= 2)
 }
 
+// metricsEnabled reports whether the machine-approver serves metrics. Besides a
+// payload that supports the flags, the deployment needs the PKI material it mounts:
+// the serving certificate comes from the PKI reconciliation that
+// DisablePKIReconciliationAnnotation turns off, and the control plane operator
+// reconciles it before the components. Without that pass an upgraded control plane
+// never gets the secret, and a pod mounting it would never start, so the approver
+// keeps running without metrics instead.
 func metricsEnabled(cpContext component.WorkloadContext) bool {
+	if _, disabled := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; disabled {
+		return false
+	}
 	return MetricsSupported(cpContext.ReleaseImageProvider.Version())
 }
 

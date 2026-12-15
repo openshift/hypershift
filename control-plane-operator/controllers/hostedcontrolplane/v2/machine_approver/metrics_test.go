@@ -24,7 +24,9 @@ func TestMetricsSupported(t *testing.T) {
 	}{
 		{"When the payload is 5.1, it should leave metrics disabled", "5.1.0", false},
 		{"When the payload is 4.23, it should leave metrics disabled", "4.23.0", false},
-		{"When the payload is a 5.2 prerelease, it should leave metrics disabled", "5.2.0-rc.1", false},
+		{"When the payload is a 5.1 nightly, it should leave metrics disabled", "5.1.0-0.nightly-2026-12-01-123456", false},
+		{"When the payload is a 5.2 release candidate, it should enable metrics", "5.2.0-rc.1", true},
+		{"When the payload is a 5.2 nightly, it should enable metrics", "5.2.0-0.nightly-2026-12-01-123456", true},
 		{"When the payload is 5.2, it should enable metrics", "5.2.0", true},
 		{"When the payload is newer than 5.2, it should enable metrics", "5.3.0", true},
 		{"When the payload version cannot be parsed, it should leave metrics disabled", "unknown", false},
@@ -46,6 +48,7 @@ func checkMetricsServingResources(t *testing.T) {
 		{"When the payload is 5.1, it should not enable monitoring", "5.1.0", nil, false},
 		{"When the payload is 5.2, it should enable monitoring", "5.2.0", nil, true},
 		{"When monitoring is disabled on 5.2, it should not enable monitoring", "5.2.0", map[string]string{v1beta1.DisableMonitoringServices: "true"}, false},
+		{"When PKI reconciliation is disabled on 5.2, it should not mount certificates the control plane never issues", "5.2.0", map[string]string{v1beta1.DisablePKIReconciliationAnnotation: "true"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := component.WorkloadContext{
