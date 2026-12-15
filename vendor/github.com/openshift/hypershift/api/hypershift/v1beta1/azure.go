@@ -444,9 +444,14 @@ type AzurePlatformSpec struct {
 	//
 	// Example: /subscriptions/<subscriptionID>/resourceGroups/<resourceGroupName>/providers/Microsoft.Network/virtualNetworks/<vnetName>
 	//
+	// The length limit accounts for 76 fixed ARM path characters, 38 for a braced subscription UUID,
+	// 90 for the resource group name, and 64 for the virtual network name.
+	// See https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork.
+	// The API enforces the length of this ID without validating its format.
+	//
 	// +required
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="VnetID is immutable"
-	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:MaxLength=268
 	// +immutable
 	VnetID string `json:"vnetID"`
 
@@ -486,9 +491,14 @@ type AzurePlatformSpec struct {
 	// configuration for the Azure cloud provider, aka Azure cloud controller manager (CCM). This security group is
 	// expected to exist under the same subscription as SubscriptionID.
 	//
+	// The length limit accounts for 82 fixed ARM path characters, 38 for a braced subscription UUID,
+	// 90 for the resource group name, and 80 for the network security group name.
+	// See https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork.
+	// The API enforces the length of this ID without validating its format.
+	//
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="SecurityGroupID is immutable"
 	// +required
-	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:MaxLength=290
 	// +immutable
 	SecurityGroupID string `json:"securityGroupID"`
 
