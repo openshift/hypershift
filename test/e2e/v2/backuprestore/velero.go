@@ -51,6 +51,7 @@ const (
 	BSLPhaseAvailable = "Available"
 
 	ScheduleBackupCreationTimeout = 5 * time.Minute
+	ServerStatusRequestTimeout    = 2 * time.Minute
 )
 
 // EnsureVeleroPodRunning checks if at least one Velero pod is running and ready in the specified namespace.
@@ -127,6 +128,144 @@ func WaitForBackupStorageLocationAvailable(testCtx *internal.TestContext, name s
 	})
 	if err != nil {
 		return fmt.Errorf("BackupStorageLocation %s did not become Available: %w", name, err)
+	}
+	return nil
+}
+
+// VeleroPlugin is a plugin action registered with the Velero server, as reported in the
+// ServerStatusRequest status.
+type VeleroPlugin struct {
+	Name string
+	Kind string
+}
+
+const (
+	// HypershiftBackupItemActionName and HypershiftRestoreItemActionName are the names under which
+	// hypershift-oadp-plugin registers its actions with Velero.
+	HypershiftBackupItemActionName  = "hypershift-oadp-plugin/backup-item-action"
+	HypershiftRestoreItemActionName = "hypershift-oadp-plugin/restore-item-action"
+
+	pluginKindBackupItemAction  = "BackupItemAction"
+	pluginKindRestoreItemAction = "RestoreItemAction"
+)
+
+// getVeleroServerStatus creates a ServerStatusRequest, the same mechanism `velero version` and
+// `velero plugin get` use, waits for Velero to process it and returns its status.
+func getVeleroServerStatus(testCtx *internal.TestContext) (map[string]interface{}, error) {
+	request := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "velero.io/v1",
+		"kind":       "ServerStatusRequest",
+		"metadata": map[string]interface{}{
+			"generateName": "e2e-server-status-",
+			"namespace":    DefaultOADPNamespace,
+		},
+	}}
+	if err := testCtx.MgmtClient.Create(testCtx.Context, request); err != nil {
+		return nil, fmt.Errorf("failed to create ServerStatusRequest: %w", err)
+	}
+	defer func() {
+		if err := testCtx.MgmtClient.Delete(testCtx.Context, request); err != nil && !apierrors.IsNotFound(err) {
+			log.Printf("failed to delete ServerStatusRequest %s: %v", request.GetName(), err)
+		}
+	}()
+
+	var status map[string]interface{}
+	err := wait.PollUntilContextTimeout(testCtx.Context, PollInterval, ServerStatusRequestTimeout, true, func(ctx context.Context) (bool, error) {
+		current, err := getVeleroResource(ctx, testCtx.MgmtClient, DefaultOADPNamespace, request.GetName(), "ServerStatusRequest")
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		phase, _, err := unstructured.NestedString(current.Object, "status", "phase")
+		if err != nil {
+			return false, fmt.Errorf("failed to get ServerStatusRequest phase: %w", err)
+		}
+		if phase != "Processed" {
+			return false, nil
+		}
+		status, _, err = unstructured.NestedMap(current.Object, "status")
+		if err != nil {
+			return false, fmt.Errorf("failed to get ServerStatusRequest status: %w", err)
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ServerStatusRequest %s was not processed: %w", request.GetName(), err)
+	}
+	return status, nil
+}
+
+// GetVeleroServerVersion returns the version reported by the running Velero server (for example
+// "v1.16.2"). Unlike parsing the container image reference, it also works for digest-pinned images.
+func GetVeleroServerVersion(testCtx *internal.TestContext) (string, error) {
+	status, err := getVeleroServerStatus(testCtx)
+	if err != nil {
+		return "", err
+	}
+	version, _, err := unstructured.NestedString(status, "serverVersion")
+	if err != nil {
+		return "", fmt.Errorf("failed to get ServerStatusRequest serverVersion: %w", err)
+	}
+	if version == "" {
+		return "", fmt.Errorf("ServerStatusRequest did not report a server version")
+	}
+	return version, nil
+}
+
+// GetVeleroRegisteredPlugins returns the plugin actions the running Velero server has loaded.
+func GetVeleroRegisteredPlugins(testCtx *internal.TestContext) ([]VeleroPlugin, error) {
+	status, err := getVeleroServerStatus(testCtx)
+	if err != nil {
+		return nil, err
+	}
+	raw, _, err := unstructured.NestedSlice(status, "plugins")
+	if err != nil {
+		return nil, fmt.Errorf("failed to get ServerStatusRequest plugins: %w", err)
+	}
+	plugins := make([]VeleroPlugin, 0, len(raw))
+	for _, item := range raw {
+		entry, ok := item.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("unexpected ServerStatusRequest plugin entry %v", item)
+		}
+		name, _ := entry["name"].(string)
+		kind, _ := entry["kind"].(string)
+		plugins = append(plugins, VeleroPlugin{Name: name, Kind: kind})
+	}
+	return plugins, nil
+}
+
+// missingHypershiftPluginActions returns the hypershift-oadp-plugin actions absent from plugins.
+// Velero reports V2 registrations with a "V2" kind suffix, which is accepted as well.
+func missingHypershiftPluginActions(plugins []VeleroPlugin) []string {
+	required := []struct{ name, kind string }{
+		{HypershiftBackupItemActionName, pluginKindBackupItemAction},
+		{HypershiftRestoreItemActionName, pluginKindRestoreItemAction},
+	}
+	var missing []string
+	for _, want := range required {
+		found := slices.ContainsFunc(plugins, func(p VeleroPlugin) bool {
+			return p.Name == want.name && (p.Kind == want.kind || p.Kind == want.kind+"V2")
+		})
+		if !found {
+			missing = append(missing, fmt.Sprintf("%s (%s)", want.name, want.kind))
+		}
+	}
+	return missing
+}
+
+// EnsureHypershiftPluginRegistered verifies that the running Velero server has loaded the
+// hypershift-oadp-plugin backup and restore item actions. Velero itself works without them, so
+// counting backed-up items or snapshots does not show that the plugin took part.
+func EnsureHypershiftPluginRegistered(testCtx *internal.TestContext) error {
+	plugins, err := GetVeleroRegisteredPlugins(testCtx)
+	if err != nil {
+		return err
+	}
+	if missing := missingHypershiftPluginActions(plugins); len(missing) > 0 {
+		return fmt.Errorf("the Velero server has not registered the hypershift-oadp-plugin actions %s; registered plugins: %v", strings.Join(missing, ", "), plugins)
 	}
 	return nil
 }

@@ -127,6 +127,11 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:BackupRestore] Backu
 			Skip(fmt.Sprintf("Backup/restore test not supported on platform %s", hostedCluster.Spec.Platform.Type))
 		}
 		platformCfg = cfg
+		// Azure management clusters without OLM (AKS) run Velero standalone and are covered by the
+		// standalone-velero suite, which carries this label too so label filters select it.
+		if hostedCluster.Spec.Platform.Type == hyperv1.AzurePlatform && !managementClusterHasOLM(testCtx) {
+			Skip("Management cluster has no OLM, so the OADP operator is unavailable; covered by the standalone-velero suite")
+		}
 		if hostedCluster.Spec.Platform.Type == hyperv1.AgentPlatform &&
 			hostedCluster.Spec.Platform.Agent != nil &&
 			hostedCluster.Spec.Platform.Agent.AgentNamespace != "" {
@@ -159,26 +164,8 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:BackupRestore] Backu
 	// Setup the continual operations
 	Context(ContextSetupContinual, func() {
 		It("should setup continual operations successfully", func() {
-			verifyReconciliationActiveFunction := func() error {
-				hostedCluster := &hyperv1.HostedCluster{}
-				err := testCtx.MgmtClient.Get(testCtx.Context, crclient.ObjectKey{
-					Name:      testCtx.ClusterName,
-					Namespace: testCtx.ClusterNamespace,
-				}, hostedCluster)
-				if err != nil {
-					return fmt.Errorf("failed to get HostedCluster: %w", err)
-				}
-				condition := meta.FindStatusCondition(hostedCluster.Status.Conditions, string(hyperv1.ReconciliationActive))
-				if condition == nil {
-					return fmt.Errorf("ReconciliationActive condition should exist")
-				}
-				if condition.Status != metav1.ConditionTrue {
-					return fmt.Errorf("ReconciliationActive should be always True, but is %s at time %s: %s", condition.Status, condition.LastTransitionTime, condition.Message)
-				}
-				return nil
-			}
 			prober = backuprestore.NewProberManager(time.Second)
-			prober.Spawn(verifyReconciliationActiveFunction)
+			prober.Spawn(verifyReconciliationActive(testCtx))
 		})
 	})
 
@@ -302,6 +289,29 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:BackupRestore] Backu
 		})
 	})
 })
+
+// verifyReconciliationActive returns a probe that fails whenever the HostedCluster
+// ReconciliationActive condition is missing or not True.
+func verifyReconciliationActive(testCtx *internal.TestContext) func() error {
+	return func() error {
+		hostedCluster := &hyperv1.HostedCluster{}
+		err := testCtx.MgmtClient.Get(testCtx.Context, crclient.ObjectKey{
+			Name:      testCtx.ClusterName,
+			Namespace: testCtx.ClusterNamespace,
+		}, hostedCluster)
+		if err != nil {
+			return fmt.Errorf("failed to get HostedCluster: %w", err)
+		}
+		condition := meta.FindStatusCondition(hostedCluster.Status.Conditions, string(hyperv1.ReconciliationActive))
+		if condition == nil {
+			return fmt.Errorf("ReconciliationActive condition should exist")
+		}
+		if condition.Status != metav1.ConditionTrue {
+			return fmt.Errorf("ReconciliationActive should be always True, but is %s at time %s: %s", condition.Status, condition.LastTransitionTime, condition.Message)
+		}
+		return nil
+	}
+}
 
 func getNodePool(testCtx *internal.TestContext) (*hyperv1.NodePool, error) {
 	nodePoolList := &hyperv1.NodePoolList{}

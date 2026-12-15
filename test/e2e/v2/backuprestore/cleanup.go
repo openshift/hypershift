@@ -4,6 +4,7 @@ package backuprestore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -48,6 +49,49 @@ const (
 	// PollInterval is the interval for polling deletion status
 	PollInterval = 5 * time.Second
 )
+
+// ErrNamespaceNotDisposable is returned when the HostedCluster namespace may hold anything
+// other than the HostedCluster under test, so deleting it would destroy unrelated resources.
+var ErrNamespaceNotDisposable = errors.New("HostedCluster namespace is not disposable")
+
+// ValidateDisposableHostedClusterNamespace verifies that the HostedCluster namespace belongs to
+// the HostedCluster under test alone. BreakHostedClusterPreservingMachines deletes that whole
+// namespace and strips finalizers from everything in it, so call this first. It wraps
+// ErrNamespaceNotDisposable when the namespace is shared or reserved; any other error is an
+// API failure.
+func ValidateDisposableHostedClusterNamespace(testCtx *internal.TestContext) error {
+	namespace := testCtx.ClusterNamespace
+	hostedClusters := &hyperv1.HostedClusterList{}
+	if err := testCtx.MgmtClient.List(testCtx.Context, hostedClusters, crclient.InNamespace(namespace)); err != nil {
+		return fmt.Errorf("failed to list HostedClusters in namespace %s: %w", namespace, err)
+	}
+	nodePools := &hyperv1.NodePoolList{}
+	if err := testCtx.MgmtClient.List(testCtx.Context, nodePools, crclient.InNamespace(namespace)); err != nil {
+		return fmt.Errorf("failed to list NodePools in namespace %s: %w", namespace, err)
+	}
+	return checkDisposableNamespace(namespace, testCtx.ClusterName, hostedClusters.Items, nodePools.Items)
+}
+
+func checkDisposableNamespace(namespace, clusterName string, hostedClusters []hyperv1.HostedCluster, nodePools []hyperv1.NodePool) error {
+	if namespace == "" {
+		return fmt.Errorf("%w: namespace is not set", ErrNamespaceNotDisposable)
+	}
+	if namespace == "default" || namespace == "hypershift" ||
+		strings.HasPrefix(namespace, "kube-") || strings.HasPrefix(namespace, "openshift-") {
+		return fmt.Errorf("%w: %s is a reserved namespace", ErrNamespaceNotDisposable, namespace)
+	}
+	for _, hc := range hostedClusters {
+		if hc.Name != clusterName {
+			return fmt.Errorf("%w: namespace %s also holds HostedCluster %s", ErrNamespaceNotDisposable, namespace, hc.Name)
+		}
+	}
+	for _, np := range nodePools {
+		if np.Spec.ClusterName != clusterName {
+			return fmt.Errorf("%w: namespace %s holds NodePool %s of HostedCluster %s", ErrNamespaceNotDisposable, namespace, np.Name, np.Spec.ClusterName)
+		}
+	}
+	return nil
+}
 
 // BreakHostedClusterPreservingMachines simulates a catastrophic failure while preserving
 // machine resources. This preserves orphaned resources (like machines) by removing
