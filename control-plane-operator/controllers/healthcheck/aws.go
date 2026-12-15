@@ -13,23 +13,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/smithy-go"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
-func awsHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedControlPlane, ec2Client awsapi.EC2API) error {
+func awsHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedControlPlane, ec2Client awsapi.EC2API) (checkOutcome, error) {
 	if ec2Client == nil {
-		// EC2 client is not available (token minting may have failed)
-		condition := metav1.Condition{
-			Type:               string(hyperv1.ValidAWSIdentityProvider),
-			ObservedGeneration: hcp.Generation,
-			Status:             metav1.ConditionUnknown,
-			Message:            "AWS EC2 client is not available",
-			Reason:             hyperv1.StatusUnknownReason,
-		}
-		meta.SetStatusCondition(&hcp.Status.Conditions, condition)
-		return nil
+		// EC2 client is nil when AWS_SHARED_CREDENTIALS_FILE is not set in the operator environment.
+		setCondition(hcp, hyperv1.ValidAWSIdentityProvider, metav1.ConditionUnknown,
+			hyperv1.StatusUnknownReason, "AWS EC2 client is not available")
+		return checkPending, nil
 	}
 
 	// Extract role ARN for diagnostic enrichment.
@@ -41,27 +34,14 @@ func awsHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedCont
 	// We try to interact with cloud provider to validate it is operational.
 	if _, err := ec2Client.DescribeVpcEndpoints(ctx, &ec2.DescribeVpcEndpointsInput{}); err != nil {
 		status, reason, message := classifyIdentityProviderError(err, roleARN)
-		condition := metav1.Condition{
-			Type:               string(hyperv1.ValidAWSIdentityProvider),
-			ObservedGeneration: hcp.Generation,
-			Status:             status,
-			Reason:             reason,
-			Message:            message,
-		}
-		meta.SetStatusCondition(&hcp.Status.Conditions, condition)
-		return fmt.Errorf("error health checking AWS identity provider: %w", err)
+		setCondition(hcp, hyperv1.ValidAWSIdentityProvider, status, reason, message)
+		return checkFailed, fmt.Errorf("error health checking AWS identity provider: %w", err)
 	}
 
-	condition := metav1.Condition{
-		Type:               string(hyperv1.ValidAWSIdentityProvider),
-		ObservedGeneration: hcp.Generation,
-		Status:             metav1.ConditionTrue,
-		Message:            hyperv1.AllIsWellMessage,
-		Reason:             hyperv1.AsExpectedReason,
-	}
-	meta.SetStatusCondition(&hcp.Status.Conditions, condition)
+	setCondition(hcp, hyperv1.ValidAWSIdentityProvider, metav1.ConditionTrue,
+		hyperv1.AsExpectedReason, hyperv1.AllIsWellMessage)
 
-	return nil
+	return checkSucceeded, nil
 }
 
 // stsAuthErrorCodes are STS error codes that indicate the identity provider

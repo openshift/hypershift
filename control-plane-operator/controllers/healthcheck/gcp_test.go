@@ -100,12 +100,19 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 				meta.SetStatusCondition(&hcp.Status.Conditions, *tc.kasCondition)
 			}
 
-			err := gcpHealthCheckIdentityProvider(t.Context(), hcp)
+			outcome, err := gcpHealthCheckIdentityProvider(t.Context(), hcp)
 			if tc.expectError && err == nil {
 				t.Fatal("expected error but got nil")
 			}
 			if !tc.expectError && err != nil {
 				t.Fatalf("expected no error but got: %v", err)
+			}
+			expectedOutcome := checkPending
+			if tc.expectError {
+				expectedOutcome = checkFailed
+			}
+			if outcome != expectedOutcome {
+				t.Errorf("expected outcome %v, got %v", expectedOutcome, outcome)
 			}
 
 			for _, condType := range []string{
@@ -171,8 +178,12 @@ func TestUpdateRunsGCPIdentityCheckDuringDeletion(t *testing.T) {
 		log:                ctrl.Log.WithName("test"),
 	}
 
-	if err := hcu.update(ctx); err != nil {
+	outcome, err := hcu.update(ctx)
+	if err != nil {
 		t.Fatalf("update() should succeed when GCP credentials are not available, got: %v", err)
+	}
+	if outcome != checkPending {
+		t.Errorf("expected outcome %v, got %v", checkPending, outcome)
 	}
 
 	updated := &hyperv1.HostedControlPlane{}
@@ -206,6 +217,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 		regionErr          error
 		expectedWIFStatus  metav1.ConditionStatus
 		expectedCredStatus metav1.ConditionStatus
+		expectedOutcome    checkOutcome
 		expectError        bool
 	}{
 		{
@@ -213,6 +225,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 			regionErr:          &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusUnauthorized}},
 			expectedWIFStatus:  metav1.ConditionFalse,
 			expectedCredStatus: metav1.ConditionUnknown,
+			expectedOutcome:    checkFailed,
 			expectError:        true,
 		},
 		{
@@ -220,6 +233,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 			regionErr:          &googleapi.Error{Code: 401, Message: "Unauthorized"},
 			expectedWIFStatus:  metav1.ConditionTrue,
 			expectedCredStatus: metav1.ConditionFalse,
+			expectedOutcome:    checkFailed,
 			expectError:        true,
 		},
 		{
@@ -227,6 +241,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 			regionErr:          &googleapi.Error{Code: 500, Message: "Internal Server Error"},
 			expectedWIFStatus:  metav1.ConditionUnknown,
 			expectedCredStatus: metav1.ConditionUnknown,
+			expectedOutcome:    checkFailed,
 			expectError:        true,
 		},
 		{
@@ -234,6 +249,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 			regionErr:          nil,
 			expectedWIFStatus:  metav1.ConditionTrue,
 			expectedCredStatus: metav1.ConditionTrue,
+			expectedOutcome:    checkSucceeded,
 			expectError:        false,
 		},
 		{
@@ -241,6 +257,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 			regionErr:          errComputeClientUnavailable,
 			expectedWIFStatus:  metav1.ConditionUnknown,
 			expectedCredStatus: metav1.ConditionUnknown,
+			expectedOutcome:    checkPending,
 			expectError:        false,
 		},
 	}
@@ -261,12 +278,15 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 			}
 			meta.SetStatusCondition(&hcp.Status.Conditions, *kasTrue)
 
-			err := gcpHealthCheckIdentityProvider(t.Context(), hcp)
+			outcome, err := gcpHealthCheckIdentityProvider(t.Context(), hcp)
 			if tc.expectError && err == nil {
 				t.Fatal("expected error but got nil")
 			}
 			if !tc.expectError && err != nil {
 				t.Fatalf("expected no error but got: %v", err)
+			}
+			if outcome != tc.expectedOutcome {
+				t.Errorf("expected outcome %v, got %v", tc.expectedOutcome, outcome)
 			}
 
 			wifCond := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.ValidGCPWorkloadIdentity))
