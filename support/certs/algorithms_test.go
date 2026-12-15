@@ -311,6 +311,18 @@ func TestPemToPrivateKey(t *testing.T) {
 			},
 		},
 		{
+			name:    "When PEM contains legacy PKCS#1 RSA DER under PRIVATE KEY header, it should parse successfully",
+			pemData: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}),
+			wantEqual: func(k crypto.Signer) bool {
+				return rsaKey.Equal(k)
+			},
+		},
+		{
+			name:    "When PEM contains malformed DER under PRIVATE KEY header, it should return an error",
+			pemData: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("malformed-der")}),
+			wantErr: true,
+		},
+		{
 			name:    "When PEM contains legacy SEC1 EC private key, it should parse successfully",
 			pemData: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: ecSEC1DER}),
 			wantEqual: func(k crypto.Signer) bool {
@@ -382,6 +394,10 @@ func TestPrivateKeyToPem(t *testing.T) {
 		{
 			name: "When private key is a typed nil ML-DSA pointer, it should return an error",
 			key:  (*mldsa.PrivateKey)(nil),
+		},
+		{
+			name: "When RSA private key is incomplete without primes, it should return an error instead of panicking",
+			key:  &rsa.PrivateKey{},
 		},
 		{
 			name: "When private key is an unsupported Ed25519 key, it should return an error",

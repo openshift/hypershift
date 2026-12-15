@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"reflect"
 )
 
 const keySize = 2048
@@ -184,18 +185,11 @@ func GeneratePrivateKey(cfg KeyConfig) (crypto.Signer, error) {
 }
 
 func isNilSigner(key crypto.Signer) bool {
-	switch k := key.(type) {
-	case nil:
+	if key == nil {
 		return true
-	case *rsa.PrivateKey:
-		return k == nil
-	case *ecdsa.PrivateKey:
-		return k == nil
-	case *mldsa.PrivateKey:
-		return k == nil
-	default:
-		return false
 	}
+	v := reflect.ValueOf(key)
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 func subjectKeyID(pub crypto.PublicKey) ([]byte, error) {
@@ -246,6 +240,9 @@ func PrivateKeyToPem(key crypto.Signer) ([]byte, error) {
 	}
 	switch k := key.(type) {
 	case *rsa.PrivateKey:
+		if err := k.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid RSA private key: %w", err)
+		}
 		return pem.EncodeToMemory(&pem.Block{
 			Type:  "RSA PRIVATE KEY",
 			Bytes: x509.MarshalPKCS1PrivateKey(k),
@@ -313,6 +310,12 @@ func PemToPrivateKey(data []byte) (crypto.Signer, error) {
 	case "PRIVATE KEY":
 		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 		if err != nil {
+			// Preserve backward compatibility with legacy secrets that store PKCS#1 RSA DER under "PRIVATE KEY".
+			if rsaKey, pkcs1Err := x509.ParsePKCS1PrivateKey(block.Bytes); pkcs1Err == nil {
+				if validateErr := rsaKey.Validate(); validateErr == nil {
+					return rsaKey, nil
+				}
+			}
 			return nil, fmt.Errorf("failed to parse PKCS#8 private key: %w", err)
 		}
 		switch k := parsed.(type) {
