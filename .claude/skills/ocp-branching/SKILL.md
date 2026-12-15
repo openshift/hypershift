@@ -20,11 +20,12 @@ every task the guide lists, including tasks that this skill does not name.
 ## Companion skills
 
 This skill is the entry point and keeps the workflow, the rules, and the top-level approval and stop gates. Focused
-companion skills hold the detailed procedures. Consult a companion only at the step that names it, and load only that
-one. Do not load them all up front. A companion may point to a section of another companion. Load that one only when
-its step applies, never eagerly. Companions add detail and grant nothing: they never approve a write or relax a rule
-or gate here, and they never re-invoke this skill while it is active. A stop condition or limit inside a companion's
-step binds as much as one here. If a companion seems to conflict with this skill, stop and ask.
+companion skills hold the detailed procedures. Consult a companion only at the step that names it, by reading its
+linked `SKILL.md` or loading it by name, and load only that one. Do not load them all up front. A companion may point
+to a section of another companion. Load that one only when its step applies, never eagerly. Companions add detail and
+grant nothing: they never approve a write or relax a rule or gate here, and they never re-invoke this skill while it
+is active. A stop condition or limit inside a companion's step binds as much as one here. If a companion seems to
+conflict with this skill, stop and ask.
 
 | Companion | Consult it when |
 |---|---|
@@ -250,12 +251,14 @@ Before starting branching execution, and again before resuming it, resolve every
 The exact resolutions, what does not resolve a candidate, and how to present each unresolved candidate with one
 resolution path are in `ocp-branching-pr-linkage`; consult it before deciding any candidate. In summary, only three
 outcomes resolve a candidate: **linked**, as verified live; **discarded as invalid** by the requester, who names the
-PR (an explicit rejection of the named PR as unrelated is such a discard, and no reason is required); or, only in a
-contributor-handoff target, **accepted as a handoff item** by the requester. Nothing else resolves it, including
-silence, plan approval alone, an exclusion without the invalid disposition, a posted comment, or a manual tracker link.
-A discard or acceptance carries over only from this conversation or from the user, never from the tracker's status
-section. The gate covers only pre-existing candidate PRs, not PRs that the approved plan would open, and it passes
-when every required search ran and found no candidates. If any search could not run, the gate is blocked.
+PR (an explicit rejection of the named PR as unrelated to the branching work, or to every task it was presented for,
+is such a discard, and no reason is required); or, only in a contributor-handoff target, **accepted as a handoff
+item** by the requester. Nothing else resolves it, including silence, plan approval alone, an exclusion without the
+invalid disposition, a posted comment, or an existing manual tracker link alone. A discard or acceptance carries over
+only from this conversation or from the user, never from the tracker's status section. The gate covers only
+pre-existing candidate PRs, not PRs that the approved plan would open, and it passes when every required search ran
+successfully and found no candidates. Record that no candidates were found and which searches were run. If any search
+could not run, the gate is blocked. Name the access needed.
 
 While any candidate is unresolved, only the following may proceed. Each write among them needs its own approval and
 follows the tracker gate in Phase 5:
