@@ -22,7 +22,15 @@ branch: 4.20 wants: https://github.com/openshift/hypershift/pull/8593
 branch: 4.21 wants: https://github.com/openshift/hypershift/pull/8593, https://github.com/openshift/hypershift/pull/8565
 ```
 
+A PR whose `overrides.yaml` holds the same override entries as its merge base
+(for example, one that only edits comments, adds an empty platform section, or
+changes a `testing` block) passes without a contract: the script first compares
+both versions with `hack/compare-cpo-overrides`, and exits successfully only
+when every platform has the same ordered entries. If the comparison changes
+anything or cannot run, the contract is required as before.
+
 Prerequisites:
+- `go` must be installed for the entry comparison (without it, the contract is always required)
 - `skopeo` must be installed (`brew install skopeo` on macOS)
 - The local git repo must have the relevant release branches fetched
 - Images must be accessible from quay.io
