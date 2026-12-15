@@ -26,7 +26,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 // enqueueIgnitionPayloadsForConfigMap enqueues every IgnitionPayload in the ConfigMap's namespace
 // that references it by name (rolloutConfigMaps, mgmtConfigMaps, or additionalTrustBundle).
 func (r *Reconciler) enqueueIgnitionPayloadsForConfigMap(ctx context.Context, obj client.Object) []reconcile.Request {
-	return r.enqueueMatching(ctx, obj.GetNamespace(), func(cr *hyperv1.IgnitionPayload) bool {
+	return r.enqueueIgnitionPayloadsMatching(ctx, obj.GetNamespace(), func(cr *hyperv1.IgnitionPayload) bool {
 		return crReferencesConfigMap(cr, obj.GetName())
 	})
 }
@@ -34,12 +34,12 @@ func (r *Reconciler) enqueueIgnitionPayloadsForConfigMap(ctx context.Context, ob
 // enqueueIgnitionPayloadsForSecret enqueues every IgnitionPayload in the Secret's namespace that
 // references it as its pull secret.
 func (r *Reconciler) enqueueIgnitionPayloadsForSecret(ctx context.Context, obj client.Object) []reconcile.Request {
-	return r.enqueueMatching(ctx, obj.GetNamespace(), func(cr *hyperv1.IgnitionPayload) bool {
+	return r.enqueueIgnitionPayloadsMatching(ctx, obj.GetNamespace(), func(cr *hyperv1.IgnitionPayload) bool {
 		return cr.Spec.PullSecret.Name == obj.GetName()
 	})
 }
 
-func (r *Reconciler) enqueueMatching(ctx context.Context, namespace string, match func(*hyperv1.IgnitionPayload) bool) []reconcile.Request {
+func (r *Reconciler) enqueueIgnitionPayloadsMatching(ctx context.Context, namespace string, match func(*hyperv1.IgnitionPayload) bool) []reconcile.Request {
 	list := &hyperv1.IgnitionPayloadList{}
 	if err := r.List(ctx, list, client.InNamespace(namespace)); err != nil {
 		return nil
