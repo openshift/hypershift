@@ -50,6 +50,9 @@
                     },
                     {
                         "name": "ConfigurablePKI"
+                    },
+                    {
+                        "name": "HostedClusterAutoscalerConfiguration"
                     }
                 ],
                 "enabled": [
