@@ -6780,7 +6780,21 @@ string
 <th>Description</th>
 </tr>
 </thead>
-<tbody><tr><td><p>&#34;AWSDefaultSecurityGroupCreated&#34;</p></td>
+<tbody><tr><td><p>&#34;APIServerEncryptionApplied&#34;</p></td>
+<td><p>APIServerEncryptionApplied reflects how spec.configuration.apiServer.encryption
+was honored for this HostedCluster. It is only set when the user requests
+apiServer encryption (spec.configuration.apiServer.encryption.type: aescbc); it is
+absent for clusters that do not use this field.
+True: AESCBC etcd encryption was auto-provisioned into spec.secretEncryption
+(reason AESCBCEncryptionEnabled).
+False: the request was deliberately not applied, either because the cluster had
+already served the API server so encryption was not enabled automatically
+(reason NotEnabledOnRunningCluster), or because spec.secretEncryption was already
+configured with a different type and takes precedence
+(reason OverriddenBySecretEncryption). The message explains the operator action
+required to enable encryption.</p>
+</td>
+</tr><tr><td><p>&#34;AWSDefaultSecurityGroupCreated&#34;</p></td>
 <td><p>AWSDefaultSecurityGroupCreated indicates whether the default security group
 for AWS workers has been created.
 A failure here indicates that NodePools without a security group will be
