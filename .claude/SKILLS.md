@@ -240,6 +240,16 @@ This directory contains Claude Code skills that are automatically applied when w
 /ocp-branching <major.minor> [--resume]
 ```
 
+**Companion skills:** `ocp-branching` is the entry point and keeps the workflow and every approval and stop gate. It consults each companion only at the step that needs it. Companions grant no approval and are not meant to be invoked on their own.
+
+| Skill | Consulted for |
+|-------|---------------|
+| `ocp-branching-task-checks` | Each task's N or N-1 target and its evidence and validation checks |
+| `ocp-branching-pr-linkage` | Candidate PR linkage states, title-only repairs, and the candidate gate's resolutions |
+| `ocp-branching-tracker` | Establishing and linking the release tracker, and reconciling its status section |
+| `ocp-branching-testgrid-handoff` | The TestGrid contributor handoff in kubernetes/test-infra |
+| `ocp-branching-closeout` | The verification report's contents and the canonical guide closeout |
+
 **Use when:**
 
 - Doing, checking, or resuming the OCP branching tasks for a release
