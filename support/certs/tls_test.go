@@ -842,6 +842,18 @@ func TestGenerateSignedCertificate(t *testing.T) {
 		cas = append(cas, caFixture{label: alg.label, key: caKey, cert: caCert})
 	}
 
+	t.Run("When CA private key is a typed nil pointer, it should return an error", func(t *testing.T) {
+		t.Parallel()
+
+		if _, _, err := certs.GenerateSignedCertificate((*ecdsa.PrivateKey)(nil), cas[0].cert, &certs.CertCfg{
+			Subject:   pkix.Name{CommonName: "leaf.example.com", Organization: []string{"openshift"}},
+			KeyUsages: x509.KeyUsageDigitalSignature,
+			Validity:  time.Hour,
+		}); err == nil {
+			t.Fatal("GenerateSignedCertificate() with typed nil *ecdsa.PrivateKey expected error, got nil")
+		}
+	})
+
 	for _, ca := range cas {
 		for _, leafAlg := range algorithms {
 			name := "When CA is " + ca.label + " and leaf is " + leafAlg.label + ", it should sign and verify leaf certificate"

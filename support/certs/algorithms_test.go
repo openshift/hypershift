@@ -518,6 +518,23 @@ func TestGenerateSelfSignedCertificate(t *testing.T) {
 	}
 }
 
+func TestSelfSignedCertificate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("When private key is a typed nil pointer, it should return an error", func(t *testing.T) {
+		t.Parallel()
+
+		if _, err := certs.SelfSignedCertificate(&certs.CertCfg{
+			Subject:   pkix.Name{CommonName: "test-ca", OrganizationalUnit: []string{"openshift"}},
+			KeyUsages: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			Validity:  time.Hour,
+			IsCA:      true,
+		}, (*rsa.PrivateKey)(nil)); err == nil {
+			t.Fatal("SelfSignedCertificate() with typed nil *rsa.PrivateKey expected error, got nil")
+		}
+	})
+}
+
 func assertPEMBlockType(t *testing.T, pemData []byte, wantType string) {
 	t.Helper()
 	block, _ := pem.Decode(pemData)
