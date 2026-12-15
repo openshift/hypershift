@@ -142,12 +142,11 @@ func EtcdRelabelConfigs(set MetricsSet) []prometheusoperatorv1.RelabelConfig {
 		return []prometheusoperatorv1.RelabelConfig{
 			{
 				Action: "keep",
-				// etcd_server_has_leader, etcd_network_peer_sent_failures_total, and
-				// etcd_server_slow_apply_total are forwarded to RHOBS for post-incident
-				// stale-peer-state analysis (ITN-2026-00368). They are not consumed by
-				// any alert expression; the HCPEtcdMemberNotReadySRE and
-				// HCPEtcdMemberRecoveryFailingSRE alerts use kube-state-metrics instead.
-				Regex:        "(etcd_disk_wal_fsync_duration_seconds_bucket|etcd_mvcc_db_total_size_in_bytes|etcd_network_peer_round_trip_time_seconds_bucket|etcd_mvcc_db_total_size_in_use_in_bytes|etcd_disk_backend_commit_duration_seconds_bucket|etcd_server_leader_changes_seen_total|etcd_server_has_leader|etcd_network_peer_sent_failures_total|etcd_server_slow_apply_total)",
+				// etcd_network_active_peers and etcd_network_peer_sent_bytes_total are
+				// forwarded to RHOBS for stale-peer-state observability (ITN-2026-00368).
+				// These show when a peer is marked inactive while traffic continues,
+				// kept separate from recovery alerting.
+				Regex:        "(etcd_disk_wal_fsync_duration_seconds_bucket|etcd_mvcc_db_total_size_in_bytes|etcd_network_peer_round_trip_time_seconds_bucket|etcd_mvcc_db_total_size_in_use_in_bytes|etcd_disk_backend_commit_duration_seconds_bucket|etcd_server_leader_changes_seen_total|etcd_network_active_peers|etcd_network_peer_sent_bytes_total)",
 				SourceLabels: []prometheusoperatorv1.LabelName{"__name__"},
 			},
 		}
