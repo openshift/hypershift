@@ -1558,8 +1558,8 @@ type mockNetError struct {
 	temporary bool
 }
 
-func (e *mockNetError) Timeout() bool   { return e.timeout }
-func (e *mockNetError) Temporary() bool { return e.temporary }
+func (e mockNetError) Timeout() bool   { return e.timeout }
+func (e mockNetError) Temporary() bool { return e.temporary }
 
 func TestConnectionErrorTracking(t *testing.T) {
 	t.Parallel()
@@ -1586,7 +1586,7 @@ func TestConnectionErrorTracking(t *testing.T) {
 		},
 		{
 			name: "When net.Error has timeout, it should return true",
-			err: &mockNetError{
+			err: mockNetError{
 				error:   fmt.Errorf("connection timeout"),
 				timeout: true,
 			},
@@ -1594,7 +1594,7 @@ func TestConnectionErrorTracking(t *testing.T) {
 		},
 		{
 			name: "When net.Error is temporary, it should return true",
-			err: &mockNetError{
+			err: mockNetError{
 				error:     fmt.Errorf("temporary network error"),
 				temporary: true,
 			},
@@ -1602,7 +1602,7 @@ func TestConnectionErrorTracking(t *testing.T) {
 		},
 		{
 			name:               "When net.Error is wrapped, it should return true",
-			err:                fmt.Errorf("failed to connect: %w", &mockNetError{error: fmt.Errorf("connection refused"), timeout: false}),
+			err:                fmt.Errorf("failed to connect: %w", mockNetError{error: fmt.Errorf("connection refused"), timeout: false}),
 			expectedConnection: true,
 		},
 		{
