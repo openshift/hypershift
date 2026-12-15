@@ -24,14 +24,11 @@ const nodePoolAnnotation = "hypershift.openshift.io/nodePool"
 // store-cleanup finalizer; the CR and its owned objects are reclaimed once both clear.
 const consumerFinalizer = "hypershift.openshift.io/ignition-payload-consumer"
 
-// ignitionPayloadSpec assembles the consumer inputs into an IgnitionPayloadSpec. The consumer only
-// declares inputs and classifies config sources — it never opens a ConfigMap's contents.
-// additionalRolloutInputs carries the API-server endpoint identity (the endpointConfig term that fed
-// today's NodePool RolloutHash), so an endpoint change rolls running nodes even though the HAProxy
-// config stays in managementConfigMaps (where an image-only bump does not roll), and the
-// global-config term, so a change to the hosted cluster's rollout-relevant global configuration
-// rolls them too. retiredRolloutGeneration (owned by AdvanceRetiredRolloutGeneration) and paused
-// (owned by the write-pass bracket) are left unset here and carried over by desiredSpec.
+// ignitionPayloadSpec assembles the consumer inputs into an IgnitionPayloadSpec.
+// additionalRolloutInputs carries the API-server endpoint identity, so an endpoint change rolls
+// nodes even though the HAProxy config is a management input, and the global-config term, so a
+// change to the hosted cluster's rollout-relevant global configuration rolls them too.
+// retiredRolloutGeneration and reconciliation are not set here (see withUnownedSpecFields).
 func ignitionPayloadSpec(nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster,
 	rolloutRefs, mgmtRefs []hyperv1.ConfigMapReference, osStream, additionalRolloutInputs string) hyperv1.IgnitionPayloadSpec {
 	spec := hyperv1.IgnitionPayloadSpec{
@@ -56,10 +53,10 @@ func ignitionPayloadSpec(nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster,
 	return spec
 }
 
-// setCRMetadata sets the back-reference annotation (ns/name) used by the reverse watch, the NodePool
-// label, the consumer finalizer, and the given extra annotations. It reports
-// whether anything changed.
-func setCRMetadata(cr *hyperv1.IgnitionPayload, nodePool *hyperv1.NodePool, annotations map[string]string) bool {
+// setIgnitionPayloadMetadata sets the NodePool back-reference annotation (namespace/name) the
+// reverse watch uses, the NodePool label, the consumer finalizer, and the given extra annotations.
+// It reports whether anything changed.
+func setIgnitionPayloadMetadata(cr *hyperv1.IgnitionPayload, nodePool *hyperv1.NodePool, annotations map[string]string) bool {
 	before := cr.DeepCopy()
 	if cr.Annotations == nil {
 		cr.Annotations = map[string]string{}
@@ -78,24 +75,23 @@ func setCRMetadata(cr *hyperv1.IgnitionPayload, nodePool *hyperv1.NodePool, anno
 	return !equality.Semantic.DeepEqual(before.ObjectMeta, cr.ObjectMeta)
 }
 
-// desiredSpec returns spec with the fields the consumer's spec authoring does not own carried over
-// from the existing CR: retiredRolloutGeneration (owned by AdvanceRetiredRolloutGeneration) and
-// paused (owned by the write-pass bracket).
-func desiredSpec(existing *hyperv1.IgnitionPayload, spec hyperv1.IgnitionPayloadSpec) hyperv1.IgnitionPayloadSpec {
+// withUnownedSpecFields returns spec with the fields spec authoring does not own carried over from
+// the existing CR: retiredRolloutGeneration, owned by AdvanceRetiredRolloutGeneration, and
+// reconciliation, owned by the write pass.
+func withUnownedSpecFields(existing *hyperv1.IgnitionPayload, spec hyperv1.IgnitionPayloadSpec) hyperv1.IgnitionPayloadSpec {
 	spec.RetiredRolloutGeneration = existing.Spec.RetiredRolloutGeneration
 	spec.Reconciliation = existing.Spec.Reconciliation
 	return spec
 }
 
-// isPaused reports whether the CR's rollout is paused (a consumer write pass is in progress, or one
-// was interrupted).
+// isPaused reports whether a write pass is in progress on the CR, or was interrupted.
 func isPaused(cr *hyperv1.IgnitionPayload) bool {
 	return cr.Spec.Reconciliation == hyperv1.IgnitionPayloadReconciliationRolloutsPaused
 }
 
-// createIgnitionPayloadCR creates the per-NodePool IgnitionPayload CR in hcpNamespace, already paused:
-// the CR must exist before its projected ConfigMaps (they are owned by it), and the pause keeps the
-// generator from rendering until the pass that writes them unpauses it.
+// createIgnitionPayloadCR creates the NodePool's IgnitionPayload, already paused: the CR must exist
+// before the ConfigMaps it owns, and the pause keeps the generator from rendering until the first
+// write pass completes.
 func createIgnitionPayloadCR(ctx context.Context, c client.Client, hcpNamespace string,
 	nodePool *hyperv1.NodePool, spec hyperv1.IgnitionPayloadSpec, annotations map[string]string) (*hyperv1.IgnitionPayload, error) {
 	cr := &hyperv1.IgnitionPayload{
@@ -103,7 +99,7 @@ func createIgnitionPayloadCR(ctx context.Context, c client.Client, hcpNamespace 
 		Spec:       spec,
 	}
 	cr.Spec.Reconciliation = hyperv1.IgnitionPayloadReconciliationRolloutsPaused
-	setCRMetadata(cr, nodePool, annotations)
+	setIgnitionPayloadMetadata(cr, nodePool, annotations)
 	if err := c.Create(ctx, cr); err != nil {
 		return nil, fmt.Errorf("failed to create IgnitionPayload %s/%s: %w", hcpNamespace, nodePool.GetName(), err)
 	}
@@ -120,14 +116,13 @@ func pauseIgnitionPayloadCR(ctx context.Context, c client.Client, cr *hyperv1.Ig
 	return nil
 }
 
-// completeIgnitionPayloadCR ends a write pass: in one Update it writes the full spec, the metadata
-// (including any extra annotations), and reconciliation=Active, so the generator sees the new spec and
-// the unpause together, after every ConfigMap of the pass has landed. retiredRolloutGeneration is
-// preserved.
+// completeIgnitionPayloadCR ends a write pass: one Update writes the full spec, the metadata, and
+// reconciliation=Active, so the generator sees the new spec and the unpause together, after every
+// ConfigMap of the pass has landed.
 func completeIgnitionPayloadCR(ctx context.Context, c client.Client, cr *hyperv1.IgnitionPayload,
 	nodePool *hyperv1.NodePool, spec hyperv1.IgnitionPayloadSpec, annotations map[string]string) error {
-	setCRMetadata(cr, nodePool, annotations)
-	cr.Spec = desiredSpec(cr, spec)
+	setIgnitionPayloadMetadata(cr, nodePool, annotations)
+	cr.Spec = withUnownedSpecFields(cr, spec)
 	cr.Spec.Reconciliation = hyperv1.IgnitionPayloadReconciliationActive
 	if err := c.Update(ctx, cr); err != nil {
 		return fmt.Errorf("failed to update IgnitionPayload %s/%s: %w", cr.Namespace, cr.Name, err)

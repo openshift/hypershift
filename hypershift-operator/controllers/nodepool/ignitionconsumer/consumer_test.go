@@ -168,7 +168,7 @@ func (c generationTrackingClient) Update(ctx context.Context, obj client.Object,
 // consumerProjection is the spec and projection Reconcile authors for nodePool, hc, and in on a pool
 // with no adoption state yet (first adoption tracks the live NTO output), once the HostedControlPlane
 // carries hc's configuration.
-func consumerProjection(g *WithT, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (hyperv1.IgnitionPayloadSpec, projection, ntoDecision) {
+func consumerProjection(g *WithT, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (hyperv1.IgnitionPayloadSpec, configMapProjection, ntoDecision) {
 	hcp := mirroredHCP(hc)
 	coreConfig, err := renderCoreConfig(hc, in.SSHKey)
 	g.Expect(err).ToNot(HaveOccurred())
@@ -176,7 +176,7 @@ func consumerProjection(g *WithT, nodePool *hyperv1.NodePool, hc *hyperv1.Hosted
 	p := buildProjection(nodePool.GetName(), in.UserConfigs, coreConfig, nto.set, in.HAProxyRaw)
 	globalConfigInput, err := globalConfigRolloutInput(hc, hcp, in.ReleaseVersion)
 	g.Expect(err).ToNot(HaveOccurred())
-	spec := ignitionPayloadSpec(nodePool, hc, p.rolloutRefs, p.mgmtRefs, in.OSStream, rolloutInputs(in.AdditionalRolloutInputs, globalConfigInput))
+	spec := ignitionPayloadSpec(nodePool, hc, p.rolloutRefs, p.mgmtRefs, in.OSStream, joinAdditionalRolloutInputs(in.AdditionalRolloutInputs, globalConfigInput))
 	return spec, p, nto
 }
 
@@ -214,7 +214,7 @@ func seedConsumerCR(ctx context.Context, g *WithT, hc *hyperv1.HostedCluster, se
 		ObjectMeta: metav1.ObjectMeta{Name: "np-1", Namespace: hcpNS, Generation: 2, UID: "cr-uid"},
 		Spec:       spec,
 	}
-	setCRMetadata(seedCR, seedPool, adoption.annotations)
+	setIgnitionPayloadMetadata(seedCR, seedPool, adoption.annotations)
 	c := generationTrackingClient{fake.NewClientBuilder().WithScheme(api.Scheme).
 		WithStatusSubresource(&hyperv1.IgnitionPayload{}).
 		WithObjects(seedCR, mirroredHCP(hc)).Build()}
@@ -836,7 +836,7 @@ func (deleteFailingClient) Delete(context.Context, client.Object, ...client.Dele
 	return errors.New("delete refused")
 }
 
-func TestFinalize(t *testing.T) {
+func TestRemoveConsumerFinalizer(t *testing.T) {
 	ctx := context.Background()
 	hcpNS := "clusters-hc"
 
@@ -848,7 +848,7 @@ func TestFinalize(t *testing.T) {
 		}
 		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(cr).Build()
 
-		g.Expect(Finalize(ctx, c, hcpNS, "np-1")).To(Succeed())
+		g.Expect(RemoveConsumerFinalizer(ctx, c, hcpNS, "np-1")).To(Succeed())
 
 		// The consumer finalizer is removed; other controllers' finalizers are left intact so their own
 		// cleanup can still run.
@@ -858,7 +858,7 @@ func TestFinalize(t *testing.T) {
 		g.Expect(sets.New(fetched.Finalizers...).Has("other/keep")).To(BeTrue())
 
 		// Absent CR is a no-op.
-		g.Expect(Finalize(ctx, c, hcpNS, "missing")).To(Succeed())
+		g.Expect(RemoveConsumerFinalizer(ctx, c, hcpNS, "missing")).To(Succeed())
 	})
 
 	// A finalizer another controller adds between the consumer's read and its patch must survive: the
@@ -889,7 +889,7 @@ func TestFinalize(t *testing.T) {
 				},
 			}).Build()
 
-		err := Finalize(ctx, c, hcpNS, "np-1")
+		err := RemoveConsumerFinalizer(ctx, c, hcpNS, "np-1")
 		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict, got %v", err)
 
 		fetched := &hyperv1.IgnitionPayload{}
@@ -897,7 +897,7 @@ func TestFinalize(t *testing.T) {
 		g.Expect(fetched.Finalizers).To(ContainElement(generatorFinalizer))
 
 		// The retry re-reads and removes only the consumer finalizer.
-		g.Expect(Finalize(ctx, c, hcpNS, "np-1")).To(Succeed())
+		g.Expect(RemoveConsumerFinalizer(ctx, c, hcpNS, "np-1")).To(Succeed())
 		g.Expect(c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: "np-1"}, fetched)).To(Succeed())
 		g.Expect(fetched.Finalizers).To(Equal([]string{generatorFinalizer}))
 	})
