@@ -16,8 +16,10 @@ filters:
   "^openshift-hypershift-.*":
     approvers:
     - ci-operator-config-approvers
+    - openstack-approvers
     reviewers:
     - ci-operator-config-approvers
+    - openstack-approvers
   # Konflux
   "^\\.tekton/.*":
     approvers:
