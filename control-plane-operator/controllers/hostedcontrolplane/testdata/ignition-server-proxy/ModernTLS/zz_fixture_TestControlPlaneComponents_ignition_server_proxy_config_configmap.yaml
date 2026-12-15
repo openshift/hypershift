@@ -8,15 +8,15 @@ data:
       timeout server 30s
 
     frontend ignition-server
-      bind :::8443 v4v6 ssl crt /tmp/tls.pem ssl-min-ver TLSv1.3 alpn http/1.1
+      bind :::8443 v4v6 ssl crt /tmp/tls.pem ssl-min-ver TLSv1.3 ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256 alpn http/1.1
       default_backend ignition_servers
 
     backend ignition_servers
-      server ignition-server ignition-server:443 check ssl ca-file /etc/ssl/root-ca/ca.crt ssl-min-ver TLSv1.3 alpn http/1.1
+      server ignition-server ignition-server:443 check ssl ca-file /etc/ssl/root-ca/ca.crt ssl-min-ver TLSv1.3 ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256 alpn http/1.1
 kind: ConfigMap
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: f3fd874c67643ca88f47dda6033477b9fe89093348da117556c4b57e97775826
+    hypershift.openshift.io/desired-state-hash: 4689ed2ee2454573e458abea0e5c3da410b676d53c9437089d145ae76af153d6
   name: ignition-server-proxy-config
   namespace: hcp-namespace
   ownerReferences:
