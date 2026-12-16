@@ -1,0 +1,12 @@
+name: registry-overrides
+platform: aws
+testMatrix:
+  sequential:
+    - name: registry-overrides
+      steps:
+        - name: registry-overrides
+          variant: registry-overrides
+          labelFilter: registry-overrides
+        - name: registry-overrides-smoke
+          variant: registry-overrides
+          labelFilter: hosted-cluster-health || control-plane-workloads
