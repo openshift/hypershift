@@ -6657,7 +6657,7 @@ func TestHostedClusterReconciler_ReconcileOperatorDeployments(t *testing.T) {
 			g.Expect(r.reconcileOperatorDeployments(t.Context(), upsert.New(false).CreateOrUpdate,
 				hcluster, hcp, controlPlaneNamespace, p,
 				"quay.io/openshift/origin-hypershift:4.18.0", "quay.io/openshift/origin-hypershift:4.18.0",
-				true, false, time.Hour, releaseImage, releaseVersion, releaseProvider)).To(Succeed())
+				true, false, time.Hour, releaseImage, releaseVersion, releaseProvider, nil)).To(Succeed())
 
 			getPodSpec := func(name string) corev1.PodSpec {
 				deployment := &appsv1.Deployment{}
