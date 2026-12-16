@@ -26,20 +26,21 @@ import (
 // MirrorRegistryOptions configures the mirror-registry command: it deploys the
 // e2e v2 mirror registry fixture on the management cluster, signed by a CA the
 // CI job generated earlier (and that the management cluster already trusts),
-// mirrors a full release payload into it, and writes the resulting
+// mirrors full release payloads into it, and writes the resulting
 // --registry-overrides mapping for the later CI steps. It runs in its own
 // namespace, separate from the mirror the AWS image-mirroring variant deploys in
 // PreCreate.
 type MirrorRegistryOptions struct {
-	Namespace      string
-	CACertFile     string
-	CAKeyFile      string
-	PullSecretFile string
-	ReleaseImage   string
-	StorageSize    string
-	OverridesFile  string
-	EnvFile        string
-	Timeout        time.Duration
+	Namespace               string
+	CACertFile              string
+	CAKeyFile               string
+	PullSecretFile          string
+	ReleaseImages           []string
+	ReleaseMirrorRepository string
+	StorageSize             string
+	OverridesFile           string
+	EnvFile                 string
+	Timeout                 time.Duration
 }
 
 func mirrorRegistryCommand() *cobra.Command {
@@ -58,8 +59,9 @@ func mirrorRegistryCommand() *cobra.Command {
 	cmd.Flags().StringVar(&opts.CACertFile, "ca-cert-file", opts.CACertFile, "PEM CA certificate that signs the mirror serving certificate")
 	cmd.Flags().StringVar(&opts.CAKeyFile, "ca-key-file", opts.CAKeyFile, "PEM private key of --ca-cert-file")
 	cmd.Flags().StringVar(&opts.PullSecretFile, "pull-secret-file", opts.PullSecretFile, ".dockerconfigjson to read the release payloads from their source")
-	cmd.Flags().StringVar(&opts.ReleaseImage, "release-image", opts.ReleaseImage, "Release payload to mirror, by digest")
-	cmd.Flags().StringVar(&opts.StorageSize, "storage-size", opts.StorageSize, "Size of the mirror registry volume (a payload takes about 22Gi)")
+	cmd.Flags().StringArrayVar(&opts.ReleaseImages, "release-image", opts.ReleaseImages, "Release payload to mirror, by digest (repeatable)")
+	cmd.Flags().StringVar(&opts.ReleaseMirrorRepository, "release-mirror-repository", opts.ReleaseMirrorRepository, "Repository path on the mirror that receives every payload; required with more than one --release-image")
+	cmd.Flags().StringVar(&opts.StorageSize, "storage-size", opts.StorageSize, "Size of the mirror registry volume (about 22Gi per payload)")
 	cmd.Flags().StringVar(&opts.OverridesFile, "overrides-file", opts.OverridesFile, "Output: one source=mirror pair per line")
 	cmd.Flags().StringVar(&opts.EnvFile, "env-file", opts.EnvFile, "Output: shell file exporting E2E_REGISTRY_OVERRIDES")
 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", opts.Timeout, "Deadline for the deployment and the payload copy")
@@ -92,7 +94,7 @@ func (o *MirrorRegistryOptions) Validate() error {
 	if o.PullSecretFile == "" {
 		problems = append(problems, "--pull-secret-file is required")
 	}
-	if o.ReleaseImage == "" {
+	if len(o.ReleaseImages) == 0 {
 		problems = append(problems, "--release-image is required")
 	}
 	if o.Namespace == "" {
@@ -101,9 +103,12 @@ func (o *MirrorRegistryOptions) Validate() error {
 	if o.Timeout <= 0 {
 		problems = append(problems, "--timeout must be positive")
 	}
+	if len(o.ReleaseImages) > 1 && o.ReleaseMirrorRepository == "" {
+		problems = append(problems, "--release-mirror-repository is required with more than one --release-image: the payloads share component repositories, and an override maps each source to one mirror")
+	}
 	if o.OverridesFile == "" || o.EnvFile == "" {
 		problems = append(problems, "--overrides-file and --env-file are required")
-	} else if filepath.Clean(o.OverridesFile) == filepath.Clean(o.EnvFile) {
+	} else if mirrorRegistrySamePath(o.OverridesFile, o.EnvFile) {
 		problems = append(problems, "--overrides-file and --env-file must be different files")
 	}
 	if _, err := resource.ParseQuantity(o.StorageSize); err != nil {
@@ -113,6 +118,18 @@ func (o *MirrorRegistryOptions) Validate() error {
 		return fmt.Errorf("invalid options: %s", strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// mirrorRegistrySamePath reports whether two paths name the same file,
+// comparing their absolute, cleaned forms (relative paths resolve against the
+// working directory).
+func mirrorRegistrySamePath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return absA == absB
 }
 
 // Run deploys and populates the mirror and writes the output files.
@@ -146,13 +163,14 @@ func (o *MirrorRegistryOptions) Run(ctx context.Context, cl client.Client) error
 	if err != nil {
 		return fmt.Errorf("configure mirror registry: %w", err)
 	}
-	log.Info("Mirroring release payload", "namespace", o.Namespace, "release", o.ReleaseImage)
+	log.Info("Mirroring release payloads", "namespace", o.Namespace, "releases", o.ReleaseImages, "repository", o.ReleaseMirrorRepository)
 	result, err := registry.Setup(ctx, mirrorregistry.MirrorRequest{
-		ReleaseImages:    []string{o.ReleaseImage},
-		SourcePullSecret: pullSecret,
+		ReleaseImages:           o.ReleaseImages,
+		ReleaseMirrorRepository: o.ReleaseMirrorRepository,
+		SourcePullSecret:        pullSecret,
 	})
 	if err != nil {
-		return fmt.Errorf("mirror release payload: %w", err)
+		return fmt.Errorf("mirror release payloads: %w", err)
 	}
 	overrides, err := mirrorRegistryOverrides(result)
 	if err != nil {
