@@ -98,6 +98,15 @@ func doReqWriter(h http.HandlerFunc, w http.ResponseWriter, method, path, token,
 	h(w, newReq(method, path, token, gen))
 }
 
+func TestHandleHealthz(t *testing.T) {
+	g := NewWithT(t)
+	s := &Server{Namespace: testNS}
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	s.HandleHealthz(rec, req)
+	g.Expect(rec.Code).To(Equal(http.StatusOK))
+}
+
 func TestServe(t *testing.T) {
 	g := NewWithT(t)
 	key := testKey(t)
