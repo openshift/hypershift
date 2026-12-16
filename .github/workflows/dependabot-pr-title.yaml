@@ -18,8 +18,8 @@ concurrency:
 
 jobs:
   prefix-title:
-    # The trigger job only runs for official Dependabot PRs, so a successful
-    # trigger run means the PR author was already checked.
+    # The trigger job only runs for official Dependabot and Konflux/MintMaker
+    # PRs, so a successful trigger run means the PR author was already checked.
     if: >-
       github.repository == 'openshift/hypershift' &&
       github.event.workflow_run.event == 'pull_request' &&
