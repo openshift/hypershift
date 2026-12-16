@@ -36,7 +36,7 @@ const (
 	// False (Resizing): the new size has not reached the control plane yet, or the expansion is in progress.
 	// False (ResizeFailed): a resize was rejected or failed, for example because the StorageClass does not allow volume expansion.
 	// False (UnsupportedControlPlaneOperator): the control plane operator image cannot expand etcd volumes, so the previous size is kept.
-	// False (FeatureGateDisabled): the EtcdVolumeExpansion feature gate is not enabled, so the previous size is kept.
+	// False (FeatureGateDisabled): the HyperShift Operator's EtcdVolumeExpansion feature gate is not enabled, so the previous size is kept.
 	// Unknown (StatusUnknown): the state of the etcd volumes could not be read.
 	// Absent: etcd is unmanaged, spec.etcd.managed.storage.persistentVolume is not set, or the control plane
 	// operator does not report the condition and no increase is waiting to be applied.
