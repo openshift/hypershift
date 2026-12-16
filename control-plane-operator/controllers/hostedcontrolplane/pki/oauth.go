@@ -11,6 +11,7 @@ import (
 
 func ReconcileOAuthServerCert(secret, ca *corev1.Secret, ownerRef config.OwnerRef, externalOAuthAddress string) error {
 	var dnsNames, ips []string
+	dnsNames = append(dnsNames, "oauth-openshift."+secret.GetNamespace()+".svc.cluster.local")
 	oauthIP := net.ParseIP(externalOAuthAddress)
 	if oauthIP != nil {
 		ips = append(ips, externalOAuthAddress)
