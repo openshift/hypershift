@@ -41,7 +41,14 @@ var (
 	configCodecs = serializer.NewCodecFactory(configScheme)
 )
 
-const kasBootstrapContainerRolebindingManifest = "00_kas-bootstrap-container-rolebinding.yaml"
+const (
+	kasBootstrapContainerRolebindingManifest = "00_kas-bootstrap-container-rolebinding.yaml"
+
+	// bootstrapPollTimeout gives KAS startup, KMS initialization, and admission
+	// webhook CA bundle injection enough time to settle without triggering
+	// unnecessary bootstrap container restarts (OCPBUGS-61850).
+	bootstrapPollTimeout = 3 * time.Minute
+)
 
 func run(ctx context.Context, opts Options) error {
 	logger := zap.New(zap.JSONEncoder(func(o *zapcore.EncoderConfig) {
@@ -78,8 +85,7 @@ func run(ctx context.Context, opts Options) error {
 	// 3m is chosen to provide adequate time for kube-apiserver startup and avoid restarts.
 	// It's been observed in aks-e2e tests with KMS that it may take up to 60s for the KAS to be ready
 	// to communicate with. This large margin is to avoid unnecessary restarts of this container.
-	// This to avoid unnecessary restarts of this container.
-	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 3*time.Minute, true,
+	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, bootstrapPollTimeout, true,
 		func(ctx context.Context) (done bool, err error) {
 			if err := applyManifest(ctx, adminApplyClient, filepath.Join(opts.ResourcesPath, kasBootstrapContainerRolebindingManifest)); err != nil {
 				logger.Error(err, "failed to apply kas-bootstrap-container rolebinding, retrying")
@@ -90,8 +96,11 @@ func run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("failed to apply kas-bootstrap-container rolebinding: %w", err)
 	}
 
-	// Apply the rest of the manifests with the system:kas-bootstrap-container identity
-	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 50*time.Second, true,
+	// Apply the rest of the manifests with the system:kas-bootstrap-container identity.
+	// Use the same bootstrapPollTimeout because CRDs and bootstrap objects may hit
+	// validating webhooks (e.g. compatibilityrequirement.operator.openshift.io) whose
+	// service-ca bundles are still being injected during KAS startup or pod restart.
+	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, bootstrapPollTimeout, true,
 		func(ctx context.Context) (done bool, err error) {
 			if err := applyBootstrapManifests(ctx, applyClient, opts.ResourcesPath); err != nil {
 				logger.Error(err, "failed to apply bootstrap resources, retrying")
@@ -112,7 +121,7 @@ func run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("failed to parse featureGate file: %w", err)
 	}
 
-	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 50*time.Second, true,
+	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, bootstrapPollTimeout, true,
 		func(ctx context.Context) (done bool, err error) {
 			if err := reconcileFeatureGate(ctx, adminClient, renderedFeatureGate); err != nil {
 				logger.Error(err, "failed to reconcile featureGate, retrying")
