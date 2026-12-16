@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // TestReconciler_Pause covers spec.reconciliation: the generator never commits a rollout while a
@@ -27,6 +28,7 @@ func TestReconciler_Pause(t *testing.T) {
 	t.Run("When the consumer pauses or changes the spec after the reconcile read it, it should abort the rebaseline commit", scenarioSpecChangedAtRebaselineAborts)
 	t.Run("When paused with changed rollout inputs, it should keep re-issuing the retained tokens", scenarioPausedReissuesTokens)
 	t.Run("When a consumer pass changes several rollout ConfigMaps under a pause, it should produce exactly one generation", scenarioPausedMultiConfigMapPassOneGeneration)
+	t.Run("When paused before the first generation, it should not requeue until activated", scenarioPausedBeforeFirstGenerationDoesNotRequeue)
 }
 
 func setPaused(t *testing.T, c client.Client, paused bool) {
@@ -208,4 +210,31 @@ func scenarioPausedMultiConfigMapPassOneGeneration(t *testing.T) {
 	reconcileCR(t, r)
 	reconcileCR(t, r)
 	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(2)), "exactly one generation for the whole pass")
+}
+
+// scenarioPausedBeforeFirstGenerationDoesNotRequeue: a CR created paused has no generation and so no
+// token to renew, so its reconcile schedules no token-refresh requeue; activating it (a spec change,
+// which triggers the next reconcile) commits generation 1, which does schedule one.
+func scenarioPausedBeforeFirstGenerationDoesNotRequeue(t *testing.T) {
+	g := NewWithT(t)
+	r, c, fp := newTestReconciler(t, coreObjs()...)
+	req := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testNS, Name: "np-1"}}
+
+	setPaused(t, c, true)
+	res, err := r.Reconcile(context.Background(), req)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(res.RequeueAfter).To(BeZero(), "no generation, so no token to renew")
+	cr := getCR(t, c)
+	g.Expect(cr.Status.Current.RolloutGeneration).To(BeZero())
+	g.Expect(fp.calls).To(BeZero(), "nothing is rendered while paused")
+	cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(cond.Reason).To(Equal(hyperv1.IgnitionPayloadPausedReason))
+
+	setPaused(t, c, false)
+	res, err = r.Reconcile(context.Background(), req)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(getCR(t, c).Status.Current.RolloutGeneration).To(Equal(int64(1)), "activating commits the first generation")
+	g.Expect(res.RequeueAfter).To(Equal(r.tokenRefreshInterval()), "with a generation, token renewal is scheduled")
 }

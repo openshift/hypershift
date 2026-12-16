@@ -11,17 +11,14 @@ type OwnerRef struct {
 	Name      string
 }
 
+// ConfigDataKey is the ConfigMap data key holding the ignition config an IgnitionPayload references:
+// the consumer writes its config under it, and the generator reads it. It matches the NodePool
+// controller's TokenSecretConfigKey.
+const ConfigDataKey = "config"
+
 // ErrNotFound is returned when a (owner, rolloutGeneration) identity has no store entry.
 var ErrNotFound = errors.New("ignition payload not found")
 
-// PayloadStore stores rendered ignition payloads out-of-band from the CRD, keyed by the
-// rollout identity (owner + rolloutGeneration). It never stores or keys on the bearer token:
-// the token is minted by the generator, lives only in the userdata Secret, and is verified
-// statelessly by the serving tier. Keying on the generation (rather than on rolloutHash) keeps
-// serving identity stable across a rolloutHash formula rebaseline, which rewrites rolloutHash
-// without advancing rolloutGeneration. Each entry records the payload-identity hash (configHash)
-// of its content for idempotent generation and observability. Implementations are
-// backend-independent.
 // PayloadReader is the read-only view of a PayloadStore: resolving rendered payload bytes by rollout
 // identity. The stateless serving tier depends only on this, so the store backend can change — and the
 // serving tier can hold a read-only handle built from an uncached reader — without touching the serving
@@ -33,6 +30,14 @@ type PayloadReader interface {
 	Get(ctx context.Context, owner OwnerRef, rolloutGeneration int64) (payload []byte, configHash string, err error)
 }
 
+// PayloadStore stores rendered ignition payloads out-of-band from the CRD, keyed by the
+// rollout identity (owner + rolloutGeneration). It never stores or keys on the bearer token:
+// the token is minted by the generator, lives only in the userdata Secret, and is verified
+// statelessly by the serving tier. Keying on the generation (rather than on rolloutHash) keeps
+// serving identity stable across a rolloutHash formula rebaseline, which rewrites rolloutHash
+// without advancing rolloutGeneration. Each entry records the payload-identity hash (configHash)
+// of its content for idempotent generation and observability. Implementations are
+// backend-independent.
 type PayloadStore interface {
 	PayloadReader
 	// Put stores payload under (owner, rolloutGeneration), (re)setting the configHash it

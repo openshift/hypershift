@@ -2,27 +2,12 @@ package ignitionpayload
 
 import (
 	"crypto/ecdsa"
-	"encoding/base64"
 	"fmt"
 	"time"
 
 	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 
-	"k8s.io/utils/ptr"
-
-	"github.com/clarketm/json"
-	ignitionapi "github.com/coreos/ignition/v2/config/v3_2/types"
 	"github.com/golang-jwt/jwt/v5"
-)
-
-const (
-	// userData Secret keys, matching the pointer-ignition contract CAPI consumes at first boot.
-	userDataValueKey             = "value"
-	userDataDisableTemplatingKey = "disableTemplating"
-
-	// tokenIssuedAtAnnotation records when the userData Secret's token was last minted, so the
-	// re-issue timer re-mints only once the token is past half its TTL.
-	tokenIssuedAtAnnotation = "hypershift.openshift.io/ignition-payload-token-issued-at"
 )
 
 // TokenMinter mints bearer tokens for node ignition fetches. The token authenticates the fetch and
@@ -83,43 +68,4 @@ func (m *jwtMinter) Mint(owner payloadstore.OwnerRef, ttl time.Duration) (string
 		return "", fmt.Errorf("failed to sign ignition token: %w", err)
 	}
 	return signed, nil
-}
-
-// pointerIgnitionConfig builds the pointer-ignition config a node fetches with at first boot. It
-// embeds the node-facing CA, the per-payload endpoint GET /ignition/<payloadName>, the bearer token
-// (Authorization header), and the static rollout-generation selector header.
-func pointerIgnitionConfig(caCert []byte, token, endpoint, payloadName string, rolloutGeneration int64) ignitionapi.Config {
-	encodedCACert := base64.StdEncoding.EncodeToString(caCert)
-	return ignitionapi.Config{
-		Ignition: ignitionapi.Ignition{
-			Version: "3.2.0",
-			Security: ignitionapi.Security{
-				TLS: ignitionapi.TLS{
-					CertificateAuthorities: []ignitionapi.Resource{
-						{Source: ptr.To(fmt.Sprintf("data:text/plain;base64,%s", encodedCACert))},
-					},
-				},
-			},
-			Config: ignitionapi.IgnitionConfig{
-				Merge: []ignitionapi.Resource{
-					{
-						Source: ptr.To(fmt.Sprintf("https://%s/ignition/%s", endpoint, payloadName)),
-						HTTPHeaders: []ignitionapi.HTTPHeader{
-							{Name: "Authorization", Value: ptr.To(fmt.Sprintf("Bearer %s", token))},
-							{Name: payloadstore.RolloutGenerationHeader, Value: ptr.To(fmt.Sprintf("%d", rolloutGeneration))},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-// marshalPointerIgnition serializes a pointer-ignition config into the userData Secret "value" bytes.
-func marshalPointerIgnition(cfg ignitionapi.Config) ([]byte, error) {
-	value, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal pointer ignition config: %w", err)
-	}
-	return value, nil
 }

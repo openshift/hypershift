@@ -8,8 +8,8 @@ import (
 	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 )
 
-// genInputs are the arguments assembled for the MCO pipeline's GetPayload call.
-type genInputs struct {
+// renderInputs are the arguments assembled for the MCO pipeline's GetPayload call.
+type renderInputs struct {
 	releaseImage        string
 	customConfig        string
 	pullSecretHash      string
@@ -32,7 +32,7 @@ type payloadGenerator struct {
 // yet) and the Policy A refresh (same rolloutGeneration, new configHash → overwrite in place). On a
 // hit it skips the release-image pull, so steady state is one pull per config version regardless of
 // replica count (a failover before Put costs at most one extra pull).
-func (g *payloadGenerator) ensurePayload(ctx context.Context, owner payloadstore.OwnerRef, rolloutGeneration int64, configHash string, in genInputs) (generated bool, err error) {
+func (g *payloadGenerator) ensurePayload(ctx context.Context, owner payloadstore.OwnerRef, rolloutGeneration int64, configHash string, in renderInputs) (generated bool, err error) {
 	_, existingHash, err := g.store.Get(ctx, owner, rolloutGeneration)
 	if err == nil && existingHash == configHash {
 		return false, nil
@@ -41,7 +41,7 @@ func (g *payloadGenerator) ensurePayload(ctx context.Context, owner payloadstore
 		return false, err
 	}
 
-	payload, err := g.render(ctx, in)
+	payload, err := g.renderPayload(ctx, in)
 	if err != nil {
 		return false, err
 	}
@@ -51,7 +51,7 @@ func (g *payloadGenerator) ensurePayload(ctx context.Context, owner payloadstore
 	return true, nil
 }
 
-func (g *payloadGenerator) render(ctx context.Context, in genInputs) ([]byte, error) {
+func (g *payloadGenerator) renderPayload(ctx context.Context, in renderInputs) ([]byte, error) {
 	return g.provider.GetPayload(ctx, in.releaseImage, in.customConfig, in.pullSecretHash,
 		in.trustBundleHash, in.hcConfigurationHash, in.osImageStream, in.cloudConfigHash)
 }
