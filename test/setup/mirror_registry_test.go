@@ -18,7 +18,7 @@ func TestMirrorRegistryOptions_Validate(t *testing.T) {
 	valid := func() MirrorRegistryOptions {
 		return MirrorRegistryOptions{
 			CACertFile: "ca.crt", CAKeyFile: "ca.key", PullSecretFile: "ps.json",
-			ReleaseImage: "quay.io/x/release@sha256:1", StorageSize: "40Gi",
+			ReleaseImages: []string{"quay.io/x/release@sha256:1"}, StorageSize: "40Gi",
 			OverridesFile: "overrides", EnvFile: "env",
 		}
 	}
@@ -29,7 +29,14 @@ func TestMirrorRegistryOptions_Validate(t *testing.T) {
 	}{
 		{name: "When every required option is set, it should accept them", change: func(*MirrorRegistryOptions) {}},
 		{name: "When the CA key is missing, it should reject the options", change: func(o *MirrorRegistryOptions) { o.CAKeyFile = "" }, reason: "--ca-cert-file and --ca-key-file"},
-		{name: "When no release is given, it should reject the options", change: func(o *MirrorRegistryOptions) { o.ReleaseImage = "" }, reason: "--release-image is required"},
+		{name: "When no release is given, it should reject the options", change: func(o *MirrorRegistryOptions) { o.ReleaseImages = nil }, reason: "--release-image is required"},
+		{name: "When two releases are given without a shared repository, it should reject the options", change: func(o *MirrorRegistryOptions) {
+			o.ReleaseImages = append(o.ReleaseImages, "quay.io/x/release@sha256:2")
+		}, reason: "--release-mirror-repository is required"},
+		{name: "When two releases are given with a shared repository, it should accept them", change: func(o *MirrorRegistryOptions) {
+			o.ReleaseImages = append(o.ReleaseImages, "quay.io/x/release@sha256:2")
+			o.ReleaseMirrorRepository = "openshift/release"
+		}},
 		{name: "When an output file is missing, it should reject the options", change: func(o *MirrorRegistryOptions) { o.EnvFile = "" }, reason: "--overrides-file and --env-file"},
 		{name: "When the storage size is not a quantity, it should reject the options", change: func(o *MirrorRegistryOptions) { o.StorageSize = "lots" }, reason: "--storage-size"},
 	} {
