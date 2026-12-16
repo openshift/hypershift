@@ -92,6 +92,7 @@ func (a *AWSPlatformConfig) DefaultBaseDomain() string {
 //   - registry-overrides: public, trusting the CA of the mirror the CI job set
 //     up for the HyperShift operator --registry-overrides; requires
 //     E2E_REGISTRY_OVERRIDES.
+//   - registry-overrides-upgrade: registry-overrides starting on n1Image.
 //
 // Environment inputs:
 //   - EXTRA_ARGS:                       whitespace-split, appended to every variant.
@@ -283,6 +284,20 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 			CreateArgs: clusterArgs(append(slices.Clone(publicArgs),
 				"--additional-trust-bundle="+filepath.Join(a.sharedDir, "mirror-registry-ho-ca.crt"),
 			)...),
+		},
+		{
+			// registry-overrides, starting on n1Image to be upgraded to
+			// releaseImage under the overrides (the job mirrors both). Like
+			// upgrade, it has no TechPreviewNoUpgrade feature set, which would
+			// block the upgrade.
+			Variant:      "registry-overrides-upgrade",
+			RequiredEnv:  []string{"E2E_REGISTRY_OVERRIDES"},
+			DestroyArgs:  destroyArgs,
+			ReleaseImage: n1Image,
+			CreateArgs: clusterArgs(
+				"--public-only",
+				"--additional-trust-bundle="+filepath.Join(a.sharedDir, "mirror-registry-ho-ca.crt"),
+			),
 		},
 		// Etcd sharding can only be configured at creation time, so it needs a
 		// dedicated cluster rather than being layered onto an existing variant.
