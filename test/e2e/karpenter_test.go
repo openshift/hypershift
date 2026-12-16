@@ -192,7 +192,8 @@ func testKarpenterPlumbing(ctx context.Context, mgtClient, guestClient crclient.
 			)
 		}
 
-		if hostedCluster.Spec.Platform.Type == hyperv1.AWSPlatform {
+		switch hostedCluster.Spec.Platform.Type {
+		case hyperv1.AWSPlatform:
 			t.Log("Validating default OpenshiftEC2NodeClass exists with expected values")
 			infraID := hostedCluster.Spec.InfraID
 			e2eutil.EventuallyObject(t, ctx, "default OpenshiftEC2NodeClass to have expected spec",
@@ -259,21 +260,18 @@ func testKarpenterPlumbing(ctx context.Context, mgtClient, guestClient crclient.
 				e2eutil.WithTimeout(1*time.Minute),
 			)
 
-			t.Log("Validating admin cannot delete EC2NodeClass directly")
 			ec2NodeClass := &awskarpenterv1.EC2NodeClass{}
 			g.Expect(guestClient.Get(ctx, crclient.ObjectKey{Name: karpenterassets.EC2NodeClassDefault}, ec2NodeClass)).To(Succeed())
-			g.Expect(guestClient.Delete(ctx, ec2NodeClass)).To(MatchError(ContainSubstring("EC2NodeClass resource can't be created/updated/deleted directly, please use OpenshiftEC2NodeClass resource instead")))
-
-			t.Log("Validating admin cannot modify fields on EC2NodeClass directly")
 			ec2NodeClassCopy := ec2NodeClass.DeepCopy()
 			ec2NodeClassCopy.Spec.AMISelectorTerms = []awskarpenterv1.AMISelectorTerm{{ID: "ami-fake123"}}
-			g.Expect(guestClient.Update(ctx, ec2NodeClassCopy)).To(MatchError(ContainSubstring("EC2NodeClass resource can't be created/updated/deleted directly, please use OpenshiftEC2NodeClass resource instead")))
-		} else {
+			expectNodeClassChangesDenied(t, ctx, guestClient, "EC2NodeClass", ec2NodeClass, ec2NodeClassCopy,
+				"EC2NodeClass resource can't be created/updated/deleted directly, please use OpenshiftEC2NodeClass resource instead")
+		case hyperv1.AzurePlatform:
 			t.Log("Validating default OpenShiftAzureNodeClass exists")
 			e2eutil.EventuallyObject(t, ctx, "default OpenShiftAzureNodeClass to exist",
 				func(ctx context.Context) (*unstructured.Unstructured, error) {
 					nc := &unstructured.Unstructured{}
-					nc.SetAPIVersion("karpenter.hypershift.openshift.io/v1")
+					nc.SetAPIVersion("karpenter.hypershift.openshift.io/v1alpha1")
 					nc.SetKind("OpenShiftAzureNodeClass")
 					err := guestClient.Get(ctx, crclient.ObjectKey{Name: "default"}, nc)
 					return nc, err
@@ -283,17 +281,23 @@ func testKarpenterPlumbing(ctx context.Context, mgtClient, guestClient crclient.
 			)
 
 			t.Log("Validating generated default AKSNodeClass exists")
+			aksNodeClass := &unstructured.Unstructured{}
+			aksNodeClass.SetAPIVersion("karpenter.azure.com/v1beta1")
+			aksNodeClass.SetKind("AKSNodeClass")
 			e2eutil.EventuallyObject(t, ctx, "default AKSNodeClass to exist",
 				func(ctx context.Context) (*unstructured.Unstructured, error) {
-					nc := &unstructured.Unstructured{}
-					nc.SetAPIVersion("karpenter.azure.com/v1")
-					nc.SetKind("AKSNodeClass")
-					err := guestClient.Get(ctx, crclient.ObjectKey{Name: "default"}, nc)
-					return nc, err
+					err := guestClient.Get(ctx, crclient.ObjectKey{Name: "default"}, aksNodeClass)
+					return aksNodeClass, err
 				},
 				nil,
 				e2eutil.WithTimeout(1*time.Minute),
 			)
+			aksNodeClassCopy := aksNodeClass.DeepCopy()
+			g.Expect(unstructured.SetNestedField(aksNodeClassCopy.Object, "true", "spec", "tags", "hypershift-e2e")).To(Succeed())
+			expectNodeClassChangesDenied(t, ctx, guestClient, "AKSNodeClass", aksNodeClass, aksNodeClassCopy,
+				"AKSNodeClass resource can't be created/updated/deleted directly, please use OpenShiftAzureNodeClass resource instead")
+		default:
+			t.Fatalf("unsupported platform %s", hostedCluster.Spec.Platform.Type)
 		}
 
 		t.Log("Validating AutoNodeEnabled condition is set on HostedCluster")
@@ -313,6 +317,17 @@ func testKarpenterPlumbing(ctx context.Context, mgtClient, guestClient crclient.
 			e2eutil.WithTimeout(2*time.Minute),
 		)
 	}
+}
+
+func expectNodeClassChangesDenied(t *testing.T, ctx context.Context, guestClient crclient.Client, kind string, original, modified crclient.Object, denialMessage string) {
+	t.Helper()
+	g := NewWithT(t)
+
+	t.Logf("Validating admin cannot delete %s directly", kind)
+	g.Expect(guestClient.Delete(ctx, original, crclient.DryRunAll)).To(MatchError(ContainSubstring(denialMessage)))
+
+	t.Logf("Validating admin cannot modify fields on %s directly", kind)
+	g.Expect(guestClient.Update(ctx, modified, crclient.DryRunAll)).To(MatchError(ContainSubstring(denialMessage)))
 }
 
 func testARM64Provisioning(ctx context.Context, guestClient crclient.Client, hostedCluster *hyperv1.HostedCluster) func(t *testing.T) {
@@ -1423,19 +1438,17 @@ func testAutoNodeLifecycle(ctx context.Context, mgtClient crclient.Client, hoste
 		err := mgtClient.Get(ctx, crclient.ObjectKeyFromObject(hostedCluster), hostedCluster)
 		g.Expect(err).NotTo(HaveOccurred())
 		savedAutoNode := hostedCluster.Spec.AutoNode
+		restoreAutoNode := func() error {
+			return e2eutil.UpdateObject(t, ctx, mgtClient, hostedCluster, func(obj *hyperv1.HostedCluster) {
+				obj.Spec.AutoNode = savedAutoNode
+			})
+		}
 		autoNodeRestored := false
 		t.Cleanup(func() {
 			if autoNodeRestored {
 				return
 			}
-			hc := &hyperv1.HostedCluster{}
-			if err := mgtClient.Get(ctx, crclient.ObjectKeyFromObject(hostedCluster), hc); err != nil {
-				t.Errorf("failed to get HostedCluster while restoring AutoNode configuration: %v", err)
-				return
-			}
-			if err := e2eutil.UpdateObject(t, ctx, mgtClient, hc, func(obj *hyperv1.HostedCluster) {
-				obj.Spec.AutoNode = savedAutoNode
-			}); err != nil {
+			if err := restoreAutoNode(); err != nil {
 				t.Errorf("failed to restore AutoNode configuration: %v", err)
 			}
 		})
@@ -1471,9 +1484,7 @@ func testAutoNodeLifecycle(ctx context.Context, mgtClient crclient.Client, hoste
 
 		// Re-enable Karpenter.
 		t.Log("Re-enabling AutoNode (Karpenter) on HostedCluster")
-		err = e2eutil.UpdateObject(t, ctx, mgtClient, hostedCluster, func(obj *hyperv1.HostedCluster) {
-			obj.Spec.AutoNode = savedAutoNode
-		})
+		err = restoreAutoNode()
 		g.Expect(err).NotTo(HaveOccurred(), "failed to re-enable AutoNode")
 		autoNodeRestored = true
 
@@ -1543,6 +1554,8 @@ func testBillingConsolidationAndPDB(ctx context.Context, mgtClient, guestClient 
 		_ = e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, 2, nodeLabels)
 		t.Logf("Both nodes ready, validating billing vCPUs")
 
+		// t3.xlarge (AWS) and Standard_D4s_v5 (Azure) both have 4 vCPUs.
+		// Two nodes add 8 Karpenter vCPUs on top of the baseline.
 		vCPUsPerNode := karpenterNodePoolVCPUs(hostedCluster.Spec.Platform.Type)
 		expectedVCPUs := 2 * vCPUsPerNode
 		waitForAutoNodeStatusVCPUs(t, ctx, mgtClient, hostedCluster, expectedVCPUs)
@@ -1558,6 +1571,7 @@ func testBillingConsolidationAndPDB(ctx context.Context, mgtClient, guestClient 
 		_ = e2eutil.WaitForReadyNodesByLabels(t, ctx, guestClient, hostedCluster.Spec.Platform.Type, 1, nodeLabels)
 		t.Logf("Karpenter consolidated the extra node")
 
+		// One t3.xlarge or Standard_D4s_v5 adds 4 Karpenter vCPUs on top of the baseline.
 		waitForAutoNodeStatusVCPUs(t, ctx, mgtClient, hostedCluster, vCPUsPerNode)
 		waitForAutoNodeStatusVCPUsStable(t, ctx, mgtClient, hostedCluster, vCPUsPerNode, 30*time.Second)
 		waitForBillingMetricVCPUs(t, ctx, mgtClient, hostedCluster, baseline+vCPUsPerNode)
@@ -1873,25 +1887,24 @@ func getVCPUsMetric(t *testing.T, ctx context.Context, mgtClient crclient.Client
 }
 
 func baseNodePool(name, nodeClassName string) *karpenterv1.NodePool {
+	nodeClassRef := &karpenterv1.NodeClassReference{Name: nodeClassName}
+	var instanceType string
+	switch globalOpts.Platform {
+	case hyperv1.AWSPlatform:
+		instanceType = "t3.xlarge" // 4 vCPUs, 16 GiB RAM.
+		nodeClassRef.Group = "karpenter.k8s.aws"
+		nodeClassRef.Kind = "EC2NodeClass"
+	case hyperv1.AzurePlatform:
+		instanceType = "Standard_D4s_v5" // 4 vCPUs, 16 GiB RAM.
+		nodeClassRef.Group = "karpenter.azure.com"
+		nodeClassRef.Kind = "AKSNodeClass"
+	default:
+		panic(fmt.Sprintf("unsupported Karpenter NodePool platform %s", globalOpts.Platform))
+	}
+
 	requirements := []karpenterv1.NodeSelectorRequirementWithMinValues{
-		{Key: "node.kubernetes.io/instance-type", Operator: corev1.NodeSelectorOpIn, Values: []string{"t3.xlarge"}},
+		{Key: "node.kubernetes.io/instance-type", Operator: corev1.NodeSelectorOpIn, Values: []string{instanceType}},
 		{Key: karpenterv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpenterv1.CapacityTypeOnDemand}},
-	}
-	nodeClassRef := &karpenterv1.NodeClassReference{
-		Group: "karpenter.k8s.aws",
-		Kind:  "EC2NodeClass",
-		Name:  nodeClassName,
-	}
-	if globalOpts.Platform == hyperv1.AzurePlatform {
-		requirements = []karpenterv1.NodeSelectorRequirementWithMinValues{
-			{Key: "node.kubernetes.io/instance-type", Operator: corev1.NodeSelectorOpIn, Values: []string{"Standard_D4s_v5"}},
-			{Key: karpenterv1.CapacityTypeLabelKey, Operator: corev1.NodeSelectorOpIn, Values: []string{karpenterv1.CapacityTypeOnDemand}},
-		}
-		nodeClassRef = &karpenterv1.NodeClassReference{
-			Group: "karpenter.azure.com",
-			Kind:  "AKSNodeClass",
-			Name:  nodeClassName,
-		}
 	}
 
 	return &karpenterv1.NodePool{
@@ -1966,11 +1979,16 @@ func TestBaseNodePool(t *testing.T) {
 
 			g := NewWithT(t)
 			g.Expect(nodePool.Spec.Template.Spec.NodeClassRef).To(Equal(test.expectedRef))
-			g.Expect(nodePool.Spec.Template.Spec.Requirements).To(ContainElement(
+			g.Expect(nodePool.Spec.Template.Spec.Requirements).To(ConsistOf(
 				karpenterv1.NodeSelectorRequirementWithMinValues{
 					Key:      "node.kubernetes.io/instance-type",
 					Operator: corev1.NodeSelectorOpIn,
 					Values:   []string{test.instanceType},
+				},
+				karpenterv1.NodeSelectorRequirementWithMinValues{
+					Key:      karpenterv1.CapacityTypeLabelKey,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{karpenterv1.CapacityTypeOnDemand},
 				},
 			))
 			g.Expect(karpenterNodePoolVCPUs(test.platform)).To(Equal(test.expectedVCPUs))
