@@ -21,8 +21,6 @@ import (
 
 	awskarpenterv1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 
-	"github.com/awslabs/operatorpkg/status"
-
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1041,14 +1039,13 @@ func TestReconcileStatus(t *testing.T) {
 		}
 		g.Expect(fakeClient.Status().Update(ctx, latest)).To(Succeed())
 
-		ec2NodeClass := &awskarpenterv1.EC2NodeClass{
-			Status: awskarpenterv1.EC2NodeClassStatus{
-				Conditions: []status.Condition{
-					{Type: hyperkarpenterv1.ConditionTypeReady, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()},
-					{Type: "SubnetsReady", Status: metav1.ConditionTrue, Reason: "SubnetsReady", LastTransitionTime: metav1.Now()},
-				},
-			},
-		}
+		// Decode the provider conditions from JSON so the test does not import the provider's
+		// condition package, which is only an indirect module dependency.
+		ec2NodeClass := &awskarpenterv1.EC2NodeClass{}
+		g.Expect(json.Unmarshal([]byte(`{"conditions":[
+			{"type":"Ready","status":"True","reason":"Ready","lastTransitionTime":"2026-01-01T00:00:00Z"},
+			{"type":"SubnetsReady","status":"True","reason":"SubnetsReady","lastTransitionTime":"2026-01-01T00:00:00Z"}
+		]}`), &ec2NodeClass.Status)).To(Succeed())
 		r := &EC2NodeClassReconciler{guestClient: fakeClient}
 		hcp := &hyperv1.HostedControlPlane{Spec: hyperv1.HostedControlPlaneSpec{InfraID: "test-infra"}}
 		g.Expect(r.reconcileStatus(ctx, ec2NodeClass, stale, hcp)).To(Succeed())

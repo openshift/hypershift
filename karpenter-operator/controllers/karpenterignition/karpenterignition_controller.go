@@ -410,6 +410,14 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 		if nodeClassVersion != "" {
 			np.Status.Version = nodeClassVersion
 		}
+
+		// The config version annotation and status.version are written separately. When the
+		// recorded hash already matches the current target, an earlier reconcile recorded it
+		// but failed before updating status.version. Treat the target's version as recorded,
+		// so the token does not clean up the target's own secrets as outdated.
+		if currentConfigVersion == token.Hash() {
+			np.Status.Version = cg.Version()
+		}
 	}
 
 	// Set the deployed bootstrap hash so effectiveSecrets() can maintain the

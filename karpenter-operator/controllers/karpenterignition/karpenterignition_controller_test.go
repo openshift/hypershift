@@ -636,6 +636,88 @@ func TestReconcileVersionResolution(t *testing.T) {
 
 	for name, tc := range nodeClassGVKTestCases {
 		t.Run(name, func(t *testing.T) {
+			t.Run("When the version status update fails after the config version was recorded, it should keep the current user-data Secret on retry", func(t *testing.T) {
+				g := NewWithT(t)
+				const nodeClassName = "status-retry-test"
+
+				hcp := baseHCP()
+				mockedReleaseProvider := releaseinfo.NewMockProvider(gomock.NewController(t))
+				mockedReleaseProvider.EXPECT().Lookup(gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(testutils.InitReleaseImageOrDie("4.17.0"), nil).AnyTimes()
+
+				nodeClass := newNodeClass(tc.gvk).object
+				nodeClass.SetName(nodeClassName)
+				nodeClass.Object["spec"] = map[string]interface{}{}
+				nodeClass.Object["status"] = map[string]interface{}{}
+
+				failStatusPatch := true
+				fakeManagementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseManagementObjects(hcp)...).Build()
+				fakeGuestClient := fake.NewClientBuilder().WithScheme(scheme).
+					WithObjects(nodeClass).
+					WithStatusSubresource(nodeClass).
+					WithInterceptorFuncs(interceptor.Funcs{
+						SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+							if failStatusPatch {
+								return fmt.Errorf("injected status patch failure")
+							}
+							return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+						},
+					}).
+					Build()
+
+				r := &KarpenterIgnitionReconciler{
+					ManagementClient:        fakeManagementClient,
+					GuestClient:             fakeGuestClient,
+					NodeClassGVK:            tc.gvk,
+					ReleaseProvider:         mockedReleaseProvider,
+					VersionResolver:         &fakeVersionResolver{},
+					ImageMetadataProvider:   fakeImageMetadataProvider,
+					HypershiftOperatorImage: "test-hypershift-operator-image",
+					IgnitionEndpoint:        testIgnitionEndpoint,
+					Namespace:               testNamespace,
+					CreateOrUpdateProvider:  upsert.New(false),
+				}
+				ctx := log.IntoContext(t.Context(), testr.New(t))
+				request := ctrl.Request{NamespacedName: client.ObjectKey{Name: nodeClassName}}
+
+				// The first reconcile records the config version but fails to update status.version.
+				_, err := r.Reconcile(ctx, request)
+				g.Expect(err).To(MatchError(ContainSubstring("injected status patch failure")))
+
+				updated := newNodeClass(tc.gvk)
+				g.Expect(fakeGuestClient.Get(ctx, client.ObjectKey{Name: nodeClassName}, updated.object)).To(Succeed())
+				configVersion := updated.object.GetAnnotations()[configVersionAnnotation]
+				g.Expect(configVersion).NotTo(BeEmpty())
+				statusVersion, err := updated.statusVersion()
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(statusVersion).To(BeEmpty())
+
+				// Mark the current user-data Secret so a delete and re-create is detectable.
+				userData := &corev1.Secret{}
+				userDataKey := client.ObjectKey{
+					Namespace: testNamespace,
+					Name:      "user-data-" + karpenterutil.KarpenterNodePoolName(nodeClass) + "-" + configVersion,
+				}
+				g.Expect(fakeManagementClient.Get(ctx, userDataKey, userData)).To(Succeed())
+				userData.Annotations = map[string]string{"test.hypershift.openshift.io/marker": "original"}
+				g.Expect(fakeManagementClient.Update(ctx, userData)).To(Succeed())
+
+				// The retry must not clean up the current target's Secrets as outdated.
+				failStatusPatch = false
+				_, err = r.Reconcile(ctx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+
+				g.Expect(fakeManagementClient.Get(ctx, userDataKey, userData)).To(Succeed())
+				g.Expect(userData.Annotations).To(HaveKeyWithValue("test.hypershift.openshift.io/marker", "original"),
+					"the current user-data Secret should not be deleted and re-created")
+
+				g.Expect(fakeGuestClient.Get(ctx, client.ObjectKey{Name: nodeClassName}, updated.object)).To(Succeed())
+				g.Expect(updated.object.GetAnnotations()[configVersionAnnotation]).To(Equal(configVersion))
+				statusVersion, err = updated.statusVersion()
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(statusVersion).To(Equal("4.17.0"))
+			})
+
 			t.Run("When a control plane release is pinned and no version is specified, it should use the data plane release", func(t *testing.T) {
 				g := NewWithT(t)
 				const pinnedRelease = "quay.io/openshift-release-dev/ocp-release-private@sha256:1111111111111111111111111111111111111111111111111111111111111111"
