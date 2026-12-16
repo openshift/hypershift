@@ -31,10 +31,12 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/azureutil"
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/upsert"
 	e2eutil "github.com/openshift/hypershift/test/e2e/util"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
+	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -899,8 +901,13 @@ func WorkloadRegistryValidationTest(getTestCtx internal.TestContextGetter) {
 				workloadSelectors[workload.Name] = selector
 			}
 
+			isAroHCP := azureutil.IsAroHCPByHC(hostedCluster)
+
 			var podsNotBelongingToWorkloads []string
 			for _, pod := range podList.Items {
+				if isAroHCPMgmtAgentPod(pod, isAroHCP) {
+					continue
+				}
 				belongsToWorkload := false
 				for _, selector := range workloadSelectors {
 					if selector.Matches(labels.Set(pod.Labels)) {
@@ -1175,6 +1182,62 @@ func DesiredStateHashAnnotationTest(getTestCtx internal.TestContextGetter) {
 	})
 }
 
+func isAroHCPMgmtAgentPod(pod corev1.Pod, isAroHCP bool) bool {
+	return isAroHCP && pod.Labels["app.kubernetes.io/name"] == "kube-state-metrics-hcp"
+}
+
+func isKubeVirtExternalPod(pod corev1.Pod) bool {
+	if pod.Labels["kubevirt.io"] == "virt-launcher" || pod.Labels["app"] == "vmi-console-debug" {
+		return true
+	}
+	_, isCDI := pod.Labels["cdi.kubevirt.io"]
+	return isCDI
+}
+
+// PodAppLabelTest registers a test verifying that control-plane pods have a non-empty app label.
+func PodAppLabelTest(getTestCtx internal.TestContextGetter) {
+	Context("Pod app label", func() {
+		BeforeEach(func() {
+			getTestCtx().SkipIfVersionBelow(v2util.Version419)
+		})
+
+		It("should have a non-empty app label on control-plane pods", Label(internal.InformingLabel), func() {
+			testCtx := getTestCtx()
+			hostedCluster, err := testCtx.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "failed to get HostedCluster")
+
+			podList := &corev1.PodList{}
+			err = testCtx.MgmtClient.List(testCtx.Context, podList, &crclient.ListOptions{
+				Namespace: testCtx.ControlPlaneNamespace,
+			})
+			Expect(err).NotTo(HaveOccurred(), "failed to list pods in control plane namespace")
+			Expect(podList.Items).NotTo(BeEmpty(),
+				"expected pods in control plane namespace %s", testCtx.ControlPlaneNamespace)
+
+			isAroHCP := azureutil.IsAroHCPByHC(hostedCluster)
+
+			checkedPods := 0
+			var podsWithoutAppLabel []string
+			for _, pod := range podList.Items {
+				if isKubeVirtExternalPod(pod) || isAroHCPMgmtAgentPod(pod, isAroHCP) {
+					continue
+				}
+				checkedPods++
+				if pod.Labels["app"] == "" {
+					podsWithoutAppLabel = append(podsWithoutAppLabel,
+						fmt.Sprintf("pod %s/%s", pod.Namespace, pod.Name))
+				}
+			}
+
+			Expect(checkedPods).To(BeNumerically(">", 0),
+				"expected at least one control-plane pod in %s to check for an app label", testCtx.ControlPlaneNamespace)
+			Expect(podsWithoutAppLabel).To(BeEmpty(),
+				"expected all control-plane pods in %s to have a non-empty app label, missing on:\n%s",
+				testCtx.ControlPlaneNamespace, strings.Join(podsWithoutAppLabel, "\n"))
+		})
+	})
+}
+
 func RegisterControlPlaneWorkloadsTests(getTestCtx internal.TestContextGetter) {
 	WorkloadRegistryValidationTest(getTestCtx)
 	DeploymentGenerationTest(getTestCtx)
@@ -1190,6 +1253,7 @@ func RegisterControlPlaneWorkloadsTests(getTestCtx internal.TestContextGetter) {
 	PodAffinitiesAndTolerationsTest(getTestCtx)
 	CustomLabelsTest(getTestCtx)
 	CustomTolerationsTest(getTestCtx)
+	PodAppLabelTest(getTestCtx)
 	SecurityContextUIDTest(getTestCtx)
 	DesiredStateHashAnnotationTest(getTestCtx)
 }
