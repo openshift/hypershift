@@ -26,6 +26,49 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+func TestShortenVirtualNetworkName(t *testing.T) {
+	const guestName = "azure-deterministic-lb-838ac75e25"
+	const rehearsalName = guestName + "-" + guestName
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "When the combined name is within the Azure limit, it should keep the existing name",
+			input: "public-public-838ac75e25",
+			want:  "public-public-838ac75e25",
+		},
+		{
+			name:  "When the combined name is exactly 64 characters, it should keep the existing name",
+			input: strings.Repeat("a", 32) + "-" + strings.Repeat("b", 31),
+			want:  strings.Repeat("a", 32) + "-" + strings.Repeat("b", 31),
+		},
+		{
+			name:  "When the combined name is 65 characters, it should shorten it to 64 characters",
+			input: strings.Repeat("a", 33) + "-" + strings.Repeat("b", 31),
+			want:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbb-3b5e4bb22d36c5f9",
+		},
+		{
+			name:  "When the deterministic LB guest name is used as both name and infra ID, it should produce a stable name",
+			input: rehearsalName,
+			want:  "azure-deterministic-lb-838ac75e25-azure-determi-912b7ed9ae6ab090",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			got := shortenVirtualNetworkName(tc.input)
+			g.Expect(got).To(HaveLen(len(tc.want)))
+			g.Expect(got).To(Equal(tc.want))
+		})
+	}
+
+	t.Run("When two long names share a prefix, it should give them distinct names", func(t *testing.T) {
+		g := NewWithT(t)
+		g.Expect(shortenVirtualNetworkName(rehearsalName)).NotTo(Equal(shortenVirtualNetworkName(rehearsalName + "x")))
+	})
+}
+
 func TestNewVirtualNetwork(t *testing.T) {
 	tests := map[string]struct {
 		location       string
