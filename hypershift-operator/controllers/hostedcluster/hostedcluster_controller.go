@@ -1533,6 +1533,19 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	// failure, so a failed refresh is only returned by the gates below that end
 	// the reconcile without an error before that sync runs.
 
+	// Reconcile apiServer encryption configuration after the pause gate so a paused cluster's
+	// spec is never mutated. For brand-new clusters this auto-provisions an AESCBC key from
+	// spec.configuration.apiServer.encryption; for clusters that have already served the API it
+	// records a condition and makes no spec change (see reconcileAPIServerEncryptionConfig).
+	specBeforeEncryption := hcluster.Spec.DeepCopy()
+	if err := r.reconcileAPIServerEncryptionConfig(ctx, hcluster, createOrUpdate, log); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !equality.Semantic.DeepEqual(&hcluster.Spec, specBeforeEncryption) {
+		log.Info("Persisting auto-provisioned apiServer encryption configuration")
+		return ctrl.Result{}, r.Client.Update(ctx, hcluster)
+	}
+
 	if err := r.defaultClusterIDsIfNeeded(ctx, hcluster); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -6366,54 +6379,8 @@ func (r *HostedClusterReconciler) reconcileKubevirtPlatformDefaultSettings(ctx c
 		}
 	}
 
-	if hc.Spec.SecretEncryption == nil ||
-		len(hc.Spec.SecretEncryption.Type) == 0 ||
-		(hc.Spec.SecretEncryption.Type == hyperv1.AESCBC &&
-			(hc.Spec.SecretEncryption.AESCBC == nil || len(hc.Spec.SecretEncryption.AESCBC.ActiveKey.Name) == 0)) {
-
-		logger.Info("no etcd encryption key configuration found; adding", "hostedCluster name", hc.Name, "hostedCluster namespace", hc.Namespace)
-		etcdEncSec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: hc.Namespace,
-				Name:      hc.Name + etcdEncKeyPostfix,
-			},
-		}
-
-		_, err := createOrUpdate(ctx, r.Client, etcdEncSec, func() error {
-			// don't override existing key just in case something weird happened
-			_, exists := etcdEncSec.Data[hyperv1.AESCBCKeySecretKey]
-			if exists {
-				return nil
-			}
-
-			generatedKey := make([]byte, 32)
-			_, err := rand.Read(generatedKey)
-			if err != nil {
-				return fmt.Errorf("failed to generate the etcd encryption key; %w", err)
-			}
-
-			if etcdEncSec.Data == nil {
-				etcdEncSec.Data = map[string][]byte{}
-			}
-			etcdEncSec.Data[hyperv1.AESCBCKeySecretKey] = generatedKey
-			etcdEncSec.Type = corev1.SecretTypeOpaque
-
-			ownerRef := config.OwnerRefFrom(hc)
-			ownerRef.ApplyTo(etcdEncSec)
-			return nil
-		})
-		if err != nil {
-			return fmt.Errorf("failed to create ETCD SecretEncryption key for KubeVirt platform HostedCluster: %w", err)
-		}
-
-		hc.Spec.SecretEncryption = &hyperv1.SecretEncryptionSpec{
-			Type: hyperv1.AESCBC,
-			AESCBC: &hyperv1.AESCBCSpec{
-				ActiveKey: corev1.LocalObjectReference{
-					Name: etcdEncSec.Name,
-				},
-			},
-		}
+	if err := r.ensureAESCBCEncryptionKey(ctx, hc, createOrUpdate, logger); err != nil {
+		return fmt.Errorf("KubeVirt platform: %w", err)
 	}
 
 	// Reconcile management infrastructure annotation
@@ -6436,6 +6403,157 @@ func (r *HostedClusterReconciler) reconcileKubevirtPlatformDefaultSettings(ctx c
 		}
 	}
 
+	return nil
+}
+
+// reconcileAPIServerEncryptionConfig honors spec.configuration.apiServer.encryption
+// by auto-generating an AESCBC key and populating spec.secretEncryption when the user
+// sets encryption.type to aescbc without configuring secretEncryption directly. Prior to
+// this, the apiServer.encryption field was a silent no-op; only spec.secretEncryption was
+// wired into the KAS deployment. If spec.secretEncryption is already set, it takes
+// precedence (override power).
+//
+// Auto-enablement is gated to clusters that have not yet served the API server (tracked by
+// the HasBeenAvailable annotation): enabling etcd encryption rewrites existing data, so on a
+// running cluster it must be an explicit operator action via spec.secretEncryption, never an
+// implicit side effect. Every outcome (enabled, not-enabled-on-running-cluster, or overridden
+// by secretEncryption) is surfaced on the HostedCluster via the APIServerEncryptionApplied
+// condition so the behavior is visible and never a surprise.
+//
+// The unsupported encryption type aesgcm is rejected at admission time via a CEL rule on
+// HostedClusterSpec, so this function only needs to handle the aescbc auto-provisioning case.
+// (KMS is not a selectable spec.configuration.apiServer.encryption.type in HyperShift's CRDs;
+// KMS encryption is configured exclusively through spec.secretEncryption.)
+func (r *HostedClusterReconciler) reconcileAPIServerEncryptionConfig(ctx context.Context, hc *hyperv1.HostedCluster, createOrUpdate upsert.CreateOrUpdateFN, logger logr.Logger) error {
+	if hc.Spec.Configuration == nil || hc.Spec.Configuration.APIServer == nil {
+		return nil
+	}
+	if hc.Spec.Configuration.APIServer.Encryption.Type != configv1.EncryptionTypeAESCBC {
+		return nil
+	}
+	// secretEncryption takes precedence; if it is already set with a different type (e.g. kms),
+	// apiServer.encryption is intentionally ignored. Surface this via a condition and a log so
+	// operators are not surprised that their aescbc request had no effect.
+	if hc.Spec.SecretEncryption != nil && len(hc.Spec.SecretEncryption.Type) > 0 &&
+		hc.Spec.SecretEncryption.Type != hyperv1.AESCBC {
+		logger.Info("configuration.apiServer.encryption.type is aescbc but secretEncryption is already set with a different type; secretEncryption takes precedence",
+			"apiServerEncryptionType", hc.Spec.Configuration.APIServer.Encryption.Type,
+			"secretEncryptionType", hc.Spec.SecretEncryption.Type,
+		)
+		meta.SetStatusCondition(&hc.Status.Conditions, metav1.Condition{
+			Type:               string(hyperv1.APIServerEncryptionApplied),
+			Status:             metav1.ConditionFalse,
+			Reason:             hyperv1.OverriddenBySecretEncryptionReason,
+			ObservedGeneration: hc.Generation,
+			Message: fmt.Sprintf("spec.configuration.apiServer.encryption.type is aescbc but spec.secretEncryption.type is %q, which takes precedence; the aescbc request is ignored",
+				hc.Spec.SecretEncryption.Type),
+		})
+		return nil
+	}
+
+	// If AESCBC encryption is already enabled (an active key is set), report it as applied and
+	// finish. ensureAESCBCEncryptionKey below is idempotent, but reporting here keeps the
+	// condition accurate for clusters that enabled encryption before they served the API.
+	alreadyEnabled := hc.Spec.SecretEncryption != nil &&
+		hc.Spec.SecretEncryption.Type == hyperv1.AESCBC &&
+		hc.Spec.SecretEncryption.AESCBC != nil &&
+		len(hc.Spec.SecretEncryption.AESCBC.ActiveKey.Name) > 0
+
+	// Gate auto-enablement to clusters that have not yet served the API server. Turning on etcd
+	// encryption rewrites existing data and must be an explicit, operator-driven action on a
+	// running cluster, not an implicit side effect of setting a configuration field. For such
+	// clusters we surface a clear, durable condition instructing the operator to configure
+	// spec.secretEncryption explicitly rather than silently enabling (or silently ignoring).
+	if !alreadyEnabled {
+		if _, hasServed := hc.Annotations[hcmetrics.HasBeenAvailableAnnotation]; hasServed {
+			logger.Info("configuration.apiServer.encryption.type is aescbc but the cluster has already served the API server; not auto-enabling encryption. Configure spec.secretEncryption explicitly to enable encryption on a running cluster",
+				"hostedCluster", client.ObjectKeyFromObject(hc),
+			)
+			meta.SetStatusCondition(&hc.Status.Conditions, metav1.Condition{
+				Type:               string(hyperv1.APIServerEncryptionApplied),
+				Status:             metav1.ConditionFalse,
+				Reason:             hyperv1.NotEnabledOnRunningClusterReason,
+				ObservedGeneration: hc.Generation,
+				Message:            "spec.configuration.apiServer.encryption.type is aescbc but it was set on a cluster that has already served the API server; encryption was not enabled automatically because doing so would rewrite existing etcd data. To enable encryption on a running cluster, configure spec.secretEncryption explicitly.",
+			})
+			return nil
+		}
+	}
+
+	if err := r.ensureAESCBCEncryptionKey(ctx, hc, createOrUpdate, logger); err != nil {
+		return fmt.Errorf("apiServer encryption config: %w", err)
+	}
+	meta.SetStatusCondition(&hc.Status.Conditions, metav1.Condition{
+		Type:               string(hyperv1.APIServerEncryptionApplied),
+		Status:             metav1.ConditionTrue,
+		Reason:             hyperv1.AESCBCEncryptionEnabledReason,
+		ObservedGeneration: hc.Generation,
+		Message:            "AESCBC etcd encryption was enabled from spec.configuration.apiServer.encryption.type.",
+	})
+	return nil
+}
+
+// ensureAESCBCEncryptionKey generates a 32-byte AESCBC etcd encryption key and populates
+// spec.secretEncryption when encryption is unconfigured or only partially configured
+// (type aescbc but with a nil AESCBC block or empty activeKey name). It is idempotent:
+// an existing key is never regenerated. This logic is shared by the apiServer encryption
+// reconciliation and the KubeVirt platform defaults so the two cannot diverge.
+func (r *HostedClusterReconciler) ensureAESCBCEncryptionKey(ctx context.Context, hc *hyperv1.HostedCluster, createOrUpdate upsert.CreateOrUpdateFN, logger logr.Logger) error {
+	if hc.Spec.SecretEncryption != nil && len(hc.Spec.SecretEncryption.Type) > 0 &&
+		!(hc.Spec.SecretEncryption.Type == hyperv1.AESCBC &&
+			(hc.Spec.SecretEncryption.AESCBC == nil || len(hc.Spec.SecretEncryption.AESCBC.ActiveKey.Name) == 0)) {
+		return nil
+	}
+
+	logger.Info("no etcd encryption key configuration found; auto-generating", "hostedCluster", client.ObjectKeyFromObject(hc))
+	etcdEncSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: hc.Namespace,
+			Name:      hc.Name + etcdEncKeyPostfix,
+		},
+	}
+
+	_, err := createOrUpdate(ctx, r.Client, etcdEncSec, func() error {
+		// don't override existing key just in case something weird happened
+		if _, exists := etcdEncSec.Data[hyperv1.AESCBCKeySecretKey]; exists {
+			return nil
+		}
+
+		generatedKey := make([]byte, 32)
+		if _, err := rand.Read(generatedKey); err != nil {
+			return fmt.Errorf("failed to generate the etcd encryption key: %w", err)
+		}
+
+		if etcdEncSec.Data == nil {
+			etcdEncSec.Data = map[string][]byte{}
+		}
+		etcdEncSec.Data[hyperv1.AESCBCKeySecretKey] = generatedKey
+		etcdEncSec.Type = corev1.SecretTypeOpaque
+
+		ownerRef := config.OwnerRefFrom(hc)
+		ownerRef.ApplyTo(etcdEncSec)
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create ETCD SecretEncryption key: %w", err)
+	}
+
+	// Preserve any existing AESCBC block (e.g. a configured BackupKey needed to decrypt older
+	// secrets during key rotation) and only fill in the missing active key reference. Only when
+	// there is no AESCBC block to complete do we create a fresh one.
+	if hc.Spec.SecretEncryption != nil && hc.Spec.SecretEncryption.AESCBC != nil {
+		hc.Spec.SecretEncryption.Type = hyperv1.AESCBC
+		hc.Spec.SecretEncryption.AESCBC.ActiveKey = corev1.LocalObjectReference{Name: etcdEncSec.Name}
+	} else {
+		hc.Spec.SecretEncryption = &hyperv1.SecretEncryptionSpec{
+			Type: hyperv1.AESCBC,
+			AESCBC: &hyperv1.AESCBCSpec{
+				ActiveKey: corev1.LocalObjectReference{
+					Name: etcdEncSec.Name,
+				},
+			},
+		}
+	}
 	return nil
 }
 
