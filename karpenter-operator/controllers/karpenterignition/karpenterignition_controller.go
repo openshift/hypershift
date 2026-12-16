@@ -411,12 +411,27 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 			np.Status.Version = nodeClassVersion
 		}
 
-		// The config version annotation and status.version are written separately. When the
-		// recorded hash already matches the current target, an earlier reconcile recorded it
-		// but failed before updating status.version. Treat the target's version as recorded,
-		// so the token does not clean up the target's own secrets as outdated.
-		if currentConfigVersion == token.Hash() {
-			np.Status.Version = cg.Version()
+		// The config version annotation and status.version are written separately, so
+		// status.version lags when a status write fails after the annotation is recorded.
+		// The recorded target's token Secret stores the release version it was generated for.
+		// When that matches the current version, only status.version lags. Seed the current
+		// version so the token does not treat the recorded target's Secrets as outdated, even
+		// if management-side content has since changed the full hash. A genuine upgrade still
+		// differs from the recorded version. Without the rollout annotation, the token's
+		// migration path already skips cleanup of the recorded Secrets.
+		if currentRolloutConfig != "" && np.Status.Version != cg.Version() {
+			recordedTokenSecret := &corev1.Secret{}
+			recordedTokenSecretKey := client.ObjectKey{
+				Namespace: hcp.Namespace,
+				Name:      fmt.Sprintf("%s-%s-%s", nodepool.TokenSecretPrefix, np.Name, currentConfigVersion),
+			}
+			if err := r.ManagementClient.Get(ctx, recordedTokenSecretKey, recordedTokenSecret); err != nil {
+				if !apierrors.IsNotFound(err) {
+					return fmt.Errorf("failed to get recorded token secret: %w", err)
+				}
+			} else if string(recordedTokenSecret.Data[nodepool.TokenSecretReleaseVersionKey]) == cg.Version() {
+				np.Status.Version = cg.Version()
+			}
 		}
 	}
 
