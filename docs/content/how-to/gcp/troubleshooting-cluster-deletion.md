@@ -26,7 +26,7 @@ Skipping GCP PSC cleanup, GCP resources may be leaked; continuing deletion
   dnsZones=... project=... region=... forwardingRule=... address=...
 ```
 
-The 10-minute deadline is refreshed while cleanup makes progress, and a controller that starts deleting late (for example, after a restart) gets a fresh window. If the forwarding rule deletion is still `PENDING`, the reserved IP may not have been attempted when the deadline fires.
+The 10-minute deadline is refreshed only when a cleanup step actually advances (for example, the forwarding rule or reserved IP is deleted). Retries that find those resources already gone while DNS cleanup keeps failing do not extend it. A controller that starts deleting late (for example, after a restart) gets a fresh window. If the forwarding rule deletion is still `PENDING`, the reserved IP may not have been attempted when the deadline fires.
 
 ## Symptoms
 
@@ -84,18 +84,36 @@ Only remove finalizers after confirming that the GCP resources are gone. Removin
      --filter='name=<zone-name>'
    ```
 
-3. Remove the PSC finalizers, preserving any unrelated finalizers:
+3. Remove the CPO finalizer (`hypershift.openshift.io/gcp-psc-customer`), preserving any other finalizers. Leave the HO finalizer in place for now:
 
    ```bash
    FINALIZERS=$(oc get gcpprivateserviceconnect -n "$HCP_NAMESPACE" <psc-name> -o json \
-     | jq -c '.metadata.finalizers - ["hypershift.openshift.io/gcp-psc-customer","hypershift.openshift.io/gcp-private-service-connect"]')
+     | jq -c '.metadata.finalizers - ["hypershift.openshift.io/gcp-psc-customer"]')
    oc patch gcpprivateserviceconnect -n "$HCP_NAMESPACE" <psc-name> --type=merge \
      -p "{\"metadata\":{\"finalizers\":${FINALIZERS}}}"
    ```
 
-   Clear the HO finalizer (`hypershift.openshift.io/gcp-private-service-connect`) only after confirming that the service attachment is gone from the management project. Otherwise the HO cannot finish its own cleanup.
+4. Before touching the HO finalizer (`hypershift.openshift.io/gcp-private-service-connect`), confirm that the service attachment is gone from the **management** project. The attachment's project, region, and name are in `status.serviceAttachmentURI`, in the format `projects/{project}/regions/{region}/serviceAttachments/{name}`:
 
-4. If the `HostedControlPlane` still has `hypershift.openshift.io/gcp-psc-cleanup`, remove it, preserving the other finalizers:
+   ```bash
+   oc get gcpprivateserviceconnect -n "$HCP_NAMESPACE" <psc-name> \
+     -o jsonpath='{.status.serviceAttachmentURI}{"\n"}'
+   gcloud compute service-attachments describe \
+     --project=<management-project> --region=<region> <serviceAttachmentName>
+   ```
+
+   The command should report that the resource was not found. If the service attachment still exists, do not clear the HO finalizer. Otherwise the attachment is orphaned and the HO can no longer clean it up. Let the HO finish its own cleanup, or delete the attachment, and then continue.
+
+5. Remove the HO finalizer, preserving any other finalizers:
+
+   ```bash
+   FINALIZERS=$(oc get gcpprivateserviceconnect -n "$HCP_NAMESPACE" <psc-name> -o json \
+     | jq -c '.metadata.finalizers - ["hypershift.openshift.io/gcp-private-service-connect"]')
+   oc patch gcpprivateserviceconnect -n "$HCP_NAMESPACE" <psc-name> --type=merge \
+     -p "{\"metadata\":{\"finalizers\":${FINALIZERS}}}"
+   ```
+
+6. If the `HostedControlPlane` still has `hypershift.openshift.io/gcp-psc-cleanup`, remove it, preserving the other finalizers:
 
    ```bash
    FINALIZERS=$(oc get hostedcontrolplane -n "$HCP_NAMESPACE" <hcp-name> -o json \
