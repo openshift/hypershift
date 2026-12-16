@@ -80,12 +80,17 @@ const (
 	// owner: @jparrill
 	// alpha: v0.1.84
 	KubeletHAProxyRouting featuregate.Feature = "KubeletHAProxyRouting"
-	// IgnitionPayloadSystem gates the re-architected ignition system. In this phase, enabling it
-	// (through the TechPreviewNoUpgrade feature set) only installs the IgnitionPayload CRD —
-	// nothing consumes the gate at runtime yet. Later phases wire it up so the HO deploys the
-	// split ignition-payload-controller + ignition-payload-server (+ proxy) from the HO image and
-	// switches the NodePool controller onto the IgnitionPayload path in place of the legacy
-	// ignition-server. Fleet-wide selector (no per-HostedCluster opt-in).
+	// IgnitionPayloadSystem gates the re-architected ignition system: when enabled, the HO deploys
+	// the split ignition generator + serving tier from the HO image and the NodePool controller takes
+	// the IgnitionPayload path in place of the legacy ignition-server. Fleet-wide selector (no
+	// per-HostedCluster opt-in).
+	//
+	// It is not enabled in any feature set yet. The control-plane-operator stands its own ignition
+	// components down under its own IgnitionPayloadSystem gate, which is also not enabled in any
+	// feature set, and the CPO only inherits the feature-set name (not per-gate overrides). Enabling
+	// the HO gate on its own would have the HO and the CPO both reconcile the same-named ignition
+	// components, so both gates are enabled together in a later change. The IgnitionPayload CRD
+	// install is gated separately (by the TechPreviewNoUpgrade feature-gate payloads) and is unaffected.
 	// owner: @muraee
 	// alpha: v0.1.84
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
@@ -119,7 +124,7 @@ var (
 	deterministicLBIPFeature                    = featuregates.NewFeature(DeterministicLBIP, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	awsManagedDNSFeature                        = featuregates.NewFeature(AWSManagedDNS, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	kubeletHAProxyRoutingFeature                = featuregates.NewFeature(KubeletHAProxyRouting, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	ignitionPayloadSystemFeature                = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	ignitionPayloadSystemFeature                = featuregates.NewFeature(IgnitionPayloadSystem)
 	configurablePKIFeature                      = featuregates.NewFeature(ConfigurablePKI, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	hostedClusterAutoscalerConfigurationFeature = featuregates.NewFeature(HostedClusterAutoscalerConfiguration, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
