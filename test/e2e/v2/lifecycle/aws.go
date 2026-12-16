@@ -484,6 +484,22 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 						Variant:     "upgrade",
 						LabelFilter: "control-plane-upgrade",
 					},
+					// Runs straight after the upgrade, before the steps below
+					// perturb the control plane, because the upgrade
+					// compatibility specs assert that nothing rolls the
+					// kube-apiserver once the upgrade has settled. This
+					// variant is HighlyAvailable, so its rollout spec covers
+					// the HighlyAvailable half of the rollout criterion while
+					// the public variant covers SingleReplica. Only the
+					// upgrade label is selected: hosted-cluster-event-ttl
+					// already runs on public, and Ginkgo randomizes top-level
+					// containers, so selecting both here would let its
+					// kube-apiserver rollouts land before these assertions.
+					{
+						Name:        "post-upgrade-event-ttl",
+						Variant:     "upgrade",
+						LabelFilter: "hosted-cluster-event-ttl-upgrade",
+					},
 					{
 						Name:        "post-upgrade-health",
 						Variant:     "upgrade",
