@@ -634,8 +634,8 @@ github.com/docker/go-metrics
 # github.com/docker/libtrust v0.0.0-20160708172513-aabc10ec26b7
 ## explicit
 github.com/docker/libtrust
-# github.com/elazarl/goproxy v1.8.5
-## explicit; go 1.23.0
+# github.com/elazarl/goproxy v1.9.5
+## explicit; go 1.25.0
 github.com/elazarl/goproxy
 github.com/elazarl/goproxy/internal/http1parser
 github.com/elazarl/goproxy/internal/signer
