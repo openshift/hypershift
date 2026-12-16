@@ -2925,6 +2925,103 @@ func TestReconcileDelete(t *testing.T) {
 		assert.True(t, strings.HasSuffix(deletes[1], "/projects/customer-project/regions/us-central1/addresses/test-service-attachment-ip"),
 			"reserved IP should be deleted after the forwarding rule, got %q", deletes[1])
 	})
+
+	t.Run("When both compute resources are already gone, it should complete without reporting progress", func(t *testing.T) {
+		t.Parallel()
+
+		psc := newTestGCPPSC("test-psc", "test-ns", true)
+		svc, err := absentGCPResourcesClientFactory(t)(t.Context())
+		require.NoError(t, err)
+
+		r := &GCPPrivateServiceConnectReconciler{
+			gcpClientBuilder: gcpClientBuilder{initialized: true, customerProject: "customer-project", region: "us-central1"},
+		}
+
+		completed, progressed, err := r.deletePSCComputeResources(t.Context(), psc, svc, testr.New(t))
+		require.NoError(t, err)
+		assert.True(t, completed)
+		assert.False(t, progressed, "a 404 on both deletes means nothing advanced on this attempt")
+	})
+
+	t.Run("When the compute resources are deleted during this attempt, it should report progress", func(t *testing.T) {
+		t.Parallel()
+
+		psc := newTestGCPPSC("test-psc", "test-ns", true)
+		svc, err := successfulGCPClientFactory(t)(t.Context())
+		require.NoError(t, err)
+
+		r := &GCPPrivateServiceConnectReconciler{
+			gcpClientBuilder: gcpClientBuilder{initialized: true, customerProject: "customer-project", region: "us-central1"},
+		}
+
+		completed, progressed, err := r.deletePSCComputeResources(t.Context(), psc, svc, testr.New(t))
+		require.NoError(t, err)
+		assert.True(t, completed)
+		assert.True(t, progressed)
+	})
+
+	t.Run("When DNS cleanup keeps failing and both compute resources are already gone, it should not report progress", func(t *testing.T) {
+		t.Parallel()
+
+		scheme := newGCPPSCTestScheme(t)
+		psc := newTestGCPPSC("test-psc", "test-ns", true)
+		psc.Status.DNSZones = []hyperv1.DNSZoneStatus{{Name: "recorded-zone"}}
+		hcp := newTestGCPHCP("test-hcp", "test-ns")
+		svc, err := absentGCPResourcesClientFactory(t)(t.Context())
+		require.NoError(t, err)
+
+		r := &GCPPrivateServiceConnectReconciler{
+			Client:           fake.NewClientBuilder().WithScheme(scheme).WithObjects(psc, hcp).Build(),
+			gcpClientBuilder: gcpClientBuilder{initialized: true, customerProject: "customer-project", region: "us-central1"},
+			dnsClientFactory: func(context.Context) (*dns.Service, error) {
+				return nil, errors.New("cloud DNS unavailable")
+			},
+		}
+
+		completed, progressed, err := r.reconcileDelete(t.Context(), psc, hcp, svc, testr.New(t))
+		require.ErrorContains(t, err, "cloud DNS unavailable")
+		assert.False(t, completed)
+		assert.False(t, progressed, "no cleanup phase advanced, so the deadline must not be refreshed")
+	})
+}
+
+func TestCleanupPSCOrSkipPersistentDNSFailure(t *testing.T) {
+	t.Parallel()
+
+	scheme := newGCPPSCTestScheme(t)
+	psc := newTestGCPPSC("test-psc", "test-ns", true)
+	psc.Status.DNSZones = []hyperv1.DNSZoneStatus{{Name: "recorded-zone"}}
+	hcp := newTestGCPHCP("test-hcp", "test-ns")
+
+	r := &GCPPrivateServiceConnectReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(psc, hcp).Build(),
+		gcpClientBuilder: gcpClientBuilder{
+			initialized:     true,
+			customerProject: "customer-project",
+			region:          "us-central1",
+			newClient:       absentGCPResourcesClientFactory(t),
+		},
+		dnsClientFactory: func(context.Context) (*dns.Service, error) {
+			return nil, errors.New("cloud DNS unavailable")
+		},
+	}
+	deletionStart := &metav1.Time{Time: time.Now().Add(-2 * pscCleanupDeletionTimeout)}
+
+	// First attempt in this process gets a fresh window, so cleanup keeps retrying.
+	_, err, done := r.cleanupPSCOrSkip(t.Context(), psc, hcp, deletionStart, testr.New(t))
+	require.ErrorContains(t, err, "cloud DNS unavailable")
+	require.False(t, done, "a fresh window must retain the finalizers")
+
+	// Age the recorded activity past the timeout to simulate the window elapsing across
+	// reconciles. The compute deletes keep returning 404 (already gone), which must not
+	// count as progress and refresh the deadline.
+	r.cleanupLastActivityMu.Lock()
+	r.cleanupLastActivity[psc.UID] = time.Now().Add(-pscCleanupDeletionTimeout - time.Minute)
+	r.cleanupLastActivityMu.Unlock()
+
+	_, err, done = r.cleanupPSCOrSkip(t.Context(), psc, hcp, deletionStart, testr.New(t))
+	require.NoError(t, err)
+	assert.True(t, done, "persistent DNS failure with already-absent compute resources must still hit the cleanup deadline")
 }
 
 func TestDnsZonesToDelete(t *testing.T) {
@@ -3297,6 +3394,27 @@ func recordingGCPClientFactory(t *testing.T, recorded *[]string, ipDeleteStatus 
 		return &http.Response{
 			Status:        fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
 			StatusCode:    statusCode,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+			Request:       r,
+		}, nil
+	})}
+	service, err := compute.NewService(t.Context(), option.WithHTTPClient(httpClient), option.WithoutAuthentication())
+	require.NoError(t, err)
+	return func(context.Context) (*compute.Service, error) { return service, nil }
+}
+
+// absentGCPResourcesClientFactory returns a compute client for which every resource is
+// already gone: deletes and gets both return 404, as when the endpoint and IP were removed
+// by an earlier reconcile or out of band.
+func absentGCPResourcesClientFactory(t *testing.T) func(context.Context) (*compute.Service, error) {
+	t.Helper()
+	httpClient := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"error":{"code":404,"message":"not found"}}`
+		return &http.Response{
+			Status:        "404 Not Found",
+			StatusCode:    http.StatusNotFound,
 			Header:        http.Header{"Content-Type": []string{"application/json"}},
 			Body:          io.NopCloser(strings.NewReader(body)),
 			ContentLength: int64(len(body)),

@@ -1513,8 +1513,9 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context
 
 // deletePSCComputeResources deletes the PSC endpoint (forwarding rule) and then its reserved
 // IP. It returns completed=true only once both are confirmed deleted. progressed reports
-// that the endpoint became gone during this attempt, so a slow but advancing cleanup does
-// not exhaust the deletion deadline before the IP delete is attempted.
+// that the endpoint or the IP actually transitioned to gone during this attempt (a 404 on
+// delete means it was already gone and is not progress), so a slow but advancing cleanup
+// does not exhaust the deletion deadline before the IP delete is attempted.
 func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect, customerGCPClient *compute.Service, log logr.Logger) (completed bool, progressed bool, err error) {
 	customerProject := r.gcpClientBuilder.customerProject
 	region := r.gcpClientBuilder.region
@@ -1599,9 +1600,13 @@ func (r *GCPPrivateServiceConnectReconciler) deletePSCComputeResources(ctx conte
 			return false, progressed, fmt.Errorf("failed to verify IP address deletion: %w", err)
 		}
 		log.Info("Reserved IP address deleted", "name", ipName)
+		progressed = true
 	}
 
-	return true, true, nil // Both resources confirmed deleted
+	// Both resources are confirmed gone. progressed stays false when both were already
+	// absent (404 on both deletes): nothing advanced on this attempt, so a caller that is
+	// still failing for another reason (for example DNS) must not have its deadline refreshed.
+	return true, progressed, nil
 }
 
 // Helper functions for resource naming and URL construction
