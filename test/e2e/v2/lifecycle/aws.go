@@ -92,6 +92,8 @@ func (a *AWSPlatformConfig) DefaultBaseDomain() string {
 //   - registry-overrides: public-only with one worker, trusting the CA of the
 //     mirror the CI job set up for the HyperShift operator
 //     --registry-overrides; requires E2E_REGISTRY_OVERRIDES.
+//   - reg-overrides-upgrade: registry-overrides starting on n1Image (short
+//     name: the infra ID and its IAM role names must fit in 64 characters).
 //
 // Environment inputs:
 //   - EXTRA_ARGS:                       whitespace-split, appended to every variant.
@@ -283,6 +285,24 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 			RequiredEnv:             []string{"E2E_REGISTRY_OVERRIDES"},
 			DestroyArgs:             destroyArgs,
 			InitialNodePoolReplicas: &oneInitialReplica,
+			CreateArgs: clusterArgs(
+				"--public-only",
+				"--additional-trust-bundle="+filepath.Join(a.sharedDir, "mirror-registry-ho-ca.crt"),
+			),
+		},
+		{
+			// registry-overrides, starting on n1Image to be upgraded to
+			// releaseImage under the overrides (the job mirrors both). Like
+			// upgrade, it has no TechPreviewNoUpgrade feature set, which would
+			// block the upgrade. The name is short because create-guests uses
+			// it with a 10-character suffix as the infra ID, which prefixes
+			// IAM role names (64 characters at most), for example
+			// <infra-id>-cloud-network-config-controller.
+			Variant:                 "reg-overrides-upgrade",
+			RequiredEnv:             []string{"E2E_REGISTRY_OVERRIDES"},
+			DestroyArgs:             destroyArgs,
+			InitialNodePoolReplicas: &oneInitialReplica,
+			ReleaseImage:            n1Image,
 			CreateArgs: clusterArgs(
 				"--public-only",
 				"--additional-trust-bundle="+filepath.Join(a.sharedDir, "mirror-registry-ho-ca.crt"),
