@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -945,5 +946,233 @@ func TestReconcileTotalClientCA_SequentialRotation(t *testing.T) {
 
 	if countCertsInPEM(bundleAfterC) != 4 {
 		t.Errorf("expected 4 certs after sequential rotation, got %d: %v", countCertsInPEM(bundleAfterC), cnsAfterC)
+	}
+}
+
+func TestReconcileCASecretMirror(t *testing.T) {
+	now := time.Now()
+	rootCA := string(mustGenerateCA(t, "root-ca", now.Add(-time.Hour), now.Add(time.Hour)))
+	ingressCA := string(mustGenerateCA(t, "ingress-ca", now.Add(-time.Hour), now.Add(time.Hour)))
+	etcdCA := string(mustGenerateCA(t, "etcd-ca", now.Add(-time.Hour), now.Add(time.Hour)))
+	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: []byte("not-a-real-key")}))
+	// A BEGIN line with no END line is not a valid block, so pem.Decode skips
+	// it and returns the next valid block instead of reporting an error.
+	malformedKeyBlock := "-----BEGIN PRIVATE KEY-----\nbm90LWEtcmVhbC1rZXk=\n"
+	notACertificate := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not-a-certificate")}))
+	certificateWithHeaders := string(pem.EncodeToMemory(&pem.Block{
+		Type:    "CERTIFICATE",
+		Headers: map[string]string{"Proc-Type": "4,ENCRYPTED"},
+		Bytes:   []byte("not-a-certificate"),
+	}))
+
+	configMapWith := func(name, bundle string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"},
+			Data:       map[string]string{certs.CASignerCertMapKey: bundle},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		configMap   *corev1.ConfigMap
+		secret      *corev1.Secret
+		expectError string
+		expected    map[string][]byte
+	}{
+		{
+			name:      "When the CA ConfigMap has a ca.crt bundle, it should mirror it into the Secret",
+			configMap: configMapWith("root-ca", rootCA),
+			secret:    &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expected:  map[string][]byte{certs.CASignerCertMapKey: []byte(rootCA)},
+		},
+		{
+			name:      "When the ca.crt bundle holds several certificates, it should mirror them byte for byte",
+			configMap: configMapWith("root-ca", rootCA+ingressCA),
+			secret:    &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expected:  map[string][]byte{certs.CASignerCertMapKey: []byte(rootCA + ingressCA)},
+		},
+		{
+			name:      "When the Secret already has data, it should replace it with the mirrored CA",
+			configMap: configMapWith("etcd-ca", etcdCA),
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "etcd-ca-cert", Namespace: "test"},
+				Data:       map[string][]byte{"stale-key": []byte("stale")},
+			},
+			expected: map[string][]byte{certs.CASignerCertMapKey: []byte(etcdCA)},
+		},
+		{
+			name: "When the CA ConfigMap has no ca.crt key, it should return an error",
+			configMap: &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: "test"},
+			},
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "has no \"ca.crt\" value to mirror",
+		},
+		{
+			name:        "When the ca.crt value is empty, it should return an error",
+			configMap:   configMapWith("root-ca", ""),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "has no \"ca.crt\" value to mirror",
+		},
+		{
+			name:        "When the bundle holds a private key block next to a certificate, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", rootCA+privateKey),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a CERTIFICATE block",
+		},
+		{
+			name:        "When the bundle is only a private key, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", privateKey),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a CERTIFICATE block",
+		},
+		{
+			name:        "When the bundle is not PEM, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", "root-ca-pem"),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a PEM certificate block",
+		},
+		{
+			name:        "When data follows the last certificate, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", rootCA+"trailing data"),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a PEM certificate block",
+		},
+		{
+			name:        "When data precedes the first certificate, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", "leading data\n"+rootCA),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a PEM certificate block",
+		},
+		{
+			name:        "When data sits between two certificates, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", rootCA+"data between certificates\n"+ingressCA),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a PEM certificate block",
+		},
+		{
+			name:        "When a malformed block that pem.Decode would skip precedes a certificate, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", malformedKeyBlock+rootCA),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a PEM certificate block",
+		},
+		{
+			name:        "When a malformed block that pem.Decode would skip sits between certificates, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", rootCA+malformedKeyBlock+ingressCA),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a PEM certificate block",
+		},
+		{
+			name:        "When a CERTIFICATE block does not hold an X.509 certificate, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", rootCA+notACertificate),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "not a valid X.509 certificate",
+		},
+		{
+			name:        "When a CERTIFICATE block carries PEM headers, it should refuse to mirror it",
+			configMap:   configMapWith("root-ca", certificateWithHeaders),
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expectError: "with headers",
+		},
+		{
+			name:      "When whitespace separates the certificates, it should mirror the bundle byte for byte",
+			configMap: configMapWith("root-ca", rootCA+"\n\n"+ingressCA+"\n"),
+			secret:    &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca-cert", Namespace: "test"}},
+			expected:  map[string][]byte{certs.CASignerCertMapKey: []byte(rootCA + "\n\n" + ingressCA + "\n")},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ReconcileCASecretMirror(tc.secret, tc.configMap, newOwnerRef())
+			if tc.expectError != "" {
+				if err == nil {
+					t.Fatal("expected an error, got nil")
+				}
+				if !strings.Contains(err.Error(), tc.expectError) {
+					t.Errorf("expected error containing %q, got %q", tc.expectError, err.Error())
+				}
+				if len(tc.secret.Data) != 0 {
+					t.Errorf("expected a refused mirror to leave the Secret data untouched, got %v", tc.secret.Data)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.secret.Type != corev1.SecretTypeOpaque {
+				t.Errorf("expected Secret type %q, got %q", corev1.SecretTypeOpaque, tc.secret.Type)
+			}
+			if len(tc.secret.Data) != len(tc.expected) {
+				t.Fatalf("expected Secret data %v, got %v", tc.expected, tc.secret.Data)
+			}
+			for key, value := range tc.expected {
+				if string(tc.secret.Data[key]) != string(value) {
+					t.Errorf("expected Secret key %q to be %q, got %q", key, value, tc.secret.Data[key])
+				}
+			}
+			if len(tc.secret.OwnerReferences) != 1 || tc.secret.OwnerReferences[0].Name != "test" {
+				t.Errorf("expected the owner reference to be applied, got %+v", tc.secret.OwnerReferences)
+			}
+		})
+	}
+}
+
+// TestValidateCAMirrorSource pins the guarantee in
+// requireOnlyCertificates: a rejected bundle never leaks its contents into the
+// error, even when Go's X.509 parser would quote them.
+func TestValidateCAMirrorSource(t *testing.T) {
+	const marker = "leak-marker"
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	// The parser quotes this URI SAN verbatim when it rejects the certificate.
+	badSAN := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "bad-san"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		URIs:         []*url.URL{{Scheme: "http", Opaque: marker + "\x7f bad"}},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, badSAN, badSAN, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+	if _, parseErr := x509.ParseCertificate(der); parseErr == nil || !strings.Contains(parseErr.Error(), marker) {
+		t.Fatalf("test precondition: expected the X.509 parser to quote the SAN, got %v", parseErr)
+	}
+
+	tests := []struct {
+		name   string
+		bundle string
+	}{
+		{
+			name:   "When a certificate has a malformed URI SAN, it should not quote the SAN",
+			bundle: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		},
+		{
+			name:   "When a block has an unexpected type, it should not quote the type",
+			bundle: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY " + marker, Bytes: []byte("not-a-real-key")})),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			configMap := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: "test"},
+				Data:       map[string]string{certs.CASignerCertMapKey: tc.bundle},
+			}
+			err := ValidateCAMirrorSource(configMap)
+			if err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if strings.Contains(err.Error(), marker) {
+				t.Errorf("error quotes the bundle contents: %q", err.Error())
+			}
+			if !strings.Contains(err.Error(), "test/root-ca") {
+				t.Errorf("expected the error to name the ConfigMap, got %q", err.Error())
+			}
+		})
 	}
 }
