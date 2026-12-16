@@ -21,16 +21,22 @@ import (
 
 	awskarpenterv1 "github.com/aws/karpenter-provider-aws/pkg/apis/v1"
 
+	"github.com/awslabs/operatorpkg/status"
+
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
@@ -994,6 +1000,103 @@ func TestReconcileStatus(t *testing.T) {
 			g.Expect(updated.Status.SecurityGroups).To(Equal(tc.expectedSecurityGroups))
 		})
 	}
+
+	t.Run("When the ignition controller updated status after the NodeClass was read, it should keep the ignition conditions and recompute Ready", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+
+		scheme := runtime.NewScheme()
+		g.Expect(hyperkarpenterv1.AddToScheme(scheme)).To(Succeed())
+
+		openshiftNodeClass := &hyperkarpenterv1.OpenshiftEC2NodeClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-nodeclass", Generation: 1},
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(openshiftNodeClass).
+			WithStatusSubresource(openshiftNodeClass).
+			Build()
+
+		// Read the NodeClass the way the controller would read it from its cache.
+		stale := &hyperkarpenterv1.OpenshiftEC2NodeClass{}
+		g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(openshiftNodeClass), stale)).To(Succeed())
+
+		// The ignition controller then writes its conditions, which the stale copy does not have.
+		latest := stale.DeepCopy()
+		latest.Status.Conditions = []metav1.Condition{
+			{
+				Type:               hyperkarpenterv1.ConditionTypeVersionResolved,
+				Status:             metav1.ConditionTrue,
+				Reason:             hyperkarpenterv1.ConditionReasonVersionNotSpecified,
+				Message:            "No version specified, using control plane release image",
+				LastTransitionTime: metav1.Now(),
+			},
+			{
+				Type:               hyperkarpenterv1.ConditionTypeSupportedVersionSkew,
+				Status:             metav1.ConditionTrue,
+				Reason:             hyperkarpenterv1.ConditionReasonVersionNotSpecified,
+				Message:            "No version specified, nodes use the control plane release image",
+				LastTransitionTime: metav1.Now(),
+			},
+		}
+		g.Expect(fakeClient.Status().Update(ctx, latest)).To(Succeed())
+
+		ec2NodeClass := &awskarpenterv1.EC2NodeClass{
+			Status: awskarpenterv1.EC2NodeClassStatus{
+				Conditions: []status.Condition{
+					{Type: hyperkarpenterv1.ConditionTypeReady, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()},
+					{Type: "SubnetsReady", Status: metav1.ConditionTrue, Reason: "SubnetsReady", LastTransitionTime: metav1.Now()},
+				},
+			},
+		}
+		r := &EC2NodeClassReconciler{guestClient: fakeClient}
+		hcp := &hyperv1.HostedControlPlane{Spec: hyperv1.HostedControlPlaneSpec{InfraID: "test-infra"}}
+		g.Expect(r.reconcileStatus(ctx, ec2NodeClass, stale, hcp)).To(Succeed())
+
+		updated := &hyperkarpenterv1.OpenshiftEC2NodeClass{}
+		g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(openshiftNodeClass), updated)).To(Succeed())
+		g.Expect(meta.IsStatusConditionTrue(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeVersionResolved)).To(BeTrue())
+		g.Expect(meta.IsStatusConditionTrue(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeSupportedVersionSkew)).To(BeTrue())
+		g.Expect(meta.IsStatusConditionTrue(updated.Status.Conditions, "SubnetsReady")).To(BeTrue())
+		g.Expect(meta.IsStatusConditionTrue(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeReady)).To(BeTrue(),
+			"Ready should be computed from the re-read VersionResolved condition, not the stale copy")
+	})
+
+	t.Run("When status patches keep conflicting, it should return a conflict error after retrying", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := t.Context()
+
+		scheme := runtime.NewScheme()
+		g.Expect(hyperkarpenterv1.AddToScheme(scheme)).To(Succeed())
+
+		openshiftNodeClass := &hyperkarpenterv1.OpenshiftEC2NodeClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-nodeclass"},
+		}
+		patchAttempts := 0
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(openshiftNodeClass).
+			WithStatusSubresource(openshiftNodeClass).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patchAttempts++
+					return apierrors.NewConflict(schema.GroupResource{Group: hyperkarpenterv1.SchemeGroupVersion.Group, Resource: "openshiftec2nodeclasses"},
+						obj.GetName(), errors.New("the object has been modified"))
+				},
+			}).
+			Build()
+
+		ec2NodeClass := &awskarpenterv1.EC2NodeClass{
+			Status: awskarpenterv1.EC2NodeClassStatus{
+				Subnets: []awskarpenterv1.Subnet{{ID: "subnet-abc123", Zone: "us-east-1a", ZoneID: "use1-az1"}},
+			},
+		}
+		r := &EC2NodeClassReconciler{guestClient: fakeClient}
+		hcp := &hyperv1.HostedControlPlane{Spec: hyperv1.HostedControlPlaneSpec{InfraID: "test-infra"}}
+		err := r.reconcileStatus(ctx, ec2NodeClass, openshiftNodeClass, hcp)
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict error, got %v", err)
+		g.Expect(patchAttempts).To(Equal(retry.DefaultBackoff.Steps))
+	})
 }
 
 func TestReconcileStatusIdempotency(t *testing.T) {

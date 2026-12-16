@@ -31,10 +31,12 @@ import (
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1599,6 +1601,71 @@ func TestUpdateVersionStatus(t *testing.T) {
 			versionSkewCondition(nc.GetGeneration(), nc.Spec.Version, skewErr))
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(statusPatches).To(Equal(1), "unchanged conditions should not trigger another status patch")
+	})
+
+	t.Run("When the NodeClass controller updated status after the NodeClass was read, it should keep the NodeClass controller conditions", func(t *testing.T) {
+		g := NewWithT(t)
+		nc := newNodeClass("stale", "")
+		guestClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(nc).WithStatusSubresource(nc).Build()
+		r := &KarpenterIgnitionReconciler{
+			GuestClient:  guestClient,
+			NodeClassGVK: nc.GroupVersionKind(),
+		}
+		ctx := log.IntoContext(t.Context(), testr.New(t))
+
+		// Read the NodeClass the way the controller would read it from its cache.
+		stale := toNodeClass(t, nc)
+
+		// The NodeClass controller then writes its conditions, which the stale copy does not have.
+		latest := &hyperkarpenterv1.OpenshiftEC2NodeClass{}
+		g.Expect(guestClient.Get(ctx, client.ObjectKeyFromObject(nc), latest)).To(Succeed())
+		latest.Status.Conditions = []metav1.Condition{
+			{Type: hyperkarpenterv1.ConditionTypeReady, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()},
+			{Type: "SubnetsReady", Status: metav1.ConditionTrue, Reason: "SubnetsReady", LastTransitionTime: metav1.Now()},
+		}
+		g.Expect(guestClient.Status().Update(ctx, latest)).To(Succeed())
+
+		hcpImage := "quay.io/openshift-release-dev/ocp-release:4.17.0-x86_64"
+		g.Expect(r.updateVersionStatus(ctx, stale, hcpImage, "4.17.0",
+			versionResolvedCondition(nc.GetGeneration(), nc.Spec.Version, hcpImage, nil),
+			versionSkewCondition(nc.GetGeneration(), nc.Spec.Version, nil))).To(Succeed())
+
+		updated := &hyperkarpenterv1.OpenshiftEC2NodeClass{}
+		g.Expect(guestClient.Get(ctx, client.ObjectKeyFromObject(nc), updated)).To(Succeed())
+		g.Expect(findCondition(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeReady)).NotTo(BeNil())
+		g.Expect(findCondition(updated.Status.Conditions, "SubnetsReady")).NotTo(BeNil())
+		g.Expect(findCondition(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeVersionResolved)).NotTo(BeNil())
+		g.Expect(findCondition(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeSupportedVersionSkew)).NotTo(BeNil())
+		g.Expect(updated.Status.ReleaseImage).To(Equal(hcpImage))
+		g.Expect(updated.Status.Version).To(Equal("4.17.0"))
+	})
+
+	t.Run("When status patches keep conflicting, it should return a conflict error after retrying", func(t *testing.T) {
+		g := NewWithT(t)
+		nc := newNodeClass("conflict", "")
+		patchAttempts := 0
+		guestClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(nc).WithStatusSubresource(nc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patchAttempts++
+					return apierrors.NewConflict(schema.GroupResource{Group: hyperkarpenterv1.SchemeGroupVersion.Group, Resource: "openshiftec2nodeclasses"},
+						obj.GetName(), fmt.Errorf("the object has been modified"))
+				},
+			}).
+			Build()
+		r := &KarpenterIgnitionReconciler{
+			GuestClient:  guestClient,
+			NodeClassGVK: nc.GroupVersionKind(),
+		}
+		ctx := log.IntoContext(t.Context(), testr.New(t))
+
+		hcpImage := "quay.io/openshift-release-dev/ocp-release:4.17.0-x86_64"
+		err := r.updateVersionStatus(ctx, toNodeClass(t, nc), hcpImage, "4.17.0",
+			versionResolvedCondition(nc.GetGeneration(), nc.Spec.Version, hcpImage, nil))
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict error, got %v", err)
+		g.Expect(patchAttempts).To(Equal(retry.DefaultBackoff.Steps))
 	})
 }
 

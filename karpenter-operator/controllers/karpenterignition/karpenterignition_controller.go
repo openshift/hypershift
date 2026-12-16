@@ -19,6 +19,7 @@ import (
 	karpenterutil "github.com/openshift/hypershift/support/karpenter"
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/releaseinfo"
+	"github.com/openshift/hypershift/support/statuspatching"
 	"github.com/openshift/hypershift/support/supportedversion"
 	"github.com/openshift/hypershift/support/upsert"
 
@@ -213,6 +214,12 @@ func (r *KarpenterIgnitionReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if err := r.updateVersionStatus(ctx, nodeClass, releaseImage, version,
 		versionResolvedCondition(generation, specVersion, releaseImage, nil),
 		versionSkewCondition(generation, specVersion, skewErr)); err != nil {
+		if apierrors.IsConflict(err) {
+			// Another writer kept updating the NodeClass while we retried. Its update
+			// will trigger another reconcile, so requeue quietly instead of reporting an error.
+			log.V(1).Info("Version status update conflicted, requeueing", "err", err.Error())
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("failed to update version status: %w", err)
 	}
 
@@ -872,6 +879,10 @@ func (r *KarpenterIgnitionReconciler) updateConfigVersionAnnotation(ctx context.
 
 // updateVersionStatus sets the resolved image and version and upserts the supplied conditions
 // in a single status patch. It skips the patch when nothing changed.
+// The NodeClass controller writes other conditions to the same list, and a merge patch replaces
+// the whole list. statuspatching.PatchStatus patches with an optimistic lock, so a patch computed
+// from a stale copy fails instead of erasing the other controller's conditions. On conflict, it
+// re-reads the NodeClass and the status is recomputed.
 func (r *KarpenterIgnitionReconciler) updateVersionStatus(
 	ctx context.Context,
 	nodeClass *nodeClass,
@@ -879,27 +890,27 @@ func (r *KarpenterIgnitionReconciler) updateVersionStatus(
 	resolvedVersion string,
 	conditions ...metav1.Condition,
 ) error {
-	original := nodeClass.object.DeepCopy()
-	current, err := nodeClass.status()
-	if err != nil {
-		return err
-	}
+	// PatchStatus re-reads into nodeClass.object before each call, so the status is
+	// recomputed from the latest copy on every attempt.
+	if err := statuspatching.PatchStatus(ctx, r.GuestClient, nodeClass.object, func() error {
+		current, err := nodeClass.status()
+		if err != nil {
+			return err
+		}
 
-	updated := current
-	updated.Conditions = slices.Clone(current.Conditions)
-	updated.ReleaseImage = resolvedImage
-	updated.Version = resolvedVersion
-	for _, condition := range conditions {
-		meta.SetStatusCondition(&updated.Conditions, condition)
-	}
-	if equality.Semantic.DeepEqual(current, updated) {
-		return nil
-	}
-
-	if err := nodeClass.setStatus(updated); err != nil {
-		return err
-	}
-	if err := r.GuestClient.Status().Patch(ctx, nodeClass.object, client.MergeFrom(original)); err != nil {
+		updated := current
+		updated.Conditions = slices.Clone(current.Conditions)
+		updated.ReleaseImage = resolvedImage
+		updated.Version = resolvedVersion
+		for _, condition := range conditions {
+			meta.SetStatusCondition(&updated.Conditions, condition)
+		}
+		// Leave the object untouched when nothing changed, so PatchStatus skips the patch.
+		if equality.Semantic.DeepEqual(current, updated) {
+			return nil
+		}
+		return nodeClass.setStatus(updated)
+	}); err != nil {
 		return fmt.Errorf("failed to update version status on NodeClass: %w", err)
 	}
 	return nil
