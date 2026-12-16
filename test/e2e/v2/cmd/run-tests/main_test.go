@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"os"
@@ -10,9 +11,21 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/test/e2e/v2/lifecycle"
+
+	configv1 "github.com/openshift/api/config/v1"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
+
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestComputeVariantResults(t *testing.T) {
@@ -320,4 +333,79 @@ func assertNoLifecycle(t *testing.T, tc junitTestCase) {
 			t.Errorf("unexpected lifecycle property %#v", property)
 		}
 	}
+}
+
+func TestDeferredRolloutWaiter(t *testing.T) {
+	t.Parallel()
+
+	t.Run("When RolloutPending is false, it should not construct a management client", func(t *testing.T) {
+		t.Parallel()
+		called := false
+		w := newDeferredRolloutWaiter(nil, t.TempDir())
+		w.newClientFn = func() (crclient.WithWatch, error) {
+			called = true
+			return nil, errors.New("should not be called")
+		}
+		if err := w.ensureReady(t.Context(), lifecycle.ClusterEntry{Variant: "public", Name: "public-1", Namespace: "clusters"}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if called {
+			t.Fatal("expected newClientFn not to be called for non-pending cluster")
+		}
+	})
+
+	t.Run("When RolloutPending is true, it should wait once per variant, emit JUnit, and record install timing", func(t *testing.T) {
+		t.Parallel()
+		created := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		done := metav1.NewTime(created.Add(10 * time.Minute))
+		hc := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "upgrade-1", Namespace: "clusters", CreationTimestamp: created},
+			Status: hyperv1.HostedClusterStatus{
+				Version: &hyperv1.ClusterVersionStatus{
+					History: []configv1.UpdateHistory{{State: configv1.CompletedUpdate, Version: "5.1.0", CompletionTime: &done}},
+				},
+			},
+		}
+		cl := fake.NewClientBuilder().WithScheme(lifecycle.NewRolloutScheme()).WithObjects(hc).WithInterceptorFuncs(interceptor.Funcs{
+			Watch: func(ctx context.Context, c crclient.WithWatch, obj crclient.ObjectList, opts ...crclient.ListOption) (watch.Interface, error) {
+				if raw := (&crclient.ListOptions{}).ApplyOptions(opts).Raw; raw != nil && raw.SendInitialEvents != nil && *raw.SendInitialEvents {
+					return nil, errors.New("streaming lists are unsupported")
+				}
+				return c.Watch(ctx, obj, opts...)
+			},
+		}).Build()
+
+		var clientCalls atomic.Int32
+		dir := t.TempDir()
+		w := newDeferredRolloutWaiter(nil, dir)
+		w.waitTimeout = 5 * time.Second
+		w.guestClientFn = nil
+		w.providerLogFn = nil
+		w.newClientFn = func() (crclient.WithWatch, error) {
+			clientCalls.Add(1)
+			return cl, nil
+		}
+
+		entry := lifecycle.ClusterEntry{
+			Variant:        "upgrade",
+			Name:           "upgrade-1",
+			Namespace:      "clusters",
+			RolloutPending: true,
+		}
+		if err := w.ensureReady(t.Context(), entry); err != nil {
+			t.Fatalf("first ensureReady failed: %v", err)
+		}
+		if err := w.ensureReady(t.Context(), entry); err != nil {
+			t.Fatalf("second ensureReady failed: %v", err)
+		}
+		if clientCalls.Load() != 1 {
+			t.Fatalf("expected 1 management client creation, got %d", clientCalls.Load())
+		}
+		if _, err := os.Stat(filepath.Join(dir, "install-timing-upgrade-1.json")); err != nil {
+			t.Fatalf("expected install-timing artifact: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "junit_hosted_cluster_upgrade-1.xml")); err != nil {
+			t.Fatalf("expected rollout JUnit XML: %v", err)
+		}
+	})
 }

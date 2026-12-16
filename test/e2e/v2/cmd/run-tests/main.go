@@ -6,20 +6,25 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/openshift/hypershift/test/e2e/v2/lifecycle"
+
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
 	defaultTestBinary    = "bin/test-e2e-v2"
 	defaultVerbose       = "false"
 	defaultGinkgoTimeout = "3h"
+	defaultRolloutWait   = 45 * time.Minute
 )
 
 // testResult captures the outcome of a single test group execution.
@@ -27,6 +32,104 @@ type testResult struct {
 	name    string
 	variant string
 	err     error
+}
+
+type rolloutWaitState struct {
+	done chan struct{}
+	err  error
+}
+
+// deferredRolloutWaiter coordinates per-variant initial version rollout waits
+// for clusters whose create-guests rollout wait was deferred (RolloutPending=true).
+// Multiple sequential steps targeting the same variant share a single wait.
+type deferredRolloutWaiter struct {
+	platform      lifecycle.PlatformConfig
+	artifactDir   string
+	waitTimeout   time.Duration
+	newClientFn   func() (crclient.WithWatch, error)
+	guestClientFn lifecycle.GuestClientFunc
+	providerLogFn lifecycle.ProviderLogFunc
+
+	clientOnce sync.Once
+	client     crclient.WithWatch
+	clientErr  error
+
+	mu     sync.Mutex
+	states map[string]*rolloutWaitState
+}
+
+func newDeferredRolloutWaiter(platform lifecycle.PlatformConfig, artifactDir string) *deferredRolloutWaiter {
+	return &deferredRolloutWaiter{
+		platform:      platform,
+		artifactDir:   artifactDir,
+		waitTimeout:   defaultRolloutWait,
+		newClientFn:   lifecycle.NewMgmtClient,
+		guestClientFn: lifecycle.DefaultGuestClient,
+		providerLogFn: lifecycle.DefaultSaveProviderLogs,
+		states:        make(map[string]*rolloutWaitState),
+	}
+}
+
+func (w *deferredRolloutWaiter) ensureReady(ctx context.Context, entry lifecycle.ClusterEntry) error {
+	if w == nil || !entry.RolloutPending {
+		return nil
+	}
+
+	w.mu.Lock()
+	state, exists := w.states[entry.Variant]
+	if !exists {
+		state = &rolloutWaitState{done: make(chan struct{})}
+		w.states[entry.Variant] = state
+	}
+	w.mu.Unlock()
+
+	if exists {
+		select {
+		case <-state.done:
+			return state.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	defer close(state.done)
+	state.err = w.waitCluster(ctx, entry)
+	return state.err
+}
+
+func (w *deferredRolloutWaiter) waitCluster(ctx context.Context, entry lifecycle.ClusterEntry) error {
+	w.clientOnce.Do(func() {
+		w.client, w.clientErr = w.newClientFn()
+	})
+	if w.clientErr != nil {
+		return fmt.Errorf("creating management cluster client for deferred rollout wait (%s): %w", entry.Variant, w.clientErr)
+	}
+
+	log.Printf("Waiting for deferred initial version rollout on %s (%s) before starting tests...", entry.Name, entry.Variant)
+	err := lifecycle.WaitForSingleClusterVersionRollout(ctx, w.client, lifecycle.RolloutWaitOptions{
+		Namespace:     entry.Namespace,
+		Name:          entry.Name,
+		Variant:       entry.Variant,
+		ArtifactDir:   w.artifactDir,
+		WaitTimeout:   w.waitTimeout,
+		GuestClientFn: w.guestClientFn,
+		ProviderLogFn: w.providerLogFn,
+	})
+	if err != nil {
+		log.Printf("ERROR: deferred version rollout failed for %s (%s): %v", entry.Name, entry.Variant, err)
+		lifecycle.EmitRolloutJUnitFailure(ctx, w.client, w.artifactDir, entry.Namespace, entry.Name, entry.Variant)
+		return fmt.Errorf("deferred version rollout for %s (%s): %w", entry.Name, entry.Variant, err)
+	}
+
+	log.Printf("Deferred version rollout completed for %s (%s)", entry.Name, entry.Variant)
+	lifecycle.EmitRolloutJUnitSuccess(w.artifactDir, entry.Name, entry.Variant)
+
+	if perCluster, ok := w.platform.(lifecycle.PerClusterPostVersionRolloutPlatform); ok {
+		if err := perCluster.PostVersionRolloutCluster(ctx, w.client, entry.Namespace, entry.Variant, entry.Name); err != nil {
+			return fmt.Errorf("platform post-version-rollout hook (%s): %w", entry.Variant, err)
+		}
+	}
+	return nil
 }
 
 // computeVariantResults aggregates group-level outcomes into per-variant
@@ -119,6 +222,9 @@ func main() {
 		log.Fatalf("Cannot resolve test plan variants: %v", err)
 	}
 
+	ctx := context.Background()
+	rolloutWaiter := newDeferredRolloutWaiter(platform, artifactDir)
+
 	var (
 		mu      sync.Mutex
 		results []testResult
@@ -132,6 +238,13 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if err := rolloutWaiter.ensureReady(ctx, entry); err != nil {
+				mu.Lock()
+				results = append(results, testResult{name: g.Name, variant: g.Variant, err: err})
+				mu.Unlock()
+				log.Printf("%s skipped because deferred cluster rollout failed: %v", g.Name, err)
+				return
+			}
 			log.Printf("Running %s tests against %s...", g.Name, entry.Name)
 			err := runTestBinary(testBinary, entry.Name, entry.Namespace, g.LabelFilter, g.Skip,
 				filepath.Join(artifactDir, g.JUnitFile()))
@@ -155,6 +268,13 @@ func main() {
 			defer wg.Done()
 			for i, step := range sg.Steps {
 				entry := clustersByVariant[step.Variant]
+				if err := rolloutWaiter.ensureReady(ctx, entry); err != nil {
+					mu.Lock()
+					results = append(results, testResult{name: step.Name, variant: step.Variant, err: err})
+					mu.Unlock()
+					log.Printf("%s skipped because deferred cluster rollout failed: %v — skipping remaining steps in %s", step.Name, err, sg.Name)
+					return
+				}
 				log.Printf("Running %s tests against %s...", step.Name, entry.Name)
 				err := runTestBinary(testBinary, entry.Name, entry.Namespace, step.LabelFilter, step.Skip,
 					filepath.Join(artifactDir, step.JUnitFile()))

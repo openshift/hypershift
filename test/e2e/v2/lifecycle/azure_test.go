@@ -144,6 +144,7 @@ func TestAzurePlatformConfigClusterSpecs(t *testing.T) {
 			g := NewWithT(t)
 			g.Expect(spec.CreateArgs).To(ContainElement("--diagnostics-storage-account-type=Managed"))
 			g.Expect(spec.DumpArgs).To(Equal([]string{"--azure-creds=/etc/hypershift-ci-jobs-self-managed-azure/credentials.json"}))
+			g.Expect(spec.DeferRolloutWait).To(Equal(tt.variant == "upgrade"), "variant %s DeferRolloutWait", tt.variant)
 		})
 	}
 }

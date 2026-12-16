@@ -18,6 +18,8 @@ import (
 
 	configv1 "github.com/openshift/api/config/v1"
 
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 
@@ -54,7 +56,7 @@ func TestWriteInstallTiming(t *testing.T) {
 			dir := t.TempDir()
 			hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Name: "public-test", CreationTimestamp: created}}
 			hc.Status.Version = &hyperv1.ClusterVersionStatus{History: tc.history}
-			err := writeInstallTiming(dir, "public", hc)
+			err := lifecycle.WriteInstallTiming(dir, "public", hc)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("writeInstallTiming error = %v, wantErr = %t", err, tc.wantErr)
 			}
@@ -305,6 +307,88 @@ func TestRunPreCreateAndCreate(t *testing.T) {
 		}
 		if _, ok := results["image-mirroring"]; ok {
 			t.Fatalf("dependent variant should not have been created when PreCreate failed: %+v", results)
+		}
+	})
+}
+
+func TestWaitForPhase6DeferredRollout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("When a cluster defers rollout wait, create-guests should return once guest Loki prerequisites exist without waiting for full version rollout", func(t *testing.T) {
+		t.Parallel()
+		created := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		done := metav1.NewTime(created.Add(8 * time.Minute))
+
+		publicHC := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "public-1", Namespace: "clusters", CreationTimestamp: created},
+			Status: hyperv1.HostedClusterStatus{
+				Version: &hyperv1.ClusterVersionStatus{
+					History: []configv1.UpdateHistory{{State: configv1.CompletedUpdate, Version: "5.2.0", CompletionTime: &done}},
+				},
+			},
+		}
+		// upgrade-1 is still rolling out (PartialUpdate), but already exposes kubeconfig + guest Loki prereqs.
+		upgradeHC := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "upgrade-1", Namespace: "clusters", CreationTimestamp: created},
+			Status: hyperv1.HostedClusterStatus{
+				KubeConfig: &corev1.LocalObjectReference{Name: "upgrade-1-admin-kubeconfig"},
+				Version: &hyperv1.ClusterVersionStatus{
+					History: []configv1.UpdateHistory{{State: configv1.PartialUpdate, Version: "5.1.0"}},
+				},
+			},
+		}
+
+		mgmtCl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(publicHC, upgradeHC).WithInterceptorFuncs(interceptor.Funcs{
+			Watch: func(ctx context.Context, c crclient.WithWatch, obj crclient.ObjectList, opts ...crclient.ListOption) (watch.Interface, error) {
+				if raw := (&crclient.ListOptions{}).ApplyOptions(opts).Raw; raw != nil && raw.SendInitialEvents != nil && *raw.SendInitialEvents {
+					return nil, errors.New("streaming lists are unsupported")
+				}
+				return c.Watch(ctx, obj, opts...)
+			},
+		}).Build()
+
+		guestCl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "openshift-monitoring"}},
+			&apiextensionsv1.CustomResourceDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "servicemonitors.monitoring.coreos.com"},
+				Status: apiextensionsv1.CustomResourceDefinitionStatus{
+					Conditions: []apiextensionsv1.CustomResourceDefinitionCondition{
+						{Type: apiextensionsv1.Established, Status: apiextensionsv1.ConditionTrue},
+					},
+				},
+			},
+		).Build()
+
+		dir := t.TempDir()
+		cfg := envConfig{
+			namespace:   "clusters",
+			waitTimeout: 5 * time.Second,
+			artifactDir: dir,
+			guestClientFn: func(_ context.Context, _ crclient.Client, _ *hyperv1.HostedCluster) (crclient.Client, error) {
+				return guestCl, nil
+			},
+		}
+
+		immediate, deferred := partitionRolloutSpecs([]namedSpec{
+			{ClusterSpec: lifecycle.ClusterSpec{Variant: "public"}, name: "public-1"},
+			{ClusterSpec: lifecycle.ClusterSpec{Variant: "upgrade", DeferRolloutWait: true}, name: "upgrade-1"},
+		})
+		if len(immediate) != 1 || len(deferred) != 1 {
+			t.Fatalf("unexpected partition: immediate=%d deferred=%d", len(immediate), len(deferred))
+		}
+
+		rolloutErrs, deferredErrs := waitForPhase6(t.Context(), mgmtCl, cfg, immediate, deferred, nil)
+		if rolloutErrs["public"] != nil {
+			t.Fatalf("expected public rollout to succeed, got %v", rolloutErrs["public"])
+		}
+		if deferredErrs["upgrade"] != nil {
+			t.Fatalf("expected deferred upgrade prereqs to succeed, got %v", deferredErrs["upgrade"])
+		}
+		if _, err := os.Stat(filepath.Join(dir, "install-timing-public-1.json")); err != nil {
+			t.Fatalf("expected install-timing artifact for immediate cluster: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "install-timing-upgrade-1.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected deferred cluster install-timing to be written in run-tests, got err=%v", err)
 		}
 	})
 }

@@ -56,12 +56,13 @@ type ClusterManifest struct {
 
 // ClusterEntry captures the lifecycle metadata of a single cluster.
 type ClusterEntry struct {
-	Variant     string   `json:"variant"`
-	Name        string   `json:"name"`
-	InfraID     string   `json:"infraID"`
-	Namespace   string   `json:"namespace"`
-	DestroyArgs []string `json:"destroyArgs,omitempty"`
-	RequiredEnv []string `json:"requiredEnv,omitempty"` // variable names only
+	Variant        string   `json:"variant"`
+	Name           string   `json:"name"`
+	InfraID        string   `json:"infraID"`
+	Namespace      string   `json:"namespace"`
+	DestroyArgs    []string `json:"destroyArgs,omitempty"`
+	RequiredEnv    []string `json:"requiredEnv,omitempty"` // variable names only
+	RolloutPending bool     `json:"rolloutPending,omitempty"`
 }
 
 func WriteManifest(dir string, m *ClusterManifest) error {

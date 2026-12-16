@@ -25,6 +25,12 @@ type ClusterSpec struct {
 	// A nil value uses HYPERSHIFT_NODE_COUNT.
 	InitialNodePoolReplicas *int `json:"initialNodePoolReplicas,omitempty"`
 
+	// DeferRolloutWait allows create-guests to exit once this cluster is Available
+	// and has guest CVO prerequisites ready, deferring its initial version rollout
+	// wait to run-tests so independent test suites start without waiting on slow
+	// N-1 upgrade guests.
+	DeferRolloutWait bool `json:"deferRolloutWait,omitempty"`
+
 	// RequiredEnv lists environment variables needed to provision and test this
 	// variant. A missing input does not hide the variant from the catalog.
 	RequiredEnv []string `json:"-"`

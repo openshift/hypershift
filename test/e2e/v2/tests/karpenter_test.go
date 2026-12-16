@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -512,7 +513,7 @@ func KarpenterInstanceProfileTest(getTestCtx internal.TestContextGetter) {
 }
 
 func KarpenterNodeClassVersionTest(getTestCtx internal.TestContextGetter) {
-	Context("[Feature:AutoNode] OpenshiftEC2NodeClass version field and MetadataOptions", func() {
+	Context("[Feature:AutoNode] OpenshiftEC2NodeClass version field and MetadataOptions", Label("karpenter-2"), func() {
 		BeforeEach(func() {
 			tc := getTestCtx()
 			tc.SkipIfNotPlatform(hyperv1.AWSPlatform)
@@ -719,6 +720,7 @@ func KarpenterNodeClassVersionTest(getTestCtx internal.TestContextGetter) {
 			}
 
 			// Wait for node to be provisioned and verify it has the correct kubelet version
+			stopProvisionDiag := startKarpenterWaitDiagnostics(ctx, hcClient, "version-test:provision-node", testNodeLabels, 90*time.Second)
 			nodes := e2eutil.WaitForNReadyNodesWithOptions(t, ctx, hcClient, 1, hyperv1.AWSPlatform, "",
 				e2eutil.WithClientOptions(
 					crclient.MatchingLabelsSelector{Selector: labels.SelectorFromSet(labels.Set(testNodeLabels))},
@@ -733,6 +735,7 @@ func KarpenterNodeClassVersionTest(getTestCtx internal.TestContextGetter) {
 					},
 				),
 			)
+			stopProvisionDiag()
 			GinkgoWriter.Printf("Node provisioned with correct kubelet version (v%s) for NodeClass version %s\n", expectedKubeletVersion, nodeClassVersion)
 
 			// Verify MetadataOptions on EC2 instance
@@ -754,7 +757,9 @@ func KarpenterNodeClassVersionTest(getTestCtx internal.TestContextGetter) {
 			// NodeClaims don't leak vCPUs into subsequent sequential tests.
 			Expect(hcClient.Delete(ctx, testWorkLoads)).To(Succeed())
 			Expect(hcClient.Delete(ctx, testNodePool)).To(Succeed())
+			stopCleanupDiag := startKarpenterWaitDiagnostics(ctx, hcClient, "version-test:cleanup-nodes", testNodeLabels, 90*time.Second)
 			_ = e2eutil.WaitForReadyNodesByLabels(t, ctx, hcClient, hc.Spec.Platform.Type, 0, testNodeLabels)
+			stopCleanupDiag()
 
 			// Verify n-4 version skew produces SupportedVersionSkew=False
 			skewMajor, skewMinor, err := supportedversion.PreviousMinorVersion(cpVersion, 4)
@@ -1615,7 +1620,7 @@ func KarpenterCPUOptionsNestedVirtualization(getTestCtx internal.TestContextGett
 }
 
 func KarpenterInterruptionQueueTest(getTestCtx internal.TestContextGetter) {
-	Context("[Feature:AutoNode] Interruption queue", func() {
+	Context("[Feature:AutoNode] Interruption queue", Label("karpenter-2"), func() {
 		BeforeEach(func() {
 			tc := getTestCtx()
 			tc.SkipIfNotPlatform(hyperv1.AWSPlatform)
@@ -1661,8 +1666,10 @@ func KarpenterInterruptionQueueTest(getTestCtx internal.TestContextGetter) {
 			nodeLabels := map[string]string{karpenterv1.NodePoolLabelKey: nodePool.Name}
 			workload := v2util.TestWorkload("interruption-test-app", 1, nodeLabels)
 			podLabels := map[string]string{"app": workload.Name}
+			stopInitialDiag := startKarpenterWaitDiagnostics(ctx, hcClient, "interruption-test:initial-provision", nodeLabels, 90*time.Second)
 			v2util.CreateKarpenterNodePoolAndWorkload(Default, ctx, hcClient, hc.Spec.Platform.Type, nodePool, workload, nodeLabels, false)
 			pods := v2util.WaitForReadyKarpenterPods(Default, ctx, hcClient, nil, nil, 1, podLabels)
+			stopInitialDiag()
 			node := corev1.Node{}
 			Expect(hcClient.Get(ctx, crclient.ObjectKey{Name: pods[0].Spec.NodeName}, &node)).To(Succeed())
 
@@ -1687,10 +1694,12 @@ func KarpenterInterruptionQueueTest(getTestCtx internal.TestContextGetter) {
 			Expect(err).NotTo(HaveOccurred())
 
 			By(fmt.Sprintf("Waiting for NodeClaim %s to be deleted", nodeClaim.Name))
+			stopDeleteDiag := startKarpenterWaitDiagnostics(ctx, hcClient, "interruption-test:delete-nodeclaim", nodeLabels, 90*time.Second)
 			Eventually(func(g Gomega, ctx context.Context) {
 				err := hcClient.Get(ctx, crclient.ObjectKeyFromObject(nodeClaim), nodeClaim)
 				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "NodeClaim %s still exists, err: %v", nodeClaim.Name, err)
 			}).WithContext(ctx).WithTimeout(10 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+			stopDeleteDiag()
 
 			By("Waiting for Karpenter to consume the message and disrupt the NodeClaim")
 			hcpNamespace := manifests.HostedControlPlaneNamespace(hc.Namespace, hc.Name)
@@ -1720,7 +1729,9 @@ func KarpenterInterruptionQueueTest(getTestCtx internal.TestContextGetter) {
 				g.Expect(disruptedCount).To(BeNumerically(">=", 1))
 			}).WithContext(ctx).WithTimeout(5 * time.Minute).WithPolling(10 * time.Second).Should(Succeed())
 			By("Waiting for the workload to run on a replacement node")
+			stopReplaceDiag := startKarpenterWaitDiagnostics(ctx, hcClient, "interruption-test:replacement-pod", nodeLabels, 90*time.Second)
 			v2util.WaitForReadyKarpenterPods(Default, ctx, hcClient, nil, []corev1.Node{node}, 1, podLabels)
+			stopReplaceDiag()
 
 			By("Unsetting interruptionQueueName should remove INTERRUPTION_QUEUE and roll out the karpenter Deployment")
 			setKarpenterInterruptionQueue(ctx, tc.MgmtClient, hc, "")
@@ -1778,6 +1789,164 @@ func getNodeClaimsDisruptedCounter(family *dto.MetricFamily, nodePoolName, reaso
 		}
 	}
 	return total, found
+}
+
+// startKarpenterWaitDiagnostics logs periodic NodeClaim, Node, pod-drain, and
+// scheduling event snapshots while a Karpenter wait is running, and returns a
+// stop function that logs total elapsed duration for the phase.
+func startKarpenterWaitDiagnostics(ctx context.Context, hcClient crclient.Client, phase string, nodeLabels map[string]string, interval time.Duration) func() {
+	start := time.Now()
+	diagCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-diagCtx.Done():
+				return
+			case <-ticker.C:
+				logKarpenterWaitDiagnostics(diagCtx, hcClient, phase, nodeLabels, start)
+			}
+		}
+	}()
+
+	return func() {
+		cancel()
+		<-done
+		elapsed := time.Since(start).Round(time.Second)
+		GinkgoWriter.Printf("[karpenter-timing] phase=%s elapsed=%s\n", phase, elapsed)
+		if elapsed >= interval {
+			// Emit one final snapshot so post-wait drain/event details are captured on slow passes.
+			logKarpenterWaitDiagnostics(ctx, hcClient, phase+"(done)", nodeLabels, start)
+		}
+	}
+}
+
+func logKarpenterWaitDiagnostics(ctx context.Context, hcClient crclient.Client, phase string, nodeLabels map[string]string, since time.Time) {
+	queryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[karpenter-diag] phase=%s elapsed=%s\n", phase, time.Since(since).Round(time.Second))
+
+	trackedNames := make(map[string]struct{})
+
+	ncList := &karpenterv1.NodeClaimList{}
+	if err := hcClient.List(queryCtx, ncList, crclient.MatchingLabels(nodeLabels)); err == nil {
+		fmt.Fprintf(&sb, "  NodeClaims (%d):\n", len(ncList.Items))
+		for _, nc := range ncList.Items {
+			trackedNames[nc.Name] = struct{}{}
+			if nc.Status.NodeName != "" {
+				trackedNames[nc.Status.NodeName] = struct{}{}
+			}
+			var conds []string
+			for _, c := range nc.Status.Conditions {
+				conds = append(conds, fmt.Sprintf("%s=%s(%s)", c.Type, c.Status, c.Reason))
+			}
+			del := ""
+			if nc.DeletionTimestamp != nil {
+				del = nc.DeletionTimestamp.Format(time.RFC3339)
+			}
+			fmt.Fprintf(&sb, "    %s node=%s deleted=%s finalizers=%v conds=[%s]\n",
+				nc.Name, nc.Status.NodeName, del, nc.Finalizers, strings.Join(conds, ","))
+		}
+	}
+
+	nodeList := &corev1.NodeList{}
+	if err := hcClient.List(queryCtx, nodeList, crclient.MatchingLabels(nodeLabels)); err == nil {
+		fmt.Fprintf(&sb, "  Nodes (%d):\n", len(nodeList.Items))
+		for _, n := range nodeList.Items {
+			trackedNames[n.Name] = struct{}{}
+			ready := "Unknown"
+			for _, c := range n.Status.Conditions {
+				if c.Type == corev1.NodeReady {
+					ready = string(c.Status)
+					break
+				}
+			}
+			del := ""
+			if n.DeletionTimestamp != nil {
+				del = n.DeletionTimestamp.Format(time.RFC3339)
+			}
+			fmt.Fprintf(&sb, "    %s ready=%s unschedulable=%t deleted=%s\n", n.Name, ready, n.Spec.Unschedulable, del)
+
+			podList := &corev1.PodList{}
+			if err := hcClient.List(queryCtx, podList, crclient.MatchingFields{"spec.nodeName": n.Name}); err != nil {
+				// Fall back to full pod list if field index is unavailable.
+				_ = hcClient.List(queryCtx, podList)
+			}
+			var blockingPods []string
+			for _, p := range podList.Items {
+				if p.Spec.NodeName != n.Name {
+					continue
+				}
+				isDaemonSet := false
+				ownerKind := ""
+				for _, ref := range p.OwnerReferences {
+					ownerKind = ref.Kind
+					if ref.Kind == "DaemonSet" {
+						isDaemonSet = true
+					}
+				}
+				if isDaemonSet && p.DeletionTimestamp == nil {
+					continue
+				}
+				pDel := ""
+				if p.DeletionTimestamp != nil {
+					pDel = "terminating"
+				}
+				blockingPods = append(blockingPods, fmt.Sprintf("%s/%s(%s,%s,%s)", p.Namespace, p.Name, p.Status.Phase, ownerKind, pDel))
+			}
+			if len(blockingPods) > 0 {
+				fmt.Fprintf(&sb, "      pods: %s\n", strings.Join(blockingPods, ", "))
+			}
+		}
+	}
+
+	evList := &corev1.EventList{}
+	if err := hcClient.List(queryCtx, evList); err == nil {
+		var relevant []corev1.Event
+		for _, ev := range evList.Items {
+			if ev.InvolvedObject.Kind == "Secret" {
+				continue
+			}
+			evTime := ev.LastTimestamp.Time
+			if evTime.IsZero() && !ev.EventTime.IsZero() {
+				evTime = ev.EventTime.Time
+			}
+			if evTime.IsZero() {
+				evTime = ev.CreationTimestamp.Time
+			}
+			if evTime.Before(since.Add(-15 * time.Second)) {
+				continue
+			}
+			_, tracked := trackedNames[ev.InvolvedObject.Name]
+			if tracked || ev.InvolvedObject.Kind == "NodeClaim" ||
+				ev.Reason == "Evicted" || ev.Reason == "FailedScheduling" ||
+				ev.Reason == "Disrupted" || ev.Reason == "TerminatingOnInterruption" ||
+				ev.Reason == "Unconsolidatable" || ev.Reason == "DisruptionBlocked" {
+				relevant = append(relevant, ev)
+			}
+		}
+		sort.Slice(relevant, func(i, j int) bool {
+			return relevant[i].LastTimestamp.Before(&relevant[j].LastTimestamp)
+		})
+		if len(relevant) > 25 {
+			relevant = relevant[len(relevant)-25:]
+		}
+		if len(relevant) > 0 {
+			fmt.Fprintf(&sb, "  Recent Events (%d):\n", len(relevant))
+			for _, ev := range relevant {
+				fmt.Fprintf(&sb, "    %s %s/%s %s (%s): %s\n",
+					ev.LastTimestamp.Format(time.RFC3339), ev.InvolvedObject.Kind, ev.InvolvedObject.Name, ev.Type, ev.Reason, ev.Message)
+			}
+		}
+	}
+
+	GinkgoWriter.Print(sb.String())
 }
 
 func KarpenterBillingConsolidationTest(getTestCtx internal.TestContextGetter) {

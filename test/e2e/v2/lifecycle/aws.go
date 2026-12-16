@@ -90,7 +90,8 @@ func (a *AWSPlatformConfig) DefaultBaseDomain() string {
 //   - public-rollouts:   dedicated to nodepool upgrade rollout tests (shard 1).
 //   - public-rollouts-2: dedicated to nodepool config/tuning/repair rollout tests (shard 2).
 //   - upgrade:           starts on n1Image, upgraded to releaseImage.
-//   - karpenter:         AutoNode/Karpenter node provisioning.
+//   - karpenter:         AutoNode/Karpenter node provisioning (shard 1).
+//   - karpenter-2:       AutoNode/Karpenter node provisioning (shard 2: version & interruption queue).
 //   - karpenter-upgrade: karpenter, starting on n1Image.
 //
 // Environment inputs:
@@ -202,9 +203,10 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 			CreateArgs:              clusterArgs(publicArgs...),
 		},
 		{
-			Variant:      "upgrade",
-			DestroyArgs:  destroyArgs,
-			ReleaseImage: n1Image,
+			Variant:          "upgrade",
+			DestroyArgs:      destroyArgs,
+			ReleaseImage:     n1Image,
+			DeferRolloutWait: true,
 			CreateArgs: clusterArgs(
 				"--public-only",
 				"--control-plane-availability-policy=HighlyAvailable",
@@ -243,9 +245,21 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 			),
 		},
 		{
-			Variant:      "karpenter-upgrade",
-			DestroyArgs:  destroyArgs,
-			ReleaseImage: n1Image,
+			Variant:     "karpenter-2",
+			DestroyArgs: destroyArgs,
+			CreateArgs: clusterArgs(
+				// Dedicated Karpenter cluster for slow independent specs (version field & interruption queue)
+				"--auto-node",
+				// Required for karpenter to reach the hosted cluster API server from the mgmt cluster
+				"--endpoint-access=PublicAndPrivate",
+				"--feature-set=TechPreviewNoUpgrade",
+			),
+		},
+		{
+			Variant:          "karpenter-upgrade",
+			DestroyArgs:      destroyArgs,
+			ReleaseImage:     n1Image,
+			DeferRolloutWait: true,
 			CreateArgs: clusterArgs(
 				// Enables Karpenter-based node provisioning (AutoNode)
 				"--auto-node",
@@ -412,7 +426,12 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 			{
 				Name:        "karpenter",
 				Variant:     "karpenter",
-				LabelFilter: "karpenter",
+				LabelFilter: "karpenter && !karpenter-2",
+			},
+			{
+				Name:        "karpenter-2",
+				Variant:     "karpenter-2",
+				LabelFilter: "karpenter-2",
 			},
 			// TODO: It might be possible to decompose the karpenter upgrade test
 			// into pre and post upgrade specs which communicate with a well defined

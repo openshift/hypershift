@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package main
+package lifecycle
 
 import (
 	"context"
@@ -57,27 +57,40 @@ const (
 	// timingCollectTimeout bounds best-effort guest API / log queries so timing
 	// collection never blocks rollout completion or day-2 hooks.
 	timingCollectTimeout = 20 * time.Second
+
+	// maxVersionProgressEntries caps recorded HostedCluster version-progress
+	// condition transitions per cluster to keep timing JSON compact.
+	maxVersionProgressEntries = 64
 )
 
-// installTimingRecord is written to ARTIFACT_DIR/install-timing-<cluster>.json
+// InstallTimingRecord is written to ARTIFACT_DIR/install-timing-<cluster>.json
 // immediately when initial version rollout completes, before day-2 hooks mutate
 // guest or NodePool state.
-type installTimingRecord struct {
-	Cluster              string                `json:"cluster"`
-	Variant              string                `json:"variant"`
-	Platform             hyperv1.PlatformType  `json:"platform"`
-	Version              string                `json:"version"`
-	CreatedAt            metav1.Time           `json:"createdAt"`
-	CompletedAt          *metav1.Time          `json:"completedAt"`
-	DurationSeconds      float64               `json:"durationSeconds"`
-	NodePools            []nodePoolTiming      `json:"nodePools,omitempty"`
-	IgnitionDelivery     *ignitionTiming       `json:"ignitionDelivery,omitempty"`
-	Machines             []machineTiming       `json:"machines,omitempty"`
-	SlowestInitialWorker *machineTiming        `json:"slowestInitialWorker,omitempty"`
-	InfraMachineEvents   []sanitizedInfraEvent `json:"infraMachineEvents,omitempty"`
+type InstallTimingRecord struct {
+	Cluster                     string                     `json:"cluster"`
+	Variant                     string                     `json:"variant"`
+	Platform                    hyperv1.PlatformType       `json:"platform"`
+	Version                     string                     `json:"version"`
+	CreatedAt                   metav1.Time                `json:"createdAt"`
+	AvailableAt                 *metav1.Time               `json:"availableAt,omitempty"`
+	IgnitionEndpointAvailableAt *metav1.Time               `json:"ignitionEndpointAvailableAt,omitempty"`
+	ClusterVersionAvailableAt   *metav1.Time               `json:"clusterVersionAvailableAt,omitempty"`
+	CompletedAt                 *metav1.Time               `json:"completedAt,omitempty"`
+	DurationSeconds             float64                    `json:"durationSeconds"`
+	TimedOut                    bool                       `json:"timedOut,omitempty"`
+	NodePools                   []NodePoolTiming           `json:"nodePools,omitempty"`
+	AWSEndpointServices         []AWSEndpointServiceTiming `json:"awsEndpointServices,omitempty"`
+	IgnitionDelivery            *IgnitionTiming            `json:"ignitionDelivery,omitempty"`
+	Machines                    []MachineTiming            `json:"machines,omitempty"`
+	SlowestInitialWorker        *MachineTiming             `json:"slowestInitialWorker,omitempty"`
+	InfraMachineEvents          []SanitizedInfraEvent      `json:"infraMachineEvents,omitempty"`
+	VersionProgress             []VersionProgressEntry     `json:"versionProgress,omitempty"`
+	ClusterOperators            []ClusterOperatorTiming    `json:"clusterOperators,omitempty"`
+	UnreadyClusterOperators     []ClusterOperatorTiming    `json:"unreadyClusterOperators,omitempty"`
 }
 
-type nodePoolTiming struct {
+// NodePoolTiming captures key initial-provisioning condition transitions for a NodePool.
+type NodePoolTiming struct {
 	Name                      string       `json:"name"`
 	Replicas                  *int32       `json:"replicas,omitempty"`
 	ReachedIgnitionEndpointAt *metav1.Time `json:"reachedIgnitionEndpointAt,omitempty"`
@@ -85,9 +98,19 @@ type nodePoolTiming struct {
 	ReadyAt                   *metav1.Time `json:"readyAt,omitempty"`
 }
 
-// ignitionTiming records pool-level Ignition payload delivery signals from
+// AWSEndpointServiceTiming captures PrivateLink endpoint service readiness milestones
+// in the hosted control plane namespace.
+type AWSEndpointServiceTiming struct {
+	Name                              string       `json:"name"`
+	CreatedAt                         *metav1.Time `json:"createdAt,omitempty"`
+	ServiceAvailableAt                *metav1.Time `json:"serviceAvailableAt,omitempty"`
+	EndpointAvailableAt               *metav1.Time `json:"endpointAvailableAt,omitempty"`
+	CreatedToEndpointAvailableSeconds *float64     `json:"createdToEndpointAvailableSeconds,omitempty"`
+}
+
+// IgnitionTiming records pool-level Ignition payload delivery signals from
 // ignition-server events without recording secret names, tokens, or payloads.
-type ignitionTiming struct {
+type IgnitionTiming struct {
 	FirstPayloadAt   *metav1.Time `json:"firstPayloadAt,omitempty"`
 	LastPayloadAt    *metav1.Time `json:"lastPayloadAt,omitempty"`
 	PayloadCount     int32        `json:"payloadCount,omitempty"`
@@ -95,7 +118,8 @@ type ignitionTiming struct {
 	LastFailedReason string       `json:"lastFailedReason,omitempty"`
 }
 
-type machineTiming struct {
+// MachineTiming captures per-worker CAPI and guest Node join milestones.
+type MachineTiming struct {
 	Name                         string       `json:"name"`
 	UID                          types.UID    `json:"uid"`
 	InfraKind                    string       `json:"infraKind,omitempty"`
@@ -117,7 +141,8 @@ type machineTiming struct {
 	InfraReadyToHealthySeconds   *float64     `json:"infraReadyToHealthySeconds,omitempty"`
 }
 
-type sanitizedInfraEvent struct {
+// SanitizedInfraEvent stores non-sensitive cloud InfraMachine events observed during install.
+type SanitizedInfraEvent struct {
 	Kind           string       `json:"kind"`
 	Name           string       `json:"name"`
 	Type           string       `json:"type"`
@@ -128,10 +153,34 @@ type sanitizedInfraEvent struct {
 	Count          int32        `json:"count,omitempty"`
 }
 
-// recordedEvent holds sanitized Event metadata captured during cluster creation.
+// VersionProgressEntry records a HostedCluster ClusterVersion* condition transition
+// observed during initial rollout so slow passes retain which operators CVO waited on.
+type VersionProgressEntry struct {
+	ObservedAt         metav1.Time  `json:"observedAt"`
+	LastTransitionTime *metav1.Time `json:"lastTransitionTime,omitempty"`
+	Type               string       `json:"type"`
+	Status             string       `json:"status"`
+	Reason             string       `json:"reason,omitempty"`
+	Message            string       `json:"message,omitempty"`
+}
+
+// ClusterOperatorTiming captures a hosted cluster ClusterOperator's readiness timestamps
+// at initial rollout completion.
+type ClusterOperatorTiming struct {
+	Name          string       `json:"name"`
+	Available     string       `json:"available,omitempty"`
+	Progressing   string       `json:"progressing,omitempty"`
+	Degraded      string       `json:"degraded,omitempty"`
+	AvailableAt   *metav1.Time `json:"availableAt,omitempty"`
+	ProgressingAt *metav1.Time `json:"progressingAt,omitempty"`
+	DegradedAt    *metav1.Time `json:"degradedAt,omitempty"`
+	Message       string       `json:"message,omitempty"`
+}
+
+// RecordedEvent holds sanitized Event metadata captured during cluster creation.
 // Secret events never retain object names, UIDs, or messages so tokens and
 // secret identifiers are never logged or persisted.
-type recordedEvent struct {
+type RecordedEvent struct {
 	UID            types.UID
 	Kind           string
 	Name           string
@@ -144,38 +193,117 @@ type recordedEvent struct {
 	Count          int32
 }
 
-type guestClientFunc func(ctx context.Context, cl crclient.Client, hc *hyperv1.HostedCluster) (crclient.Client, error)
-type providerLogFunc func(ctx context.Context, cpNamespace, destPath string) error
+// GuestClientFunc constructs a controller-runtime client targeting a guest HostedCluster.
+type GuestClientFunc func(ctx context.Context, cl crclient.Client, hc *hyperv1.HostedCluster) (crclient.Client, error)
 
-// clusterEventCollector watches control-plane namespace Events for each
+// ProviderLogFunc persists capi-provider logs from a control-plane namespace to destPath.
+type ProviderLogFunc func(ctx context.Context, cpNamespace, destPath string) error
+
+// VersionProgressTracker deduplicates and retains HostedCluster ClusterVersion*
+// condition transitions observed during a rollout watch.
+type VersionProgressTracker struct {
+	mu      sync.Mutex
+	lastKey map[string]string
+	entries []VersionProgressEntry
+}
+
+// NewVersionProgressTracker returns an empty VersionProgressTracker.
+func NewVersionProgressTracker() *VersionProgressTracker {
+	return &VersionProgressTracker{
+		lastKey: make(map[string]string),
+	}
+}
+
+var trackedVersionConditions = []string{
+	string(hyperv1.ClusterVersionProgressing),
+	string(hyperv1.ClusterVersionAvailable),
+	string(hyperv1.ClusterVersionSucceeding),
+}
+
+// Record inspects the HostedCluster's ClusterVersion* conditions and appends any
+// newly observed (Status, Reason, Message) state transitions.
+func (t *VersionProgressTracker) Record(hc *hyperv1.HostedCluster, observedAt time.Time) {
+	if t == nil || hc == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if len(t.entries) >= maxVersionProgressEntries {
+		return
+	}
+
+	condByType := make(map[string]metav1.Condition, len(hc.Status.Conditions))
+	for _, c := range hc.Status.Conditions {
+		condByType[c.Type] = c
+	}
+
+	for _, condType := range trackedVersionConditions {
+		c, ok := condByType[condType]
+		if !ok {
+			continue
+		}
+		key := fmt.Sprintf("%s|%s|%s", c.Status, c.Reason, c.Message)
+		if t.lastKey[condType] == key {
+			continue
+		}
+		t.lastKey[condType] = key
+		entry := VersionProgressEntry{
+			ObservedAt: metav1.NewTime(observedAt.UTC()),
+			Type:       condType,
+			Status:     string(c.Status),
+			Reason:     c.Reason,
+			Message:    c.Message,
+		}
+		if !c.LastTransitionTime.IsZero() {
+			lt := c.LastTransitionTime
+			entry.LastTransitionTime = &lt
+		}
+		t.entries = append(t.entries, entry)
+		if len(t.entries) >= maxVersionProgressEntries {
+			return
+		}
+	}
+}
+
+// Snapshot returns a copy of all recorded VersionProgressEntry records.
+func (t *VersionProgressTracker) Snapshot() []VersionProgressEntry {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.entries) == 0 {
+		return nil
+	}
+	out := make([]VersionProgressEntry, len(t.entries))
+	copy(out, t.entries)
+	return out
+}
+
+// ClusterEventCollector watches control-plane namespace Events for each
 // HostedCluster from creation until rollout completion so short-lived or
 // coalesced CAPI/Ignition events are retained even on long-running installs.
-type clusterEventCollector struct {
+type ClusterEventCollector struct {
 	cl crclient.WithWatch
 
 	mu      sync.Mutex
 	cancels map[string]context.CancelFunc
-	events  map[string]map[types.UID]recordedEvent
+	events  map[string]map[types.UID]RecordedEvent
 	wg      sync.WaitGroup
 }
 
-func newClusterEventCollector(cl crclient.WithWatch) *clusterEventCollector {
-	return &clusterEventCollector{
+// NewClusterEventCollector creates an idle ClusterEventCollector.
+func NewClusterEventCollector(cl crclient.WithWatch) *ClusterEventCollector {
+	return &ClusterEventCollector{
 		cl:      cl,
 		cancels: make(map[string]context.CancelFunc),
-		events:  make(map[string]map[types.UID]recordedEvent),
+		events:  make(map[string]map[types.UID]RecordedEvent),
 	}
 }
 
-func startClusterEventCollector(ctx context.Context, cl crclient.WithWatch, namespace string, specs []namedSpec) *clusterEventCollector {
-	collector := newClusterEventCollector(cl)
-	for _, ns := range specs {
-		collector.Start(ctx, namespace, ns.name)
-	}
-	return collector
-}
-
-func (c *clusterEventCollector) Start(parent context.Context, hcNamespace, hcName string) {
+// Start begins watching control-plane namespace Events for the given HostedCluster.
+func (c *ClusterEventCollector) Start(parent context.Context, hcNamespace, hcName string) {
 	if c == nil || c.cl == nil {
 		return
 	}
@@ -188,7 +316,7 @@ func (c *clusterEventCollector) Start(parent context.Context, hcNamespace, hcNam
 	}
 	c.cancels[hcName] = cancel
 	if _, ok := c.events[hcName]; !ok {
-		c.events[hcName] = make(map[types.UID]recordedEvent)
+		c.events[hcName] = make(map[types.UID]RecordedEvent)
 	}
 	c.mu.Unlock()
 
@@ -199,7 +327,8 @@ func (c *clusterEventCollector) Start(parent context.Context, hcNamespace, hcNam
 	}()
 }
 
-func (c *clusterEventCollector) Stop(hcName string) {
+// Stop stops watching events for a single HostedCluster.
+func (c *ClusterEventCollector) Stop(hcName string) {
 	if c == nil {
 		return
 	}
@@ -212,7 +341,8 @@ func (c *clusterEventCollector) Stop(hcName string) {
 	}
 }
 
-func (c *clusterEventCollector) StopAll() {
+// StopAll stops all active event watches and waits for their goroutines to exit.
+func (c *ClusterEventCollector) StopAll() {
 	if c == nil {
 		return
 	}
@@ -225,21 +355,22 @@ func (c *clusterEventCollector) StopAll() {
 	c.wg.Wait()
 }
 
-func (c *clusterEventCollector) Snapshot(hcName string) []recordedEvent {
+// Snapshot returns all sanitized events recorded so far for hcName.
+func (c *ClusterEventCollector) Snapshot(hcName string) []RecordedEvent {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	src := c.events[hcName]
-	out := make([]recordedEvent, 0, len(src))
+	out := make([]RecordedEvent, 0, len(src))
 	for _, ev := range src {
 		out = append(out, ev)
 	}
 	return out
 }
 
-func (c *clusterEventCollector) record(hcName string, ev *corev1.Event) {
+func (c *ClusterEventCollector) record(hcName string, ev *corev1.Event) {
 	rec, keep := sanitizeEvent(ev)
 	if !keep {
 		return
@@ -248,13 +379,13 @@ func (c *clusterEventCollector) record(hcName string, ev *corev1.Event) {
 	defer c.mu.Unlock()
 	m := c.events[hcName]
 	if m == nil {
-		m = make(map[types.UID]recordedEvent)
+		m = make(map[types.UID]RecordedEvent)
 		c.events[hcName] = m
 	}
 	mergeRecordedEvent(m, rec)
 }
 
-func (c *clusterEventCollector) runLoop(ctx context.Context, hcName, cpNamespace string) {
+func (c *ClusterEventCollector) runLoop(ctx context.Context, hcName, cpNamespace string) {
 	const retryInterval = 5 * time.Second
 	for {
 		if ctx.Err() != nil {
@@ -298,9 +429,9 @@ func (c *clusterEventCollector) runLoop(ctx context.Context, hcName, cpNamespace
 	}
 }
 
-func sanitizeEvent(ev *corev1.Event) (recordedEvent, bool) {
+func sanitizeEvent(ev *corev1.Event) (RecordedEvent, bool) {
 	if ev == nil {
-		return recordedEvent{}, false
+		return RecordedEvent{}, false
 	}
 	kind := ev.InvolvedObject.Kind
 	first := eventFirstTime(ev)
@@ -316,10 +447,10 @@ func sanitizeEvent(ev *corev1.Event) (recordedEvent, bool) {
 	switch {
 	case kind == "Secret":
 		if ev.Reason != "GetPayload" && ev.Reason != "GetPayloadFailed" {
-			return recordedEvent{}, false
+			return RecordedEvent{}, false
 		}
 		// Never retain secret names, UIDs, or messages.
-		return recordedEvent{
+		return RecordedEvent{
 			UID:            ev.UID,
 			Kind:           "Secret",
 			Type:           ev.Type,
@@ -329,7 +460,7 @@ func sanitizeEvent(ev *corev1.Event) (recordedEvent, bool) {
 			Count:          count,
 		}, true
 	case kind == "Machine" || strings.HasSuffix(kind, "Machine"):
-		return recordedEvent{
+		return RecordedEvent{
 			UID:            ev.UID,
 			Kind:           kind,
 			Name:           ev.InvolvedObject.Name,
@@ -342,18 +473,18 @@ func sanitizeEvent(ev *corev1.Event) (recordedEvent, bool) {
 			Count:          count,
 		}, true
 	default:
-		return recordedEvent{}, false
+		return RecordedEvent{}, false
 	}
 }
 
-func eventKey(ev recordedEvent) types.UID {
+func eventKey(ev RecordedEvent) types.UID {
 	if ev.UID != "" {
 		return ev.UID
 	}
 	return types.UID(fmt.Sprintf("%s/%s/%s/%s/%d", ev.Kind, ev.Name, ev.ObjectUID, ev.Reason, ev.FirstTimestamp.UnixNano()))
 }
 
-func mergeRecordedEvent(dst map[types.UID]recordedEvent, ev recordedEvent) {
+func mergeRecordedEvent(dst map[types.UID]RecordedEvent, ev RecordedEvent) {
 	key := eventKey(ev)
 	existing, ok := dst[key]
 	if !ok {
@@ -395,10 +526,8 @@ func eventLastTime(ev *corev1.Event, fallback metav1.Time) metav1.Time {
 	return fallback
 }
 
-// writeInstallTiming uses the timestamps recorded by the API servers. The
-// rollout watch can start long after a fast cluster finishes, and post-rollout
-// hooks can change guest state before the diagnostic dump.
-func writeInstallTiming(dir, variant string, hc *hyperv1.HostedCluster) error {
+// WriteInstallTiming writes the core install timing artifact from HostedCluster status.
+func WriteInstallTiming(dir, variant string, hc *hyperv1.HostedCluster) error {
 	record, err := buildBaseInstallTiming(variant, hc)
 	if err != nil {
 		return err
@@ -406,7 +535,7 @@ func writeInstallTiming(dir, variant string, hc *hyperv1.HostedCluster) error {
 	return writeInstallTimingRecord(dir, record)
 }
 
-func buildBaseInstallTiming(variant string, hc *hyperv1.HostedCluster) (*installTimingRecord, error) {
+func buildBaseInstallTiming(variant string, hc *hyperv1.HostedCluster) (*InstallTimingRecord, error) {
 	if hc.Status.Version == nil || len(hc.Status.Version.History) == 0 {
 		return nil, fmt.Errorf("missing version history")
 	}
@@ -419,18 +548,49 @@ func buildBaseInstallTiming(variant string, hc *hyperv1.HostedCluster) (*install
 	if hc.CreationTimestamp.IsZero() || initial.CompletionTime.Before(&hc.CreationTimestamp) {
 		return nil, fmt.Errorf("invalid install timestamps")
 	}
-	return &installTimingRecord{
-		Cluster:         hc.Name,
-		Variant:         variant,
-		Platform:        hc.Spec.Platform.Type,
-		Version:         initial.Version,
-		CreatedAt:       hc.CreationTimestamp,
-		CompletedAt:     initial.CompletionTime,
-		DurationSeconds: initial.CompletionTime.Sub(hc.CreationTimestamp.Time).Seconds(),
+	return &InstallTimingRecord{
+		Cluster:                     hc.Name,
+		Variant:                     variant,
+		Platform:                    hc.Spec.Platform.Type,
+		Version:                     initial.Version,
+		CreatedAt:                   hc.CreationTimestamp,
+		AvailableAt:                 findMetaConditionTrueTime(hc.Status.Conditions, string(hyperv1.HostedClusterAvailable)),
+		IgnitionEndpointAvailableAt: findMetaConditionTrueTime(hc.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable)),
+		ClusterVersionAvailableAt:   findMetaConditionTrueTime(hc.Status.Conditions, string(hyperv1.ClusterVersionAvailable)),
+		CompletedAt:                 initial.CompletionTime,
+		DurationSeconds:             initial.CompletionTime.Sub(hc.CreationTimestamp.Time).Seconds(),
 	}, nil
 }
 
-func writeInstallTimingRecord(dir string, record *installTimingRecord) error {
+func buildTimeoutInstallTiming(variant string, hc *hyperv1.HostedCluster) (*InstallTimingRecord, error) {
+	if hc == nil || hc.Name == "" {
+		return nil, fmt.Errorf("missing hosted cluster")
+	}
+	version := ""
+	if hc.Status.Version != nil && len(hc.Status.Version.History) > 0 {
+		version = hc.Status.Version.History[len(hc.Status.Version.History)-1].Version
+	}
+	duration := 0.0
+	if !hc.CreationTimestamp.IsZero() {
+		if d := time.Since(hc.CreationTimestamp.Time).Seconds(); d > 0 {
+			duration = d
+		}
+	}
+	return &InstallTimingRecord{
+		Cluster:                     hc.Name,
+		Variant:                     variant,
+		Platform:                    hc.Spec.Platform.Type,
+		Version:                     version,
+		CreatedAt:                   hc.CreationTimestamp,
+		AvailableAt:                 findMetaConditionTrueTime(hc.Status.Conditions, string(hyperv1.HostedClusterAvailable)),
+		IgnitionEndpointAvailableAt: findMetaConditionTrueTime(hc.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable)),
+		ClusterVersionAvailableAt:   findMetaConditionTrueTime(hc.Status.Conditions, string(hyperv1.ClusterVersionAvailable)),
+		DurationSeconds:             duration,
+		TimedOut:                    true,
+	}, nil
+}
+
+func writeInstallTimingRecord(dir string, record *InstallTimingRecord) error {
 	data, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return err
@@ -438,22 +598,62 @@ func writeInstallTimingRecord(dir string, record *installTimingRecord) error {
 	return os.WriteFile(filepath.Join(dir, "install-timing-"+record.Cluster+".json"), data, 0600)
 }
 
-// collectAndWriteInstallTiming records initial rollout timing together with
-// NodePool, Machine, Ignition, and guest Node milestones before day-2 hooks run.
-// Worker-milestone enrichment is best-effort so a transient API error never
-// prevents writing the core install-timing artifact.
-func collectAndWriteInstallTiming(
+// CollectAndWriteInstallTiming records initial rollout timing together with
+// HostedCluster milestones, AWSEndpointService readiness, NodePool, Machine,
+// Ignition, VersionProgress, hosted cluster Node, and ClusterOperator milestones
+// before day-2 hooks run. Enrichment queries are best-effort so a transient API
+// error never prevents writing the core install-timing artifact.
+func CollectAndWriteInstallTiming(
 	ctx context.Context,
 	cl crclient.Client,
-	guestClientFn guestClientFunc,
-	providerLogFn providerLogFunc,
+	guestClientFn GuestClientFunc,
+	providerLogFn ProviderLogFunc,
 	dir, variant string,
 	hc *hyperv1.HostedCluster,
-	collectedEvents []recordedEvent,
+	collectedEvents []RecordedEvent,
+	versionProgress []VersionProgressEntry,
 ) error {
 	record, err := buildBaseInstallTiming(variant, hc)
 	if err != nil {
 		return err
+	}
+	return enrichAndWriteInstallTiming(ctx, cl, guestClientFn, providerLogFn, dir, variant, hc, record, collectedEvents, versionProgress)
+}
+
+// CollectAndWriteTimeoutInstallTiming captures a partial install timing record
+// (including UnreadyClusterOperators and VersionProgress) when initial rollout
+// wait times out or fails before CompletedUpdate is reached.
+func CollectAndWriteTimeoutInstallTiming(
+	ctx context.Context,
+	cl crclient.Client,
+	guestClientFn GuestClientFunc,
+	providerLogFn ProviderLogFunc,
+	dir, variant string,
+	hc *hyperv1.HostedCluster,
+	collectedEvents []RecordedEvent,
+	versionProgress []VersionProgressEntry,
+) error {
+	record, err := buildTimeoutInstallTiming(variant, hc)
+	if err != nil {
+		return err
+	}
+	return enrichAndWriteInstallTiming(ctx, cl, guestClientFn, providerLogFn, dir, variant, hc, record, collectedEvents, versionProgress)
+}
+
+func enrichAndWriteInstallTiming(
+	ctx context.Context,
+	cl crclient.Client,
+	guestClientFn GuestClientFunc,
+	providerLogFn ProviderLogFunc,
+	dir, variant string,
+	hc *hyperv1.HostedCluster,
+	record *InstallTimingRecord,
+	collectedEvents []RecordedEvent,
+	versionProgress []VersionProgressEntry,
+) error {
+
+	if len(versionProgress) > 0 {
+		record.VersionProgress = append([]VersionProgressEntry(nil), versionProgress...)
 	}
 
 	if cl != nil && hc.Namespace != "" && hc.Name != "" {
@@ -462,7 +662,7 @@ func collectAndWriteInstallTiming(
 
 		cpNamespace := pkgmanifests.HostedControlPlaneNamespace(hc.Namespace, hc.Name)
 
-		eventMap := make(map[types.UID]recordedEvent, len(collectedEvents))
+		eventMap := make(map[types.UID]RecordedEvent, len(collectedEvents))
 		for _, ev := range collectedEvents {
 			mergeRecordedEvent(eventMap, ev)
 		}
@@ -480,11 +680,32 @@ func collectAndWriteInstallTiming(
 			record.NodePools = extractNodePoolTimings(nodePoolList.Items, hc.Name)
 		}
 
+		if hc.Spec.Platform.Type == hyperv1.AWSPlatform {
+			var epsList hyperv1.AWSEndpointServiceList
+			if err := cl.List(enrichCtx, &epsList, crclient.InNamespace(cpNamespace)); err == nil && len(epsList.Items) > 0 {
+				record.AWSEndpointServices = extractAWSEndpointServiceTimings(epsList.Items)
+			}
+		}
+
+		var guestClient crclient.Client
+		if guestClientFn != nil && hc.Status.KubeConfig != nil && hc.Status.KubeConfig.Name != "" {
+			if gc, err := guestClientFn(enrichCtx, cl, hc); err == nil {
+				guestClient = gc
+			}
+		}
+
 		var machineList capiv1.MachineList
 		if err := cl.List(enrichCtx, &machineList, crclient.InNamespace(cpNamespace)); err == nil && len(machineList.Items) > 0 {
-			guestNodes := listGuestNodes(enrichCtx, cl, guestClientFn, hc)
+			guestNodes := listGuestNodesFromClient(enrichCtx, guestClient)
 			record.Machines = extractMachineTimings(machineList.Items, eventMap, guestNodes)
 			record.SlowestInitialWorker = pickSlowestWorker(record.Machines)
+		}
+
+		if guestClient != nil {
+			var coList configv1.ClusterOperatorList
+			if err := guestClient.List(enrichCtx, &coList); err == nil && len(coList.Items) > 0 {
+				record.ClusterOperators, record.UnreadyClusterOperators = extractClusterOperatorTimings(coList.Items)
+			}
 		}
 
 		record.IgnitionDelivery = extractIgnitionTiming(eventMap)
@@ -501,7 +722,7 @@ func collectAndWriteInstallTiming(
 	return writeInstallTimingRecord(dir, record)
 }
 
-func shouldCaptureProviderLogs(variant string, machines []machineTiming) bool {
+func shouldCaptureProviderLogs(variant string, machines []MachineTiming) bool {
 	if strings.Contains(variant, "karpenter-upgrade") {
 		return true
 	}
@@ -513,12 +734,8 @@ func shouldCaptureProviderLogs(variant string, machines []machineTiming) bool {
 	return false
 }
 
-func listGuestNodes(ctx context.Context, cl crclient.Client, guestClientFn guestClientFunc, hc *hyperv1.HostedCluster) map[string]corev1.Node {
-	if guestClientFn == nil || hc.Status.KubeConfig == nil || hc.Status.KubeConfig.Name == "" {
-		return nil
-	}
-	guestClient, err := guestClientFn(ctx, cl, hc)
-	if err != nil {
+func listGuestNodesFromClient(ctx context.Context, guestClient crclient.Client) map[string]corev1.Node {
+	if guestClient == nil {
 		return nil
 	}
 	var nodeList corev1.NodeList
@@ -532,7 +749,9 @@ func listGuestNodes(ctx context.Context, cl crclient.Client, guestClientFn guest
 	return out
 }
 
-func defaultGuestClient(ctx context.Context, cl crclient.Client, hc *hyperv1.HostedCluster) (crclient.Client, error) {
+// DefaultGuestClient creates a controller-runtime client from the HostedCluster's
+// published kubeconfig Secret using NewRolloutScheme.
+func DefaultGuestClient(ctx context.Context, cl crclient.Client, hc *hyperv1.HostedCluster) (crclient.Client, error) {
 	if hc.Status.KubeConfig == nil || hc.Status.KubeConfig.Name == "" {
 		return nil, fmt.Errorf("kubeconfig secret not yet published")
 	}
@@ -549,10 +768,11 @@ func defaultGuestClient(ctx context.Context, cl crclient.Client, hc *hyperv1.Hos
 		return nil, err
 	}
 	restConfig.Timeout = 10 * time.Second
-	return crclient.New(restConfig, crclient.Options{Scheme: scheme})
+	return crclient.New(restConfig, crclient.Options{Scheme: NewRolloutScheme()})
 }
 
-func defaultSaveProviderLogs(ctx context.Context, cpNamespace, destPath string) error {
+// DefaultSaveProviderLogs saves capi-provider controller-manager logs from cpNamespace.
+func DefaultSaveProviderLogs(ctx context.Context, cpNamespace, destPath string) error {
 	restConfig, err := ctrl.GetConfig()
 	if err != nil {
 		return err
@@ -609,13 +829,13 @@ func defaultSaveProviderLogs(ctx context.Context, cpNamespace, destPath string) 
 	return os.WriteFile(destPath, []byte(buf.String()), 0600)
 }
 
-func extractNodePoolTimings(pools []hyperv1.NodePool, clusterName string) []nodePoolTiming {
-	var out []nodePoolTiming
+func extractNodePoolTimings(pools []hyperv1.NodePool, clusterName string) []NodePoolTiming {
+	var out []NodePoolTiming
 	for _, np := range pools {
 		if np.Spec.ClusterName != clusterName {
 			continue
 		}
-		entry := nodePoolTiming{
+		entry := NodePoolTiming{
 			Name:                      np.Name,
 			Replicas:                  np.Spec.Replicas,
 			ReachedIgnitionEndpointAt: findNodePoolConditionTrueTime(np.Status.Conditions, hyperv1.NodePoolReachedIgnitionEndpoint),
@@ -626,6 +846,105 @@ func extractNodePoolTimings(pools []hyperv1.NodePool, clusterName string) []node
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+func extractAWSEndpointServiceTimings(items []hyperv1.AWSEndpointService) []AWSEndpointServiceTiming {
+	out := make([]AWSEndpointServiceTiming, 0, len(items))
+	for _, eps := range items {
+		entry := AWSEndpointServiceTiming{
+			Name:                eps.Name,
+			ServiceAvailableAt:  findMetaConditionTrueTime(eps.Status.Conditions, string(hyperv1.AWSEndpointServiceAvailable)),
+			EndpointAvailableAt: findMetaConditionTrueTime(eps.Status.Conditions, string(hyperv1.AWSEndpointAvailable)),
+		}
+		if !eps.CreationTimestamp.IsZero() {
+			t := eps.CreationTimestamp
+			entry.CreatedAt = &t
+		}
+		entry.CreatedToEndpointAvailableSeconds = diffSeconds(entry.CreatedAt, entry.EndpointAvailableAt)
+		out = append(out, entry)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func extractClusterOperatorTimings(operators []configv1.ClusterOperator) (all []ClusterOperatorTiming, unready []ClusterOperatorTiming) {
+	all = make([]ClusterOperatorTiming, 0, len(operators))
+	for _, co := range operators {
+		entry := ClusterOperatorTiming{Name: co.Name}
+		var msgs []string
+		for _, c := range co.Status.Conditions {
+			switch c.Type {
+			case configv1.OperatorAvailable:
+				entry.Available = string(c.Status)
+				if c.Status == configv1.ConditionTrue && !c.LastTransitionTime.IsZero() {
+					t := c.LastTransitionTime
+					entry.AvailableAt = &t
+				}
+				if c.Status != configv1.ConditionTrue && c.Message != "" {
+					msgs = append(msgs, "Available="+string(c.Status)+": "+c.Message)
+				}
+			case configv1.OperatorProgressing:
+				entry.Progressing = string(c.Status)
+				if !c.LastTransitionTime.IsZero() {
+					t := c.LastTransitionTime
+					entry.ProgressingAt = &t
+				}
+				if c.Status == configv1.ConditionTrue && c.Message != "" {
+					msgs = append(msgs, "Progressing=True: "+c.Message)
+				}
+			case configv1.OperatorDegraded:
+				entry.Degraded = string(c.Status)
+				if c.Status == configv1.ConditionTrue && !c.LastTransitionTime.IsZero() {
+					t := c.LastTransitionTime
+					entry.DegradedAt = &t
+				}
+				if c.Status == configv1.ConditionTrue && c.Message != "" {
+					msgs = append(msgs, "Degraded=True: "+c.Message)
+				}
+			}
+		}
+		if len(msgs) > 0 {
+			entry.Message = strings.Join(msgs, "; ")
+		}
+		all = append(all, entry)
+		if entry.Available != string(configv1.ConditionTrue) || entry.Progressing == string(configv1.ConditionTrue) || entry.Degraded == string(configv1.ConditionTrue) {
+			unready = append(unready, entry)
+		}
+	}
+
+	sortClusterOperatorTimings(all)
+	sortClusterOperatorTimings(unready)
+	return all, unready
+}
+
+func sortClusterOperatorTimings(items []ClusterOperatorTiming) {
+	sort.Slice(items, func(i, j int) bool {
+		unreadyI := items[i].Available != string(configv1.ConditionTrue) || items[i].Progressing == string(configv1.ConditionTrue) || items[i].Degraded == string(configv1.ConditionTrue)
+		unreadyJ := items[j].Available != string(configv1.ConditionTrue) || items[j].Progressing == string(configv1.ConditionTrue) || items[j].Degraded == string(configv1.ConditionTrue)
+		if unreadyI != unreadyJ {
+			return unreadyI
+		}
+		ti := clusterOperatorSettledAt(items[i])
+		tj := clusterOperatorSettledAt(items[j])
+		if ti != nil && tj != nil && !ti.Equal(tj) {
+			return tj.Before(ti) // latest settled first
+		}
+		if (ti != nil) != (tj != nil) {
+			return ti != nil
+		}
+		return items[i].Name < items[j].Name
+	})
+}
+
+func clusterOperatorSettledAt(co ClusterOperatorTiming) *metav1.Time {
+	var best *metav1.Time
+	if co.AvailableAt != nil {
+		best = laterTime(best, *co.AvailableAt)
+	}
+	if co.Progressing == string(configv1.ConditionFalse) && co.ProgressingAt != nil {
+		best = laterTime(best, *co.ProgressingAt)
+	}
+	return best
 }
 
 func findNodePoolConditionTrueTime(conditions []hyperv1.NodePoolCondition, condType string) *metav1.Time {
@@ -658,7 +977,7 @@ func findGuestNodeReadyTime(node corev1.Node) *metav1.Time {
 	return nil
 }
 
-func extractMachineTimings(machines []capiv1.Machine, events map[types.UID]recordedEvent, guestNodes map[string]corev1.Node) []machineTiming {
+func extractMachineTimings(machines []capiv1.Machine, events map[types.UID]RecordedEvent, guestNodes map[string]corev1.Node) []MachineTiming {
 	sorted := append([]capiv1.Machine(nil), machines...)
 	sort.Slice(sorted, func(i, j int) bool {
 		if !sorted[i].CreationTimestamp.Equal(&sorted[j].CreationTimestamp) {
@@ -667,9 +986,9 @@ func extractMachineTimings(machines []capiv1.Machine, events map[types.UID]recor
 		return sorted[i].Name < sorted[j].Name
 	})
 
-	out := make([]machineTiming, 0, len(sorted))
+	out := make([]MachineTiming, 0, len(sorted))
 	for _, m := range sorted {
-		mt := machineTiming{
+		mt := MachineTiming{
 			Name:                  m.Name,
 			UID:                   m.UID,
 			InfraKind:             m.Spec.InfrastructureRef.Kind,
@@ -760,7 +1079,7 @@ func diffSeconds(start, end *metav1.Time) *float64 {
 	return &d
 }
 
-func pickSlowestWorker(machines []machineTiming) *machineTiming {
+func pickSlowestWorker(machines []MachineTiming) *MachineTiming {
 	if len(machines) == 0 {
 		return nil
 	}
@@ -777,7 +1096,7 @@ func pickSlowestWorker(machines []machineTiming) *machineTiming {
 	return &cp
 }
 
-func workerCompletionTime(m machineTiming) *metav1.Time {
+func workerCompletionTime(m MachineTiming) *metav1.Time {
 	for _, t := range []*metav1.Time{m.NodeHealthyAt, m.NodeReadyAt, m.NodeRefSetAt, m.InfrastructureReadyAt, m.MachineCreatedAt} {
 		if t != nil && !t.IsZero() {
 			return t
@@ -786,8 +1105,8 @@ func workerCompletionTime(m machineTiming) *metav1.Time {
 	return nil
 }
 
-func extractIgnitionTiming(events map[types.UID]recordedEvent) *ignitionTiming {
-	var ig ignitionTiming
+func extractIgnitionTiming(events map[types.UID]RecordedEvent) *IgnitionTiming {
+	var ig IgnitionTiming
 	seen := false
 	for _, ev := range events {
 		if ev.Kind != "Secret" {
@@ -811,13 +1130,13 @@ func extractIgnitionTiming(events map[types.UID]recordedEvent) *ignitionTiming {
 	return &ig
 }
 
-func extractInfraMachineEvents(events map[types.UID]recordedEvent) []sanitizedInfraEvent {
-	var out []sanitizedInfraEvent
+func extractInfraMachineEvents(events map[types.UID]RecordedEvent) []SanitizedInfraEvent {
+	var out []SanitizedInfraEvent
 	for _, ev := range events {
 		if ev.Kind == "Secret" || ev.Kind == "Machine" || !strings.HasSuffix(ev.Kind, "Machine") {
 			continue
 		}
-		entry := sanitizedInfraEvent{
+		entry := SanitizedInfraEvent{
 			Kind:    ev.Kind,
 			Name:    ev.Name,
 			Type:    ev.Type,

@@ -289,6 +289,7 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 			DestroyArgs:             destroyArgs,
 			DumpArgs:                []string{"--azure-creds=" + a.creds},
 			ReleaseImage:            n1Image,
+			DeferRolloutWait:        true,
 			InitialNodePoolReplicas: &twoInitialReplicas,
 			CreateArgs:              clusterArgs("--control-plane-availability-policy=HighlyAvailable"),
 		},
