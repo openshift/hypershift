@@ -202,6 +202,27 @@ func init() {
 		"Comma-separated list of Azure subscription IDs permitted to create Private Endpoints.",
 		false,
 	)
+	// CI resolves these inputs before installing a hosted cluster with release skew.
+	RegisterEnvVar(
+		"HOSTED_CLUSTER_CONTROL_PLANE_RELEASE_IMAGE",
+		"Expected digest pullspec for the hosted control plane at installation.",
+		false,
+	)
+	RegisterEnvVar(
+		"HOSTED_CLUSTER_CONTROL_PLANE_RELEASE_VERSION",
+		"OpenShift version of the expected hosted control-plane payload.",
+		false,
+	)
+	RegisterEnvVar(
+		"HOSTED_CLUSTER_DATA_PLANE_RELEASE_IMAGE",
+		"Expected digest pullspec for the hosted data plane and its workers at installation.",
+		false,
+	)
+	RegisterEnvVar(
+		"HOSTED_CLUSTER_DATA_PLANE_RELEASE_VERSION",
+		"OpenShift version of the expected data-plane and worker payload.",
+		false,
+	)
 	// Release image env vars for lifecycle tests
 	RegisterEnvVar(
 		"E2E_LATEST_RELEASE_IMAGE",

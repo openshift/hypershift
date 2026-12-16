@@ -69,6 +69,7 @@ func TestBindOptions(t *testing.T) {
 
 		err := flags.Parse([]string{
 			"--base-domain=example.com",
+			"--control-plane-release-image=registry.example/ocp:presubmit",
 			"--name=my-cluster",
 			"--namespace=my-ns",
 			"--kubeconfig=/path/to/kubeconfig",
@@ -76,6 +77,8 @@ func TestBindOptions(t *testing.T) {
 
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(opts.BaseDomain).To(Equal("example.com"))
+		g.Expect(opts.ControlPlaneReleaseImage).To(Equal("registry.example/ocp:presubmit"))
+		g.Expect(flags.FlagUsages()).NotTo(ContainSubstring("--control-plane-release-image"))
 		g.Expect(opts.Name).To(Equal("my-cluster"))
 		g.Expect(opts.Namespace).To(Equal("my-ns"))
 		g.Expect(opts.Kubeconfig).To(Equal("/path/to/kubeconfig"))
@@ -450,6 +453,19 @@ func TestPrototypeResources(t *testing.T) {
 	g.Expect(resources.Cluster.Spec.Capabilities.Enabled).
 		To(Equal([]hyperv1.OptionalCapability{hyperv1.BaremetalCapability}))
 	g.Expect(resources.Cluster.Spec.KubeAPIServerDNSName).To(Equal("test-dns-name.example.com"))
+	g.Expect(resources.Cluster.Spec.ControlPlaneRelease).To(BeNil())
+
+	t.Run("When a control-plane release is pinned, it should install the two payloads independently", func(t *testing.T) {
+		g := NewWithT(t)
+		opts.ReleaseImage = "quay.io/openshift-release-dev/ocp-release:5.0.0-x86_64"
+		opts.ControlPlaneReleaseImage = "registry.ci.openshift.org/ci-op/ocp:latest"
+		rendered, err := prototypeResources(t.Context(), opts)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(rendered.Cluster.Spec.Release.Image).To(Equal(opts.ReleaseImage))
+		g.Expect(rendered.Cluster.Spec.ControlPlaneRelease).To(Equal(&hyperv1.Release{Image: opts.ControlPlaneReleaseImage}))
+		pool := defaultNodePool(opts)(hyperv1.AWSPlatform, "us-east-1a")
+		g.Expect(pool.Spec.Release.Image).To(Equal(opts.ReleaseImage))
+	})
 }
 
 func TestValidate(t *testing.T) {
