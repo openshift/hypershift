@@ -205,7 +205,6 @@ spec:
                         message is a human readable message indicating details about the transition.
                         This field may be empty.
                       maxLength: 10240
-                      minLength: 1
                       type: string
                     reason:
                       description: |-
