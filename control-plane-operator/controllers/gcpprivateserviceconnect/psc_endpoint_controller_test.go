@@ -2985,43 +2985,47 @@ func TestReconcileDelete(t *testing.T) {
 	})
 }
 
-func TestCleanupPSCOrSkipPersistentDNSFailure(t *testing.T) {
+func TestGCPPrivateServiceConnectReconciler_CleanupPSCOrSkip(t *testing.T) {
 	t.Parallel()
 
-	scheme := newGCPPSCTestScheme(t)
-	psc := newTestGCPPSC("test-psc", "test-ns", true)
-	psc.Status.DNSZones = []hyperv1.DNSZoneStatus{{Name: "recorded-zone"}}
-	hcp := newTestGCPHCP("test-hcp", "test-ns")
+	t.Run("When DNS cleanup keeps failing and both compute resources are already gone, it should still hit the cleanup deadline", func(t *testing.T) {
+		t.Parallel()
 
-	r := &GCPPrivateServiceConnectReconciler{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(psc, hcp).Build(),
-		gcpClientBuilder: gcpClientBuilder{
-			initialized:     true,
-			customerProject: "customer-project",
-			region:          "us-central1",
-			newClient:       absentGCPResourcesClientFactory(t),
-		},
-		dnsClientFactory: func(context.Context) (*dns.Service, error) {
-			return nil, errors.New("cloud DNS unavailable")
-		},
-	}
-	deletionStart := &metav1.Time{Time: time.Now().Add(-2 * pscCleanupDeletionTimeout)}
+		scheme := newGCPPSCTestScheme(t)
+		psc := newTestGCPPSC("test-psc", "test-ns", true)
+		psc.Status.DNSZones = []hyperv1.DNSZoneStatus{{Name: "recorded-zone"}}
+		hcp := newTestGCPHCP("test-hcp", "test-ns")
 
-	// First attempt in this process gets a fresh window, so cleanup keeps retrying.
-	_, err, done := r.cleanupPSCOrSkip(t.Context(), psc, hcp, deletionStart, testr.New(t))
-	require.ErrorContains(t, err, "cloud DNS unavailable")
-	require.False(t, done, "a fresh window must retain the finalizers")
+		r := &GCPPrivateServiceConnectReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(psc, hcp).Build(),
+			gcpClientBuilder: gcpClientBuilder{
+				initialized:     true,
+				customerProject: "customer-project",
+				region:          "us-central1",
+				newClient:       absentGCPResourcesClientFactory(t),
+			},
+			dnsClientFactory: func(context.Context) (*dns.Service, error) {
+				return nil, errors.New("cloud DNS unavailable")
+			},
+		}
+		deletionStart := &metav1.Time{Time: time.Now().Add(-2 * pscCleanupDeletionTimeout)}
 
-	// Age the recorded activity past the timeout to simulate the window elapsing across
-	// reconciles. The compute deletes keep returning 404 (already gone), which must not
-	// count as progress and refresh the deadline.
-	r.cleanupLastActivityMu.Lock()
-	r.cleanupLastActivity[psc.UID] = time.Now().Add(-pscCleanupDeletionTimeout - time.Minute)
-	r.cleanupLastActivityMu.Unlock()
+		// First attempt in this process gets a fresh window, so cleanup keeps retrying.
+		_, err, done := r.cleanupPSCOrSkip(t.Context(), psc, hcp, deletionStart, testr.New(t))
+		require.ErrorContains(t, err, "cloud DNS unavailable")
+		require.False(t, done, "a fresh window must retain the finalizers")
 
-	_, err, done = r.cleanupPSCOrSkip(t.Context(), psc, hcp, deletionStart, testr.New(t))
-	require.NoError(t, err)
-	assert.True(t, done, "persistent DNS failure with already-absent compute resources must still hit the cleanup deadline")
+		// Age the recorded activity past the timeout to simulate the window elapsing across
+		// reconciles. The compute deletes keep returning 404 (already gone), which must not
+		// count as progress and refresh the deadline.
+		r.cleanupLastActivityMu.Lock()
+		r.cleanupLastActivity[psc.UID] = time.Now().Add(-pscCleanupDeletionTimeout - time.Minute)
+		r.cleanupLastActivityMu.Unlock()
+
+		_, err, done = r.cleanupPSCOrSkip(t.Context(), psc, hcp, deletionStart, testr.New(t))
+		require.NoError(t, err)
+		assert.True(t, done, "persistent DNS failure with already-absent compute resources must still hit the cleanup deadline")
+	})
 }
 
 func TestDnsZonesToDelete(t *testing.T) {
