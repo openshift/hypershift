@@ -272,4 +272,9 @@ func init() {
 		"Management cluster public subnet ID used by the deterministic LoadBalancer IP lifecycle variant.",
 		false,
 	)
+	RegisterEnvVar(
+		"E2E_METALLB_IP_POOL",
+		"Management cluster MetalLB pool expected to allocate the KAS LoadBalancer address. Defaults to deterministic-kas-ip.",
+		false,
+	)
 }
