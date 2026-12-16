@@ -2,6 +2,7 @@ package capimanager
 
 import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 )
 
@@ -42,6 +43,7 @@ func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) compon
 	}
 
 	return component.NewDeploymentComponent(ComponentName, capi).
+		WithTemplateData(map[string]string{"MetricsClientCommonName": config.MetricsClientCommonName}).
 		WithAdaptFunction(capi.adaptDeployment).
 		WithPredicate(predicate).
 		WithManifestAdapter(
@@ -60,6 +62,16 @@ func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) compon
 			"webhook-tls-secret.yaml",
 			component.WithAdaptFunction(adaptWebhookTLSSecret),
 			component.ReconcileExisting(),
+		).
+		WithManifestAdapter(
+			"metrics-tls-secret.yaml",
+			component.WithAdaptFunction(adaptMetricsTLSSecret),
+			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.ReconcileExisting(),
+		).
+		WithManifestAdapter(
+			"kube-rbac-proxy-config.yaml",
+			component.SetHostedClusterAnnotation(),
 		).
 		WithManifestAdapter(
 			"podmonitor.yaml",

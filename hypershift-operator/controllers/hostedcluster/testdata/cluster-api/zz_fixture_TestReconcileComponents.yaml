@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   annotations:
     hypershift.openshift.io/cluster: ""
-    hypershift.openshift.io/desired-state-hash: 534cf79dea866ba5793144653a480ca394c8bc437f0ad1fabf2ebdea258d7c5d
+    hypershift.openshift.io/desired-state-hash: 2d6fcd05ab36561e2eee08d3c2747b500c413a23d72037a4a9c6f1fe15df1925
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-api
@@ -69,7 +69,7 @@ spec:
         - --leader-elect-lease-duration=137s
         - --leader-elect-retry-period=26s
         - --leader-elect-renew-deadline=107s
-        - --diagnostics-address=:8080
+        - --diagnostics-address=127.0.0.1:8080
         - --insecure-diagnostics
         env:
         - name: MY_NAMESPACE
@@ -90,10 +90,6 @@ spec:
           successThreshold: 1
           timeoutSeconds: 5
         name: manager
-        ports:
-        - containerPort: 8080
-          name: metrics
-          protocol: TCP
         readinessProbe:
           failureThreshold: 3
           httpGet:

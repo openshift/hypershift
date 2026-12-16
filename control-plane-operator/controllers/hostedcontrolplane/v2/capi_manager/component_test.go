@@ -9,7 +9,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/support/api"
+	"github.com/openshift/hypershift/support/certs"
+	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/podspec"
@@ -46,13 +49,13 @@ func TestNewComponent(t *testing.T) {
 			imageOverride:               pinnedCAPIImage,
 			usesBackwardCompatibleImage: true,
 			expectedImage:               pinnedCAPIImage,
-			expectedArgs:                slices.Concat(staticManagerArgs, expectedClientRateLimitArgs),
+			expectedArgs:                slices.Concat(staticManagerArgs, expectedDiagnosticsArgs, expectedClientRateLimitArgs),
 		},
 		{
 			name:          "When version is 4.22.0 and the payload CAPI image is used, it should render the client rate limit args once",
 			version:       "4.22.0",
 			expectedImage: "cluster-capi-controllers",
-			expectedArgs: slices.Concat(staticManagerArgs, []string{
+			expectedArgs: slices.Concat(staticManagerArgs, expectedDiagnosticsArgs, []string{
 				"--feature-gates=MachineSetPreflightChecks=false",
 				"--skip-crd-migration-phases=StorageVersionMigration",
 				"--skip-crd-migration-phases=CleanupManagedFields",
@@ -63,7 +66,7 @@ func TestNewComponent(t *testing.T) {
 			version:       "4.18.0",
 			imageOverride: "quay.io/custom/capi:v1.0.0",
 			expectedImage: "quay.io/custom/capi:v1.0.0",
-			expectedArgs:  staticManagerArgs,
+			expectedArgs:  slices.Concat(staticManagerArgs, expectedDiagnosticsArgs),
 		},
 	}
 
@@ -130,6 +133,7 @@ func TestNewComponent(t *testing.T) {
 		clusterID     = "6f1d2a4e-3c5b-4f7a-9e8d-1b2c3d4e5f60"
 		hostedCluster = "clusters/example"
 	)
+	servingCert, metricsClientCA := metricsProxyTestSecrets(hcpNamespace)
 
 	existingPodMonitor := func() *prometheusoperatorv1.PodMonitor {
 		return &prometheusoperatorv1.PodMonitor{
@@ -154,20 +158,26 @@ func TestNewComponent(t *testing.T) {
 		expectDeployment bool
 	}{
 		{
-			name: "When machine management is enabled, it should reconcile the cluster-api PodMonitor and the metrics port",
+			name: "When machine management is enabled, it should reconcile the cluster-api PodMonitor, the metrics TLS sidecar and its certificate and config",
 			hcpAnnotations: map[string]string{
 				k8sutil.HostedClusterAnnotation: hostedCluster,
 			},
+			existingObjects:  []crclient.Object{servingCert, metricsClientCA},
 			expectPodMonitor: true,
 			expectDeployment: true,
 		},
 		{
-			name: "When DisableMachineManagement annotation is set and a cluster-api PodMonitor exists, it should delete the PodMonitor",
+			name: "When DisableMachineManagement annotation is set and the cluster-api resources exist, it should delete the PodMonitor, the Deployment and the metrics resources",
 			hcpAnnotations: map[string]string{
 				k8sutil.HostedClusterAnnotation:  hostedCluster,
 				hyperv1.DisableMachineManagement: "true",
 			},
-			existingObjects:  []crclient.Object{existingPodMonitor()},
+			existingObjects: []crclient.Object{
+				existingPodMonitor(),
+				&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: ComponentName, Namespace: hcpNamespace}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cluster-api-metrics-tls", Namespace: hcpNamespace}},
+				&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cluster-api-kube-rbac-proxy", Namespace: hcpNamespace}},
+			},
 			expectPodMonitor: false,
 			expectDeployment: false,
 		},
@@ -230,7 +240,8 @@ func TestNewComponent(t *testing.T) {
 				g.Expect(endpoint.Port).To(Equal(ptr.To("metrics")))
 				g.Expect(endpoint.Path).To(Equal("/metrics"))
 				g.Expect(endpoint.Interval).To(Equal(prometheusoperatorv1.Duration("30s")))
-				g.Expect(endpoint.Scheme).To(Equal(ptr.To(prometheusoperatorv1.Scheme("http"))))
+				g.Expect(endpoint.Scheme).To(Equal(ptr.To(prometheusoperatorv1.Scheme("https"))))
+				g.Expect(endpoint.TLSConfig).To(Equal(expectedTLSConfig()))
 				clusterIDRelabel := prometheusoperatorv1.RelabelConfig{
 					TargetLabel: "_id",
 					Action:      "replace",
@@ -249,15 +260,124 @@ func TestNewComponent(t *testing.T) {
 				g.Expect(err).ToNot(HaveOccurred())
 				manager := podspec.FindContainer("manager", deployment.Spec.Template.Spec.Containers)
 				g.Expect(manager).ToNot(BeNil())
-				g.Expect(manager.Ports).To(ContainElement(corev1.ContainerPort{
+				g.Expect(manager.Ports).To(BeEmpty())
+				g.Expect(manager.Args).To(ContainElements("--diagnostics-address=127.0.0.1:8080", "--insecure-diagnostics"))
+				proxy := podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)
+				g.Expect(proxy).ToNot(BeNil())
+				g.Expect(proxy.Ports).To(ConsistOf(corev1.ContainerPort{
 					Name:          "metrics",
-					ContainerPort: 8080,
+					ContainerPort: 8444,
 					Protocol:      corev1.ProtocolTCP,
 				}))
-				g.Expect(manager.Args).To(ContainElements("--diagnostics-address=:8080", "--insecure-diagnostics"))
+			}
+
+			metricsTLSSecret := &corev1.Secret{}
+			err = fakeClient.Get(t.Context(), crclient.ObjectKey{Namespace: hcpNamespace, Name: "cluster-api-metrics-tls"}, metricsTLSSecret)
+			proxyConfig := &corev1.ConfigMap{}
+			proxyConfigErr := fakeClient.Get(t.Context(), crclient.ObjectKey{Namespace: hcpNamespace, Name: "cluster-api-kube-rbac-proxy"}, proxyConfig)
+			if !tc.expectDeployment {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected metrics TLS secret to be absent, got err=%v", err)
+				g.Expect(apierrors.IsNotFound(proxyConfigErr)).To(BeTrue(), "expected kube-rbac-proxy config to be absent, got err=%v", proxyConfigErr)
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(metricsTLSSecret.Type).To(Equal(corev1.SecretTypeTLS))
+				g.Expect(metricsTLSSecret.Annotations).To(HaveKeyWithValue(k8sutil.HostedClusterAnnotation, hostedCluster))
+				g.Expect(proxyConfigErr).ToNot(HaveOccurred())
+				g.Expect(proxyConfig.Annotations).To(HaveKeyWithValue(k8sutil.HostedClusterAnnotation, hostedCluster))
+				g.Expect(proxyConfig.Data["config.yaml"]).To(MatchYAML(fmt.Sprintf(`
+authorization:
+  static:
+    - user:
+        name: %s
+      verb: get
+      path: /metrics
+      resourceRequest: false
+`, config.MetricsClientCommonName)))
 			}
 		})
 	}
+
+	metricsTLSTestCases := []struct {
+		name        string
+		annotations map[string]string
+	}{
+		{
+			name: "When the metrics certificates are pending, it should reconcile the CAPI manager without the metrics proxy",
+		},
+		{
+			name: "When PKI reconciliation is disabled and the metrics certificates are missing, it should reconcile the CAPI manager without the metrics proxy",
+			annotations: map[string]string{
+				hyperv1.DisablePKIReconciliationAnnotation: "true",
+			},
+		},
+	}
+
+	for _, tc := range metricsTLSTestCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "hcp",
+					Namespace:   "clusters-example",
+					Annotations: tc.annotations,
+				},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+			cpContext := component.ControlPlaneContext{
+				Context:              t.Context(),
+				Client:               fakeClient,
+				ApplyProvider:        upsert.NewApplyProvider(false),
+				ReleaseImageProvider: testutil.FakeImageProvider(),
+				HCP:                  hcp,
+				OmitOwnerReference:   true,
+			}
+
+			capi := NewComponent("", false)
+			g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+
+			deployment := &appsv1.Deployment{}
+			key := crclient.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}
+			g.Expect(fakeClient.Get(t.Context(), key, deployment)).To(Succeed())
+			containers := deployment.Spec.Template.Spec.Containers
+			g.Expect(podspec.FindContainer("manager", containers)).NotTo(BeNil())
+			g.Expect(podspec.FindContainer("kube-rbac-proxy", containers)).To(BeNil(), "the manager deployment should start without an unconfigured metrics proxy")
+
+			servingCert, metricsClientCA := metricsProxyTestSecrets(hcp.Namespace)
+			_, err := cpContext.ApplyManifest(t.Context(), fakeClient, servingCert)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+			g.Expect(fakeClient.Get(t.Context(), key, deployment)).To(Succeed())
+			g.Expect(podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)).To(BeNil(), "the metrics proxy needs the client CA as well as its serving certificate")
+
+			_, err = cpContext.ApplyManifest(t.Context(), fakeClient, metricsClientCA)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+			g.Expect(fakeClient.Get(t.Context(), key, deployment)).To(Succeed())
+			g.Expect(podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)).NotTo(BeNil(), "the metrics proxy should be added once its TLS credentials are available")
+
+			g.Expect(fakeClient.Delete(t.Context(), servingCert)).To(Succeed())
+			g.Expect(capi.Reconcile(cpContext)).To(Succeed())
+			g.Expect(fakeClient.Get(t.Context(), key, deployment)).To(Succeed())
+			g.Expect(podspec.FindContainer("manager", deployment.Spec.Template.Spec.Containers)).NotTo(BeNil())
+			g.Expect(podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)).To(BeNil(), "the manager should stay available if the metrics serving certificate is deleted")
+		})
+	}
+}
+
+func metricsProxyTestSecrets(namespace string) (*corev1.Secret, *corev1.Secret) {
+	serving := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: config.CAPIMetricsServingSecretName},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       []byte("serving certificate"),
+			corev1.TLSPrivateKeyKey: []byte("serving key"),
+		},
+	}
+	metricsClient := manifests.MetricsClientCertSecret(namespace)
+	metricsClient.Data = map[string][]byte{certs.CASignerCertMapKey: []byte("client CA")}
+	return serving, metricsClient
 }
 
 func TestPredicate(t *testing.T) {
