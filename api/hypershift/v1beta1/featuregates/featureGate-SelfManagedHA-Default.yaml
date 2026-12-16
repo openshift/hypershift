@@ -50,6 +50,12 @@
                     },
                     {
                         "name": "IgnitionPayloadSystem"
+                    },
+                    {
+                        "name": "ConfigurablePKI"
+                    },
+                    {
+                        "name": "HostedClusterAutoscalerConfiguration"
                     }
                 ],
                 "enabled": [

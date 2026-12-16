@@ -2,7 +2,9 @@ package ignitionpayload
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -156,13 +159,16 @@ func updateCM(t *testing.T, c client.Client, name, cfg string) {
 // Scenario bodies live in this file plus retirement_test.go and finalfixes_test.go.
 func TestReconciler_Reconcile(t *testing.T) {
 	t.Run("RolloutThenRefresh", scenarioRolloutThenRefresh)
-	t.Run("AToBToCDeleteOnEvict", scenarioAToBToCDeleteOnEvict)
+	t.Run("AToBToCRetainsUntilWatermark", scenarioAToBToCRetainsUntilWatermark)
 	t.Run("RebaselineDoesNotRoll", scenarioRebaselineDoesNotRoll)
 	t.Run("InvalidConfigNoRollout", scenarioInvalidConfigNoRollout)
 	t.Run("AddsFinalizer", scenarioAddsFinalizer)
 	t.Run("DeletionFreesPayloadsAndRemovesFinalizer", scenarioDeletionFreesPayloadsAndRemovesFinalizer)
-	t.Run("RetirementClearsPrevious", scenarioRetirementClearsPrevious)
-	t.Run("RenderFailureKeepsPrevious", scenarioRenderFailureKeepsPrevious)
+	t.Run("WatermarkRaisesFloor", scenarioWatermarkRaisesFloor)
+	t.Run("RenderFailureKeepsRetained", scenarioRenderFailureKeepsRetained)
+	t.Run("RenderFailureRecordsObservedGeneration", scenarioRenderFailureRecordsObservedGeneration)
+	t.Run("UserDataFailureRecordsObservedGeneration", scenarioUserDataFailureRecordsObservedGeneration)
+	t.Run("OversizedFailureMessageIsBounded", scenarioOversizedFailureMessageIsBounded)
 	t.Run("PullSecretHashContract", scenarioPullSecretHashContract)
 	t.Run("TrustBundleRotationMovesIdentity", scenarioTrustBundleRotationMovesIdentity)
 	t.Run("MissingConfigMapRequeues", scenarioMissingConfigMapRequeues)
@@ -204,18 +210,20 @@ func scenarioRolloutThenRefresh(t *testing.T) {
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(1)))
 	g.Expect(fp.calls).To(Equal(2))
 
-	// Rollout-relevant change → generation 2, NEW userData Secret, previous = old one, reset.
+	// Rollout-relevant change → generation 2, NEW userData Secret, generation 1 still retained, reset.
 	updateCM(t, c, "user-a", mc("00-user-a-v2"))
 	reconcileCR(t, r)
 	cr = getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)))
 	g.Expect(cr.Status.Current.UserDataSecret.Name).To(Equal("np-1-2"))
 	g.Expect(cr.Status.Current.UserDataSecret.Name).ToNot(Equal(firstUserData))
-	g.Expect(cr.Status.Previous.UserDataSecret.Name).To(Equal(firstUserData))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 	g.Expect(apimeta.IsStatusConditionFalse(cr.Status.Conditions, "IgnitionReached")).To(BeTrue())
 }
 
-func scenarioAToBToCDeleteOnEvict(t *testing.T) {
+// scenarioAToBToCRetainsUntilWatermark: rollouts that overtake each other never free a generation the
+// consumer has not released, and raising the watermark frees exactly the released ones.
+func scenarioAToBToCRetainsUntilWatermark(t *testing.T) {
 	g := NewWithT(t)
 	r, c, _ := newTestReconciler(t,
 		testCR(), pullSecret("ps"),
@@ -230,18 +238,25 @@ func scenarioAToBToCDeleteOnEvict(t *testing.T) {
 	updateCM(t, c, "user-a", mc("00-user-a-v2"))
 	reconcileCR(t, r) // gen 2 (B)
 	updateCM(t, c, "user-a", mc("00-user-a-v3"))
-	reconcileCR(t, r) // gen 3 (C): previous = B; A is no longer advertised
+	reconcileCR(t, r) // gen 3 (C): the consumer has released nothing, so A and B stay retained
 	cr := getCR(t, c)
-
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(3)))
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(2)))
-	// Reclaim runs at the start of the next reconcile (in production, driven by the commit's own watch
-	// event): then at most two payloads live (current + previous) and A (gen 1) is gone.
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
+	g.Expect(apimeta.IsStatusConditionFalse(cr.Status.Conditions, hyperv1.IgnitionPayloadRetentionLimitExceededCondition)).To(BeTrue())
 	reconcileCR(t, r)
 	gens, err := r.Store.ListByOwner(ctx, owner)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(gens).To(ConsistOf(int64(2), int64(3)))
-	g.Expect(gens).ToNot(ContainElement(int64(1)))
+	g.Expect(gens).To(ConsistOf(int64(1), int64(2), int64(3)))
+
+	// The consumer releases A and B: the floor moves to C, and the next reconcile frees A and B.
+	cr.Spec.RetiredRolloutGeneration = 2
+	g.Expect(c.Update(ctx, cr)).To(Succeed())
+	reconcileCR(t, r)
+	g.Expect(getCR(t, c).Status.OldestRetainedRolloutGeneration).To(Equal(int64(3)))
+	reconcileCR(t, r)
+	gens, err = r.Store.ListByOwner(ctx, owner)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(gens).To(ConsistOf(int64(3)))
 }
 
 func scenarioRebaselineDoesNotRoll(t *testing.T) {
@@ -453,7 +468,8 @@ func scenarioReleaseVersionNotPullspec(t *testing.T) {
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)), "new resolved version must roll")
 	g.Expect(cr.Status.Current.RolloutHash).ToNot(Equal(roll1))
 
-	// A Lookup failure is transient: the reconcile errors and does not mark the config invalid.
+	// A Lookup failure is transient: the reconcile errors, reports InputsUnavailable (not InvalidConfig)
+	// for the spec it processed, and leaves status.current alone.
 	frp.err = fmt.Errorf("registry unavailable")
 	cr.Spec.ReleaseImage = "quay.io/ocp@sha256:another"
 	g.Expect(c.Update(context.Background(), cr)).To(Succeed())
@@ -461,7 +477,10 @@ func scenarioReleaseVersionNotPullspec(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 	cr = getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)), "lookup failure must not advance generation")
-	g.Expect(apimeta.IsStatusConditionFalse(cr.Status.Conditions, "PayloadGenerated")).To(BeFalse(), "lookup failure is not a validation failure")
+	cond := apimeta.FindStatusCondition(cr.Status.Conditions, "PayloadGenerated")
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Reason).To(Equal("InputsUnavailable"), "lookup failure is not a validation failure")
+	g.Expect(cond.ObservedGeneration).To(Equal(cr.Generation), "the failure is recorded for the spec it processed")
 }
 
 // scenarioFullConfigAndCloudConfigHashes: the generator computes the MCS gate hash from the
@@ -519,4 +538,115 @@ func scenarioFullConfigAndCloudConfigHashes(t *testing.T) {
 	)
 	reconcileCR(t, r2)
 	g.Expect(fp2.lastCloudConfigHash).ToNot(BeEmpty(), "Azure cloud-config must produce a cloud hash")
+}
+
+// scenarioUserDataFailureRecordsObservedGeneration: a new generation's userData Secret that cannot be
+// written records PayloadGenerated=False (UserDataUnavailable) for the processed spec generation, so a
+// consumer gated on observedGeneration is not left waiting. status.current stays servable.
+func scenarioUserDataFailureRecordsObservedGeneration(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, _ := newTestReconciler(t, coreObjs()...)
+	reconcileCR(t, r) // gen 1
+	foreignOwned := []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "other", UID: "other-uid", Controller: ptr.To(true)}}
+
+	expectUserDataUnavailable := func(path string) {
+		t.Helper()
+		before := getCR(t, c)
+		advanceSpecGeneration(t, c)
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testNS, Name: "np-1"}})
+		g.Expect(err).To(HaveOccurred(), "%s: the failure requeues", path)
+		cr := getCR(t, c)
+		cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+		g.Expect(cond).ToNot(BeNil(), path)
+		g.Expect(cond.Status).To(Equal(metav1.ConditionFalse), path)
+		g.Expect(cond.Reason).To(Equal("UserDataUnavailable"), path)
+		g.Expect(cond.ObservedGeneration).To(Equal(before.Generation+1), "%s: the failure is acknowledged for the new spec generation", path)
+		g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(1)), path)
+	}
+
+	// Rollout: generation 2's Secret name is taken by an object another controller owns.
+	g.Expect(c.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "np-1-2", OwnerReferences: foreignOwned}})).To(Succeed())
+	updateCM(t, c, "user-a", mc("00-user-a-v2"))
+	expectUserDataUnavailable("rollout")
+
+	// Refresh: the current generation's Secret is gone and its name taken, so the acknowledgment must
+	// not point the consumer at it.
+	updateCM(t, c, "user-a", mc("00-user-a"))
+	g.Expect(c.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "np-1-1"}})).To(Succeed())
+	g.Expect(c.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "np-1-1", OwnerReferences: foreignOwned}})).To(Succeed())
+	updateCM(t, c, "haproxy", mc("00-haproxy-v2")) // management-only: refresh path
+	expectUserDataUnavailable("refresh")
+}
+
+// scenarioOversizedFailureMessageIsBounded: a failure whose error exceeds the condition-message
+// limit (a render failure can carry a subprocess's full output) is still acknowledged, with the
+// message bounded, so the API accepts the patch; the reconcile returns the full error.
+func scenarioOversizedFailureMessageIsBounded(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, fp := newTestReconciler(t, coreObjs()...)
+	reconcileCR(t, r) // gen 1
+	full := "render failed: " + strings.Repeat("x", 40000)
+	fp.err = errors.New(full)
+	advanceSpecGeneration(t, c)
+	updateCM(t, c, "user-a", mc("00-user-a-v2"))
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testNS, Name: "np-1"}})
+	g.Expect(err).To(MatchError(ContainSubstring(full)), "the reconcile returns the full error")
+	cr := getCR(t, c)
+	cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Reason).To(Equal("RenderFailed"))
+	g.Expect(cond.ObservedGeneration).To(Equal(cr.Generation))
+	g.Expect(len([]rune(cond.Message))).To(Equal(maxConditionMessageLength))
+	g.Expect(cond.Message).To(HavePrefix("render failed: "))
+	g.Expect(cond.Message).To(HaveSuffix("see the ignition-payload-controller logs for the full error)"))
+}
+
+// advanceSpecGeneration bumps the CR's metadata.generation, as a spec write does on the API server
+// (the fake client does not), so a test can tell a new acknowledgment from a previous one.
+func advanceSpecGeneration(t *testing.T, c client.Client) {
+	t.Helper()
+	cr := getCR(t, c)
+	cr.Generation++
+	NewWithT(t).Expect(c.Update(context.Background(), cr)).To(Succeed())
+}
+
+// scenarioRenderFailureRecordsObservedGeneration: a render the MCO rejects records PayloadGenerated=False
+// (RenderFailed) for the processed spec generation, on both the rollout and the refresh path, so a
+// consumer gated on observedGeneration can write the corrected config. status.current stays servable.
+func scenarioRenderFailureRecordsObservedGeneration(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	r, c, fp := newTestReconciler(t, coreObjs()...)
+	reconcileCR(t, r) // gen 1
+	fp.err = errors.New("render rejected the config")
+
+	expectRenderFailed := func(path string) {
+		t.Helper()
+		before := getCR(t, c)
+		advanceSpecGeneration(t, c)
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: testNS, Name: "np-1"}})
+		g.Expect(err).To(MatchError(ContainSubstring("render rejected the config")), path)
+		cr := getCR(t, c)
+		cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+		g.Expect(cond).ToNot(BeNil(), path)
+		g.Expect(cond.Status).To(Equal(metav1.ConditionFalse), path)
+		g.Expect(cond.Reason).To(Equal("RenderFailed"), path)
+		g.Expect(cond.ObservedGeneration).To(Equal(before.Generation+1), "%s: the failure is acknowledged for the new spec generation", path)
+		g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(1)), path)
+	}
+
+	updateCM(t, c, "haproxy", mc("00-haproxy-v2")) // management-only: refresh path
+	expectRenderFailed("refresh")
+	updateCM(t, c, "user-a", mc("00-user-a-v2")) // rollout input: rollout path
+	expectRenderFailed("rollout")
+
+	// The corrected config renders and rolls out.
+	fp.err = nil
+	reconcileCR(t, r)
+	cr := getCR(t, c)
+	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)))
+	g.Expect(apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)).To(BeTrue())
 }

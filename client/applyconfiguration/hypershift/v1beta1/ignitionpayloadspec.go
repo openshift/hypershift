@@ -17,17 +17,22 @@ limitations under the License.
 
 package v1beta1
 
+import (
+	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+)
+
 // IgnitionPayloadSpecApplyConfiguration represents a declarative configuration of the IgnitionPayloadSpec type for use
 // with apply.
 type IgnitionPayloadSpecApplyConfiguration struct {
-	ReleaseImage             *string                                   `json:"releaseImage,omitempty"`
-	PullSecret               *SecretReferenceApplyConfiguration        `json:"pullSecret,omitempty"`
-	AdditionalTrustBundle    *ConfigMapReferenceApplyConfiguration     `json:"additionalTrustBundle,omitempty"`
-	OSImageStream            *OSImageStreamReferenceApplyConfiguration `json:"osImageStream,omitempty"`
-	AdditionalRolloutInputs  *string                                   `json:"additionalRolloutInputs,omitempty"`
-	RolloutConfigMaps        []ConfigMapReferenceApplyConfiguration    `json:"rolloutConfigMaps,omitempty"`
-	ManagementConfigMaps     []ConfigMapReferenceApplyConfiguration    `json:"managementConfigMaps,omitempty"`
-	RetiredRolloutGeneration *int64                                    `json:"retiredRolloutGeneration,omitempty"`
+	ReleaseImage             *string                                          `json:"releaseImage,omitempty"`
+	PullSecret               *SecretReferenceApplyConfiguration               `json:"pullSecret,omitempty"`
+	AdditionalTrustBundle    *ConfigMapReferenceApplyConfiguration            `json:"additionalTrustBundle,omitempty"`
+	OSImageStream            *OSImageStreamReferenceApplyConfiguration        `json:"osImageStream,omitempty"`
+	AdditionalRolloutInputs  *string                                          `json:"additionalRolloutInputs,omitempty"`
+	RolloutConfigMaps        []ConfigMapReferenceApplyConfiguration           `json:"rolloutConfigMaps,omitempty"`
+	ManagementConfigMaps     []ConfigMapReferenceApplyConfiguration           `json:"managementConfigMaps,omitempty"`
+	RetiredRolloutGeneration *int64                                           `json:"retiredRolloutGeneration,omitempty"`
+	Reconciliation           *hypershiftv1beta1.IgnitionPayloadReconciliation `json:"reconciliation,omitempty"`
 }
 
 // IgnitionPayloadSpecApplyConfiguration constructs a declarative configuration of the IgnitionPayloadSpec type for use with
@@ -107,5 +112,13 @@ func (b *IgnitionPayloadSpecApplyConfiguration) WithManagementConfigMaps(values 
 // If called multiple times, the RetiredRolloutGeneration field is set to the value of the last call.
 func (b *IgnitionPayloadSpecApplyConfiguration) WithRetiredRolloutGeneration(value int64) *IgnitionPayloadSpecApplyConfiguration {
 	b.RetiredRolloutGeneration = &value
+	return b
+}
+
+// WithReconciliation sets the Reconciliation field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Reconciliation field is set to the value of the last call.
+func (b *IgnitionPayloadSpecApplyConfiguration) WithReconciliation(value hypershiftv1beta1.IgnitionPayloadReconciliation) *IgnitionPayloadSpecApplyConfiguration {
+	b.Reconciliation = &value
 	return b
 }

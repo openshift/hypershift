@@ -140,8 +140,8 @@ func TestServeObservesStoreWrites(t *testing.T) {
 	cr := &hyperv1.IgnitionPayload{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: testName},
 		Status: hyperv1.IgnitionPayloadStatus{
-			Current:  hyperv1.PayloadReference{RolloutGeneration: 3},
-			Previous: hyperv1.PayloadReference{RolloutGeneration: 2},
+			Current:                         hyperv1.PayloadReference{RolloutGeneration: 3},
+			OldestRetainedRolloutGeneration: 2,
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(cr).Build()
@@ -175,13 +175,13 @@ func TestServeMissClassification(t *testing.T) {
 	owner := payloadstore.OwnerRef{Namespace: testNS, Name: testName}
 	tok := mintToken(t, key, owner)
 
-	// The IgnitionPayload status is the source of truth for the live range: current 3, previous 2 →
-	// floor 2. No payload Secret is seeded, so every lookup misses and exercises the classification.
+	// The IgnitionPayload status is the source of truth for the live range: current 3, oldest
+	// retained 2 → floor 2. No payload Secret is seeded, so every lookup misses and exercises the classification.
 	cr := &hyperv1.IgnitionPayload{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: testName},
 		Status: hyperv1.IgnitionPayloadStatus{
-			Current:  hyperv1.PayloadReference{RolloutGeneration: 3},
-			Previous: hyperv1.PayloadReference{RolloutGeneration: 2},
+			Current:                         hyperv1.PayloadReference{RolloutGeneration: 3},
+			OldestRetainedRolloutGeneration: 2,
 		},
 	}
 	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(cr).Build()
@@ -198,6 +198,18 @@ func TestServeMissClassification(t *testing.T) {
 	g.Expect(notFound.Code).To(Equal(http.StatusNetworkAuthenticationRequired))
 	g.Expect(notFound.Body.String()).To(ContainSubstring("generation 5 not found"))
 	g.Expect(notFound.Body.String()).To(ContainSubstring("current generation is 3"))
+
+	// inside the retained range but not stored → 511 (ignition retries).
+	g.Expect(doGet(s.HandleIgnition, "/ignition/"+testName, tok, "2").Code).To(Equal(http.StatusNetworkAuthenticationRequired))
+
+	// A status without oldestRetainedRolloutGeneration proves nothing is retired → every miss is 511.
+	noFloor := &hyperv1.IgnitionPayload{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: testName},
+		Status:     hyperv1.IgnitionPayloadStatus{Current: hyperv1.PayloadReference{RolloutGeneration: 3}},
+	}
+	c2 := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(noFloor).Build()
+	s2 := &Server{Namespace: testNS, Verifier: payloadstore.NewTokenVerifier(&key.PublicKey), Payloads: payloadstore.NewSecretBackedReader(c2, testNS), APIReader: c2}
+	g.Expect(doGet(s2.HandleIgnition, "/ignition/"+testName, tok, "1").Code).To(Equal(http.StatusNetworkAuthenticationRequired))
 }
 
 func TestAuthorization(t *testing.T) {

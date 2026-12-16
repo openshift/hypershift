@@ -6120,6 +6120,69 @@ Valid values are 1 through 2000.
 When omitted, HyperShift sets the flag to 300. An explicit value overrides this default.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>resourceLimits,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceLimits">
+ResourceLimits
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>resourceLimits bounds the aggregate CPU, memory, and GPU resources across all
+guest-cluster nodes. Each limit has both a maximum and a minimum, so this field
+affects both scale-up and scale-down: the autoscaler blocks scale-up of any NodePool
+once a configured maximum would be exceeded, and it does not scale down below a
+configured minimum. maxNodesTotal and each configured resourceLimits maximum are
+independent, cluster-wide ceilings that apply in addition to each NodePool&rsquo;s own
+autoScaling.max; the core or memory budget is shared across NodePools, not a
+separate allowance for each one.</p>
+<p>When scaling is ScaleUpAndScaleDown and any minimum here is greater than 0,
+scaleDown.delayAfterDeleteSeconds must be explicitly set to at least 60 seconds.</p>
+<p>When omitted, no additional resource limits are applied beyond maxNodesTotal and
+NodePool bounds.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>scaleUp,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleUpConfig">
+ScaleUpConfig
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>scaleUp configures the behavior of the Cluster Autoscaler scale up operation.
+At least one field must be set when scaleUp is specified.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>logLevel</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.LogLevel">
+LogLevel
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>logLevel sets the log verbosity of the hosted cluster&rsquo;s autoscaler. This is a top-level field,
+independent of scaling, scaleDown, and scaleUp: it changes only the autoscaler container&rsquo;s own log
+output, not scaling policy, the control plane operator&rsquo;s logs, or guest control-plane logs.
+Valid values are Normal, Debug, Trace and TraceAll.
+When set to Normal, standard operational log messages are produced for auditing and common operations.
+When set to Debug, more verbose logging is enabled for diagnosing problems.
+When set to Trace, very verbose logging is enabled including function-level tracing.
+When set to TraceAll, the most verbose logging is used, which can cause significant performance
+impact and produce large volumes of logs.
+When omitted, this defaults to Debug.</p>
+</td>
+</tr>
 </tbody>
 </table>
 ###ClusterConfiguration { #hypershift.openshift.io/v1beta1.ClusterConfiguration }
@@ -7846,6 +7909,30 @@ string
 </td>
 </tr>
 </tbody>
+</table>
+###DaemonSetUtilizationPolicy { #hypershift.openshift.io/v1beta1.DaemonSetUtilizationPolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleDownConfig">ScaleDownConfig</a>)
+</p>
+<p>
+<p>DaemonSetUtilizationPolicy controls whether DaemonSet pod resource requests count toward
+node utilization when evaluating scale-down.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Exclude&#34;</p></td>
+<td><p>DaemonSetUtilizationExclude leaves DaemonSet pod resource requests out of node utilization.</p>
+</td>
+</tr><tr><td><p>&#34;Include&#34;</p></td>
+<td><p>DaemonSetUtilizationInclude counts DaemonSet pod resource requests toward node utilization.</p>
+</td>
+</tr></tbody>
 </table>
 ###DataPlaneManagedIdentities { #hypershift.openshift.io/v1beta1.DataPlaneManagedIdentities }
 <p>
@@ -9836,6 +9923,72 @@ GCPServiceAccountsEmails
 <p>serviceAccountsEmails contains email addresses of various Google Service Accounts
 required to enable integrations for different controllers and operators.
 This follows the AWS pattern of having different roles for different purposes.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###GPULimit { #hypershift.openshift.io/v1beta1.GPULimit }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceLimits">ResourceLimits</a>)
+</p>
+<p>
+<p>GPULimit specifies a minimum and maximum bound on the number of GPU devices of a given
+accelerator type across all guest-cluster nodes. min must not be greater than max.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>type</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<p>type identifies the GPU accelerator type this limit applies to, matching the value of
+the &ldquo;cluster-api/accelerator&rdquo; label on the guest Nodes it applies to. It is a label
+value, not a resource name.
+The value must be between 1 and 63 characters, must consist of alphanumeric characters,
+&lsquo;-&rsquo;, &lsquo;_&rsquo; or &lsquo;.&rsquo;, and must start and end with an alphanumeric character.
+The values &ldquo;cpu&rdquo; and &ldquo;memory&rdquo; are reserved and are rejected, because the autoscaler
+tracks CPU, memory and GPU limits under the same set of names, so a GPU entry using
+either name would overwrite the corresponding CPU or memory limit.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>min</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<p>min is the minimum number of GPU devices of this type that scale-down must preserve
+across all guest-cluster nodes. A configured minimum prevents scale-down from
+reducing aggregate capacity below this floor; it does not trigger scale-up to reach
+it.
+The value must be between 0 and 2147483647 (inclusive) and must not be greater than max.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>max</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<p>max is the maximum number of GPU devices of this type allowed across all
+guest-cluster nodes. The autoscaler will not scale up beyond this ceiling.
+The value must be between 0 and 2147483647 (inclusive) and must not be less than min.
+When set to 0, all scale-up of this GPU type is blocked.</p>
 </td>
 </tr>
 </tbody>
@@ -12541,6 +12694,30 @@ IgnitionPayloadStatus
 </tr>
 </tbody>
 </table>
+###IgnitionPayloadReconciliation { #hypershift.openshift.io/v1beta1.IgnitionPayloadReconciliation }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.IgnitionPayloadSpec">IgnitionPayloadSpec</a>)
+</p>
+<p>
+<p>IgnitionPayloadReconciliation tells the generator which reconciliation work to hold.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Active&#34;</p></td>
+<td><p>IgnitionPayloadReconciliationActive reconciles normally: changed rollout inputs are rolled out.</p>
+</td>
+</tr><tr><td><p>&#34;RolloutsPaused&#34;</p></td>
+<td><p>IgnitionPayloadReconciliationRolloutsPaused holds rollouts while the consumer updates its
+inputs.</p>
+</td>
+</tr></tbody>
+</table>
 ###IgnitionPayloadSpec { #hypershift.openshift.io/v1beta1.IgnitionPayloadSpec }
 <p>
 (<em>Appears on:</em>
@@ -12699,11 +12876,39 @@ int64
 </td>
 <td>
 <em>(Optional)</em>
-<p>retiredRolloutGeneration releases the previous payload early. At most two payloads
-are retained — current and previous — and a new rollout always evicts the old
-previous regardless of this field. Set it to the highest rolloutGeneration whose
-nodes have all been replaced to free previous before the next rollout; the current
-payload is always kept. It only ever increases. Minimum 1.</p>
+<p>retiredRolloutGeneration is the consumer&rsquo;s retention watermark: the consumer asserts that
+none of its machines (running, provisioning, or referenced by a machine template) uses any
+rolloutGeneration at or below this value. The generator retains every generation above it,
+up to a cap counted from status.current (currently 5 generations, current included, subject
+to change), and frees generations at or below it. The current generation is always retained,
+whatever this value. Consumers should set it: without it, retention falls back to the cap
+alone, and RetentionLimitExceeded reports True once more generations than the cap exist.
+Once set, it cannot be decreased or removed. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>reconciliation</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.IgnitionPayloadReconciliation">
+IgnitionPayloadReconciliation
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>reconciliation tells the generator which work to hold. Active, the default when omitted,
+reconciles normally: a change to the rollout inputs is validated, built into a new payload,
+and rolled out as a new rolloutGeneration. RolloutsPaused holds rollouts: the generator does
+not advance rolloutGeneration and does not build a payload from changed rollout inputs, and
+it reports PayloadGenerated=False with reason Paused until reconciliation is Active again.
+Everything else continues while rollouts are paused: input validation still runs, so an
+invalid input is reported as InvalidConfig; bootstrap tokens of the retained generations are
+still re-issued; and while the rollout inputs are unchanged, the current payload is still
+refreshed for management-side and credential changes. A consumer sets RolloutsPaused before
+writing this spec and the ConfigMaps it references, and back to Active once every write has
+landed, so the generator never derives a new rolloutGeneration from a partially written set
+of inputs. Valid values are Active and RolloutsPaused.</p>
 </td>
 </tr>
 </tbody>
@@ -12715,9 +12920,10 @@ payload is always kept. It only ever increases. Minimum 1.</p>
 </p>
 <p>
 <p>IgnitionPayloadStatus has two writers. The PayloadController owns current,
-previous, and the PayloadGenerated condition, and resets IgnitionReached to False
-when rolloutGeneration advances; the serving tier sets IgnitionReached to True
-(field-scoped patch) once a node fetches the current payload.</p>
+oldestRetainedRolloutGeneration, and the PayloadGenerated and RetentionLimitExceeded
+conditions, and resets IgnitionReached to False when rolloutGeneration advances; the
+serving tier sets IgnitionReached to True (field-scoped patch) once a node fetches the
+current payload.</p>
 </p>
 <table>
 <thead>
@@ -12739,11 +12945,18 @@ when rolloutGeneration advances; the serving tier sets IgnitionReached to True
 <td>
 <em>(Optional)</em>
 <p>conditions reports generation and rollout progress. Known condition types are
-PayloadGenerated and IgnitionReached. PayloadGenerated is True when the payload for
-the current spec has been generated; its observedGeneration is the metadata.generation
-last processed, so it shows whether current reflects the latest spec. IgnitionReached
-is False after each new rollout until a node has fetched the current payload, then
-True. At least 1 and at most 100 entries.</p>
+PayloadGenerated, IgnitionReached, and RetentionLimitExceeded. PayloadGenerated is True
+(reason AsExpected) when the payload for the current spec has been generated, and False
+when it has not: reason Paused while spec.reconciliation is RolloutsPaused and the rollout
+inputs changed (a normal step of a consumer write pass), or InvalidConfig, InputsUnavailable,
+RenderFailed, or UserDataUnavailable when generation failed. In every case its
+observedGeneration is the metadata.generation last processed, so it shows whether the
+generator has seen the latest
+spec. IgnitionReached is False (reason NewGeneration) after each new rollout until a node
+has fetched the current payload, then True (reason Served). RetentionLimitExceeded is True
+(reason RetentionCapExceeded) when the retention cap has excluded a generation above
+spec.retiredRolloutGeneration from retention; that generation is no longer served, and its
+payload and userData Secret are freed by the generator. At least 1 and at most 100 entries.</p>
 </td>
 </tr>
 <tr>
@@ -12763,19 +12976,20 @@ absent until the first payload has been generated.</p>
 </tr>
 <tr>
 <td>
-<code>previous,omitzero</code></br>
+<code>oldestRetainedRolloutGeneration</code></br>
 <em>
-<a href="#hypershift.openshift.io/v1beta1.PayloadReference">
-PayloadReference
-</a>
+int64
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>previous describes the immediately prior payload, retained during a rollout so
-in-flight boots on the previous generation are served until they drain. It is absent when
-there is no prior payload (e.g. the first generation) or once the prior payload
-has fully drained.</p>
+<p>oldestRetainedRolloutGeneration is the lowest rolloutGeneration whose payload and userData
+Secret the generator still retains. Every generation from it through current.rolloutGeneration
+is retained and served, so machines still booting from an earlier rollout keep working until
+the consumer&rsquo;s retiredRolloutGeneration watermark passes them or the retention cap is
+exceeded. A generation below it is no longer served, and the generator frees it. It is
+absent until the first payload has been generated. It never decreases and never exceeds
+current.rolloutGeneration. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 <tr>
@@ -12791,7 +13005,7 @@ int64
 current.rolloutHash. It is absent until the first payload has been generated. When a
 newer formula is adopted, current.rolloutHash is recomputed and this field is updated
 without advancing rolloutGeneration, so a formula change does not trigger a node
-rollout. When present, it must be at least 1.</p>
+rollout. When present, it must be at least 1 and at most 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 </tbody>
@@ -13499,6 +13713,27 @@ Example:
 }
 ]
 }</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>interruptionQueueName</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>interruptionQueueName is the name of the SQS queue from which Karpenter reads
+EC2 interruption events to drain and replace affected nodes ahead of time.
+When omitted, interruption handling is disabled.
+It must be an SQS queue name, not a URL or ARN: at most 80 characters in total,
+consisting of alphanumeric characters, &lsquo;-&rsquo; or &lsquo;_&rsquo;, with an optional &lsquo;.fifo&rsquo; suffix.
+The queue must be in the same AWS account as the roleARN role and in the region
+set in spec.platform.aws.region, and be used only by this cluster&rsquo;s Karpenter,
+which deletes every message it receives.
+The roleARN role needs sqs:GetQueueUrl, sqs:ReceiveMessage and sqs:DeleteMessage
+on the queue, plus kms:Decrypt on its key if the queue uses SSE-KMS.</p>
 </td>
 </tr>
 </tbody>
@@ -14795,6 +15030,7 @@ Minimum 1, maximum 10 annotations per service.</p>
 ###LogLevel { #hypershift.openshift.io/v1beta1.LogLevel }
 <p>
 (<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ClusterAutoscaling">ClusterAutoscaling</a>, 
 <a href="#hypershift.openshift.io/v1beta1.ClusterVersionOperatorSpec">ClusterVersionOperatorSpec</a>, 
 <a href="#hypershift.openshift.io/v1beta1.ComponentLogLevelSpec">ComponentLogLevelSpec</a>)
 </p>
@@ -16626,6 +16862,32 @@ If omitted, the port is dynamically assigned when the service is created.</p>
 </tr>
 </tbody>
 </table>
+###NodeTerminationPolicy { #hypershift.openshift.io/v1beta1.NodeTerminationPolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleDownConfig">ScaleDownConfig</a>)
+</p>
+<p>
+<p>NodeTerminationPolicy controls whether the autoscaler marks a node unschedulable before
+draining and terminating it during scale-down.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Cordon&#34;</p></td>
+<td><p>NodeTerminationPolicyCordon directs the autoscaler to mark a node unschedulable before
+draining and terminating it during scale-down.</p>
+</td>
+</tr><tr><td><p>&#34;DoNotCordon&#34;</p></td>
+<td><p>NodeTerminationPolicyDoNotCordon directs the autoscaler to drain and terminate a node
+during scale-down without first marking it unschedulable.</p>
+</td>
+</tr></tbody>
+</table>
 ###NodeVersion { #hypershift.openshift.io/v1beta1.NodeVersion }
 <p>
 (<em>Appears on:</em>
@@ -16692,6 +16954,31 @@ progress and detecting stuck nodes.</p>
 </td>
 </tr>
 </tbody>
+</table>
+###NodesWithLocalStoragePolicy { #hypershift.openshift.io/v1beta1.NodesWithLocalStoragePolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleDownConfig">ScaleDownConfig</a>)
+</p>
+<p>
+<p>NodesWithLocalStoragePolicy controls whether nodes running pods with local storage are
+eligible for scale-down.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Delete&#34;</p></td>
+<td><p>NodesWithLocalStorageDelete allows nodes running pods with local storage to be
+scaled down like any other node.</p>
+</td>
+</tr><tr><td><p>&#34;Skip&#34;</p></td>
+<td><p>NodesWithLocalStorageSkip protects nodes running pods with local storage from scale-down.</p>
+</td>
+</tr></tbody>
 </table>
 ###OAuthServerOperatorSpec { #hypershift.openshift.io/v1beta1.OAuthServerOperatorSpec }
 <p>
@@ -17800,7 +18087,7 @@ not advance it); each advance mints a new token, while a refresh re-issues the t
 fresh expiry under the same rollout identity. It is also the serving/storage identity: the
 PayloadStore entry, the userDataSecret, and the node&rsquo;s rollout-generation header are all
 keyed on it, so a rolloutHash formula rebaseline — which rewrites rolloutHash without advancing
-this counter — never moves serving identity. Minimum 1.</p>
+this counter — never moves serving identity. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 </tbody>
@@ -19080,6 +19367,135 @@ creating new nodes and deleting the old ones.</p>
 </tr>
 </tbody>
 </table>
+###ResourceLimits { #hypershift.openshift.io/v1beta1.ResourceLimits }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ClusterAutoscaling">ClusterAutoscaling</a>)
+</p>
+<p>
+<p>ResourceLimits specifies cluster-wide bounds on aggregate guest-cluster node resources,
+across all NodePools. Maximums cap scale-up and minimums are floors that scale-down must
+preserve.
+At least one of cores, memory or gpus must be set.</p>
+<p>When scaling is ScaleUpAndScaleDown and any minimum here is greater than 0,
+ClusterAutoscaling.scaleDown.delayAfterDeleteSeconds must be explicitly set to at least
+60 seconds. This does not apply when scaling is ScaleUpOnly,
+since scale-down is disabled in that mode.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>cores,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceRange">
+ResourceRange
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>cores bounds the total CPU cores, in whole cores, across all guest-cluster nodes.
+Its maximum caps scale-up and its minimum is a floor that scale-down must preserve.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is a minimum of 0 and a maximum
+of 320000 cores.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>memory,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceRange">
+ResourceRange
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>memory bounds the total memory, in whole GiB, across all guest-cluster nodes.
+Its maximum caps scale-up and its minimum is a floor that scale-down must preserve.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is a minimum of 0 and a maximum
+of 6400000 GiB.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>gpus</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.GPULimit">
+[]GPULimit
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>gpus bounds the total number of GPU devices of each listed type across all
+guest-cluster nodes. Each entry&rsquo;s maximum caps scale-up and its minimum is a floor
+that scale-down must preserve. Each entry&rsquo;s type must match the value of the
+&ldquo;cluster-api/accelerator&rdquo; label that administrators set on the GPU-capable NodePool
+and that is applied to its guest Nodes.
+At most one entry may be listed per GPU type, and between 1 and 64 entries may be
+listed in total.
+When omitted, no GPU limits are applied.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###ResourceRange { #hypershift.openshift.io/v1beta1.ResourceRange }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceLimits">ResourceLimits</a>)
+</p>
+<p>
+<p>ResourceRange specifies a minimum and maximum bound, in whole units, for a cluster-wide
+CPU or memory resource limit. Both bounds are required, so a minimum of zero must be stated
+explicitly rather than inferred from an omitted field. min must not be greater than max.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>min</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<p>min is the minimum amount of this resource that scale-down must preserve across all
+guest-cluster nodes. A configured minimum prevents scale-down from reducing aggregate
+capacity below this floor; it does not trigger scale-up to reach it.
+The value must be between 0 and 2147483647 (inclusive) and must not be greater than max.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>max</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<p>max is the maximum amount of this resource allowed across all guest-cluster nodes.
+The autoscaler will not scale up beyond this ceiling.
+The value must be between 1 and 2147483647 (inclusive) and must not be less than min.</p>
+</td>
+</tr>
+</tbody>
+</table>
 ###RetentionPolicy { #hypershift.openshift.io/v1beta1.RetentionPolicy }
 <p>
 <p>RetentionPolicy defines the policy for handling resources associated with a cluster when the cluster is deleted.</p>
@@ -19360,6 +19776,9 @@ int32
 It must be between 0 and 86400 (24 hours).
 When set to 0, this means scale down evaluation will resume immediately after node deletion, without any delay.
 When omitted, the autoscaler defaults to 0s.</p>
+<p>When scaling is set to ScaleUpAndScaleDown and resourceLimits configures a minimum greater than 0
+for any resource type, this field must be explicitly set to at least 60 seconds.
+This requirement does not apply when scaling is ScaleUpOnly.</p>
 </td>
 </tr>
 <tr>
@@ -19406,6 +19825,131 @@ When set to 0, this means nodes will only be considered for scale down if they a
 When set to 100, this means nodes will be considered for scale down regardless of their utilization level.
 A value between 0 and 100 represents the utilization threshold below which a node can be considered for scale down.
 When omitted, the autoscaler defaults to 50%.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>nodeTerminationPolicy</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.NodeTerminationPolicy">
+NodeTerminationPolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>nodeTerminationPolicy controls whether the autoscaler marks a node unschedulable before
+draining and terminating it during scale-down.
+Valid values are Cordon and DoNotCordon.
+When set to Cordon, the node is marked unschedulable before it is drained and terminated,
+so no new pods are scheduled onto a node that is about to go away.
+When set to DoNotCordon, the node is drained and terminated without first being marked
+unschedulable.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is Cordon.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>nodesWithLocalStoragePolicy</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.NodesWithLocalStoragePolicy">
+NodesWithLocalStoragePolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>nodesWithLocalStoragePolicy controls whether nodes running pods with local storage, such as
+EmptyDir or HostPath volumes, are eligible for scale-down.
+Valid values are Delete and Skip.
+When set to Delete, the autoscaler may remove such nodes like any other node, and any data
+held in the local storage of the pods running on them is lost.
+When set to Skip, such nodes are protected from scale-down.
+When omitted, this defaults to Delete, so local storage data may be lost during scale-down.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>daemonSetUtilization</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.DaemonSetUtilizationPolicy">
+DaemonSetUtilizationPolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>daemonSetUtilization controls whether DaemonSet pod resource requests count toward node
+utilization when the autoscaler decides whether a node is underutilized enough to scale down.
+Valid values are Include and Exclude.
+When set to Include, DaemonSet pod requests count toward node utilization, so a node running
+only DaemonSet pods may still look utilized and be kept.
+When set to Exclude, DaemonSet pod requests are left out of node utilization, so a node running
+only DaemonSet pods looks idle and becomes eligible for scale-down.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is Include.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###ScaleUpConfig { #hypershift.openshift.io/v1beta1.ScaleUpConfig }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ClusterAutoscaling">ClusterAutoscaling</a>)
+</p>
+<p>
+<p>ScaleUpConfig configures the behavior of the Cluster Autoscaler scale up operation.
+At least one field must be set.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>newPodScaleUpDelaySeconds</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>newPodScaleUpDelaySeconds delays scale-up evaluation for pods younger than this many seconds,
+measured from the pod&rsquo;s creation timestamp on the guest cluster. This is useful for short-lived,
+bursty, or batch workloads that should not trigger scale-up before they have a chance to be
+scheduled on existing capacity.
+The value must be between 0 and 3600 (1 hour).
+When set to 0, pods are considered for scale-up as soon as they are created, without any delay.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is 0 seconds.</p>
+<p>A shorter per-pod &ldquo;cluster-autoscaler.kubernetes.io/pod-scale-up-delay&rdquo; annotation on an
+individual pod cannot override this value; the autoscaler keeps the longer of the two delays.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>similarNodePoolsBalancing</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.SimilarNodePoolsBalancingPolicy">
+SimilarNodePoolsBalancingPolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>similarNodePoolsBalancing controls whether the autoscaler tries to keep similar NodePools,
+meaning NodePools with the same instance type and labels, at similar sizes when scaling up.
+Valid values are Balance and DoNotBalance.
+When set to Balance, the autoscaler spreads scale-up across similar NodePools to keep them at
+similar sizes. Balancing is applied only when scaling up; NodePools that become unbalanced
+through scale-down are not rebalanced.
+When set to DoNotBalance, each scale-up is placed without regard to the size of similar NodePools.
+When omitted, this defaults to Balance.</p>
 </td>
 </tr>
 </tbody>
@@ -19899,6 +20443,32 @@ ServicePublishingStrategy
 <p>ServiceType defines what control plane services can be exposed from the
 management control plane.</p>
 </p>
+###SimilarNodePoolsBalancingPolicy { #hypershift.openshift.io/v1beta1.SimilarNodePoolsBalancingPolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleUpConfig">ScaleUpConfig</a>)
+</p>
+<p>
+<p>SimilarNodePoolsBalancingPolicy controls whether the autoscaler balances scale-up across
+similar NodePools.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Balance&#34;</p></td>
+<td><p>SimilarNodePoolsBalancingBalance directs the autoscaler to automatically identify similar
+NodePools and keep them at similar sizes when scaling up.</p>
+</td>
+</tr><tr><td><p>&#34;DoNotBalance&#34;</p></td>
+<td><p>SimilarNodePoolsBalancingDoNotBalance disables balancing across NodePools: each scale-up is
+placed without regard to the size of similar NodePools.</p>
+</td>
+</tr></tbody>
+</table>
 ###SpotOptions { #hypershift.openshift.io/v1beta1.SpotOptions }
 <p>
 (<em>Appears on:</em>

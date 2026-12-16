@@ -42,7 +42,7 @@ func TestAzureTestMatrix(t *testing.T) {
 	variantLanes := testMatrixVariantLanes(matrix)
 	expectedVariantLanes := map[string][]string{
 		"private":          {"parallel:private"},
-		"oauth-lb-private": {"parallel:oauth-lb-private"},
+		"oauth-lb-private": {"sequential:oauth-lb-private"},
 		"public":           {"sequential:public"},
 		"oauth-lb":         {"sequential:oauth-lb"},
 		"external-oidc":    {"sequential:external-oidc"},
@@ -55,6 +55,29 @@ func TestAzureTestMatrix(t *testing.T) {
 		g.Expect(lanes).To(HaveLen(1),
 			"hosted-cluster variant %q must appear in exactly one concurrent execution lane", variant)
 	}
+
+	// The oauth-lb-private sequential lane must end with the KMS re-encryption
+	// step, running after the existing oauth-lb-private tests. This ordering
+	// prevents the KMS key-rotation operations from disrupting the other tests.
+	var oauthLBPrivateGroup *lifecycle.SequentialGroup
+	for i := range matrix.Sequential {
+		if matrix.Sequential[i].Name == "oauth-lb-private" {
+			oauthLBPrivateGroup = &matrix.Sequential[i]
+			break
+		}
+	}
+	g.Expect(oauthLBPrivateGroup).NotTo(BeNil(),
+		"oauth-lb-private sequential group must exist in the test matrix")
+	g.Expect(oauthLBPrivateGroup.Steps).To(HaveLen(2),
+		"oauth-lb-private sequential group must have exactly 2 steps: the main step and the KMS re-encryption step")
+	g.Expect(oauthLBPrivateGroup.Steps[0].Name).To(Equal("oauth-lb-private"),
+		"first step must be oauth-lb-private so existing tests run before KMS rotation")
+	g.Expect(oauthLBPrivateGroup.Steps[1].Name).To(Equal("oauth-lb-private-kms-reencryption"),
+		"KMS re-encryption step must follow the oauth-lb-private step")
+	g.Expect(oauthLBPrivateGroup.Steps[1].Variant).To(Equal("oauth-lb-private"),
+		"KMS re-encryption step must use the oauth-lb-private variant (which has KMS configured at creation)")
+	g.Expect(oauthLBPrivateGroup.Steps[1].LabelFilter).To(Equal("etcd-encryption-reencryption"),
+		"KMS re-encryption step must select etcd-encryption-reencryption tests")
 }
 
 func validateAzureMatrixFilters(g Gomega, specs types.SpecReports, matrix lifecycle.TestMatrix) {

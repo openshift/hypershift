@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -63,6 +64,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/go-logr/zapr"
 	operatorsv1alpha1 "github.com/operator-framework/api/pkg/operators/v1alpha1"
+	prometheusoperatorv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	"go.uber.org/zap/zaptest"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -556,6 +558,7 @@ func TestReconcileOLM(t *testing.T) {
 
 	r := &reconciler{
 		client:                 hcCLient,
+		uncachedClient:         fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
 		cpClient:               cpClient,
 		CreateOrUpdateProvider: &simpleCreateOrUpdater{},
 		rootCA:                 "fake",
@@ -573,6 +576,221 @@ func TestReconcileOLM(t *testing.T) {
 			err := r.client.Get(ctx, client.ObjectKeyFromObject(hcOpHub), hcOpHub)
 			g.Expect(err).To(BeNil(), "error checking HC OperatorHub")
 			g.Expect(hcOpHub.Spec).To(Equal(*tc.want))
+		})
+	}
+
+	// Older releases had the CVO create a package-server-manager-metrics ServiceMonitor in the hosted
+	// cluster. Its manifest has no hypershift.openshift.io/managed label, so the label-filtered cache
+	// behind r.client never contains it. Each case therefore seeds ServiceMonitors only in the uncached
+	// client, while the cached client gets the remaining objects the HCCO cache can see.
+	const olmNamespace = "openshift-operator-lifecycle-manager"
+	legacyServiceMonitorKey := client.ObjectKey{Namespace: olmNamespace, Name: "package-server-manager-metrics"}
+	newLegacyServiceMonitor := func() *prometheusoperatorv1.ServiceMonitor {
+		return &prometheusoperatorv1.ServiceMonitor{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      legacyServiceMonitorKey.Name,
+				Namespace: legacyServiceMonitorKey.Namespace,
+				Annotations: map[string]string{
+					"include.release.openshift.io/hypershift": "true",
+					"capability.openshift.io/name":            "OperatorLifecycleManager",
+				},
+			},
+			Spec: prometheusoperatorv1.ServiceMonitorSpec{
+				Endpoints:         []prometheusoperatorv1.Endpoint{{Port: "metrics"}},
+				NamespaceSelector: prometheusoperatorv1.NamespaceSelector{MatchNames: []string{olmNamespace}},
+			},
+		}
+	}
+	newTerminatingLegacyServiceMonitor := func() client.Object {
+		terminating := newLegacyServiceMonitor()
+		terminating.DeletionTimestamp = ptr.To(metav1.Now())
+		terminating.Finalizers = []string{metav1.FinalizerDeleteDependents}
+		return terminating
+	}
+	newOLMNamespace := func() client.Object {
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: olmNamespace}}
+	}
+	newOLMMetricsServices := func() []client.Object {
+		var services []client.Object
+		for _, name := range []string{"package-server-manager-metrics", "olm-operator-metrics", "catalog-operator-metrics"} {
+			services = append(services, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: olmNamespace},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "metrics", Port: 8443}}},
+			})
+		}
+		return services
+	}
+	newSiblingServiceMonitor := func() client.Object {
+		return &prometheusoperatorv1.ServiceMonitor{ObjectMeta: metav1.ObjectMeta{Name: "catalog-operator", Namespace: olmNamespace}}
+	}
+	newSameNameServiceMonitorInOtherNamespace := func() client.Object {
+		return &prometheusoperatorv1.ServiceMonitor{ObjectMeta: metav1.ObjectMeta{Name: legacyServiceMonitorKey.Name, Namespace: "openshift-monitoring"}}
+	}
+	// resourceVersions returns the resource version of every object except the legacy ServiceMonitor,
+	// failing if any of them is missing. Comparing it before and after reconciling proves that nothing
+	// else was deleted or modified.
+	resourceVersions := func(g Gomega, c client.Client, objects []client.Object) map[string]string {
+		versions := map[string]string{}
+		for _, obj := range objects {
+			key := client.ObjectKeyFromObject(obj)
+			if _, isServiceMonitor := obj.(*prometheusoperatorv1.ServiceMonitor); isServiceMonitor && key == legacyServiceMonitorKey {
+				continue
+			}
+			current := obj.DeepCopyObject().(client.Object)
+			g.Expect(c.Get(ctx, key, current)).To(Succeed(), "expected %T %s to exist", obj, key)
+			versions[fmt.Sprintf("%T %s", obj, key)] = current.GetResourceVersion()
+		}
+		return versions
+	}
+	errDeleteFailed := errors.New("delete failed")
+	noServiceMonitorKindMatch := &meta.NoKindMatchError{
+		GroupKind:        prometheusoperatorv1.SchemeGroupVersion.WithKind(prometheusoperatorv1.ServiceMonitorsKind).GroupKind(),
+		SearchedVersions: []string{prometheusoperatorv1.Version},
+	}
+
+	legacyServiceMonitorTestCases := []struct {
+		name                            string
+		existingObjects                 []client.Object
+		uncachedInterceptor             interceptor.Funcs
+		wantErr                         error
+		wantLegacyServiceMonitorPresent bool
+		// wantServiceMonitorDeletes is the number of ServiceMonitor deletes expected across two reconciles.
+		wantServiceMonitorDeletes int
+	}{
+		{
+			name: "When the legacy package-server-manager-metrics ServiceMonitor exists, it should delete only that ServiceMonitor once",
+			existingObjects: slices.Concat(
+				[]client.Object{newOLMNamespace(), newLegacyServiceMonitor(), newSiblingServiceMonitor(), newSameNameServiceMonitorInOtherNamespace()},
+				newOLMMetricsServices(),
+			),
+			wantServiceMonitorDeletes: 1,
+		},
+		{
+			name: "When the legacy package-server-manager-metrics ServiceMonitor does not exist, it should not return an error",
+			existingObjects: slices.Concat(
+				[]client.Object{newOLMNamespace(), newSiblingServiceMonitor(), newSameNameServiceMonitorInOtherNamespace()},
+				newOLMMetricsServices(),
+			),
+		},
+		{
+			name:            "When the openshift-operator-lifecycle-manager namespace does not exist, it should not return an error",
+			existingObjects: []client.Object{newSameNameServiceMonitorInOtherNamespace()},
+		},
+		{
+			name: "When the legacy package-server-manager-metrics ServiceMonitor is already being deleted, it should not delete it again",
+			existingObjects: slices.Concat(
+				[]client.Object{newOLMNamespace(), newTerminatingLegacyServiceMonitor()},
+				newOLMMetricsServices(),
+			),
+			wantLegacyServiceMonitorPresent: true,
+		},
+		{
+			name:            "When the ServiceMonitor CRD is not installed, it should not return an error",
+			existingObjects: append([]client.Object{newOLMNamespace()}, newOLMMetricsServices()...),
+			uncachedInterceptor: interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*prometheusoperatorv1.ServiceMonitor); ok {
+						return noServiceMonitorKindMatch
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*prometheusoperatorv1.ServiceMonitor); ok {
+						return noServiceMonitorKindMatch
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			},
+		},
+		{
+			name: "When deleting the legacy package-server-manager-metrics ServiceMonitor fails, it should return a wrapped error",
+			existingObjects: slices.Concat(
+				[]client.Object{newOLMNamespace(), newLegacyServiceMonitor()},
+				newOLMMetricsServices(),
+			),
+			uncachedInterceptor: interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*prometheusoperatorv1.ServiceMonitor); ok {
+						return errDeleteFailed
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			},
+			wantErr:                         errDeleteFailed,
+			wantLegacyServiceMonitorPresent: true,
+			wantServiceMonitorDeletes:       2,
+		},
+	}
+
+	for _, tc := range legacyServiceMonitorTestCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, placement := range []hyperv1.OLMCatalogPlacement{hyperv1.ManagementOLMCatalogPlacement, hyperv1.GuestOLMCatalogPlacement} {
+				t.Run(fmt.Sprintf("When OLM catalog placement is %s, it should produce the expected outcome", placement), func(t *testing.T) {
+					g := NewWithT(t)
+
+					var cachedObjects, uncachedObjects []client.Object
+					for _, obj := range tc.existingObjects {
+						uncachedObjects = append(uncachedObjects, obj.DeepCopyObject().(client.Object))
+						if _, isServiceMonitor := obj.(*prometheusoperatorv1.ServiceMonitor); !isServiceMonitor {
+							cachedObjects = append(cachedObjects, obj.DeepCopyObject().(client.Object))
+						}
+					}
+					cachedClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(cachedObjects...).Build()
+					uncachedClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(uncachedObjects...).Build()
+					cachedResourceVersions := resourceVersions(g, cachedClient, cachedObjects)
+					uncachedResourceVersions := resourceVersions(g, uncachedClient, uncachedObjects)
+
+					// Count ServiceMonitor deletes on the uncached client, then delegate to the case's interceptor.
+					serviceMonitorDeletes := 0
+					interceptorFuncs := tc.uncachedInterceptor
+					caseDelete := interceptorFuncs.Delete
+					interceptorFuncs.Delete = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if _, isServiceMonitor := obj.(*prometheusoperatorv1.ServiceMonitor); isServiceMonitor {
+							serviceMonitorDeletes++
+						}
+						if caseDelete != nil {
+							return caseDelete(ctx, c, obj, opts...)
+						}
+						return c.Delete(ctx, obj, opts...)
+					}
+
+					hcp := fakeHCP()
+					hcp.Spec.OLMCatalogPlacement = placement
+					r := &reconciler{
+						client:                 cachedClient,
+						uncachedClient:         interceptor.NewClient(uncachedClient, interceptorFuncs),
+						cpClient:               fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(fakeRootCASecret(), fakePackageServerService()).Build(),
+						CreateOrUpdateProvider: &simpleCreateOrUpdater{},
+						ImageMetaDataProvider:  &imageMetaDataProvider,
+					}
+
+					// Reconcile twice to prove the cleanup is idempotent.
+					for attempt := 1; attempt <= 2; attempt++ {
+						errs := r.reconcileOLM(ctx, hcp, pullSecret)
+						if tc.wantErr != nil {
+							g.Expect(errs).To(HaveLen(1), "reconcile attempt %d", attempt)
+							g.Expect(errs[0]).To(MatchError(tc.wantErr), "reconcile attempt %d", attempt)
+							g.Expect(errs[0]).To(MatchError(ContainSubstring(legacyServiceMonitorKey.String())), "reconcile attempt %d", attempt)
+						} else {
+							g.Expect(errs).To(BeEmpty(), "reconcile attempt %d", attempt)
+						}
+					}
+					g.Expect(serviceMonitorDeletes).To(Equal(tc.wantServiceMonitorDeletes))
+
+					err := uncachedClient.Get(ctx, legacyServiceMonitorKey, &prometheusoperatorv1.ServiceMonitor{})
+					if tc.wantLegacyServiceMonitorPresent {
+						g.Expect(err).ToNot(HaveOccurred())
+					} else {
+						g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected legacy ServiceMonitor to be absent, got: %v", err)
+					}
+
+					g.Expect(resourceVersions(g, cachedClient, cachedObjects)).To(Equal(cachedResourceVersions))
+					g.Expect(resourceVersions(g, uncachedClient, uncachedObjects)).To(Equal(uncachedResourceVersions))
+
+					// The cleanup must not short-circuit the rest of the OLM reconciliation.
+					g.Expect(cachedClient.Get(ctx, client.ObjectKeyFromObject(manifests.OLMPackageServerService()), &corev1.Service{})).To(Succeed())
+				})
+			}
 		})
 	}
 }

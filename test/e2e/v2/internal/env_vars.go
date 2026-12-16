@@ -259,7 +259,7 @@ func init() {
 	)
 	RegisterEnvVar(
 		"E2E_EXPECTED_DETERMINISTIC_LB_IP",
-		"Expected IPv4 address for the deterministic KAS LoadBalancer when the provider annotation carries an allocation ID instead of an IP.",
+		"Expected IPv4 address reserved for the deterministic KAS LoadBalancer by the test's load balancer provider.",
 		false,
 	)
 	RegisterEnvVar(

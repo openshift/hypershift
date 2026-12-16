@@ -4,8 +4,10 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,6 +26,10 @@ const (
 	AzurePerformanceVariant = "perf"
 	// AzurePerformanceInitialReplicas is the starting worker count for that guest.
 	AzurePerformanceInitialReplicas = 2
+
+	azureDeterministicLBVariant = "azure-deterministic-lb"
+	deterministicLBIPEnv        = "E2E_EXPECTED_DETERMINISTIC_LB_IP"
+	azureDeterministicLBIPFile  = "azure_deterministic_lb_ip"
 
 	defaultAzureCreds     = "/etc/hypershift-ci-jobs-self-managed-azure/credentials.json"
 	defaultAzureLocation  = "centralus"
@@ -47,6 +53,9 @@ type AzurePlatformConfig struct {
 	privateNATSubnetID string
 	sharedDir          string
 	encryptionKeyID    string
+	deterministicLBIP  string
+	deterministicLBSrc string
+	deterministicLBErr error
 
 	marketplacePublisher string
 	marketplaceOffer     string
@@ -68,11 +77,24 @@ func NewAzurePlatformConfig(sharedDir string) *AzurePlatformConfig {
 		dnsZoneRG:          defaultAzureDNSZoneRG,
 		sharedDir:          sharedDir,
 		externalOIDC:       externalOIDCSetup{sharedDir: sharedDir},
+		deterministicLBIP:  strings.TrimSpace(os.Getenv(deterministicLBIPEnv)),
+		deterministicLBSrc: deterministicLBIPEnv,
 
 		marketplacePublisher: os.Getenv("HYPERSHIFT_AZURE_MARKETPLACE_IMAGE_PUBLISHER"),
 		marketplaceOffer:     os.Getenv("HYPERSHIFT_AZURE_MARKETPLACE_IMAGE_OFFER"),
 		marketplaceSKU:       os.Getenv("HYPERSHIFT_AZURE_MARKETPLACE_IMAGE_SKU"),
 		marketplaceVersion:   os.Getenv("HYPERSHIFT_AZURE_MARKETPLACE_IMAGE_VERSION"),
+	}
+
+	if cfg.deterministicLBIP == "" && sharedDir != "" {
+		path := filepath.Join(sharedDir, azureDeterministicLBIPFile)
+		data, err := os.ReadFile(path)
+		if err == nil {
+			cfg.deterministicLBIP = strings.TrimSpace(string(data))
+			cfg.deterministicLBSrc = path
+		} else if !errors.Is(err, os.ErrNotExist) {
+			cfg.deterministicLBErr = fmt.Errorf("reading the reserved Azure LoadBalancer IP: %w", err)
+		}
 	}
 
 	cfg.privateNATSubnetID = os.Getenv("AZURE_PRIVATE_NAT_SUBNET_ID")
@@ -117,6 +139,28 @@ func AzureCredentialsFileFromEnv() string {
 
 func (a *AzurePlatformConfig) Name() string { return "azure" }
 
+// ValidateDeterministicLBInput checks the reserved IPv4 only when the dedicated
+// Azure variant is selected for provisioning or test execution.
+func (a *AzurePlatformConfig) ValidateDeterministicLBInput(variants []string) error {
+	if !slices.Contains(variants, azureDeterministicLBVariant) {
+		return nil
+	}
+	if a.deterministicLBErr != nil {
+		return a.deterministicLBErr
+	}
+	if a.deterministicLBIP == "" {
+		return fmt.Errorf("%s or SHARED_DIR/%s must provide the reserved Azure public IPv4 address", deterministicLBIPEnv, azureDeterministicLBIPFile)
+	}
+	ip, err := netip.ParseAddr(a.deterministicLBIP)
+	if err != nil {
+		return fmt.Errorf("invalid reserved Azure public IPv4 address from %s: %w", a.deterministicLBSrc, err)
+	}
+	if !ip.Is4() {
+		return fmt.Errorf("reserved Azure public address %s from %s is not IPv4", ip, a.deterministicLBSrc)
+	}
+	return nil
+}
+
 func (a *AzurePlatformConfig) DefaultBaseDomain() string {
 	return "hcp-sm-azure.azure.devcluster.openshift.com"
 }
@@ -160,9 +204,9 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 		return slices.Concat(commonArgs, args, extraArgs)
 	}
 
-	var publicExtraArgs []string
+	var kmsExtraArgs []string
 	if a.encryptionKeyID != "" {
-		publicExtraArgs = append(publicExtraArgs, "--encryption-key-id="+a.encryptionKeyID)
+		kmsExtraArgs = append(kmsExtraArgs, "--encryption-key-id="+a.encryptionKeyID)
 	}
 
 	oneInitialReplica := 1
@@ -173,7 +217,7 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 		{
 			Variant:                 "public",
 			DestroyArgs:             destroyArgs,
-			CreateArgs:              clusterArgs(publicExtraArgs...),
+			CreateArgs:              clusterArgs(kmsExtraArgs...),
 			DumpArgs:                []string{"--azure-creds=" + a.creds},
 			InitialNodePoolReplicas: &twoInitialReplicas,
 		},
@@ -186,6 +230,21 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 			CreateArgs:              clusterArgs(),
 			DumpArgs:                []string{"--azure-creds=" + a.creds},
 			InitialNodePoolReplicas: &performanceInitialReplicas,
+		},
+		{
+			// The management HyperShift Operator must be installed with
+			// TechPreviewNoUpgrade for the HostedCluster to persist the annotation.
+			Variant:                 azureDeterministicLBVariant,
+			DestroyArgs:             destroyArgs,
+			DumpArgs:                []string{"--azure-creds=" + a.creds},
+			InitialNodePoolReplicas: &oneInitialReplica,
+			CreateArgs: append(clusterArgs(),
+				// Keep the dedicated scenario's topology and publishing mode even
+				// when EXTRA_ARGS or job defaults specify a different setup.
+				"--external-dns-domain=",
+				"--endpoint-access=Public",
+				"--kas-service-annotations=service.beta.kubernetes.io/azure-load-balancer-ipv4="+a.deterministicLBIP,
+			),
 		},
 		{
 			Variant:                 "private",
@@ -209,11 +268,11 @@ func (a *AzurePlatformConfig) ClusterSpecs(_ context.Context, releaseImage, n1Im
 			DestroyArgs:             destroyArgs,
 			DumpArgs:                []string{"--azure-creds=" + a.creds},
 			InitialNodePoolReplicas: &oneInitialReplica,
-			CreateArgs: clusterArgs(
+			CreateArgs: clusterArgs(append(kmsExtraArgs,
 				"--endpoint-access=Private",
 				"--endpoint-access-private-nat-subnet-id="+a.privateNATSubnetID,
 				"--oauth-publishing-strategy=LoadBalancer",
-			),
+			)...),
 		},
 		{
 			Variant:                 "upgrade",
@@ -324,11 +383,6 @@ func (a *AzurePlatformConfig) TestMatrix() TestMatrix {
 				Variant:     "private",
 				LabelFilter: "self-managed-azure-private || hosted-cluster-compliance || azure-machine-diagnostics",
 			},
-			{
-				Name:        "oauth-lb-private",
-				Variant:     "oauth-lb-private",
-				LabelFilter: "self-managed-azure-oauth-lb-private",
-			},
 		},
 		Sequential: []SequentialGroup{
 			{
@@ -337,7 +391,7 @@ func (a *AzurePlatformConfig) TestMatrix() TestMatrix {
 					{
 						Name:        "public",
 						Variant:     "public",
-						LabelFilter: "azure-machine-diagnostics || self-managed-azure-public || hosted-cluster-node-communication || hosted-cluster-cpo || nodepool-arm64 || secret-encryption || control-plane-workloads || hosted-cluster-security || nodepool-osimagestream || hosted-cluster-ingress || etcd-encryption-reencryption || installation-diagnostics",
+						LabelFilter: "azure-machine-diagnostics || self-managed-azure-public || hosted-cluster-node-communication || hosted-cluster-cpo || nodepool-arm64 || secret-encryption || control-plane-workloads || hosted-cluster-security || nodepool-osimagestream || hosted-cluster-ingress || installation-diagnostics",
 						Skip:        "KAS allowed CIDRs",
 					},
 					{
@@ -367,6 +421,27 @@ func (a *AzurePlatformConfig) TestMatrix() TestMatrix {
 						Name:        "oauth-lb-autoscaling",
 						Variant:     "oauth-lb",
 						LabelFilter: "nodepool-autoscaling-balancing",
+					},
+				},
+			},
+			{
+				Name: "oauth-lb-private",
+				Steps: []TestGroup{
+					{
+						Name:        "oauth-lb-private",
+						Variant:     "oauth-lb-private",
+						LabelFilter: "self-managed-azure-oauth-lb-private",
+					},
+					{
+						// KMS rotation tests run after oauth-lb-private specs so they do not
+						// disrupt the existing tests. oauth-lb-private is provisioned with
+						// --encryption-key-id so the HostedCluster has KMS configured from
+						// creation, which is required by the re-encryption test.
+						// This lane finishes in ~14s today, so adding ~21min here does not
+						// affect the critical path or approach the 150-minute job timeout.
+						Name:        "oauth-lb-private-kms-reencryption",
+						Variant:     "oauth-lb-private",
+						LabelFilter: "etcd-encryption-reencryption",
 					},
 				},
 			},
@@ -447,6 +522,9 @@ func (a *AzurePlatformConfig) SetupTestEnv(sharedDir string) {
 		azurePrivateNATSubnetID = strings.TrimSpace(string(data))
 	}
 	os.Setenv("AZURE_PRIVATE_NAT_SUBNET_ID", azurePrivateNATSubnetID)
+	if a.deterministicLBIP != "" {
+		os.Setenv(deterministicLBIPEnv, a.deterministicLBIP)
+	}
 
 	setupExternalOIDCTestEnv(sharedDir)
 }

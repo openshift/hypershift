@@ -76,6 +76,12 @@ func main() {
 	if err := plan.TestMatrix.Validate(); err != nil {
 		log.Fatalf("Invalid test plan: %v", err)
 	}
+	if azure, ok := platform.(*lifecycle.AzurePlatformConfig); ok {
+		if err := azure.ValidateDeterministicLBInput(plan.TestMatrix.Variants()); err != nil {
+			log.Fatalf("Invalid Azure test prerequisites: %v", err)
+		}
+	}
+
 	clustersByVariant, err := plan.TestMatrix.ResolveVariants(manifest)
 	if err != nil {
 		log.Fatalf("Cannot resolve test plan variants: %v", err)

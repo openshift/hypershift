@@ -15,10 +15,16 @@ const (
 	KubeletHAProxyRouting                    featuregate.Feature = "KubeletHAProxyRouting"
 	ExternalOIDCAsWebhook                    featuregate.Feature = "ExternalOIDCAsWebhook"
 	// IgnitionPayloadSystem mirrors the HyperShift Operator gate of the same name. The CPO reads it
-	// (propagated via HYPERSHIFT_FEATURESET) only to stand its ignition components down: when the gate
-	// is active the HO owns the re-architected ignition system, so the CPO must not also reconcile the
-	// same-named ignition-server / ignition-server-proxy components.
+	// (propagated via HYPERSHIFT_FEATURESET) only to stand its ignition pieces down: when the gate is
+	// active the HO owns the re-architected ignition system, so the CPO must not also reconcile the
+	// same-named ignition-server / ignition-server-proxy components, and it removes its core ignition
+	// ConfigMaps, which IgnitionPayload consumers render per pool instead.
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
+
+	// HostedClusterAutoscalerConfiguration enables additional HostedCluster.spec.autoscaling
+	// fields for configuring the per-hosted-cluster cluster-autoscaler, including node/pod
+	// behavior, resource limits, cordoning, and new-pod scale-up delay.
+	HostedClusterAutoscalerConfiguration featuregate.Feature = "HostedClusterAutoscalerConfiguration"
 )
 
 // Initialize new features here
@@ -33,7 +39,8 @@ var (
 	// Operator side that takes ownership of ignition is not landing with this change, so enabling the gate
 	// anywhere would make the CPO stand its ignition components down with nothing serving them. A later
 	// change adds it to a feature set once the operator side is merged.
-	ignitionPayloadSystemFeature = featuregates.NewFeature(IgnitionPayloadSystem)
+	ignitionPayloadSystemFeature                = featuregates.NewFeature(IgnitionPayloadSystem)
+	hostedClusterAutoscalerConfigurationFeature = featuregates.NewFeature(HostedClusterAutoscalerConfiguration, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -43,6 +50,7 @@ func init() {
 	allFeatures.AddFeature(kubeletHAProxyRoutingFeature)
 	allFeatures.AddFeature(externalOIDCAsWebhook)
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
+	allFeatures.AddFeature(hostedClusterAutoscalerConfigurationFeature)
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
 }
