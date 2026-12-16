@@ -3,7 +3,7 @@ module github.com/openshift/hypershift/contrib/gomaxprocs-webhook
 go 1.26.0
 
 require (
-	github.com/go-logr/logr v1.4.2
+	github.com/go-logr/logr v1.4.4
 	github.com/spf13/cobra v1.8.1
 	go.uber.org/zap v1.27.0
 	k8s.io/api v0.32.1
