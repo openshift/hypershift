@@ -2,6 +2,7 @@ package capimanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -21,6 +22,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -297,12 +299,109 @@ authorization:
 		})
 	}
 
+	newMetricsClient := func() *fake.ClientBuilder {
+		return fake.NewClientBuilder().WithScheme(api.Scheme).WithStatusSubresource(&hyperv1.ControlPlaneComponent{})
+	}
+
+	newMetricsContext := func(t *testing.T, c crclient.Client) component.ControlPlaneContext {
+		t.Helper()
+		return component.ControlPlaneContext{
+			Context:              t.Context(),
+			Client:               c,
+			HCP:                  &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "hcp", Namespace: hcpNamespace}},
+			ApplyProvider:        upsert.NewApplyProvider(false),
+			ReleaseImageProvider: testutil.FakeImageProvider(),
+			OmitOwnerReference:   true,
+		}
+	}
+
+	key := crclient.ObjectKey{Namespace: hcpNamespace, Name: ComponentName}
+	for _, tc := range []struct {
+		name        string
+		clientFirst bool
+	}{
+		{name: "When the root CA arrives first, it should wait for the metrics client CA before creating the manager"},
+		{name: "When the metrics client CA arrives first, it should wait for the signed serving certificate before creating the manager", clientFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			c := newMetricsClient().Build()
+			cp := newMetricsContext(t, c)
+			capi := NewComponent("", false)
+			deployment := &appsv1.Deployment{}
+			root := manifests.RootCASecret(hcpNamespace)
+			g.Expect(certs.ReconcileSelfSignedCA(root, "root-ca", "openshift")).To(Succeed())
+			serving, clientCA := metricsProxyTestSecrets(hcpNamespace)
+			first, second := root, clientCA
+			if tc.clientFirst {
+				first, second = clientCA, root
+			}
+
+			for range 2 {
+				g.Expect(capi.Reconcile(cp)).To(Succeed())
+				g.Expect(apierrors.IsNotFound(c.Get(cp, key, deployment))).To(BeTrue())
+			}
+			for _, resource := range []struct {
+				name string
+				obj  crclient.Object
+			}{
+				{serving.Name, &corev1.Secret{}},
+				{"capi-webhooks-tls", &corev1.Secret{}},
+				{"cluster-api-kube-rbac-proxy", &corev1.ConfigMap{}},
+				{ComponentName, &corev1.ServiceAccount{}},
+				{ComponentName, &rbacv1.Role{}},
+				{ComponentName, &rbacv1.RoleBinding{}},
+				{ComponentName, &prometheusoperatorv1.PodMonitor{}},
+			} {
+				g.Expect(c.Get(cp, crclient.ObjectKey{Namespace: hcpNamespace, Name: resource.name}, resource.obj)).To(Succeed())
+			}
+			g.Expect(c.Create(cp, first)).To(Succeed())
+			g.Expect(capi.Reconcile(cp)).To(Succeed())
+			g.Expect(apierrors.IsNotFound(c.Get(cp, key, deployment))).To(BeTrue())
+			if !tc.clientFirst {
+				g.Expect(c.Get(cp, crclient.ObjectKeyFromObject(serving), serving)).To(Succeed())
+				g.Expect(serving.Data[corev1.TLSCertKey]).NotTo(BeEmpty())
+				g.Expect(serving.Data[corev1.TLSPrivateKeyKey]).NotTo(BeEmpty())
+			}
+			g.Expect(c.Create(cp, second)).To(Succeed())
+			g.Expect(capi.Reconcile(cp)).To(Succeed())
+			g.Expect(c.Get(cp, key, deployment)).To(Succeed())
+			template := deployment.Spec.Template.DeepCopy()
+			g.Expect(podspec.FindContainer("manager", template.Spec.Containers)).NotTo(BeNil())
+			g.Expect(podspec.FindContainer("kube-rbac-proxy", template.Spec.Containers)).NotTo(BeNil())
+			for _, name := range []string{"metrics-tls", "metrics-client-ca", "kube-rbac-proxy-config"} {
+				g.Expect(podspec.FindVolume(name, template.Spec.Volumes)).NotTo(BeNil())
+			}
+			g.Expect(capi.Reconcile(cp)).To(Succeed())
+			g.Expect(c.Get(cp, key, deployment)).To(Succeed())
+			g.Expect(deployment.Spec.Template).To(Equal(*template))
+		})
+	}
+
+	t.Run("When reading the existing Deployment fails, it should return the error for retry", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		readError := errors.New("deployment read failed")
+		c := newMetricsClient().WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c crclient.WithWatch, k crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+				if _, ok := obj.(*appsv1.Deployment); ok && k == key {
+					return readError
+				}
+				return c.Get(ctx, k, obj, opts...)
+			},
+		}).Build()
+		g.Expect(NewComponent("", false).Reconcile(newMetricsContext(t, c))).To(MatchError(readError))
+	})
+
 	metricsTLSTestCases := []struct {
 		name        string
 		annotations map[string]string
+		skipSigning bool
 	}{
 		{
-			name: "When the metrics certificates are pending, it should reconcile the CAPI manager without the metrics proxy",
+			name:        "When signing is skipped, it should reconcile the CAPI manager without the metrics proxy",
+			skipSigning: true,
 		},
 		{
 			name: "When PKI reconciliation is disabled and the metrics certificates are missing, it should reconcile the CAPI manager without the metrics proxy",
@@ -317,34 +416,21 @@ authorization:
 			t.Parallel()
 			g := NewWithT(t)
 
-			hcp := &hyperv1.HostedControlPlane{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        "hcp",
-					Namespace:   "clusters-example",
-					Annotations: tc.annotations,
-				},
-			}
-			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
-			cpContext := component.ControlPlaneContext{
-				Context:              t.Context(),
-				Client:               fakeClient,
-				ApplyProvider:        upsert.NewApplyProvider(false),
-				ReleaseImageProvider: testutil.FakeImageProvider(),
-				HCP:                  hcp,
-				OmitOwnerReference:   true,
-			}
+			fakeClient := newMetricsClient().Build()
+			cpContext := newMetricsContext(t, fakeClient)
+			cpContext.HCP.Annotations = tc.annotations
+			cpContext.SkipCertificateSigning = tc.skipSigning
 
 			capi := NewComponent("", false)
 			g.Expect(capi.Reconcile(cpContext)).To(Succeed())
 
 			deployment := &appsv1.Deployment{}
-			key := crclient.ObjectKey{Namespace: hcp.Namespace, Name: ComponentName}
 			g.Expect(fakeClient.Get(t.Context(), key, deployment)).To(Succeed())
 			containers := deployment.Spec.Template.Spec.Containers
 			g.Expect(podspec.FindContainer("manager", containers)).NotTo(BeNil())
 			g.Expect(podspec.FindContainer("kube-rbac-proxy", containers)).To(BeNil(), "the manager deployment should start without an unconfigured metrics proxy")
 
-			servingCert, metricsClientCA := metricsProxyTestSecrets(hcp.Namespace)
+			servingCert, metricsClientCA := metricsProxyTestSecrets(hcpNamespace)
 			_, err := cpContext.ApplyManifest(t.Context(), fakeClient, servingCert)
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(capi.Reconcile(cpContext)).To(Succeed())
@@ -356,7 +442,6 @@ authorization:
 			g.Expect(capi.Reconcile(cpContext)).To(Succeed())
 			g.Expect(fakeClient.Get(t.Context(), key, deployment)).To(Succeed())
 			g.Expect(podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)).NotTo(BeNil(), "the metrics proxy should be added once its TLS credentials are available")
-
 			g.Expect(fakeClient.Delete(t.Context(), servingCert)).To(Succeed())
 			g.Expect(capi.Reconcile(cpContext)).To(Succeed())
 			g.Expect(fakeClient.Get(t.Context(), key, deployment)).To(Succeed())
@@ -364,6 +449,49 @@ authorization:
 			g.Expect(podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)).To(BeNil(), "the manager should stay available if the metrics serving certificate is deleted")
 		})
 	}
+
+	t.Run("When an existing manager loses a metrics credential, it should drop the proxy until that credential returns", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		serving, clientCA := metricsProxyTestSecrets(hcpNamespace)
+		c := newMetricsClient().WithObjects(serving, clientCA).Build()
+		cp := newMetricsContext(t, c)
+		capi := NewComponent("", false)
+		deployment := &appsv1.Deployment{}
+		g.Expect(capi.Reconcile(cp)).To(Succeed())
+		g.Expect(c.Get(cp, key, deployment)).To(Succeed())
+		g.Expect(podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)).NotTo(BeNil())
+
+		for _, missing := range []struct {
+			secret  *corev1.Secret
+			dataKey string
+		}{
+			{clientCA, certs.CASignerCertMapKey},
+			{serving, corev1.TLSCertKey},
+			{serving, corev1.TLSPrivateKeyKey},
+		} {
+			secretKey := crclient.ObjectKeyFromObject(missing.secret)
+			secret := &corev1.Secret{}
+			g.Expect(c.Get(cp, secretKey, secret)).To(Succeed())
+			original := secret.DeepCopy()
+			delete(secret.Data, missing.dataKey)
+			g.Expect(c.Update(cp, secret)).To(Succeed())
+			g.Expect(capi.Reconcile(cp)).To(Succeed())
+			g.Expect(c.Get(cp, key, deployment)).To(Succeed())
+			pod := &deployment.Spec.Template.Spec
+			g.Expect(podspec.FindContainer("manager", pod.Containers)).NotTo(BeNil())
+			g.Expect(podspec.FindContainer("kube-rbac-proxy", pod.Containers)).To(BeNil())
+			for _, name := range []string{"metrics-tls", "metrics-client-ca", "kube-rbac-proxy-config"} {
+				g.Expect(podspec.FindVolume(name, pod.Volumes)).To(BeNil())
+			}
+			g.Expect(c.Get(cp, secretKey, secret)).To(Succeed())
+			secret.Data = original.Data
+			g.Expect(c.Update(cp, secret)).To(Succeed())
+			g.Expect(capi.Reconcile(cp)).To(Succeed())
+			g.Expect(c.Get(cp, key, deployment)).To(Succeed())
+			g.Expect(podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)).NotTo(BeNil())
+		}
+	})
 }
 
 func metricsProxyTestSecrets(namespace string) (*corev1.Secret, *corev1.Secret) {

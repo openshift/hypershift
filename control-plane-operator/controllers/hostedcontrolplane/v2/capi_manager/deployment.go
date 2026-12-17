@@ -15,6 +15,8 @@ import (
 	"github.com/blang/semver"
 )
 
+const metricsProxyContainerName = "kube-rbac-proxy"
+
 // clientRateLimitArgs raise the client-side rate limits of the CAPI manager's
 // management cluster client (--kube-api-*) and of the cluster cache client it
 // uses to reach the hosted cluster (--clustercache-client-*), which otherwise
@@ -102,12 +104,12 @@ func (capi *CAPIManagerOptions) adaptDeployment(cpContext component.WorkloadCont
 	}
 	pod := &deployment.Spec.Template.Spec
 	if proxyTLSReady {
-		podspec.UpdateContainer("kube-rbac-proxy", pod.Containers, func(c *corev1.Container) {
+		podspec.UpdateContainer(metricsProxyContainerName, pod.Containers, func(c *corev1.Container) {
 			c.Args = append(c.Args, tlsArgs...)
 		})
 	} else {
 		// The proxy exits on missing TLS files, which blocks readiness of the manager pod.
-		podspec.RemoveContainer("kube-rbac-proxy", pod)
+		podspec.RemoveContainer(metricsProxyContainerName, pod)
 		pod.Volumes = slices.DeleteFunc(pod.Volumes, func(volume corev1.Volume) bool {
 			switch volume.Name {
 			case "metrics-tls", "metrics-client-ca", "kube-rbac-proxy-config":
