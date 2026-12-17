@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/openshift/hypershift/support/config"
 	"github.com/openshift/hypershift/support/k8sutil"
 	karpenterutil "github.com/openshift/hypershift/support/karpenter"
+	"github.com/openshift/hypershift/support/statuspatching"
 	"github.com/openshift/hypershift/support/upsert"
 	"github.com/openshift/hypershift/support/util"
 
@@ -204,6 +204,12 @@ func (r *EC2NodeClassReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if err := r.reconcileStatus(ctx, ec2NodeClass, openshiftEC2NodeClass, hcp); err != nil {
+		if apierrors.IsConflict(err) {
+			// Another writer kept updating the NodeClass while we retried. Its update
+			// will trigger another reconcile, so requeue quietly instead of reporting an error.
+			log.V(1).Info("Status update conflicted, requeueing", "err", err.Error())
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -400,11 +406,27 @@ func reconcileEC2NodeClass(ctx context.Context, ec2NodeClass *awskarpenterv1.EC2
 	return nil
 }
 
+// reconcileStatus updates the status fields of the OpenshiftEC2NodeClass that this controller owns.
+// The ignition controller writes other conditions to the same list, and a merge patch replaces the
+// whole list. statuspatching.PatchStatus patches with an optimistic lock, so a patch computed from a
+// stale copy fails instead of erasing the other controller's conditions. On conflict, it re-reads the
+// NodeClass and the status is recomputed.
 func (r *EC2NodeClassReconciler) reconcileStatus(ctx context.Context, ec2NodeClass *awskarpenterv1.EC2NodeClass, openshiftNodeClass *hyperkarpenterv1.OpenshiftEC2NodeClass, hcp *hyperv1.HostedControlPlane) error {
 	log := ctrl.LoggerFrom(ctx)
 
-	originalObj := openshiftNodeClass.DeepCopy()
+	if err := statuspatching.PatchStatus(ctx, r.guestClient, openshiftNodeClass, func() error {
+		r.setStatus(openshiftNodeClass, ec2NodeClass, hcp)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to update status: %w", err)
+	}
 
+	log.Info("Reconciled OpenshiftEC2NodeClass status")
+	return nil
+}
+
+// setStatus sets the status fields of the OpenshiftEC2NodeClass that this controller owns.
+func (r *EC2NodeClassReconciler) setStatus(openshiftNodeClass *hyperkarpenterv1.OpenshiftEC2NodeClass, ec2NodeClass *awskarpenterv1.EC2NodeClass, hcp *hyperv1.HostedControlPlane) {
 	// Update only the fields this controller manages, leaving fields owned by the
 	// ignition controller (ReleaseImage, Version, VersionResolved and SupportedVersionSkew conditions) untouched.
 	securityGroups := make([]hyperkarpenterv1.SecurityGroup, 0, len(ec2NodeClass.Status.SecurityGroups))
@@ -459,15 +481,6 @@ func (r *EC2NodeClassReconciler) reconcileStatus(ctx context.Context, ec2NodeCla
 	r.computeReadyCondition(openshiftNodeClass)
 
 	setAWSResourceTagConflictCondition(openshiftNodeClass, hcp)
-
-	if !reflect.DeepEqual(originalObj.Status, openshiftNodeClass.Status) {
-		if err := r.guestClient.Status().Patch(ctx, openshiftNodeClass, client.MergeFrom(originalObj)); err != nil {
-			return fmt.Errorf("failed to update status: %w", err)
-		}
-	}
-
-	log.Info("Reconciled OpenshiftEC2NodeClass status")
-	return nil
 }
 
 // computeReadyCondition computes the top-level Ready condition by combining

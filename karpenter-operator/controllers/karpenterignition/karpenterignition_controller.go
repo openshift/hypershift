@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	karpenterutil "github.com/openshift/hypershift/support/karpenter"
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/releaseinfo"
+	"github.com/openshift/hypershift/support/statuspatching"
 	"github.com/openshift/hypershift/support/supportedversion"
 	"github.com/openshift/hypershift/support/upsert"
 
@@ -62,6 +64,7 @@ const (
 
 type KarpenterIgnitionReconciler struct {
 	ManagementClient        client.Client
+	ManagementAPIReader     client.Reader
 	GuestClient             client.Client
 	NodeClassGVK            schema.GroupVersionKind
 	ReleaseProvider         releaseinfo.Provider
@@ -76,6 +79,7 @@ type KarpenterIgnitionReconciler struct {
 func (r *KarpenterIgnitionReconciler) SetupWithManager(mgr ctrl.Manager, managementCluster cluster.Cluster) error {
 	r.GuestClient = mgr.GetClient()
 	r.ManagementClient = managementCluster.GetClient()
+	r.ManagementAPIReader = managementCluster.GetAPIReader()
 	r.CreateOrUpdateProvider = upsert.New(false)
 
 	bldr := ctrl.NewControllerManagedBy(mgr).
@@ -213,6 +217,12 @@ func (r *KarpenterIgnitionReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if err := r.updateVersionStatus(ctx, nodeClass, releaseImage, version,
 		versionResolvedCondition(generation, specVersion, releaseImage, nil),
 		versionSkewCondition(generation, specVersion, skewErr)); err != nil {
+		if apierrors.IsConflict(err) {
+			// Another writer kept updating the NodeClass while we retried. Its update
+			// will trigger another reconcile, so requeue quietly instead of reporting an error.
+			log.V(1).Info("Version status update conflicted, requeueing", "err", err.Error())
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("failed to update version status: %w", err)
 	}
 
@@ -403,6 +413,25 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 		if nodeClassVersion != "" {
 			np.Status.Version = nodeClassVersion
 		}
+
+		// The config version annotation and status.version are written separately, so
+		// status.version can disagree with the recorded target when a status write fails after
+		// the annotation is recorded. The recorded target's token Secret stores the release
+		// version it was generated for, so compare against that version when it is available.
+		// This keeps the recorded target's Secrets when only status.version lags, even if
+		// management-side content has since changed the full hash. It also detects a change
+		// back to the version in status.version, such as removing a version pin before the
+		// pinned version reached status. Without the rollout annotation, keep status.version:
+		// the token's migration path already skips cleanup of the recorded Secrets.
+		if currentRolloutConfig != "" {
+			recordedVersion, err := r.recordedTokenReleaseVersion(ctx, hcp.Namespace, np.Name, currentConfigVersion)
+			if err != nil {
+				return err
+			}
+			if recordedVersion != "" {
+				np.Status.Version = recordedVersion
+			}
+		}
 	}
 
 	// Set the deployed bootstrap hash so effectiveSecrets() can maintain the
@@ -427,8 +456,11 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 	versionChanged := cg.Version() != nodeClassVersion
 	rolloutConfigChanged := currentRolloutConfig != "" && currentRolloutConfig != cg.RolloutHashWithoutVersion()
 	shouldSeedAnnotation := currentRolloutConfig == "" && currentConfigVersion != ""
+	// Also record a new effective hash without a change relative to status.version, such as
+	// when a version pin is removed before the pinned version reached status.version.
+	effectiveHashChanged := currentConfigVersion != "" && hashToRecord != currentConfigVersion
 
-	if versionChanged || rolloutConfigChanged || shouldSeedAnnotation {
+	if versionChanged || rolloutConfigChanged || shouldSeedAnnotation || effectiveHashChanged {
 		if err := r.updateConfigVersionAnnotation(ctx, nodeClass.object, hashToRecord, cg.RolloutHashWithoutVersion()); err != nil {
 			return err
 		}
@@ -436,6 +468,39 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 	}
 
 	return nil
+}
+
+// configHashPattern matches the config hashes that the token records, which are eight
+// lowercase hexadecimal digits.
+var configHashPattern = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+// recordedTokenReleaseVersion returns the release version stored in the token Secret of the
+// recorded config hash. It returns an empty string when the Secret or the version is missing.
+// A cached NotFound is confirmed with the uncached reader, because the guest cluster cache can
+// observe the recorded hash before the management cluster cache observes the token Secret.
+// The recorded hash comes from a NodeClass annotation that hosted cluster users can edit, so
+// any other value is treated as invalid and is not used to build a management Secret name.
+func (r *KarpenterIgnitionReconciler) recordedTokenReleaseVersion(ctx context.Context, namespace, nodePoolName, configHash string) (string, error) {
+	if !configHashPattern.MatchString(configHash) {
+		ctrl.LoggerFrom(ctx).Info("Ignoring invalid recorded config hash", "configHash", configHash)
+		return "", nil
+	}
+	key := client.ObjectKey{
+		Namespace: namespace,
+		Name:      fmt.Sprintf("%s-%s-%s", nodepool.TokenSecretPrefix, nodePoolName, configHash),
+	}
+	tokenSecret := &corev1.Secret{}
+	err := r.ManagementClient.Get(ctx, key, tokenSecret)
+	if apierrors.IsNotFound(err) && r.ManagementAPIReader != nil {
+		err = r.ManagementAPIReader.Get(ctx, key, tokenSecret)
+	}
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to get recorded token secret %s: %w", key.Name, err)
+	}
+	return string(tokenSecret.Data[nodepool.TokenSecretReleaseVersionKey]), nil
 }
 
 func (r *KarpenterIgnitionReconciler) createInMemoryNodePool(
@@ -872,6 +937,10 @@ func (r *KarpenterIgnitionReconciler) updateConfigVersionAnnotation(ctx context.
 
 // updateVersionStatus sets the resolved image and version and upserts the supplied conditions
 // in a single status patch. It skips the patch when nothing changed.
+// The NodeClass controller writes other conditions to the same list, and a merge patch replaces
+// the whole list. statuspatching.PatchStatus patches with an optimistic lock, so a patch computed
+// from a stale copy fails instead of erasing the other controller's conditions. On conflict, it
+// re-reads the NodeClass and the status is recomputed.
 func (r *KarpenterIgnitionReconciler) updateVersionStatus(
 	ctx context.Context,
 	nodeClass *nodeClass,
@@ -879,27 +948,27 @@ func (r *KarpenterIgnitionReconciler) updateVersionStatus(
 	resolvedVersion string,
 	conditions ...metav1.Condition,
 ) error {
-	original := nodeClass.object.DeepCopy()
-	current, err := nodeClass.status()
-	if err != nil {
-		return err
-	}
+	// PatchStatus re-reads into nodeClass.object before each call, so the status is
+	// recomputed from the latest copy on every attempt.
+	if err := statuspatching.PatchStatus(ctx, r.GuestClient, nodeClass.object, func() error {
+		current, err := nodeClass.status()
+		if err != nil {
+			return err
+		}
 
-	updated := current
-	updated.Conditions = slices.Clone(current.Conditions)
-	updated.ReleaseImage = resolvedImage
-	updated.Version = resolvedVersion
-	for _, condition := range conditions {
-		meta.SetStatusCondition(&updated.Conditions, condition)
-	}
-	if equality.Semantic.DeepEqual(current, updated) {
-		return nil
-	}
-
-	if err := nodeClass.setStatus(updated); err != nil {
-		return err
-	}
-	if err := r.GuestClient.Status().Patch(ctx, nodeClass.object, client.MergeFrom(original)); err != nil {
+		updated := current
+		updated.Conditions = slices.Clone(current.Conditions)
+		updated.ReleaseImage = resolvedImage
+		updated.Version = resolvedVersion
+		for _, condition := range conditions {
+			meta.SetStatusCondition(&updated.Conditions, condition)
+		}
+		// Leave the object untouched when nothing changed, so PatchStatus skips the patch.
+		if equality.Semantic.DeepEqual(current, updated) {
+			return nil
+		}
+		return nodeClass.setStatus(updated)
+	}); err != nil {
 		return fmt.Errorf("failed to update version status on NodeClass: %w", err)
 	}
 	return nil
