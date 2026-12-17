@@ -118,6 +118,7 @@ type ControlPlaneContext struct {
 // It is mostly like ControlPlaneContext, but WorkloadContext hides some fields that the component should not know about
 // and has only a Reader client so components can't create resources outside of the framework.
 type WorkloadContext struct {
+	reconciledSecrets map[string]*corev1.Secret
 	context.Context
 
 	// reader client, as workloads should not be creating resources.
@@ -137,6 +138,12 @@ type WorkloadContext struct {
 
 	// skip generation of certificates for unit tests
 	SkipCertificateSigning bool
+}
+
+// ReconciledSecret returns a copy of a Secret written by this component in
+// the current pass, before the informer cache necessarily reflects the write.
+func (w WorkloadContext) ReconciledSecret(name string) *corev1.Secret {
+	return w.reconciledSecrets[name].DeepCopy()
 }
 
 func (cp *ControlPlaneContext) recordReconciledResource(obj client.Object) {
@@ -160,6 +167,7 @@ func (cp *ControlPlaneContext) recordReconciledResource(obj client.Object) {
 
 func (cp *ControlPlaneContext) workloadContext() WorkloadContext {
 	return WorkloadContext{
+		reconciledSecrets:                  cp.reconciledSecrets,
 		Context:                            cp.Context,
 		Client:                             cp.Client,
 		HCP:                                cp.HCP,

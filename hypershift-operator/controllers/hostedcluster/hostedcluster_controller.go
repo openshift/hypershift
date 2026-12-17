@@ -1831,7 +1831,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	})
 
 	report.executeOrBlock("OperatorDeployments", func() error {
-		return r.reconcileOperatorDeployments(ctx, createOrUpdate, hcluster, hcp, controlPlaneNamespace, p,
+		return r.reconcileOperatorDeployments(ctx, report, createOrUpdate, hcluster, hcp, controlPlaneNamespace, p,
 			controlPlaneOperatorImage, utilitiesImage,
 			cpoHasUtilities, enableGMPMonitoring, tokenMinterOfflineBootstrapEnabled, r.CertRotationScale, releaseImage, releaseImageVersion, releaseProvider)
 	})
@@ -2006,7 +2006,7 @@ func (r *HostedClusterReconciler) reconcileKubeconfigAndPasswordSync(
 
 // reconcileOperatorDeployments groups CPO, CAPI manager/provider, and karpenter operator
 // reconciliation. Each runs independently and errors are collected.
-func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Context,
+func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Context, report *reconcileReport,
 	createOrUpdate upsert.CreateOrUpdateFN,
 	hcluster *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane, controlPlaneNamespace *corev1.Namespace,
 	p platform.Platform,
@@ -2052,7 +2052,11 @@ func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Conte
 		cpoHasUtilities, certRotationScale, releaseImageVersion, releaseProvider); err != nil {
 		errs = append(errs, fmt.Errorf("failed to reconcile control plane operator: %w", err))
 	}
-	if err := r.reconcileCAPIManager(cpContext, createOrUpdate, hcluster, releaseImageVersion); err != nil {
+	if wait, err := r.waitForCAPIBootstrapPKI(ctx, hcp); err != nil {
+		errs = append(errs, err)
+	} else if wait {
+		report.requestRequeue(ptr.To(2 * time.Second))
+	} else if err := r.reconcileCAPIManager(cpContext, createOrUpdate, hcluster, releaseImageVersion); err != nil {
 		errs = append(errs, fmt.Errorf("failed to reconcile CAPI manager: %w", err))
 	}
 	if err := r.reconcileCAPIProvider(cpContext, hcluster, hcp, p); err != nil {
@@ -3569,6 +3573,47 @@ func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hype
 	}
 
 	return nil
+}
+
+// Starting CAPI before the CPO creates the metrics client CA causes an immediate
+// rollout to add the metrics proxy. The replacement manager can then spend an
+// entire leader lease waiting to create the first MachineSet. Only defer initial
+// creation, and bound the wait so missing metrics credentials cannot block CAPI.
+func (r *HostedClusterReconciler) waitForCAPIBootstrapPKI(ctx context.Context, hcp *hyperv1.HostedControlPlane) (bool, error) {
+	if hcp.CreationTimestamp.IsZero() || time.Since(hcp.CreationTimestamp.Time) >= time.Minute {
+		return false, nil
+	}
+	if _, disabled := hcp.Annotations[hyperv1.DisableMachineManagement]; disabled {
+		return false, nil
+	}
+	if _, disabled := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; disabled {
+		return false, nil
+	}
+	key := client.ObjectKey{Namespace: hcp.Namespace, Name: capimanagerv2.ComponentName}
+	if err := r.Client.Get(ctx, key, &appsv1.Deployment{}); err == nil {
+		return false, nil
+	} else if !apierrors.IsNotFound(err) {
+		return false, fmt.Errorf("failed to check for existing CAPI manager: %w", err)
+	}
+	metricsClient := cpomanifests.MetricsClientCertSecret(hcp.Namespace)
+	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(metricsClient), metricsClient); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("failed to read CAPI metrics client CA: %w", err)
+	}
+	if len(metricsClient.Data[certs.CASignerCertMapKey]) == 0 {
+		return true, nil
+	}
+	// The serving certificate is issued by the manager component in this pass.
+	root := cpomanifests.RootCASecret(hcp.Namespace)
+	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(root), root); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("failed to read CAPI metrics signing CA: %w", err)
+	}
+	return len(root.Data[certs.CASignerCertMapKey]) == 0 || len(root.Data[certs.CASignerKeyMapKey]) == 0, nil
 }
 
 // reconcileCAPIManager orchestrates all CAPI manager components.
