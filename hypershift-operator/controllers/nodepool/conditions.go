@@ -3,6 +3,7 @@ package nodepool
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -294,7 +296,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 			ObservedGeneration: nodePool.Generation,
 		})
 		log.Info("Ignition endpoint not available, waiting")
-		return &ctrl.Result{}, nil
+		return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 	// Gate on AzurePlatform (not just ARO HCP) because Azure DNS API throttling
 	// (429s) can delay any Azure DNS zone, not only ARO-managed ones.
@@ -317,8 +319,26 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 					ObservedGeneration: nodePool.Generation,
 				})
 				log.Info("Ignition endpoint DNS hostname is not resolvable, waiting")
-				return &ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+				return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 			}
+		}
+	}
+	// On AWS private and public-and-private clusters, the ignition endpoint
+	// resolves via the .hypershift.local private Route53 zone populated by
+	// AWSEndpointServiceReconciler. Waiting for AWSEndpointAvailable=True
+	// prevents EC2 workers from booting before the private DNS record exists
+	// and poisoning the AWS VPC resolver's negative (NXDOMAIN) cache.
+	if hcluster.Spec.Platform.Type == hyperv1.AWSPlatform && isAWSLocalIgnitionEndpoint(hcluster.Status.IgnitionEndpoint) {
+		if !meta.IsStatusConditionTrue(hcluster.Status.Conditions, string(hyperv1.AWSEndpointAvailable)) {
+			SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
+				Type:               string(hyperv1.IgnitionEndpointAvailable),
+				Status:             corev1.ConditionFalse,
+				Reason:             hyperv1.IgnitionEndpointMissingReason,
+				Message:            fmt.Sprintf("Waiting for AWS PrivateLink endpoint and DNS records for %q to become available", hcluster.Status.IgnitionEndpoint),
+				ObservedGeneration: nodePool.Generation,
+			})
+			log.Info("AWS PrivateLink endpoint for ignition DNS is not available yet, waiting", "endpoint", hcluster.Status.IgnitionEndpoint)
+			return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 	}
 	removeStatusCondition(&nodePool.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable))
@@ -334,7 +354,7 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 				ObservedGeneration: nodePool.Generation,
 			})
 			log.Info("Ignition endpoint not available, waiting")
-			return &ctrl.Result{}, nil
+			return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		} else {
 			return &ctrl.Result{}, fmt.Errorf("failed to get ignition CA Secret: %w", err)
 		}
@@ -351,11 +371,26 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 			ObservedGeneration: nodePool.Generation,
 		})
 		log.Info("CA Secret is missing tls.crt key")
-		return &ctrl.Result{}, nil
+		return &ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 
 	}
 	removeStatusCondition(&nodePool.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable))
 	return nil, nil
+}
+
+// isAWSLocalIgnitionEndpoint returns true when the ignition endpoint hostname
+// is in the .hypershift.local private zone managed by AWSEndpointServiceReconciler.
+func isAWSLocalIgnitionEndpoint(endpoint string) bool {
+	host := strings.TrimPrefix(endpoint, "https://")
+	host = strings.TrimPrefix(host, "http://")
+	if idx := strings.IndexByte(host, '/'); idx >= 0 {
+		host = host[:idx]
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return strings.HasSuffix(host, ".hypershift.local")
 }
 
 func (r *NodePoolReconciler) validArchPlatformCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
@@ -397,10 +432,10 @@ func (r *NodePoolReconciler) validMachineConfigCondition(ctx context.Context, no
 		return &ctrl.Result{}, fmt.Errorf("failed to look up release image metadata: %w", err)
 	}
 
-	// TODO (alberto): we should hide haproxy config generation within NewConfigGenerator and let the kubeconfig absence to be an error type.
+	// TODO (alberto): we should hide haproxy config generation within NewConfigGenerator and let the endpoint absence to be an error type.
 	// The func consumer can then choose how to handle it.
-	if hcluster.Status.KubeConfig == nil {
-		log.Info("waiting on hostedCluster.status.kubeConfig to be set")
+	if !hasAPIServerEndpoint(hcluster) {
+		log.Info("waiting on hostedCluster.status.controlPlaneEndpoint or hostedCluster.status.kubeConfig to be set")
 		return &ctrl.Result{}, nil
 	}
 
