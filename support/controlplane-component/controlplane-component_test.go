@@ -3,6 +3,7 @@ package controlplanecomponent
 import (
 	"context"
 	"crypto/x509/pkix"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/certs"
 	"github.com/openshift/hypershift/support/testutil"
 	"github.com/openshift/hypershift/support/thirdparty/library-go/pkg/image/dockerv1client"
@@ -19,12 +21,14 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const (
@@ -386,6 +390,72 @@ func componentsFakeObjects() ([]client.Object, error) {
 		csrSigner,
 	}
 	return fakeObjects, nil
+}
+
+func TestControlPlaneWorkload_ReconcileWorkload(t *testing.T) {
+	t.Parallel()
+	key := client.ObjectKey{Namespace: testComponentNamespace, Name: testComponentName}
+	newContext := func(t *testing.T, builder *fake.ClientBuilder) ControlPlaneContext {
+		t.Helper()
+		objects, err := componentsFakeObjects()
+		NewWithT(t).Expect(err).NotTo(HaveOccurred())
+		return ControlPlaneContext{
+			Context:              t.Context(),
+			Client:               builder.WithScheme(api.Scheme).WithStatusSubresource(&hyperv1.ControlPlaneComponent{}).WithObjects(objects...).Build(),
+			HCP:                  &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: testComponentNamespace}},
+			ApplyProvider:        upsert.NewApplyProvider(false),
+			ReleaseImageProvider: testutil.FakeImageProvider(),
+		}
+	}
+
+	t.Run("When creation is deferred, it should reconcile supporting manifests and allow later workload updates", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		cp := newContext(t, fake.NewClientBuilder())
+		var desiredReplicas int32
+		component := NewDeploymentComponent(testComponentName, &testComponent{}).
+			WithAdaptFunction(func(_ WorkloadContext, deployment *appsv1.Deployment) error {
+				deployment.Spec.Replicas = ptr.To(desiredReplicas)
+				return nil
+			}).
+			WithWorkloadCreationPredicate(func(_ WorkloadContext, deployment *appsv1.Deployment) bool {
+				return *deployment.Spec.Replicas > 0
+			}).Build()
+
+		deployment := &appsv1.Deployment{}
+		g.Expect(component.Reconcile(cp)).To(Succeed())
+		g.Expect(apierrors.IsNotFound(cp.Client.Get(cp, key, deployment))).To(BeTrue())
+		g.Expect(cp.Client.Get(cp, key, &corev1.ServiceAccount{})).To(Succeed())
+
+		desiredReplicas = 1
+		g.Expect(component.Reconcile(cp)).To(Succeed())
+		g.Expect(cp.Client.Get(cp, key, deployment)).To(Succeed())
+		g.Expect(deployment.Spec.Replicas).To(HaveValue(Equal(int32(1))))
+
+		desiredReplicas = 0
+		g.Expect(component.Reconcile(cp)).To(Succeed())
+		g.Expect(cp.Client.Get(cp, key, deployment)).To(Succeed())
+		g.Expect(deployment.Spec.Replicas).To(HaveValue(Equal(int32(0))))
+	})
+
+	t.Run("When the workload lookup fails, it should return the error without creating the Deployment", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		readErr := errors.New("workload lookup failed")
+		cp := newContext(t, fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, objectKey client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*appsv1.Deployment); ok && objectKey == key {
+					return readErr
+				}
+				return c.Get(ctx, objectKey, obj, opts...)
+			},
+		}))
+		component := NewDeploymentComponent(testComponentName, &testComponent{}).Build()
+		g.Expect(component.Reconcile(cp)).To(MatchError(readErr))
+		deployments := &appsv1.DeploymentList{}
+		g.Expect(cp.Client.List(cp, deployments, client.InNamespace(testComponentNamespace))).To(Succeed())
+		g.Expect(deployments.Items).To(BeEmpty())
+	})
 }
 
 func TestWorkloadContext(t *testing.T) {

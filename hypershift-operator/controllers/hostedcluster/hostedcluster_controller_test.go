@@ -45,6 +45,7 @@ import (
 	"github.com/openshift/hypershift/support/azureutil"
 	"github.com/openshift/hypershift/support/capabilities"
 	fakecapabilities "github.com/openshift/hypershift/support/capabilities/fake"
+	"github.com/openshift/hypershift/support/certs"
 	"github.com/openshift/hypershift/support/config"
 	controlplanecomponent "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/imageregistry"
@@ -6641,7 +6642,13 @@ func TestHostedClusterReconciler_ReconcileOperatorDeployments(t *testing.T) {
 					KubeConfig: &hyperv1.KubeconfigSecretRef{Name: "admin-kubeconfig", Key: "kubeconfig"},
 				},
 			}
+			// The CAPI manager must have its metrics PKI before we can inspect its pod.
+			rootCA := cpomanifests.RootCASecret(hcp.Namespace)
+			g.Expect(certs.ReconcileSelfSignedCA(rootCA, "root-ca", "openshift")).To(Succeed())
+			metricsClient := cpomanifests.MetricsClientCertSecret(hcp.Namespace)
+			metricsClient.Data = map[string][]byte{certs.CASignerCertMapKey: rootCA.Data[certs.CASignerCertMapKey]}
 			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).
+				WithObjects(rootCA, metricsClient).
 				WithObjects(controlPlaneNamespace, hcp, cpomanifests.HCCOKubeconfigSecret(controlPlaneNamespace.Name), pullSecret).
 				WithStatusSubresource(hcp).
 				Build()
