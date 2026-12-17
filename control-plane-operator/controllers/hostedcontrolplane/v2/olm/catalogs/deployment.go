@@ -185,7 +185,7 @@ func addRebuildCacheTrigger(deployment *appsv1.Deployment, catalogSource string)
 		return fmt.Errorf("failed to parse %s annotation: %w", imageTriggersAnnotation, err)
 	}
 	entry, err := json.Marshal(imageTrigger{
-		From:      imageTriggerFrom{Kind: "ImageStreamTag", Name: "catalogs:" + catalogSource},
+		From:      imageTriggerFrom{Kind: "ImageStreamTag", Name: catalogsImageStreamName + ":" + catalogSource},
 		FieldPath: fmt.Sprintf(`spec.template.spec.initContainers[?(@.name=="%s")].image`, rebuildCacheContainerName),
 	})
 	if err != nil {
