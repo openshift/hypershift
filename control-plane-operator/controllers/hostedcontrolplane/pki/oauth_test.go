@@ -1,6 +1,7 @@
 package pki
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -79,6 +80,86 @@ func TestReconcileOAuthServerCert(t *testing.T) {
 					t.Errorf("cert has IP addresses, expected none")
 				}
 			}
+		})
+	}
+}
+
+func TestReconcileOAuthMasterCABundle(t *testing.T) {
+	t.Parallel()
+
+	rootCA := reconcileTestSigner(t, ReconcileRootCA)
+	rootPEM := rootCA.Data[certs.CASignerCertMapKey]
+	oauthServerCert := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "oauth-openshift"}}
+	if err := ReconcileOAuthServerCert(oauthServerCert, rootCA, config.OwnerRef{}, "oauth.example.com"); err != nil {
+		t.Fatalf("failed to reconcile oauth server cert: %v", err)
+	}
+	externalCA, externalCAKey, externalCACert := generateTestCert(t, "external-ca", true, nil, nil)
+	servingLeaf, _, _ := generateTestCert(t, "api.example.com", false, externalCACert, externalCAKey)
+	userCA, _, _ := generateTestCert(t, "user-ca", true, nil, nil)
+	namedCert := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "api-serving"},
+		Data:       map[string][]byte{corev1.TLSCertKey: buildChain(servingLeaf, externalCA)},
+	}
+
+	testCases := []struct {
+		name     string
+		sources  []*corev1.Secret
+		expected []byte
+		wantErr  []string
+	}{
+		{
+			name:     "When only the OAuth server certificate is a source, it should contain exactly the root CA",
+			sources:  []*corev1.Secret{oauthServerCert},
+			expected: rootPEM,
+		},
+		{
+			name:     "When a named certificate only has tls.crt, it should include its whole chain including the leaf",
+			sources:  []*corev1.Secret{oauthServerCert, namedCert},
+			expected: buildChain(rootPEM, servingLeaf, externalCA),
+		},
+		{
+			name: "When sources lack a trailing newline and the user CA bundle repeats the root CA, it should emit each certificate once in source order",
+			sources: []*corev1.Secret{
+				oauthServerCert,
+				{
+					ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "api-serving"},
+					Data:       map[string][]byte{corev1.TLSCertKey: withoutTrailingNewline(buildChain(servingLeaf, externalCA))},
+				},
+				{Data: map[string][]byte{certs.CASignerCertMapKey: buildChain(userCA, withoutTrailingNewline(rootPEM))}},
+			},
+			expected: buildChain(rootPEM, servingLeaf, externalCA, userCA),
+		},
+		{
+			name: "When no source has a parseable certificate, it should return an error naming the source",
+			sources: []*corev1.Secret{{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "broken-serving"},
+				Data:       map[string][]byte{corev1.TLSCertKey: []byte("not a certificate")},
+			}},
+			wantErr: []string{"refusing to write empty CA bundle", "[test/broken-serving: no parseable certificate]"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "oauth-master-ca-bundle"}}
+			original := cm.DeepCopy()
+
+			err := ReconcileOAuthMasterCABundle(cm, newOwnerRef(), tc.sources)
+			if len(tc.wantErr) > 0 {
+				requireErrorContains(t, err, tc.wantErr...)
+				if !reflect.DeepEqual(original, cm) {
+					t.Errorf("expected the ConfigMap to be left unchanged on error, got: %+v", cm)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			got := cm.Data[certs.CASignerCertMapKey]
+			if got != string(tc.expected) {
+				t.Errorf("unexpected bundle:\ngot:  %q\nwant: %q", got, tc.expected)
+			}
+			requireCleanPEMBundle(t, got, countCertsInPEM(string(tc.expected)))
 		})
 	}
 }
