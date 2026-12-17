@@ -1703,14 +1703,17 @@ func TestResolveVersion(t *testing.T) {
 
 func TestKarpenterIgnitionReconciler_RecordedTokenReleaseVersion(t *testing.T) {
 	const (
-		nodePoolName = "karpenter-default"
+		nodePoolName = "a-karpenter"
 		configHash   = "100430b0"
 	)
-	tokenSecret := func(data map[string][]byte) *corev1.Secret {
+	tokenSecretNamed := func(name string, data map[string][]byte) *corev1.Secret {
 		return &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "token-" + nodePoolName + "-" + configHash},
+			ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name},
 			Data:       data,
 		}
+	}
+	tokenSecret := func(data map[string][]byte) *corev1.Secret {
+		return tokenSecretNamed("token-"+nodePoolName+"-"+configHash, data)
 	}
 	notFound := func(name string) error {
 		return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, name)
@@ -1720,6 +1723,8 @@ func TestKarpenterIgnitionReconciler_RecordedTokenReleaseVersion(t *testing.T) {
 		name string
 		// objects are stored in the API server, which the uncached reader reads.
 		objects []client.Object
+		// configHash, when set, overrides the recorded config hash.
+		configHash string
 		// cachedGet, when set, overrides reads through the cached client.
 		cachedGet     func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
 		withAPIReader bool
@@ -1764,6 +1769,23 @@ func TestKarpenterIgnitionReconciler_RecordedTokenReleaseVersion(t *testing.T) {
 			withAPIReader: true,
 			expectedErr:   "injected read failure",
 		},
+		{
+			name: "When the recorded config hash would name another NodeClass's token Secret, it should not read that Secret",
+			// NodeClass a-karpenter-x uses NodePool a-karpenter-x-karpenter, whose token name
+			// starts with the token name prefix of NodePool a-karpenter.
+			configHash: "x-karpenter-5f2c91d0",
+			objects: []client.Object{tokenSecretNamed("token-a-karpenter-x-karpenter-5f2c91d0",
+				map[string][]byte{"release-version": []byte("4.16.0")})},
+			withAPIReader: true,
+			expected:      "",
+		},
+		{
+			name:          "When the recorded config hash is not eight lowercase hexadecimal digits, it should not read a Secret",
+			configHash:    "1004",
+			objects:       []client.Object{tokenSecretNamed("token-a-karpenter-1004", map[string][]byte{"release-version": []byte("4.16.0")})},
+			withAPIReader: true,
+			expected:      "",
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1778,7 +1800,11 @@ func TestKarpenterIgnitionReconciler_RecordedTokenReleaseVersion(t *testing.T) {
 				r.ManagementAPIReader = apiServer
 			}
 
-			version, err := r.recordedTokenReleaseVersion(t.Context(), testNamespace, nodePoolName, configHash)
+			hash := configHash
+			if tc.configHash != "" {
+				hash = tc.configHash
+			}
+			version, err := r.recordedTokenReleaseVersion(t.Context(), testNamespace, nodePoolName, hash)
 			if tc.expectedErr != "" {
 				g.Expect(err).To(MatchError(ContainSubstring(tc.expectedErr)))
 				return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -469,11 +470,21 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 	return nil
 }
 
+// configHashPattern matches the config hashes that the token records, which are eight
+// lowercase hexadecimal digits.
+var configHashPattern = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
 // recordedTokenReleaseVersion returns the release version stored in the token Secret of the
 // recorded config hash. It returns an empty string when the Secret or the version is missing.
 // A cached NotFound is confirmed with the uncached reader, because the guest cluster cache can
 // observe the recorded hash before the management cluster cache observes the token Secret.
+// The recorded hash comes from a NodeClass annotation that hosted cluster users can edit, so
+// any other value is treated as invalid and is not used to build a management Secret name.
 func (r *KarpenterIgnitionReconciler) recordedTokenReleaseVersion(ctx context.Context, namespace, nodePoolName, configHash string) (string, error) {
+	if !configHashPattern.MatchString(configHash) {
+		ctrl.LoggerFrom(ctx).Info("Ignoring invalid recorded config hash", "configHash", configHash)
+		return "", nil
+	}
 	key := client.ObjectKey{
 		Namespace: namespace,
 		Name:      fmt.Sprintf("%s-%s-%s", nodepool.TokenSecretPrefix, nodePoolName, configHash),
