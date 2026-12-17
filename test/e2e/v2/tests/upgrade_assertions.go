@@ -13,6 +13,8 @@ import (
 
 	configv1 "github.com/openshift/api/config/v1"
 
+	corev1 "k8s.io/api/core/v1"
+
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -54,23 +56,25 @@ func ExpectHostedClusterUpgradeComplete(ctx context.Context, g Gomega, mgmtClien
 		return
 	}
 
-	g.Expect(currentHC.Status.ControlPlaneVersion.Desired.Image).To(Equal(image))
-	if len(currentHC.Status.ControlPlaneVersion.History) == 0 {
-		g.Expect(currentHC.Status.ControlPlaneVersion.History).NotTo(BeEmpty())
-		return
-	}
-	g.Expect(currentHC.Status.ControlPlaneVersion.History[0].State).To(Equal(configv1.CompletedUpdate))
+	expectHostedPlaneVersions(g, currentHC, image, image)
+}
 
-	if currentHC.Status.Version == nil {
-		g.Expect(currentHC.Status.Version).NotTo(BeNil())
+func expectHostedPlaneVersions(g Gomega, hc *hyperv1.HostedCluster, controlPlaneImage, dataPlaneImage string) {
+	GinkgoHelper()
+	g.Expect(hc.Status.ControlPlaneVersion.Desired.Image).To(Equal(controlPlaneImage), "desired hosted control-plane release image")
+	if !g.Expect(hc.Status.ControlPlaneVersion.History).NotTo(BeEmpty(), "expected hosted control-plane release history") {
 		return
 	}
-	g.Expect(currentHC.Status.Version.Desired.Image).To(Equal(image))
-	if len(currentHC.Status.Version.History) == 0 {
-		g.Expect(currentHC.Status.Version.History).NotTo(BeEmpty())
+	g.Expect(hc.Status.ControlPlaneVersion.History[0].State).To(Equal(configv1.CompletedUpdate), "expected the latest hosted control-plane update to be complete")
+
+	if !g.Expect(hc.Status.Version).NotTo(BeNil(), "expected hosted data-plane version status") {
 		return
 	}
-	g.Expect(currentHC.Status.Version.History[0].State).To(Equal(configv1.CompletedUpdate))
+	g.Expect(hc.Status.Version.Desired.Image).To(Equal(dataPlaneImage), "desired hosted data-plane release image")
+	if !g.Expect(hc.Status.Version.History).NotTo(BeEmpty(), "expected hosted data-plane release history") {
+		return
+	}
+	g.Expect(hc.Status.Version.History[0].State).To(Equal(configv1.CompletedUpdate), "expected the latest hosted data-plane update to be complete")
 }
 
 // ExpectNoResourceDeletesInProgress verifies that the hosted cluster
@@ -106,4 +110,28 @@ func ExpectNoResourceDeletesInProgress(ctx context.Context, hostedClusterClient 
 		WithTimeout(30 * time.Minute).
 		WithPolling(10 * time.Second).
 		Should(Succeed())
+}
+
+// expectReadyNodesForPool checks the worker count and Ready condition on the hosted Nodes.
+func expectReadyNodesForPool(g Gomega, ctx context.Context, hostedClusterClient crclient.Reader, nodePool *hyperv1.NodePool, replicas int32) {
+	GinkgoHelper()
+	nodeList := &corev1.NodeList{}
+	g.Expect(hostedClusterClient.List(ctx, nodeList, crclient.MatchingLabels{
+		hyperv1.NodePoolLabel: nodePool.Name,
+	})).To(Succeed(), "failed to list Nodes for NodePool %s/%s", nodePool.Namespace, nodePool.Name)
+
+	g.Expect(nodeList.Items).To(HaveLen(int(replicas)),
+		"expected %d Nodes for NodePool %s/%s, got %d",
+		replicas, nodePool.Namespace, nodePool.Name, len(nodeList.Items))
+
+	for _, node := range nodeList.Items {
+		var ready corev1.NodeCondition
+		if !g.Expect(node.Status.Conditions).To(ContainElement(HaveField("Type", corev1.NodeReady), &ready),
+			"expected a Ready condition on Node %s for NodePool %s/%s", node.Name, nodePool.Namespace, nodePool.Name) {
+			continue
+		}
+		g.Expect(ready.Status).To(Equal(corev1.ConditionTrue),
+			"Node %s for NodePool %s/%s reports Ready=%s (reason=%q, message=%q)",
+			node.Name, nodePool.Namespace, nodePool.Name, ready.Status, ready.Reason, ready.Message)
+	}
 }
