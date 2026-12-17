@@ -1,6 +1,6 @@
 module github.com/openshift/hypershift
 
-go 1.20
+go 1.26.0
 
 require (
 	github.com/Azure/azure-sdk-for-go v63.4.0+incompatible
@@ -56,9 +56,9 @@ require (
 	go.etcd.io/etcd/tests/v3 v3.5.10
 	go.uber.org/mock v0.4.0
 	go.uber.org/zap v1.25.0
-	golang.org/x/crypto v0.31.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/exp v0.0.0-20231110203233-9a3e6036ecaa
-	golang.org/x/net v0.33.0
+	golang.org/x/net v0.64.0
 	golang.org/x/time v0.5.0
 	google.golang.org/grpc v1.58.3
 	gopkg.in/go-jose/go-jose.v2 v2.6.3
@@ -200,9 +200,9 @@ require (
 	go.uber.org/goleak v1.2.1 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/oauth2 v0.14.0 // indirect
-	golang.org/x/sys v0.30.0 // indirect
-	golang.org/x/term v0.29.0 // indirect
-	golang.org/x/text v0.22.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/term v0.48.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	gomodules.xyz/jsonpatch/v2 v2.4.0 // indirect
 	google.golang.org/genproto v0.0.0-20230726155614-23370e0ffb3e // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20230803162519-f966b187b2e5 // indirect
