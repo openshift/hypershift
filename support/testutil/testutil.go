@@ -16,6 +16,7 @@ import (
 
 	"sigs.k8s.io/yaml"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/onsi/gomega/types"
 )
@@ -177,3 +178,22 @@ func MatchExpected(expected any, opts ...cmp.Option) types.GomegaMatcher {
 		return cmp.Diff(actual, expected, opts...)
 	}, BeEmpty())
 }
+
+// RecordingLogSink is a logr.LogSink that records what was logged through it,
+// for tests that assert on the messages a component emitted. Build a logger
+// from it with logr.New(sink).
+type RecordingLogSink struct {
+	InfoMsgs []string
+	Errs     []error
+}
+
+func (s *RecordingLogSink) Init(logr.RuntimeInfo) {}
+func (s *RecordingLogSink) Enabled(int) bool      { return true }
+func (s *RecordingLogSink) Info(_ int, msg string, _ ...any) {
+	s.InfoMsgs = append(s.InfoMsgs, msg)
+}
+func (s *RecordingLogSink) Error(err error, _ string, _ ...any) {
+	s.Errs = append(s.Errs, err)
+}
+func (s *RecordingLogSink) WithValues(...any) logr.LogSink { return s }
+func (s *RecordingLogSink) WithName(string) logr.LogSink   { return s }
