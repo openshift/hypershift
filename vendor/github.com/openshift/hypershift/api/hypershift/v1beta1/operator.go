@@ -394,7 +394,46 @@ type IngressOperatorSpec struct {
 	//
 	// +optional
 	DefaultCertificate IngressDefaultCertificateReference `json:"defaultCertificate,omitzero"`
+
+	// defaultIngressControllerPolicy controls whether HyperShift deploys the
+	// default catch-all IngressController in the hosted cluster.
+	//
+	// When Deployed (the default), HyperShift creates and reconciles the default
+	// catch-all IngressController. When None, HyperShift does not create a
+	// default IngressController; the Ingress capability must still be enabled
+	// for the guest ingress operator to run, and customers can create their own
+	// IngressControllers. None does not delete an existing default
+	// IngressController.
+	//
+	// The field is a creation-time decision for the platform that creates the
+	// HostedCluster: once the policy is Deployed (or unset), it cannot be
+	// changed to None anymore, because the existing default IngressController
+	// may already accept customer routes and its reconciliation (including the
+	// default certificate) must continue. It may only change from None to
+	// Deployed, which deploys the default IngressController if it does not
+	// exist yet.
+	//
+	// +optional
+	// +default="Deployed"
+	DefaultIngressControllerPolicy DefaultIngressControllerPolicy `json:"defaultIngressControllerPolicy,omitempty"`
 }
+
+// DefaultIngressControllerPolicy describes how the default catch-all
+// IngressController is managed in the hosted cluster.
+// +kubebuilder:validation:Enum=Deployed;None
+type DefaultIngressControllerPolicy string
+
+const (
+	// DefaultIngressControllerPolicyDeployed means HyperShift creates and
+	// reconciles the default catch-all IngressController in the hosted cluster.
+	DefaultIngressControllerPolicyDeployed DefaultIngressControllerPolicy = "Deployed"
+
+	// DefaultIngressControllerPolicyNone means HyperShift does not create a
+	// default IngressController. The Ingress capability must still be enabled
+	// for the guest ingress operator to run; IngressControllers are created by
+	// the customer.
+	DefaultIngressControllerPolicyNone DefaultIngressControllerPolicy = "None"
+)
 
 // IngressDefaultCertificateReference contains a reference to a TLS Secret
 // in the HostedCluster namespace used as the default serving certificate

@@ -19,13 +19,15 @@ package v1beta1
 
 import (
 	v1 "github.com/openshift/api/operator/v1"
+	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 )
 
 // IngressOperatorSpecApplyConfiguration represents a declarative configuration of the IngressOperatorSpec type for use
 // with apply.
 type IngressOperatorSpecApplyConfiguration struct {
-	EndpointPublishingStrategy *v1.EndpointPublishingStrategy                        `json:"endpointPublishingStrategy,omitempty"`
-	DefaultCertificate         *IngressDefaultCertificateReferenceApplyConfiguration `json:"defaultCertificate,omitempty"`
+	EndpointPublishingStrategy     *v1.EndpointPublishingStrategy                        `json:"endpointPublishingStrategy,omitempty"`
+	DefaultCertificate             *IngressDefaultCertificateReferenceApplyConfiguration `json:"defaultCertificate,omitempty"`
+	DefaultIngressControllerPolicy *hypershiftv1beta1.DefaultIngressControllerPolicy     `json:"defaultIngressControllerPolicy,omitempty"`
 }
 
 // IngressOperatorSpecApplyConfiguration constructs a declarative configuration of the IngressOperatorSpec type for use with
@@ -47,5 +49,13 @@ func (b *IngressOperatorSpecApplyConfiguration) WithEndpointPublishingStrategy(v
 // If called multiple times, the DefaultCertificate field is set to the value of the last call.
 func (b *IngressOperatorSpecApplyConfiguration) WithDefaultCertificate(value *IngressDefaultCertificateReferenceApplyConfiguration) *IngressOperatorSpecApplyConfiguration {
 	b.DefaultCertificate = value
+	return b
+}
+
+// WithDefaultIngressControllerPolicy sets the DefaultIngressControllerPolicy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the DefaultIngressControllerPolicy field is set to the value of the last call.
+func (b *IngressOperatorSpecApplyConfiguration) WithDefaultIngressControllerPolicy(value hypershiftv1beta1.DefaultIngressControllerPolicy) *IngressOperatorSpecApplyConfiguration {
+	b.DefaultIngressControllerPolicy = &value
 	return b
 }
