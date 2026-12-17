@@ -1,14 +1,10 @@
-version: "2"
-
-formatters:
-  enable:
-    - gofumpt
-    - gci
-
 linters:
   enable:
     - recvcheck
-  exclusions:
-    presets:
-      - common-false-positives
-      - std-error-handling
+
+output:
+  show-stats: true
+  sort-results: true
+  sort-order:
+    - linter
+    - file

@@ -3,8 +3,6 @@ package bodyclose
 import (
 	"fmt"
 	"go/ast"
-	"go/parser"
-	"go/token"
 	"go/types"
 	"strconv"
 	"strings"
@@ -33,30 +31,27 @@ var checkConsumptionFlag bool
 const (
 	Doc = "checks whether HTTP response body is closed successfully"
 
-	nethttpPath              = "net/http"
-	closeMethod              = "Close"
-	responseHandledDirective = "bodyclose:handled"
+	nethttpPath = "net/http"
+	closeMethod = "Close"
 )
 
 type runner struct {
-	pass                      *analysis.Pass
-	resObj                    types.Object
-	resTyp                    *types.Pointer
-	bodyObj                   types.Object
-	closeMthd                 *types.Func
-	skipFile                  map[*ast.File]bool
-	responseHandledDirectives map[string]map[int]struct{}
-	checkConsumption          bool
+	pass             *analysis.Pass
+	resObj           types.Object
+	resTyp           *types.Pointer
+	bodyObj          types.Object
+	closeMthd        *types.Func
+	skipFile         map[*ast.File]bool
+	checkConsumption bool
 }
 
 // run executes an analysis for the pass
 func run(pass *analysis.Pass) (interface{}, error) {
 	r := runner{
-		pass:                      pass,
-		skipFile:                  make(map[*ast.File]bool),
-		responseHandledDirectives: make(map[string]map[int]struct{}),
-		checkConsumption:          checkConsumptionFlag,
+		pass:             pass,
+		checkConsumption: checkConsumptionFlag,
 	}
+	funcs := pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA).SrcFuncs
 
 	r.resObj = analysisutil.LookupFromImports(pass.Pkg.Imports(), nethttpPath, "Response")
 	if r.resObj == nil {
@@ -96,7 +91,7 @@ func run(pass *analysis.Pass) (interface{}, error) {
 		}
 	}
 
-	funcs := pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA).SrcFuncs
+	r.skipFile = map[*ast.File]bool{}
 FuncLoop:
 	for _, f := range funcs {
 		// skip if the function is just referenced
@@ -123,65 +118,9 @@ FuncLoop:
 	return nil, nil
 }
 
-func (r *runner) responseHandledByDirective(call *ssa.Call) bool {
-	callee := call.Call.StaticCallee()
-	if callee == nil {
-		return false
-	}
-	fn, ok := callee.Object().(*types.Func)
-	if !ok {
-		return false
-	}
-
-	pos := r.pass.Fset.PositionFor(fn.Pos(), false)
-	if !pos.IsValid() || pos.Filename == "" {
-		return false
-	}
-
-	lines, ok := r.responseHandledDirectives[pos.Filename]
-	if !ok {
-		lines = responseHandledDirectiveLines(pos.Filename)
-		r.responseHandledDirectives[pos.Filename] = lines
-	}
-	_, ok = lines[pos.Line]
-	return ok
-}
-
-func responseHandledDirectiveLines(filename string) map[int]struct{} {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filename, nil, parser.ParseComments)
-	if err != nil {
-		return nil
-	}
-
-	lines := make(map[int]struct{})
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Doc == nil {
-			continue
-		}
-		for _, comment := range fn.Doc.List {
-			text := strings.TrimSpace(strings.TrimPrefix(comment.Text, "//"))
-			if text == responseHandledDirective {
-				lines[fset.Position(fn.Name.Pos()).Line] = struct{}{}
-				break
-			}
-		}
-	}
-	return lines
-}
-
 func (r *runner) isopen(b *ssa.BasicBlock, i int) bool {
 	call, ok := r.getReqCall(b.Instrs[i])
 	if !ok {
-		return false
-	}
-
-	if r.isHeadCall(call) {
-		return false
-	}
-
-	if r.responseHandledByDirective(call) {
 		return false
 	}
 
@@ -302,22 +241,20 @@ func (r *runner) isopen(b *ssa.BasicBlock, i int) bool {
 				bRefs := *resRef.Referrers()
 
 				for _, bRef := range bRefs {
-					instr, ok := bRef.(*ssa.FieldAddr)
-					if !ok {
-						continue
-					}
-
-					bRefs := *instr.Referrers()
-					for _, bRef := range bRefs {
-						bOp, ok := r.getBodyOp(bRef)
-						if !ok {
-							continue
-						}
-						if len(*bOp.Referrers()) == 0 {
-							return true
-						}
-						if r.isBodyProperlyHandled(bOp) {
-							return false
+					switch instr := bRef.(type) {
+					case *ssa.FieldAddr:
+						bRefs := *instr.Referrers()
+						for _, bRef := range bRefs {
+							bOp, ok := r.getBodyOp(bRef)
+							if !ok {
+								continue
+							}
+							if len(*bOp.Referrers()) == 0 {
+								return true
+							}
+							if r.isBodyProperlyHandled(bOp) {
+								return false
+							}
 						}
 					}
 				}
@@ -339,43 +276,14 @@ func (r *runner) getReqCall(instr ssa.Instruction) (*ssa.Call, bool) {
 		return nil, false
 	}
 
-	if r.isHeadCall(call) {
-		return nil, false
-	}
-
 	return call, true
-}
-
-func (r *runner) isHeadCall(call *ssa.Call) bool {
-	if call == nil {
-		return false
-	}
-	callee := call.Call.StaticCallee()
-	if callee == nil {
-		return false
-	}
-	if callee.Pkg == nil || callee.Pkg.Pkg.Path() != nethttpPath {
-		return false
-	}
-	if callee.Name() != "Head" {
-		return false
-	}
-	recv := callee.Signature.Recv()
-	if recv == nil {
-		return true
-	}
-	recvType := recv.Type()
-	if ptr, ok := recvType.(*types.Pointer); ok {
-		recvType = ptr.Elem()
-	}
-	return isNamedType(recvType, nethttpPath, "Client")
 }
 
 func (r *runner) getResVal(instr ssa.Instruction) (ssa.Value, bool) {
 	switch instr := instr.(type) {
 	case *ssa.FieldAddr:
 		if instr.X.Type().String() == r.resTyp.String() {
-			return instr.X, true
+			return instr.X.(ssa.Value), true
 		}
 	case ssa.Value:
 		if instr.Type().String() == r.resTyp.String() {
@@ -488,8 +396,7 @@ func (r *runner) isConsumptionFunction(call *ssa.Call) bool {
 			if (pkg == "io" && (name == "Copy" || name == "ReadAll")) ||
 				(pkg == "io/ioutil" && name == "ReadAll") ||
 				(pkg == "encoding/json" && name == "NewDecoder") ||
-				(pkg == "bufio" && (name == "NewScanner" || name == "NewReader")) ||
-				(pkg == "compress/gzip" && name == "NewReader") {
+				(pkg == "bufio" && (name == "NewScanner" || name == "NewReader")) {
 				return true
 			}
 		}

@@ -144,7 +144,12 @@ type RGBColor struct {
 // RGBA returns the RGBA value of this color. This satisfies the Go Color
 // interface.
 func (c RGBColor) RGBA() (r, g, b, a uint32) {
-	return color.RGBA{R: c.R, G: c.G, B: c.B, A: 255}.RGBA()
+	const shift = 8
+	r |= uint32(c.R) << shift
+	g |= uint32(c.G) << shift
+	b |= uint32(c.B) << shift
+	a = 0xFFFF
+	return
 }
 
 // ANSIColor is a color specified by an ANSI256 color value.
@@ -206,8 +211,8 @@ func LightDark(isDark bool) LightDarkFunc {
 	}
 }
 
-// isDarkColor returns whether the given color is dark, based on its CIELAB
-// lightness.
+// isDarkColor returns whether the given color is dark (based on the luminance
+// portion of the color as interpreted as HSL).
 //
 // Example usage:
 //
@@ -223,7 +228,7 @@ func isDarkColor(c color.Color) bool {
 		return true
 	}
 
-	l, _, _ := col.Lab()
+	_, _, l := col.Hsl()
 	return l < 0.5 //nolint:mnd
 }
 

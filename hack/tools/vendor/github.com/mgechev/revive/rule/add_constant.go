@@ -89,49 +89,31 @@ func (w *lintAddConstantRule) Visit(node ast.Node) ast.Visitor {
 			w.checkLit(n)
 		}
 	case *ast.StructType:
-		w.collectStructTags(n)
+		if n.Fields != nil {
+			for _, field := range n.Fields.List {
+				if field.Tag != nil {
+					w.structTags[field.Tag] = struct{}{}
+				}
+			}
+		}
 	}
 
 	return w
 }
 
-func (w *lintAddConstantRule) collectStructTags(n *ast.StructType) {
-	if n.Fields == nil {
-		return
-	}
-
-	for _, field := range n.Fields.List {
-		if field.Tag != nil {
-			w.structTags[field.Tag] = struct{}{}
-		}
-	}
-}
-
 func (w *lintAddConstantRule) checkFunc(expr *ast.CallExpr) {
-	ignored := w.isIgnoredFunc(w.getFuncName(expr))
-	inspect := func(node ast.Node) bool {
-		switch n := node.(type) {
-		case *ast.CallExpr:
-			w.checkFunc(n) // nested calls apply their own ignore-funcs setting
-			return false
-		case *ast.FuncLit:
-			ast.Walk(w, n)
-			return false
-		case *ast.StructType:
-			w.collectStructTags(n)
-		case *ast.BasicLit:
-			if !ignored && !w.isStructTag(n) {
-				w.checkLit(n)
-			}
-			return false
-		}
+	fName := w.getFuncName(expr)
 
-		return true
-	}
-
-	ast.Inspect(expr.Fun, inspect)
 	for _, arg := range expr.Args {
-		ast.Inspect(arg, inspect)
+		switch t := arg.(type) {
+		case *ast.CallExpr:
+			w.checkFunc(t)
+		case *ast.BasicLit:
+			if w.isIgnoredFunc(fName) {
+				continue
+			}
+			w.checkLit(t)
+		}
 	}
 }
 
@@ -184,10 +166,6 @@ func (w *lintAddConstantRule) checkStrLit(n *ast.BasicLit) {
 	mustCheck := count > ignoreMarker
 	if mustCheck {
 		w.strLits[n.Value] = count + 1
-		val, _ := strconv.Unquote(n.Value)
-		if val == "" {
-			return
-		}
 		if w.strLits[n.Value] > w.strLitLimit {
 			w.onFailure(lint.Failure{
 				Confidence: 1,
@@ -218,15 +196,12 @@ func (w *lintAddConstantRule) isStructTag(n *ast.BasicLit) bool {
 	return ok
 }
 
-var _ lint.ConfigurableRule = (*AddConstantRule)(nil)
-
 // Configure validates the rule configuration, and configures the rule accordingly.
 //
 // Configuration implements the [lint.ConfigurableRule] interface.
 func (r *AddConstantRule) Configure(arguments lint.Arguments) error {
 	r.strLitLimit = defaultStrLitLimit
 	r.allowList = newAllowList()
-	r.ignoreFunctions = nil
 	if len(arguments) == 0 {
 		return nil
 	}

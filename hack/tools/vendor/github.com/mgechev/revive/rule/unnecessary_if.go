@@ -134,44 +134,40 @@ func (*lintUnnecessaryIf) condAsString(cond ast.Expr, mustNegate bool) string {
 
 // replacementForAssignmentStmt returns a replacement statement != ""
 // iff both then and else statements are of the form <idX> = <bool literal>
-// with the same assignment token and complementary Boolean literals.
 // If the replacement != "" then the second return value is the Boolean value
 // of <bool literal> in the then-side assignment, false otherwise.
 func (w *lintUnnecessaryIf) replacementForAssignmentStmt(thenStmt *ast.AssignStmt, elseStmts []ast.Stmt) (replacement string, thenBool bool) {
-	thenValue, ok := w.isSingleBooleanLiteral(thenStmt.Rhs)
+	thenBoolStr, ok := w.isSingleBooleanLiteral(thenStmt.Rhs)
 	if !ok {
 		return "", false
 	}
+
+	thenLHS := astutils.GoFmt(thenStmt.Lhs[0])
 
 	elseStmt, ok := elseStmts[0].(*ast.AssignStmt)
 	if !ok {
 		return "", false
 	}
 
-	if thenStmt.Tok != elseStmt.Tok || len(thenStmt.Lhs) != 1 || len(elseStmt.Lhs) != 1 {
+	elseLHS := astutils.GoFmt(elseStmt.Lhs[0])
+	if thenLHS != elseLHS {
 		return "", false
 	}
 
-	thenLHS := astutils.GoFmt(thenStmt.Lhs[0])
-	if thenLHS != astutils.GoFmt(elseStmt.Lhs[0]) {
+	_, ok = w.isSingleBooleanLiteral(elseStmt.Rhs)
+	if !ok {
 		return "", false
 	}
 
-	elseValue, ok := w.isSingleBooleanLiteral(elseStmt.Rhs)
-	if !ok || thenValue == elseValue {
-		return "", false // not a Boolean assignment or both branches assign the same value
-	}
-
-	return fmt.Sprintf("%s %s", thenLHS, thenStmt.Tok.String()), thenValue
+	return fmt.Sprintf("%s %s", thenLHS, thenStmt.Tok.String()), thenBoolStr == "true"
 }
 
 // replacementForReturnStmt returns a replacement statement != ""
 // iff both then and else statements are of the form return <bool literal>
-// and the returned literals are complementary.
-// If the replacement != "" then the second return value is the Boolean value
-// of <bool literal> in the then-side return, false otherwise.
+// If the replacement != "" then the second return value is the string representation
+// of <bool literal> in the then-side assignment, "" otherwise.
 func (w *lintUnnecessaryIf) replacementForReturnStmt(thenStmt *ast.ReturnStmt, elseStmts []ast.Stmt) (replacement string, thenBool bool) {
-	thenValue, ok := w.isSingleBooleanLiteral(thenStmt.Results)
+	thenBoolStr, ok := w.isSingleBooleanLiteral(thenStmt.Results)
 	if !ok {
 		return "", false
 	}
@@ -181,26 +177,26 @@ func (w *lintUnnecessaryIf) replacementForReturnStmt(thenStmt *ast.ReturnStmt, e
 		return "", false
 	}
 
-	elseValue, ok := w.isSingleBooleanLiteral(elseStmt.Results)
-	if !ok || thenValue == elseValue {
-		return "", false // not a Boolean return or both branches return the same value
+	_, ok = w.isSingleBooleanLiteral(elseStmt.Results)
+	if !ok {
+		return "", false
 	}
 
-	return "return", thenValue
+	return "return", thenBoolStr == "true"
 }
 
-// isSingleBooleanLiteral returns the value of <bool literal> and true
+// isSingleBooleanLiteral returns the string representation of <bool literal> and true
 // if the given list of expressions has exactly one element and that element is a bool literal (true or false),
-// otherwise it returns false and false.
-func (*lintUnnecessaryIf) isSingleBooleanLiteral(exprs []ast.Expr) (value, ok bool) {
+// otherwise it returns "" and false.
+func (*lintUnnecessaryIf) isSingleBooleanLiteral(exprs []ast.Expr) (string, bool) {
 	if len(exprs) != 1 {
-		return false, false
+		return "", false
 	}
 
 	ident, ok := exprs[0].(*ast.Ident)
 	if !ok {
-		return false, false
+		return "", false
 	}
 
-	return ident.Name == "true", ident.Name == "true" || ident.Name == "false"
+	return ident.Name, (ident.Name == "true" || ident.Name == "false")
 }

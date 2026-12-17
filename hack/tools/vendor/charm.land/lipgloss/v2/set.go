@@ -89,16 +89,16 @@ func (s *Style) set(key propKey, value any) {
 	default:
 		if v, ok := value.(bool); ok { //nolint:nestif
 			if v {
-				s.attrs |= int64(key)
+				s.attrs |= int(key)
 			} else {
-				s.attrs &^= int64(key)
+				s.attrs &^= int(key)
 			}
-		} else if attrs, ok := value.(int64); ok {
+		} else if attrs, ok := value.(int); ok {
 			// bool attrs
-			if attrs&int64(key) != 0 {
-				s.attrs |= int64(key)
+			if attrs&int(key) != 0 {
+				s.attrs |= int(key)
 			} else {
-				s.attrs &^= int64(key)
+				s.attrs &^= int(key)
 			}
 		}
 	}

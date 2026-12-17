@@ -6,9 +6,7 @@ formatters:
     - gofumpt
   settings:
     gofumpt:
-      extra:
-        group-params: true
-        clothe-returns: true
+      extra-rules: true
 
 linters:
   default: all
@@ -19,7 +17,6 @@ linters:
     - err113
     - exhaustive
     - exhaustruct
-    - exhaustruct_v5
     - lll
     - mnd
     - nlreturn
@@ -32,7 +29,6 @@ linters:
     - varnamelen
     - wrapcheck
     - wsl # deprecated
-    - gomodguard # deprecated
 
   settings:
     depguard:
@@ -55,7 +51,6 @@ linters:
     goconst:
       min-len: 3
       min-occurrences: 3
-      ignore-tests: true
     gocritic:
       disabled-checks:
         - sloppyReassign

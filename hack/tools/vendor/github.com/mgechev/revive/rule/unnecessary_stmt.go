@@ -90,8 +90,7 @@ func (w lintUnnecessaryStmtRule) checkSwitchBody(b *ast.BlockStmt) {
 		return
 	}
 
-	// skip default-only switches (unconditional) and cases with multiple expressions
-	if len(cc.List) != 1 {
+	if len(cc.List) > 1 { // skip cases with multiple expressions
 		return
 	}
 

@@ -1,4 +1,4 @@
-<style name="kanagawa-wave" counterpart="kanagawa-lotus">
+<style name="kanagawa-wave">
   <entry type="Background" style="bg:#1f1f28 #dcd7ba" />
   <entry type="CodeLine" style="#dcd7ba" />
   <entry type="Error" style="#e82424" />

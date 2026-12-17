@@ -18,12 +18,6 @@ type treeVisitor struct {
 	packageName string
 	p           *Parser
 	ignoreRegex *regexp.Regexp
-
-	// skipNodes holds map-key expression subtrees to skip entirely while
-	// walking, used by -ignore-map-keys for keys that are not plain literals
-	// (e.g. NamedString("key")). Populated per file; the walk is single
-	// threaded so no synchronization is needed.
-	skipNodes map[ast.Node]struct{}
 }
 
 // Visit browses the AST tree for strings that could be potentially
@@ -32,12 +26,6 @@ type treeVisitor struct {
 func (v *treeVisitor) Visit(node ast.Node) ast.Visitor {
 	if node == nil {
 		return v
-	}
-
-	// Prune map-key expression subtrees flagged by -ignore-map-keys so their
-	// string literals are never recorded (e.g. the "key" in K("key")).
-	if _, skip := v.skipNodes[node]; skip {
-		return nil
 	}
 
 	// A single case with "ast.BasicLit" would be much easier
@@ -55,42 +43,21 @@ func (v *treeVisitor) Visit(node ast.Node) ast.Visitor {
 
 		for _, spec := range t.Specs {
 			val := spec.(*ast.ValueSpec)
-			if v.typeInfo != nil && v.p.evalConstExpressions {
-				if len(v.typeInfo.Defs) > 0 {
-					addedFromDefs := false
-					for _, name := range val.Names {
-						obj, ok := v.typeInfo.Defs[name].(*types.Const)
-						if !ok || obj.Val() == nil || !v.isSupportedKind(obj.Val().Kind()) {
-							continue
-						}
-
-						displayValue, valueKey := constValueStrings(obj.Val())
-						v.addConst(name.Name, displayValue, name.Pos(), valueKey)
-						addedFromDefs = true
-					}
-					if addedFromDefs || len(val.Values) == 0 {
-						continue
-					}
-				}
-			}
-
 			for i, str := range val.Values {
 				if v.typeInfo != nil && v.p.evalConstExpressions {
 					typedVal, ok := v.typeInfo.Types[str]
-					if !ok || typedVal.Value == nil || !v.isSupportedKind(typedVal.Value.Kind()) {
+					if !ok || !v.isSupportedKind(typedVal.Value.Kind()) {
 						continue
 					}
 
-					displayValue, valueKey := constValueStrings(typedVal.Value)
-					v.addConst(val.Names[i].Name, displayValue, str.Pos(), valueKey)
-					continue
+					v.addConst(val.Names[i].Name, typedVal.Value.String(), str.Pos())
+				} else {
+					lit, ok := str.(*ast.BasicLit)
+					if !ok || !v.isSupported(lit.Kind) {
+						continue
+					}
+					v.addConst(val.Names[i].Name, lit.Value, val.Names[i].Pos())
 				}
-
-				lit, ok := str.(*ast.BasicLit)
-				if !ok || !v.isSupported(lit.Kind) {
-					continue
-				}
-				v.addConst(val.Names[i].Name, lit.Value, val.Names[i].Pos())
 			}
 		}
 
@@ -155,43 +122,15 @@ func (v *treeVisitor) Visit(node ast.Node) ast.Visitor {
 
 	// []string{"foo"}, map[string]string{"k": "v"}, struct{A string}{A: "foo"}
 	case *ast.CompositeLit:
-		// isMap is only consulted for pruning expression keys, which matters
-		// only when -ignore-map-keys is set.
-		isMap := false
-		if v.p.ignoreMapKeys {
-			isMap = v.isMapLiteral(t)
-		}
 		for _, item := range t.Elts {
-			v.addCompositeLiteralElement(item, isMap)
+			v.addCompositeLiteralElement(item)
 		}
 	}
 
 	return v
 }
 
-func constValueStrings(val constant.Value) (string, string) {
-	if val.Kind() == constant.String {
-		return val.ExactString(), "string:" + constant.StringVal(val)
-	}
-	return val.String(), val.Kind().String() + ":" + val.ExactString()
-}
-
-// isMapLiteral reports whether a composite literal is a map. It prefers type
-// information (which resolves named map types and elided nested literals) and
-// falls back to the syntactic type when none is available (e.g. the CLI path,
-// where only explicit map[...]... literals can be recognized).
-func (v *treeVisitor) isMapLiteral(t *ast.CompositeLit) bool {
-	if v.typeInfo != nil {
-		if tv, ok := v.typeInfo.Types[t]; ok && tv.Type != nil {
-			_, isMap := tv.Type.Underlying().(*types.Map)
-			return isMap
-		}
-	}
-	_, ok := t.Type.(*ast.MapType)
-	return ok
-}
-
-func (v *treeVisitor) addCompositeLiteralElement(node ast.Expr, isMap bool) {
+func (v *treeVisitor) addCompositeLiteralElement(node ast.Expr) {
 	if lit, ok := node.(*ast.BasicLit); ok && v.isSupported(lit.Kind) {
 		v.addString(lit.Value, lit.Pos(), CompositeLit)
 		return
@@ -202,32 +141,13 @@ func (v *treeVisitor) addCompositeLiteralElement(node ast.Expr, isMap bool) {
 		return
 	}
 
-	if keyLit, ok := kv.Key.(*ast.BasicLit); ok {
-		// Direct literal key. A string literal can only be a map key (struct
-		// keys are identifiers, array indices are integers), so it is dropped
-		// when requested with no type information; numeric keys are out of
-		// scope and kept.
-		if v.isSupported(keyLit.Kind) && (!v.p.ignoreMapKeys || keyLit.Kind != token.STRING) {
-			v.addString(keyLit.Value, keyLit.Pos(), CompositeLit)
-		}
-	} else if v.p.ignoreMapKeys && isMap {
-		// Key is an expression (e.g. NamedString("key")); any string literal it
-		// contains is part of the map key, so skip the whole subtree. Gated on
-		// isMap so array indices such as [10]int{int(2): 1} are left alone.
-		v.markSkip(kv.Key)
+	if keyLit, ok := kv.Key.(*ast.BasicLit); ok && v.isSupported(keyLit.Kind) {
+		v.addString(keyLit.Value, keyLit.Pos(), CompositeLit)
 	}
 
 	if valueLit, ok := kv.Value.(*ast.BasicLit); ok && v.isSupported(valueLit.Kind) {
 		v.addString(valueLit.Value, valueLit.Pos(), CompositeLit)
 	}
-}
-
-// markSkip flags an AST node so the walk prunes it and its subtree.
-func (v *treeVisitor) markSkip(node ast.Node) {
-	if v.skipNodes == nil {
-		v.skipNodes = make(map[ast.Node]struct{})
-	}
-	v.skipNodes[node] = struct{}{}
 }
 
 // shouldIgnoreCall returns true if the call expression matches a function
@@ -325,7 +245,7 @@ func (v *treeVisitor) addString(str string, pos token.Pos, typ Type) {
 }
 
 // addConst adds a const in the map along with its position in the tree.
-func (v *treeVisitor) addConst(name string, val string, pos token.Pos, valueKey ...string) {
+func (v *treeVisitor) addConst(name string, val string, pos token.Pos) {
 	// Early filtering using the same criteria as for strings
 	var unquotedVal string
 	if strings.HasPrefix(val, `"`) || strings.HasPrefix(val, "`") {
@@ -360,23 +280,16 @@ func (v *treeVisitor) addConst(name string, val string, pos token.Pos, valueKey 
 	internedVal := InternString(unquotedVal)
 	internedName := InternString(name)
 	internedPkg := InternString(v.packageName)
-	internedKey := internedVal
-	if len(valueKey) > 0 && valueKey[0] != "" {
-		internedKey = InternString(valueKey[0])
-	}
 
 	// Lock to safely update the shared map
 	v.p.constMutex.Lock()
 	defer v.p.constMutex.Unlock()
 
-	// Collect the constant when it is the first with this value, when
-	// duplicate detection needs all of them, or when constant matching
-	// needs all of them to pick the best per scope.
-	if _, ok := v.p.consts[internedVal]; !ok || v.p.findDuplicates || v.p.matchConstant {
+	// track this const if this is a new const, or if we are searching for duplicate consts
+	if _, ok := v.p.consts[internedVal]; !ok || v.p.findDuplicates {
 		v.p.consts[internedVal] = append(v.p.consts[internedVal], ConstType{
 			Name:        internedName,
 			packageName: internedPkg,
-			valueKey:    internedKey,
 			Position:    v.fileSet.Position(pos),
 		})
 	}

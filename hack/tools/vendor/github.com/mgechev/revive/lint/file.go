@@ -2,12 +2,12 @@ package lint
 
 import (
 	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/printer"
 	"go/token"
 	"go/types"
-	"log/slog"
 	"math"
 	"regexp"
 	"strings"
@@ -19,7 +19,6 @@ type File struct {
 	Pkg     *Package
 	content []byte
 	AST     *ast.File
-	logger  *slog.Logger
 }
 
 // IsTest returns if the file contains tests.
@@ -58,7 +57,6 @@ func NewFile(name string, content []byte, pkg *Package) (*File, error) {
 		content: content,
 		Pkg:     pkg,
 		AST:     f,
-		logger:  slog.New(slog.DiscardHandler),
 	}, nil
 }
 
@@ -114,33 +112,21 @@ func (f *File) isMain() bool {
 	return f.AST.Name.Name == "main"
 }
 
-const (
-	directiveSpecifyDisableReason = "specify-disable-reason"
-	directiveSpecifyDisableRule   = "specify-disable-rule"
-)
+const directiveSpecifyDisableReason = "specify-disable-reason"
 
 func (f *File) lint(rules []Rule, config Config, failures chan Failure) error {
 	rulesConfig := config.Rules
 	_, mustSpecifyDisableReason := config.Directives[directiveSpecifyDisableReason]
-	_, mustSpecifyDisableRules := config.Directives[directiveSpecifyDisableRule]
-	disabledIntervals := f.disabledIntervals(rules, mustSpecifyDisableReason, mustSpecifyDisableRules, failures)
+	disabledIntervals := f.disabledIntervals(rules, mustSpecifyDisableReason, failures)
 	for _, currentRule := range rules {
 		ruleConfig := rulesConfig[currentRule.Name()]
 		if ruleConfig.MustExclude(f.Name) {
 			continue
 		}
 		currentFailures := currentRule.Apply(f, ruleConfig.Arguments)
-		filtered := currentFailures[:0]
-		for _, failure := range currentFailures {
-			// Log and skip internal failures: they signal a rule could not run on this file,
-			// but other rules can still produce useful reports.
+		for idx, failure := range currentFailures {
 			if failure.IsInternal() {
-				f.logger.Warn("rule skipped due to internal failure",
-					"rule", currentRule.Name(),
-					"file", f.Name,
-					"failure", failure.Failure,
-				)
-				continue
+				return errors.New(failure.Failure)
 			}
 
 			if failure.RuleName == "" {
@@ -149,9 +135,9 @@ func (f *File) lint(rules []Rule, config Config, failures chan Failure) error {
 			if failure.Node != nil {
 				failure.Position = ToFailurePosition(failure.Node.Pos(), failure.Node.End(), f)
 			}
-			filtered = append(filtered, failure)
+			currentFailures[idx] = failure
 		}
-		currentFailures = f.filterFailures(filtered, disabledIntervals)
+		currentFailures = f.filterFailures(currentFailures, disabledIntervals)
 		for _, failure := range currentFailures {
 			if failure.Confidence >= config.Confidence {
 				failures <- failure
@@ -177,7 +163,7 @@ const (
 
 var directiveRegexp = regexp.MustCompile(`^//[\s]*revive:(enable|disable)(?:-(line|next-line))?(?::([^\s]+))?[\s]*(?: (.+))?$`)
 
-func (f *File) disabledIntervals(rules []Rule, mustSpecifyDisableReason, mustSpecifyDisableRules bool, failures chan Failure) disabledIntervalsMap {
+func (f *File) disabledIntervals(rules []Rule, mustSpecifyDisableReason bool, failures chan Failure) disabledIntervalsMap {
 	enabledDisabledRulesMap := map[string][]enableDisableConfig{}
 
 	getEnabledDisabledIntervals := func() disabledIntervalsMap {
@@ -209,36 +195,32 @@ func (f *File) disabledIntervals(rules []Rule, mustSpecifyDisableReason, mustSpe
 		return result
 	}
 
-	// handleConfig records a state change for the rule and reports whether it changed anything.
-	// A directive that repeats the current state (e.g. a second disable) is a no-op.
-	handleConfig := func(isEnabled bool, line int, name string) bool {
+	handleConfig := func(isEnabled bool, line int, name string) {
 		existing, ok := enabledDisabledRulesMap[name]
 		if !ok {
 			existing = []enableDisableConfig{}
 			enabledDisabledRulesMap[name] = existing
 		}
-		currentlyEnabled := len(existing) == 0 || existing[len(existing)-1].enabled
-		if currentlyEnabled == isEnabled {
-			return false
+		if (len(existing) > 1 && existing[len(existing)-1].enabled == isEnabled) ||
+			(len(existing) == 0 && isEnabled) {
+			return
 		}
-		enabledDisabledRulesMap[name] = append(existing, enableDisableConfig{
+		existing = append(existing, enableDisableConfig{
 			enabled:  isEnabled,
 			position: line,
 		})
-		return true
+		enabledDisabledRulesMap[name] = existing
 	}
 
 	handleRules := func(modifier string, isEnabled bool, line int, ruleNames []string) {
 		for _, name := range ruleNames {
 			switch modifier {
 			case "line":
-				if handleConfig(isEnabled, line, name) {
-					handleConfig(!isEnabled, line, name)
-				}
+				handleConfig(isEnabled, line, name)
+				handleConfig(!isEnabled, line, name)
 			case "next-line":
-				if handleConfig(isEnabled, line+1, name) {
-					handleConfig(!isEnabled, line+1, name)
-				}
+				handleConfig(isEnabled, line+1, name)
+				handleConfig(!isEnabled, line+1, name)
 			default:
 				handleConfig(isEnabled, line, name)
 			}
@@ -264,23 +246,9 @@ func (f *File) disabledIntervals(rules []Rule, mustSpecifyDisableReason, mustSpe
 			mustCheckDisablingReason := mustSpecifyDisableReason && match[directivePos] == "disable"
 			if mustCheckDisablingReason && strings.Trim(match[reasonPos], " ") == "" {
 				failures <- Failure{
-					Category:   FailureCategoryComments,
 					Confidence: 1,
 					RuleName:   directiveSpecifyDisableReason,
 					Failure:    "reason of lint disabling not found",
-					Position:   ToFailurePosition(c.Pos(), c.End(), f),
-					Node:       c,
-				}
-				continue // skip this linter disabling directive
-			}
-
-			mustCheckDisablingRules := mustSpecifyDisableRules && match[directivePos] == "disable"
-			if mustCheckDisablingRules && len(ruleNames) == 0 {
-				failures <- Failure{
-					Category:   FailureCategoryComments,
-					Confidence: 1,
-					RuleName:   directiveSpecifyDisableRule,
-					Failure:    "rule name for lint disabling not found",
 					Position:   ToFailurePosition(c.Pos(), c.End(), f),
 					Node:       c,
 				}

@@ -69,8 +69,6 @@ type ExportedRule struct {
 	disabledChecks  disabledChecks
 }
 
-var _ lint.ConfigurableRule = (*ExportedRule)(nil)
-
 // Configure validates the rule configuration, and configures the rule accordingly.
 //
 // Configure makes the rule implement the [lint.ConfigurableRule] interface.
@@ -372,7 +370,7 @@ func (gds exportedGoDocStatus) confidence() float64 {
 }
 
 func (gds exportedGoDocStatus) correctionHint(firstCommentLine string) string {
-	firstWord, _, _ := strings.Cut(firstCommentLine, " ")
+	firstWord := strings.Split(firstCommentLine, " ")[0]
 	switch gds {
 	case exportedGoDocStatusCaseMismatch:
 		return ` by using its correct casing, not "` + firstWord + ` ..."`

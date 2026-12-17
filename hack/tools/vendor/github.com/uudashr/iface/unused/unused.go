@@ -4,8 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"go/types"
-	"os"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -15,7 +14,7 @@ import (
 	"golang.org/x/tools/go/ast/inspector"
 )
 
-// Analyzer detects interfaces which are not used anywhere in the same package where they are defined.
+// Analyzer detects unused interfaces in the package.
 var Analyzer = newAnalyzer()
 
 func newAnalyzer() *analysis.Analyzer {
@@ -23,7 +22,7 @@ func newAnalyzer() *analysis.Analyzer {
 
 	analyzer := &analysis.Analyzer{
 		Name:     "unused",
-		Doc:      "Detects interfaces which are not used anywhere in the same package where they are defined. Exported interfaces are reported without a suggested fix, since they may be used by other packages.",
+		Doc:      "Detects interfaces which are not used anywhere in the same package where they are defined.",
 		URL:      "https://pkg.go.dev/github.com/uudashr/iface/unused",
 		Requires: []*analysis.Analyzer{inspect.Analyzer},
 		Run:      r.run,
@@ -35,28 +34,13 @@ func newAnalyzer() *analysis.Analyzer {
 	return analyzer
 }
 
-type ifaceEntry struct {
-	ifaceName string
-	ts        *ast.TypeSpec
-	decl      *ast.GenDecl
-}
-
 type runner struct {
 	debug   bool
 	exclude string
 }
 
 func (r *runner) run(pass *analysis.Pass) (any, error) {
-	var excludes []string
-
-	if r.exclude != "" {
-		for _, pkg := range strings.Split(r.exclude, ",") {
-			if p := strings.TrimSpace(pkg); p != "" {
-				excludes = append(excludes, p)
-			}
-		}
-	}
-
+	excludes := strings.Split(r.exclude, ",")
 	if slices.Contains(excludes, pass.Pkg.Path()) {
 		return nil, nil
 	}
@@ -64,7 +48,8 @@ func (r *runner) run(pass *analysis.Pass) (any, error) {
 	inspect := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
 	// Collect all interface type declarations
-	ifaces := make(map[*types.TypeName]ifaceEntry)
+	ifaceDecls := make(map[string]*ast.TypeSpec)
+	genDecls := make(map[string]*ast.GenDecl) // ifaceName -> GenDecl
 
 	nodeFilter := []ast.Node{
 		(*ast.GenDecl)(nil),
@@ -77,19 +62,17 @@ func (r *runner) run(pass *analysis.Pass) (any, error) {
 		}
 
 		if r.debug {
-			fmt.Fprintf(os.Stderr, "GenDecl: %v specs=%d\n", decl.Tok, len(decl.Specs))
+			fmt.Printf("GenDecl: %v specs=%d\n", decl.Tok, len(decl.Specs))
 		}
 
 		if decl.Tok != token.TYPE {
 			return
 		}
 
-		if directive.ShouldIgnore(decl.Doc, pass.Analyzer.Name) {
-			return
-		}
-
 		for i, spec := range decl.Specs {
-			r.debugf(" spec[%d]: %v %T\n", i, spec, spec)
+			if r.debug {
+				fmt.Printf(" spec[%d]: %v %v\n", i, spec, reflect.TypeOf(spec))
+			}
 
 			ts, ok := spec.(*ast.TypeSpec)
 			if !ok {
@@ -101,34 +84,28 @@ func (r *runner) run(pass *analysis.Pass) (any, error) {
 				continue
 			}
 
-			r.debugln("  -> Interface type declaration:", ts.Name.Name, ts.Pos())
+			if r.debug {
+				fmt.Println(" Interface type declaration:", ts.Name.Name, ts.Pos())
+			}
 
-			if directive.ShouldIgnore(ts.Doc, pass.Analyzer.Name) {
+			dir := directive.ParseIgnore(decl.Doc)
+			if dir != nil && dir.ShouldIgnore(pass.Analyzer.Name) {
+				// skip due to ignore directive
 				continue
 			}
 
-			obj := pass.TypesInfo.Defs[ts.Name]
-
-			typeName, ok := obj.(*types.TypeName)
-			if !ok {
-				continue
-			}
-
-			ifaces[typeName] = ifaceEntry{
-				ifaceName: ts.Name.Name,
-				ts:        ts,
-				decl:      decl,
-			}
+			ifaceDecls[ts.Name.Name] = ts
+			genDecls[ts.Name.Name] = decl
 		}
 	})
 
 	if r.debug {
 		var ifaceNames []string
-		for tn := range ifaces {
-			ifaceNames = append(ifaceNames, tn.Name())
+		for name := range ifaceDecls {
+			ifaceNames = append(ifaceNames, name)
 		}
 
-		fmt.Fprintln(os.Stderr, "Declared interfaces:", ifaceNames)
+		fmt.Println("Declared interfaces:", ifaceNames)
 	}
 
 	// Inspect whether the interface is used within the package
@@ -142,85 +119,52 @@ func (r *runner) run(pass *analysis.Pass) (any, error) {
 			return
 		}
 
-		obj := pass.TypesInfo.Uses[ident]
-
-		typeName, ok := obj.(*types.TypeName)
+		ts, ok := ifaceDecls[ident.Name]
 		if !ok {
 			return
 		}
 
-		entry, ok := ifaces[typeName]
-		if !ok {
+		if ts.Pos() == ident.Pos() {
+			// The identifier is the interface type declaration
 			return
 		}
 
-		r.debugln(" used:", entry.ifaceName)
-
-		delete(ifaces, typeName)
+		delete(ifaceDecls, ident.Name)
+		delete(genDecls, ident.Name)
 	})
 
 	if r.debug {
-		fmt.Fprintf(os.Stderr, "Package %s %s\n", pass.Pkg.Path(), pass.Pkg.Name())
+		fmt.Printf("Package %s %s\n", pass.Pkg.Path(), pass.Pkg.Name())
 	}
 
-	for typeName, entry := range ifaces {
-		ts := entry.ts
-		decl := entry.decl
+	for name, ts := range ifaceDecls {
+		decl := genDecls[name]
 
-		msg := fmt.Sprintf("interface '%s' is declared but not used within the package", typeName.Name())
+		var node ast.Node
+		if len(decl.Specs) == 1 {
+			node = decl
+		} else {
+			node = ts
+		}
 
-		diag := analysis.Diagnostic{
+		msg := fmt.Sprintf("interface '%s' is declared but not used within the package", name)
+		pass.Report(analysis.Diagnostic{
 			Pos:     ts.Pos(),
 			Message: msg,
-		}
-
-		if fix := removalFix(decl, ts, typeName); fix != nil {
-			diag.SuggestedFixes = []analysis.SuggestedFix{*fix}
-		}
-
-		pass.Report(diag)
+			SuggestedFixes: []analysis.SuggestedFix{
+				{
+					Message: "Remove the unused interface declaration",
+					TextEdits: []analysis.TextEdit{
+						{
+							Pos:     node.Pos(),
+							End:     node.End(),
+							NewText: []byte{},
+						},
+					},
+				},
+			},
+		})
 	}
 
 	return nil, nil
-}
-
-func removalFix(decl *ast.GenDecl, ts *ast.TypeSpec, typeName *types.TypeName) *analysis.SuggestedFix {
-	if typeName.Exported() {
-		return nil
-	}
-
-	start, end := decl.Pos(), decl.End()
-	doc := decl.Doc
-
-	if len(decl.Specs) > 1 {
-		start, end = ts.Pos(), ts.End()
-		doc = ts.Doc
-	}
-
-	if doc != nil {
-		start = doc.Pos()
-	}
-
-	return &analysis.SuggestedFix{
-		Message: "Remove the unused interface declaration",
-		TextEdits: []analysis.TextEdit{
-			{
-				Pos:     start,
-				End:     end,
-				NewText: []byte{},
-			},
-		},
-	}
-}
-
-func (r *runner) debugln(a ...any) {
-	if r.debug {
-		fmt.Fprintln(os.Stderr, a...)
-	}
-}
-
-func (r *runner) debugf(format string, a ...any) {
-	if r.debug {
-		fmt.Fprintf(os.Stderr, format, a...)
-	}
 }

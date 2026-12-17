@@ -4,8 +4,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"maps"
-	"slices"
+	"sort"
 	"strings"
 )
 
@@ -18,24 +17,6 @@ const (
 	Yes
 	No
 )
-
-// Mode indicates whether a style is intended for a light or dark background.
-type Mode uint8
-
-// Mode values.
-const (
-	Light Mode = iota
-	Dark
-)
-
-func (m Mode) String() string {
-	switch m {
-	case Dark:
-		return "dark"
-	default:
-		return "light"
-	}
-}
 
 func (t Trilean) String() string {
 	switch t {
@@ -50,14 +31,12 @@ func (t Trilean) String() string {
 
 // Prefix returns s with "no" as a prefix if Trilean is no.
 func (t Trilean) Prefix(s string) string {
-	switch t {
-	case Yes:
+	if t == Yes {
 		return s
-	case No:
+	} else if t == No {
 		return "no" + s
-	default:
-		return ""
 	}
+	return ""
 }
 
 // A StyleEntry in the Style map.
@@ -132,10 +111,11 @@ func (s StyleEntry) Sub(e StyleEntry) StyleEntry {
 // Ancestors should be provided from oldest to newest.
 func (s StyleEntry) Inherit(ancestors ...StyleEntry) StyleEntry {
 	out := s
-	for _, ancestor := range slices.Backward(ancestors) {
+	for i := len(ancestors) - 1; i >= 0; i-- {
 		if out.NoInherit {
 			return out
 		}
+		ancestor := ancestors[i]
 		if !out.Colour.IsSet() {
 			out.Colour = ancestor.Colour
 		}
@@ -167,24 +147,19 @@ func (s StyleEntry) IsZero() bool {
 //
 // Once built, a Style is immutable.
 type StyleBuilder struct {
-	entries     map[TokenType]string
-	name        string
-	counterpart string
-	parent      *Style
+	entries map[TokenType]string
+	name    string
+	parent  *Style
 }
 
 func NewStyleBuilder(name string) *StyleBuilder {
 	return &StyleBuilder{name: name, entries: map[TokenType]string{}}
 }
 
-// Counterpart sets the lowercase name of the opposite-mode style.
-func (s *StyleBuilder) Counterpart(name string) *StyleBuilder {
-	s.counterpart = strings.ToLower(name)
-	return s
-}
-
 func (s *StyleBuilder) AddAll(entries StyleEntries) *StyleBuilder {
-	maps.Copy(s.entries, entries)
+	for ttype, entry := range entries {
+		s.entries[ttype] = entry
+	}
 	return s
 }
 
@@ -230,15 +205,10 @@ func (s *StyleBuilder) Transform(transform func(StyleEntry) StyleEntry) *StyleBu
 }
 
 func (s *StyleBuilder) Build() (*Style, error) {
-	counterpart := s.counterpart
-	if counterpart == "" && s.parent != nil {
-		counterpart = s.parent.Counterpart
-	}
 	style := &Style{
-		Name:        s.name,
-		Counterpart: counterpart,
-		entries:     map[TokenType]StyleEntry{},
-		parent:      s.parent,
+		Name:    s.name,
+		entries: map[TokenType]StyleEntry{},
+		parent:  s.parent,
 	}
 	for ttype, descriptor := range s.entries {
 		entry, err := ParseStyleEntry(descriptor)
@@ -287,23 +257,9 @@ func MustNewStyle(name string, entries StyleEntries) *Style {
 //
 // See http://pygments.org/docs/styles/ for details. Semantics are intended to be identical.
 type Style struct {
-	Name string
-	// Counterpart is the lowercase name of the style intended as this style's
-	// opposite-mode pair (eg. "github-dark" for "github"). Resolved via
-	// styles.GetForMode. May be empty.
-	Counterpart string
-	entries     map[TokenType]StyleEntry
-	parent      *Style
-}
-
-// Mode returns Light or Dark based on the brightness of the Background entry's
-// background colour. Styles with an unset Background default to Light.
-func (s *Style) Mode() Mode {
-	bg := s.get(Background).Background
-	if bg.IsSet() && bg.Brightness() < 0.5 {
-		return Dark
-	}
-	return Light
+	Name    string
+	entries map[TokenType]StyleEntry
+	parent  *Style
 }
 
 func (s *Style) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
@@ -312,9 +268,6 @@ func (s *Style) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 	}
 	start.Name = xml.Name{Local: "style"}
 	start.Attr = []xml.Attr{{Name: xml.Name{Local: "name"}, Value: s.Name}}
-	if s.Counterpart != "" {
-		start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "counterpart"}, Value: s.Counterpart})
-	}
 	if err := e.EncodeToken(start); err != nil {
 		return err
 	}
@@ -322,7 +275,7 @@ func (s *Style) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 	for ttype := range s.entries {
 		sorted = append(sorted, ttype)
 	}
-	slices.Sort(sorted)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 	for _, ttype := range sorted {
 		entry := s.entries[ttype]
 		el := xml.StartElement{Name: xml.Name{Local: "entry"}}
@@ -342,12 +295,9 @@ func (s *Style) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 
 func (s *Style) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	for _, attr := range start.Attr {
-		switch attr.Name.Local {
-		case "name":
+		if attr.Name.Local == "name" {
 			s.Name = attr.Value
-		case "counterpart":
-			s.Counterpart = strings.ToLower(attr.Value)
-		default:
+		} else {
 			return fmt.Errorf("unexpected attribute %s", attr.Name.Local)
 		}
 	}
@@ -487,7 +437,8 @@ func MustParseStyleEntry(entry string) StyleEntry {
 // ParseStyleEntry parses a Pygments style entry.
 func ParseStyleEntry(entry string) (StyleEntry, error) { // nolint: gocyclo
 	out := StyleEntry{}
-	for part := range strings.FieldsSeq(entry) {
+	parts := strings.Fields(entry)
+	for _, part := range parts {
 		switch {
 		case part == "italic":
 			out.Italic = Yes

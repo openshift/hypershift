@@ -167,7 +167,7 @@ func (LinterBuilder) Build(cfg *config.Config) ([]*linter.Config, error) {
 			WithLoadForGoAnalysis().
 			WithURL("https://github.com/timakin/bodyclose"),
 
-		linter.NewConfig(canonicalheader.New(&cfg.Linters.Settings.CanonicalHeader)).
+		linter.NewConfig(canonicalheader.New()).
 			WithSince("v1.58.0").
 			WithLoadForGoAnalysis().
 			WithAutoFix().
@@ -257,13 +257,6 @@ func (LinterBuilder) Build(cfg *config.Config) ([]*linter.Config, error) {
 
 		linter.NewConfig(exhaustruct.New(&cfg.Linters.Settings.Exhaustruct)).
 			WithSince("v1.46.0").
-			DeprecatedWarning("new major version.", "v2.13.0",
-				linter.Replacement("exhaustruct_v5", nil, &cfg.Linters.Settings.Exhaustruct)).
-			WithLoadForGoAnalysis().
-			WithURL("https://github.com/GaijinEntertainment/go-exhaustruct"),
-
-		linter.NewConfig(exhaustruct.NewV5(&cfg.Linters.Settings.Exhaustructv5)).
-			WithSince("v2.13.0").
 			WithLoadForGoAnalysis().
 			WithURL("https://github.com/GaijinEntertainment/go-exhaustruct"),
 
@@ -380,7 +373,7 @@ func (LinterBuilder) Build(cfg *config.Config) ([]*linter.Config, error) {
 		linter.NewConfig(golines.New(&cfg.Linters.Settings.GoLines)).
 			WithSince("v2.0.0").
 			WithAutoFix().
-			WithURL("https://github.com/golangci/golines"),
+			WithURL("https://github.com/segmentio/golines"),
 
 		linter.NewConfig(goheader.New(&cfg.Linters.Settings.Goheader, placeholderReplacer)).
 			WithSince("v1.28.0").
@@ -398,7 +391,6 @@ func (LinterBuilder) Build(cfg *config.Config) ([]*linter.Config, error) {
 
 		linter.NewConfig(modernize.New(&cfg.Linters.Settings.Modernize)).
 			WithSince("v2.6.0").
-			WithAutoFix().
 			WithLoadForGoAnalysis().
 			WithURL("https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize"),
 
@@ -582,7 +574,6 @@ func (LinterBuilder) Build(cfg *config.Config) ([]*linter.Config, error) {
 
 		linter.NewConfig(predeclared.New(&cfg.Linters.Settings.Predeclared)).
 			WithSince("v1.35.0").
-			WithLoadForGoAnalysis().
 			WithURL("https://github.com/nishanths/predeclared"),
 
 		linter.NewConfig(promlinter.New(&cfg.Linters.Settings.Promlinter)).
@@ -609,7 +600,7 @@ func (LinterBuilder) Build(cfg *config.Config) ([]*linter.Config, error) {
 			WithSince("v1.37.0").
 			ConsiderSlow().
 			WithAutoFix().
-			WithURL("https://github.com/revive-lint/revive"),
+			WithURL("https://github.com/mgechev/revive"),
 
 		linter.NewConfig(rowserrcheck.New(&cfg.Linters.Settings.RowsErrCheck)).
 			WithSince("v1.23.0").

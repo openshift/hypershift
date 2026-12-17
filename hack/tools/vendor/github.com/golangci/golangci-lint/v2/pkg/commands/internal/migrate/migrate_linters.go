@@ -22,9 +22,9 @@ func toLinters(old *versionone.Config) versiontwo.Linters {
 func getDefaultName(old versionone.Linters) *string {
 	switch {
 	case ptr.Deref(old.DisableAll):
-		return new("none")
+		return ptr.Pointer("none")
 	case ptr.Deref(old.EnableAll):
-		return new("all")
+		return ptr.Pointer("all")
 	default:
 		return nil // standard is the default
 	}
