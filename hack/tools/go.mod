@@ -4,7 +4,7 @@ go 1.19
 
 require (
 	github.com/ahmetb/gen-crd-api-reference-docs v0.3.0
-	github.com/prometheus/prometheus v0.43.1
+	github.com/prometheus/prometheus v0.311.3
 	gotest.tools/gotestsum v1.10.0
 	honnef.co/go/tools v0.4.3
 	sigs.k8s.io/controller-tools v0.12.0
