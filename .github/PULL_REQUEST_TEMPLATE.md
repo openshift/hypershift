@@ -21,6 +21,17 @@ Feel free to delete this comment text block before submitting the PR.
 -->
 Fixes 
 
+## Rollout impact:
+<!--
+Required when the change can replace or reboot nodes. List every NodePool rollout
+this change causes and what triggers it: a user spec change, a hypershift-operator
+upgrade, a z-stream or minor release upgrade, a feature gate change, or an annotation
+or default change. For each trigger that causes no rollout, write "none" and how you
+know (a unit test or the code path). An operator upgrade or z-stream upgrade must not
+roll out a NodePool whose spec did not change. Write "None: no node-facing change"
+otherwise.
+-->
+
 ## Special notes for your reviewer:
 
 ## Checklist:
