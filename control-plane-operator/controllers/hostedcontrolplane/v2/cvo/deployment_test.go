@@ -192,6 +192,54 @@ func TestPreparePayloadScript(t *testing.T) {
 	}
 }
 
+func TestOmitsInGuestKubeStorageVersionMigrator(t *testing.T) {
+	t.Parallel()
+
+	const (
+		removeOperatorDeployment = "rm -f /var/payload/release-manifests/0000_50_cluster-kube-storage-version-migrator-operator_07_deployment-ibm-cloud-managed.yaml"
+		removeClusterOperator    = "rm -f /var/payload/release-manifests/0000_50_cluster-kube-storage-version-migrator-operator_09_clusteroperator.yaml"
+	)
+
+	tests := []struct {
+		name         string
+		platformType hyperv1.PlatformType
+		expected     bool
+	}{
+		{name: "When platform is AWS, it should report the in-guest manifests as omitted", platformType: hyperv1.AWSPlatform, expected: true},
+		{name: "When platform is Azure, it should report the in-guest manifests as omitted", platformType: hyperv1.AzurePlatform, expected: true},
+		{name: "When platform is GCP, it should report the in-guest manifests as omitted", platformType: hyperv1.GCPPlatform, expected: true},
+		{name: "When platform is KubeVirt, it should report the in-guest manifests as omitted", platformType: hyperv1.KubevirtPlatform, expected: true},
+		{name: "When platform is Agent, it should report the in-guest manifests as omitted", platformType: hyperv1.AgentPlatform, expected: true},
+		{name: "When platform is OpenStack, it should report the in-guest manifests as omitted", platformType: hyperv1.OpenStackPlatform, expected: true},
+		{name: "When platform is None, it should report the in-guest manifests as omitted", platformType: hyperv1.NonePlatform, expected: true},
+		{name: "When platform is IBMCloud, it should report the in-guest manifests as kept", platformType: hyperv1.IBMCloudPlatform, expected: false},
+		{name: "When platform is PowerVS, it should report the in-guest manifests as kept", platformType: hyperv1.PowerVSPlatform, expected: false},
+	}
+
+	// Every platform must be listed so that a new platform type also gets the drift check below.
+	covered := make([]hyperv1.PlatformType, 0, len(tests))
+	for _, tt := range tests {
+		covered = append(covered, tt.platformType)
+	}
+	NewWithT(t).Expect(covered).To(ConsistOf(hyperv1.PlatformTypes()), "add a case for every hyperv1.PlatformTypes() entry")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			g.Expect(OmitsInGuestKubeStorageVersionMigrator(tt.platformType)).To(Equal(tt.expected))
+
+			// The helper must stay in sync with the manifests preparePayloadScript actually removes.
+			script := preparePayloadScript(tt.platformType, true, configv1.Default)
+			g.Expect(strings.Contains(script, removeOperatorDeployment)).To(Equal(tt.expected),
+				"preparePayloadScript removal of the in-guest operator Deployment manifest disagrees with OmitsInGuestKubeStorageVersionMigrator")
+			g.Expect(strings.Contains(script, removeClusterOperator)).To(Equal(tt.expected),
+				"preparePayloadScript removal of the ClusterOperator manifest disagrees with OmitsInGuestKubeStorageVersionMigrator")
+		})
+	}
+}
+
 func TestBootstrapScriptAppliesClusterVersionCRDBeforeClusterVersion(t *testing.T) {
 	t.Parallel()
 	g := NewWithT(t)

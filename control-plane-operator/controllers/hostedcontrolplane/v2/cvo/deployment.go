@@ -210,7 +210,7 @@ var (
 		// The in-guest kube-storage-version-migrator-operator is replaced by a hosted component
 		// on non-IBM/PowerVS platforms. Omit the deployment to avoid a CVO delete/recreate fight
 		// (OCPBUGS-130965) and the ClusterOperator since no in-guest operator updates its status.
-		// IBM Cloud and PowerVS are excluded below.
+		// IBM Cloud and PowerVS are excluded below; keep OmitsInGuestKubeStorageVersionMigrator in sync.
 		"0000_50_cluster-kube-storage-version-migrator-operator_07_deployment-ibm-cloud-managed.yaml",
 		"0000_50_cluster-kube-storage-version-migrator-operator_09_clusteroperator.yaml",
 		// Omitted this file in order to allow the HCCO to create the resource. This allows us to reconcile and sync
@@ -219,6 +219,14 @@ var (
 		"0000_03_marketplace-operator_02_operatorhub.cr.yaml",
 	}
 )
+
+// OmitsInGuestKubeStorageVersionMigrator reports whether preparePayloadScript omits the in-guest
+// kube-storage-version-migrator operator Deployment and ClusterOperator manifests from the CVO
+// payload for the platform. Omitting a manifest does not delete an object that an earlier release
+// created, so the hosted cluster config operator uses this to remove the stale ClusterOperator.
+func OmitsInGuestKubeStorageVersionMigrator(platformType hyperv1.PlatformType) bool {
+	return platformType != hyperv1.IBMCloudPlatform && platformType != hyperv1.PowerVSPlatform
+}
 
 func preparePayloadScript(platformType hyperv1.PlatformType, oauthEnabled bool, featureSet configv1.FeatureSet) string {
 	payloadDir := "/var/payload"
