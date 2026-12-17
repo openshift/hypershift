@@ -66,6 +66,9 @@ const (
 	// DefaultExternalDNSInterval is the default polling interval for external-dns
 	DefaultExternalDNSInterval = "1m"
 
+	// DefaultExternalDNSMinEventSyncInterval is the minimum time between event-triggered external-dns syncs.
+	DefaultExternalDNSMinEventSyncInterval = "5s"
+
 	// DefaultExternalDNSAWSZonesCacheDuration is the default cache duration for AWS Route53 zones list
 	DefaultExternalDNSAWSZonesCacheDuration = "1h"
 )
@@ -338,6 +341,8 @@ func (o ExternalDNSDeployment) Build() *appsv1.Deployment {
 								fmt.Sprintf("--label-filter=%s!=%s", hyperv1.RouteVisibilityLabel, hyperv1.RouteVisibilityPrivate),
 								fmt.Sprintf("--interval=%s", interval),
 								"--txt-cache-interval=1h",
+								"--events",
+								fmt.Sprintf("--min-event-sync-interval=%s", DefaultExternalDNSMinEventSyncInterval),
 							},
 							Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: 7979}},
 							LivenessProbe: &corev1.Probe{
