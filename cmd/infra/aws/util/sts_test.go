@@ -2,24 +2,119 @@ package util
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
+// setHermeticAWSEnv isolates the AWS SDK from the host's region, profile, endpoint, and credential
+// configuration. sharedConfig is written to the shared config file the SDK reads.
+func setHermeticAWSEnv(t *testing.T, sharedConfig string) {
+	t.Helper()
+	for _, env := range []string{
+		"AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_DEFAULT_PROFILE",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+		"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_STS",
+		"AWS_CA_BUNDLE", "AWS_MAX_ATTEMPTS", "AWS_RETRY_MODE", "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT",
+	} {
+		t.Setenv(env, "")
+	}
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "config")
+	credentialsFile := filepath.Join(dir, "credentials")
+	if err := os.WriteFile(configFile, []byte(sharedConfig), 0600); err != nil {
+		t.Fatalf("Failed to write shared config file: %v", err)
+	}
+	if err := os.WriteFile(credentialsFile, nil, 0600); err != nil {
+		t.Fatalf("Failed to write shared credentials file: %v", err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", configFile)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", credentialsFile)
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+}
+
+type assumeRoleCall struct {
+	region          string
+	roleSessionName string
+	roleArn         string
+}
+
+var stubAssumedCreds = aws.Credentials{
+	AccessKeyID:     "assumed-key",
+	SecretAccessKey: "assumed-secret",
+	SessionToken:    "assumed-token",
+}
+
+// assumeRoleRecorder records the calls made through a stubbed assumeRoleFn.
+type assumeRoleRecorder struct {
+	calls []assumeRoleCall
+}
+
+// stubAssumeRole replaces the package-level assumeRoleFn for the duration of the test so no STS
+// request is sent. It must not be used from parallel tests; callers also use t.Setenv, which
+// prevents t.Parallel. Every call is recorded and returns stubAssumedCreds, or err when err is non-nil.
+func stubAssumeRole(t *testing.T, err error) *assumeRoleRecorder {
+	t.Helper()
+	original := assumeRoleFn
+	t.Cleanup(func() { assumeRoleFn = original })
+	recorder := &assumeRoleRecorder{}
+	assumeRoleFn = func(_ context.Context, cfg aws.Config, roleSessionName, roleArn string) (*aws.Credentials, error) {
+		recorder.calls = append(recorder.calls, assumeRoleCall{region: cfg.Region, roleSessionName: roleSessionName, roleArn: roleArn})
+		if err != nil {
+			return nil, err
+		}
+		creds := stubAssumedCreds
+		return &creds, nil
+	}
+	return recorder
+}
+
+// assertAssumeRoleRegion checks that AssumeRole was called exactly once with a config for wantRegion,
+// or not at all when wantRegion is empty.
+func assertAssumeRoleRegion(t *testing.T, recorder *assumeRoleRecorder, wantRegion string) {
+	t.Helper()
+	if wantRegion == "" {
+		if len(recorder.calls) != 0 {
+			t.Errorf("Expected AssumeRole not to be called, got %d calls", len(recorder.calls))
+		}
+		return
+	}
+	if len(recorder.calls) != 1 {
+		t.Fatalf("Expected AssumeRole to be called once, got %d calls", len(recorder.calls))
+	}
+	if recorder.calls[0].region != wantRegion {
+		t.Errorf("Expected AssumeRole config region %q, got %q", wantRegion, recorder.calls[0].region)
+	}
+}
+
 func TestNewSTSSession_Validation(t *testing.T) {
 	ctx := context.Background()
+	errAssumeRole := errors.New("assume role failed")
 
 	testCases := []struct {
-		name            string
-		agent           string
-		roleArn         string
-		region          string
-		assumeRoleCreds *aws.Credentials
-		expectError     bool
-		errorContains   string
+		name             string
+		agent            string
+		roleArn          string
+		region           string
+		envRegion        string
+		envDefaultRegion string
+		sharedConfig     string
+		assumeRoleCreds  *aws.Credentials
+		assumeRoleErr    error
+		expectError      bool
+		errorContains    string
+		expectErrorIs    error
+		// expectNotRetryable asserts that IsErrorRetryable rejects the returned error.
+		expectNotRetryable bool
+		// expectAssumeRoleRegion is the region AssumeRole must be called with, and the region of the
+		// returned config; empty means AssumeRole must not be called.
+		expectAssumeRoleRegion string
 	}{
 		{
 			name:            "When credentials are nil, it should return error",
@@ -55,7 +150,7 @@ func TestNewSTSSession_Validation(t *testing.T) {
 			errorContains: "agent cannot be empty",
 		},
 		{
-			name:    "When given valid parameters, it should attempt AssumeRole call",
+			name:    "When AssumeRole fails, it should return the AssumeRole error and no config",
 			agent:   "test-agent",
 			roleArn: "arn:aws:iam::123456789012:role/TestRole",
 			region:  "us-east-1",
@@ -64,14 +159,103 @@ func TestNewSTSSession_Validation(t *testing.T) {
 				SecretAccessKey: "test-secret",
 				SessionToken:    "test-token",
 			},
-			expectError:   true,
-			errorContains: "",
+			assumeRoleErr:          errAssumeRole,
+			expectError:            true,
+			expectErrorIs:          errAssumeRole,
+			expectAssumeRoleRegion: "us-east-1",
+		},
+		{
+			name:    "When region is set and AWS_REGION and AWS_DEFAULT_REGION are unset, it should pass the region to AssumeRole",
+			agent:   "test-agent",
+			roleArn: "arn:aws:iam::123456789012:role/TestRole",
+			region:  "us-east-1",
+			assumeRoleCreds: &aws.Credentials{
+				AccessKeyID:     "test-key",
+				SecretAccessKey: "test-secret",
+				SessionToken:    "test-token",
+			},
+			expectAssumeRoleRegion: "us-east-1",
+		},
+		{
+			name:      "When region is set and AWS_REGION differs, it should prefer the explicit region",
+			agent:     "test-agent",
+			roleArn:   "arn:aws:iam::123456789012:role/TestRole",
+			region:    "us-east-1",
+			envRegion: "eu-west-1",
+			assumeRoleCreds: &aws.Credentials{
+				AccessKeyID:     "test-key",
+				SecretAccessKey: "test-secret",
+			},
+			expectAssumeRoleRegion: "us-east-1",
+		},
+		{
+			name:      "When region is empty and AWS_REGION is set, it should fall back to AWS_REGION",
+			agent:     "test-agent",
+			roleArn:   "arn:aws:iam::123456789012:role/TestRole",
+			envRegion: "eu-west-1",
+			assumeRoleCreds: &aws.Credentials{
+				AccessKeyID:     "test-key",
+				SecretAccessKey: "test-secret",
+			},
+			expectAssumeRoleRegion: "eu-west-1",
+		},
+		{
+			name:             "When region is empty and AWS_DEFAULT_REGION is set, it should fall back to AWS_DEFAULT_REGION",
+			agent:            "test-agent",
+			roleArn:          "arn:aws:iam::123456789012:role/TestRole",
+			envDefaultRegion: "ap-south-1",
+			assumeRoleCreds: &aws.Credentials{
+				AccessKeyID:     "test-key",
+				SecretAccessKey: "test-secret",
+			},
+			expectAssumeRoleRegion: "ap-south-1",
+		},
+		{
+			name:         "When region is empty and the shared config sets a region, it should fall back to the shared config region",
+			agent:        "test-agent",
+			roleArn:      "arn:aws:iam::123456789012:role/TestRole",
+			sharedConfig: "[default]\nregion = ca-central-1\n",
+			assumeRoleCreds: &aws.Credentials{
+				AccessKeyID:     "test-key",
+				SecretAccessKey: "test-secret",
+			},
+			expectAssumeRoleRegion: "ca-central-1",
+		},
+		{
+			name:    "When no region is set or configured, it should return a region required error without calling AssumeRole",
+			agent:   "test-agent",
+			roleArn: "arn:aws:iam::123456789012:role/TestRole",
+			assumeRoleCreds: &aws.Credentials{
+				AccessKeyID:     "test-key",
+				SecretAccessKey: "test-secret",
+			},
+			expectError:        true,
+			expectErrorIs:      errRegionRequired,
+			expectNotRetryable: true,
+			errorContains:      "AWS_REGION, AWS_DEFAULT_REGION, or the shared AWS config",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			setHermeticAWSEnv(t, tc.sharedConfig)
+			if tc.envRegion != "" {
+				t.Setenv("AWS_REGION", tc.envRegion)
+			}
+			if tc.envDefaultRegion != "" {
+				t.Setenv("AWS_DEFAULT_REGION", tc.envDefaultRegion)
+			}
+			recorder := stubAssumeRole(t, tc.assumeRoleErr)
+
 			cfg, err := NewSTSSession(ctx, tc.agent, tc.roleArn, tc.region, tc.assumeRoleCreds)
+
+			assertAssumeRoleRegion(t, recorder, tc.expectAssumeRoleRegion)
+			if tc.expectAssumeRoleRegion != "" {
+				call := recorder.calls[0]
+				if call.roleArn != tc.roleArn || call.roleSessionName != tc.agent {
+					t.Errorf("Expected AssumeRole for role %q with session %q, got role %q with session %q", tc.roleArn, tc.agent, call.roleArn, call.roleSessionName)
+				}
+			}
 
 			if tc.expectError {
 				if err == nil {
@@ -81,15 +265,31 @@ func TestNewSTSSession_Validation(t *testing.T) {
 				if tc.errorContains != "" && !strings.Contains(err.Error(), tc.errorContains) {
 					t.Errorf("Expected error to contain %q, got %q", tc.errorContains, err.Error())
 				}
+				if tc.expectErrorIs != nil && !errors.Is(err, tc.expectErrorIs) {
+					t.Errorf("Expected error to wrap %q, got %q", tc.expectErrorIs, err.Error())
+				}
+				if tc.expectNotRetryable && IsErrorRetryable(err) {
+					t.Errorf("Expected error %q not to be retryable", err.Error())
+				}
 				if cfg != nil {
 					t.Error("Expected nil config on error")
 				}
 			} else {
 				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
+					t.Fatalf("Unexpected error: %v", err)
 				}
 				if cfg == nil {
-					t.Error("Expected non-nil config")
+					t.Fatal("Expected non-nil config")
+				}
+				if cfg.Region != tc.expectAssumeRoleRegion {
+					t.Errorf("Expected config region %q, got %q", tc.expectAssumeRoleRegion, cfg.Region)
+				}
+				creds, err := cfg.Credentials.Retrieve(ctx)
+				if err != nil {
+					t.Fatalf("Failed to retrieve credentials: %v", err)
+				}
+				if creds.AccessKeyID != stubAssumedCreds.AccessKeyID {
+					t.Errorf("Expected assumed AccessKeyID %q, got %q", stubAssumedCreds.AccessKeyID, creds.AccessKeyID)
 				}
 			}
 		})
