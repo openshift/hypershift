@@ -2,6 +2,7 @@ package nodepool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -25,7 +26,9 @@ import (
 
 	"sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/blang/semver"
 )
@@ -66,16 +69,63 @@ func TestIgnitionEndpointAvailableCondition(t *testing.T) {
 	}
 	dnsLookupErr := fmt.Errorf("lookup %s: no such host", ignitionHostname)
 
+	const (
+		privateIgnitionEndpoint = "ignition-server.apps.example.hypershift.local"
+		controlPlaneNamespace   = "clusters-example"
+	)
+	publicAndPrivateAWSPlatform := hyperv1.PlatformSpec{
+		Type: hyperv1.AWSPlatform,
+		AWS: &hyperv1.AWSPlatformSpec{
+			EndpointAccess: hyperv1.PublicAndPrivate,
+		},
+	}
+	privateAWSPlatform := hyperv1.PlatformSpec{
+		Type: hyperv1.AWSPlatform,
+		AWS: &hyperv1.AWSPlatformSpec{
+			EndpointAccess: hyperv1.Private,
+		},
+	}
+	awsEndpointAvailable := func(status metav1.ConditionStatus, reason string) []metav1.Condition {
+		return []metav1.Condition{
+			{
+				Type:   string(hyperv1.AWSEndpointAvailable),
+				Status: status,
+				Reason: reason,
+			},
+		}
+	}
+	awsEndpointService := func(name, namespace string, dnsNames ...string) *hyperv1.AWSEndpointService {
+		return &hyperv1.AWSEndpointService{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespace,
+			},
+			Status: hyperv1.AWSEndpointServiceStatus{
+				DNSNames: dnsNames,
+			},
+		}
+	}
+	waitingForPrivateLinkDNS := func(endpoint string) string {
+		return fmt.Sprintf("Ignition endpoint %q is waiting for AWS PrivateLink DNS records", endpoint)
+	}
+	errEndpointServiceRead := errors.New("the server is currently unable to handle the request")
+
 	testCases := []struct {
-		name                    string
-		platform                hyperv1.PlatformSpec
-		services                []hyperv1.ServicePublishingStrategyMapping
-		ignitionEndpoint        string
-		resolveErr              error
-		expectResolverCall      bool
-		expectedRequeueAfter    time.Duration
-		expectedConditionReason string
-		expectedMessagePart     string
+		name                      string
+		platform                  hyperv1.PlatformSpec
+		services                  []hyperv1.ServicePublishingStrategyMapping
+		ignitionEndpoint          string
+		hcConditions              []metav1.Condition
+		objects                   []crclient.Object
+		omitIgnitionCACert        bool
+		endpointServiceGetErr     error
+		resolveErr                error
+		expectResolverCall        bool
+		expectEndpointServiceRead bool
+		expectedErr               error
+		expectedRequeueAfter      time.Duration
+		expectedConditionReason   string
+		expectedMessagePart       string
 	}{
 		{
 			name:                    "When an Azure public ignition hostname is not resolvable, it should wait before reconciling machines",
@@ -124,6 +174,213 @@ func TestIgnitionEndpointAvailableCondition(t *testing.T) {
 			expectedConditionReason: hyperv1.IgnitionEndpointMissingReason,
 			expectedMessagePart:     "Ignition endpoint not available",
 		},
+		{
+			name:                      "When an AWS hypershift.local ignition endpoint has no AWSEndpointAvailable condition and no AWSEndpointService, it should wait for AWS PrivateLink DNS",
+			platform:                  publicAndPrivateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          privateIgnitionEndpoint,
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(privateIgnitionEndpoint),
+		},
+		{
+			name:                      "When an AWS hypershift.local ignition endpoint has AWSEndpointAvailable False and no AWSEndpointService, it should wait for AWS PrivateLink DNS",
+			platform:                  privateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          privateIgnitionEndpoint,
+			hcConditions:              awsEndpointAvailable(metav1.ConditionFalse, hyperv1.AWSErrorReason),
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(privateIgnitionEndpoint),
+		},
+		{
+			name:                      "When an AWS hypershift.local ignition endpoint has AWSEndpointAvailable Unknown, it should wait for AWS PrivateLink DNS",
+			platform:                  publicAndPrivateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          privateIgnitionEndpoint,
+			hcConditions:              awsEndpointAvailable(metav1.ConditionUnknown, hyperv1.StatusUnknownReason),
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(privateIgnitionEndpoint),
+		},
+		{
+			name:                      "When the private router AWSEndpointService has no DNS names, it should wait for AWS PrivateLink DNS",
+			platform:                  publicAndPrivateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          privateIgnitionEndpoint,
+			hcConditions:              awsEndpointAvailable(metav1.ConditionFalse, hyperv1.AWSErrorReason),
+			objects:                   []crclient.Object{awsEndpointService("private-router", controlPlaneNamespace)},
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(privateIgnitionEndpoint),
+		},
+		{
+			name:             "When only the kube-apiserver private AWSEndpointService has DNS names, it should wait for AWS PrivateLink DNS",
+			platform:         publicAndPrivateAWSPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+			objects: []crclient.Object{
+				awsEndpointService("kube-apiserver-private", controlPlaneNamespace, "api.example.hypershift.local"),
+			},
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(privateIgnitionEndpoint),
+		},
+		{
+			name:             "When a private router AWSEndpointService with DNS names is outside the control plane namespace, it should wait for AWS PrivateLink DNS",
+			platform:         publicAndPrivateAWSPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+			objects: []crclient.Object{
+				awsEndpointService("private-router", "clusters", "*.apps.example.hypershift.local"),
+			},
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(privateIgnitionEndpoint),
+		},
+		{
+			name:                      "When the hypershift.local ignition endpoint includes a port and AWS PrivateLink DNS is not available, it should wait for AWS PrivateLink DNS",
+			platform:                  publicAndPrivateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          privateIgnitionEndpoint + ":443",
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(privateIgnitionEndpoint + ":443"),
+		},
+		{
+			name:                      "When the hypershift.local ignition endpoint is an https URL with a port and path and AWS PrivateLink DNS is not available, it should wait for AWS PrivateLink DNS",
+			platform:                  publicAndPrivateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          "https://" + privateIgnitionEndpoint + ":443/ignition",
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS("https://" + privateIgnitionEndpoint + ":443/ignition"),
+		},
+		{
+			name:                      "When the hypershift.local ignition endpoint has a trailing dot and AWS PrivateLink DNS is not available, it should wait for AWS PrivateLink DNS",
+			platform:                  publicAndPrivateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          privateIgnitionEndpoint + ".",
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(privateIgnitionEndpoint + "."),
+		},
+		{
+			name:                      "When the hypershift.local ignition endpoint uses upper case letters and AWS PrivateLink DNS is not available, it should wait for AWS PrivateLink DNS",
+			platform:                  publicAndPrivateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          strings.ToUpper(privateIgnitionEndpoint),
+			expectEndpointServiceRead: true,
+			expectedRequeueAfter:      2 * time.Second,
+			expectedConditionReason:   hyperv1.IgnitionEndpointMissingReason,
+			expectedMessagePart:       waitingForPrivateLinkDNS(strings.ToUpper(privateIgnitionEndpoint)),
+		},
+		{
+			name:             "When AWSEndpointAvailable is False but the private router AWSEndpointService has DNS names, it should continue reconciliation",
+			platform:         publicAndPrivateAWSPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+			hcConditions:     awsEndpointAvailable(metav1.ConditionFalse, hyperv1.AWSErrorReason),
+			objects: []crclient.Object{
+				awsEndpointService("private-router", controlPlaneNamespace, "*.apps.example.hypershift.local"),
+			},
+			expectEndpointServiceRead: true,
+		},
+		{
+			name:             "When AWSEndpointAvailable is missing but the private router AWSEndpointService has DNS names, it should continue reconciliation",
+			platform:         privateAWSPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+			objects: []crclient.Object{
+				awsEndpointService("private-router", controlPlaneNamespace, "*.apps.example.hypershift.local"),
+			},
+			expectEndpointServiceRead: true,
+		},
+		{
+			name:             "When AWSEndpointAvailable is Unknown but the private router AWSEndpointService has DNS names, it should continue reconciliation",
+			platform:         publicAndPrivateAWSPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+			hcConditions:     awsEndpointAvailable(metav1.ConditionUnknown, hyperv1.StatusUnknownReason),
+			objects: []crclient.Object{
+				awsEndpointService("private-router", controlPlaneNamespace, "*.apps.example.hypershift.local"),
+			},
+			expectEndpointServiceRead: true,
+		},
+		{
+			name:             "When AWSEndpointAvailable is True, it should continue reconciliation without reading the AWSEndpointService",
+			platform:         publicAndPrivateAWSPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+			hcConditions:     awsEndpointAvailable(metav1.ConditionTrue, hyperv1.AWSSuccessReason),
+		},
+		{
+			name:                      "When reading the private router AWSEndpointService fails, it should return the error without changing the condition",
+			platform:                  publicAndPrivateAWSPlatform,
+			services:                  ignitionRouteService(""),
+			ignitionEndpoint:          privateIgnitionEndpoint,
+			hcConditions:              awsEndpointAvailable(metav1.ConditionFalse, hyperv1.AWSErrorReason),
+			endpointServiceGetErr:     errEndpointServiceRead,
+			expectEndpointServiceRead: true,
+			expectedErr:               errEndpointServiceRead,
+		},
+		{
+			name:                    "When AWSEndpointAvailable is True but the ignition CA Secret is missing, it should report the missing CA Secret",
+			platform:                publicAndPrivateAWSPlatform,
+			services:                ignitionRouteService(""),
+			ignitionEndpoint:        privateIgnitionEndpoint,
+			hcConditions:            awsEndpointAvailable(metav1.ConditionTrue, hyperv1.AWSSuccessReason),
+			omitIgnitionCACert:      true,
+			expectedConditionReason: hyperv1.IgnitionCACertMissingReason,
+			expectedMessagePart:     "still waiting for ignition CA cert Secret to exist",
+		},
+		{
+			name:             "When the private router AWSEndpointService has DNS names but the ignition CA Secret is missing, it should report the missing CA Secret",
+			platform:         publicAndPrivateAWSPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+			objects: []crclient.Object{
+				awsEndpointService("private-router", controlPlaneNamespace, "*.apps.example.hypershift.local"),
+			},
+			omitIgnitionCACert:        true,
+			expectEndpointServiceRead: true,
+			expectedConditionReason:   hyperv1.IgnitionCACertMissingReason,
+			expectedMessagePart:       "still waiting for ignition CA cert Secret to exist",
+		},
+		{
+			name:             "When an AWS ignition endpoint is public and AWSEndpointAvailable is False, it should not wait for AWS PrivateLink DNS",
+			platform:         awsPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: "ignition-server-clusters-example.apps.management.example.com",
+			hcConditions:     awsEndpointAvailable(metav1.ConditionFalse, hyperv1.AWSErrorReason),
+		},
+		{
+			name:             "When an AWS ignition endpoint has the hypershift.local text before another domain, it should not wait for AWS PrivateLink DNS",
+			platform:         publicAndPrivateAWSPlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint + ".example.com",
+		},
+		{
+			name:             "When a non-AWS cluster has a hypershift.local ignition endpoint, it should not wait for AWS PrivateLink DNS",
+			platform:         hyperv1.PlatformSpec{Type: hyperv1.NonePlatform},
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+		},
+		{
+			name:             "When a private Azure cluster has a hypershift.local ignition endpoint, it should not wait for AWS PrivateLink DNS",
+			platform:         privateAzurePlatform,
+			services:         ignitionRouteService(""),
+			ignitionEndpoint: privateIgnitionEndpoint,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -142,6 +399,7 @@ func TestIgnitionEndpointAvailableCondition(t *testing.T) {
 				},
 				Status: hyperv1.HostedClusterStatus{
 					IgnitionEndpoint: tc.ignitionEndpoint,
+					Conditions:       tc.hcConditions,
 				},
 			}
 			nodePool := &hyperv1.NodePool{
@@ -160,16 +418,32 @@ func TestIgnitionEndpointAvailableCondition(t *testing.T) {
 					},
 				},
 			}
-			ignitionCACert := ignitionserver.IgnitionCACertSecret("clusters-example")
-			ignitionCACert.Data = map[string][]byte{
-				corev1.TLSCertKey: []byte("test-ignition-ca-cert"),
+			objects := append([]crclient.Object{}, tc.objects...)
+			if !tc.omitIgnitionCACert {
+				ignitionCACert := ignitionserver.IgnitionCACertSecret(controlPlaneNamespace)
+				ignitionCACert.Data = map[string][]byte{
+					corev1.TLSCertKey: []byte("test-ignition-ca-cert"),
+				}
+				objects = append(objects, ignitionCACert)
 			}
 
 			resolverCalled := false
+			endpointServiceReads := 0
 			reconciler := &NodePoolReconciler{
 				Client: fake.NewClientBuilder().
 					WithScheme(api.Scheme).
-					WithObjects(ignitionCACert).
+					WithObjects(objects...).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c crclient.WithWatch, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+							if _, ok := obj.(*hyperv1.AWSEndpointService); ok {
+								endpointServiceReads++
+								if tc.endpointServiceGetErr != nil {
+									return tc.endpointServiceGetErr
+								}
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					}).
 					Build(),
 				resolveDNSHostname: func(_ context.Context, hostname string) error {
 					resolverCalled = true
@@ -179,14 +453,25 @@ func TestIgnitionEndpointAvailableCondition(t *testing.T) {
 			}
 
 			result, err := reconciler.ignitionEndpointAvailableCondition(ctx, nodePool, hostedCluster)
-			g.Expect(err).NotTo(HaveOccurred(), "ignitionEndpointAvailableCondition should not return an error")
 			g.Expect(resolverCalled).To(Equal(tc.expectResolverCall))
+			if tc.expectedErr != nil {
+				g.Expect(err).To(MatchError(tc.expectedErr))
+				g.Expect(result).To(Equal(&ctrl.Result{}))
+				g.Expect(endpointServiceReads > 0).To(Equal(tc.expectEndpointServiceRead))
+				condition := FindStatusCondition(nodePool.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable))
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Reason).To(Equal(hyperv1.IgnitionEndpointMissingReason))
+				g.Expect(condition.Message).To(BeEmpty())
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred(), "ignitionEndpointAvailableCondition should not return an error")
 			if tc.expectedConditionReason != "" {
 				g.Expect(result).NotTo(BeNil())
 				g.Expect(result).To(Equal(&ctrl.Result{RequeueAfter: tc.expectedRequeueAfter}))
 			} else {
 				g.Expect(result).To(BeNil())
 			}
+			g.Expect(endpointServiceReads > 0).To(Equal(tc.expectEndpointServiceRead))
 
 			condition := FindStatusCondition(nodePool.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable))
 			if tc.expectedConditionReason == "" {
@@ -198,6 +483,117 @@ func TestIgnitionEndpointAvailableCondition(t *testing.T) {
 			g.Expect(condition.Reason).To(Equal(tc.expectedConditionReason))
 			g.Expect(condition.Message).To(ContainSubstring(tc.expectedMessagePart))
 			g.Expect(condition.ObservedGeneration).To(Equal(nodePool.Generation))
+		})
+	}
+}
+
+func TestIsAWSLocalIgnitionEndpoint(t *testing.T) {
+	testCases := []struct {
+		name     string
+		endpoint string
+		expected bool
+	}{
+		{
+			name:     "When the endpoint is a hypershift.local host, it should match",
+			endpoint: "ignition-server.apps.example.hypershift.local",
+			expected: true,
+		},
+		{
+			name:     "When the endpoint is a hypershift.local host with a port, it should match",
+			endpoint: "ignition-server.apps.example.hypershift.local:443",
+			expected: true,
+		},
+		{
+			name:     "When the endpoint is an https URL with a port and path, it should match",
+			endpoint: "https://ignition-server.apps.example.hypershift.local:443/ignition",
+			expected: true,
+		},
+		{
+			name:     "When the endpoint is an http URL with a path, it should match",
+			endpoint: "http://ignition-server.apps.example.hypershift.local/ignition",
+			expected: true,
+		},
+		{
+			name:     "When the endpoint uses upper case letters in the scheme and host, it should match",
+			endpoint: "HTTPS://Ignition-Server.Apps.Example.HYPERSHIFT.LOCAL",
+			expected: true,
+		},
+		{
+			name:     "When the endpoint host has a trailing dot, it should match",
+			endpoint: "ignition-server.apps.example.hypershift.local.",
+			expected: true,
+		},
+		{
+			name:     "When the endpoint host has a trailing dot and a port, it should match",
+			endpoint: "ignition-server.apps.example.hypershift.local.:443",
+			expected: true,
+		},
+		{
+			name:     "When the endpoint has surrounding whitespace, it should match",
+			endpoint: " ignition-server.apps.example.hypershift.local ",
+			expected: true,
+		},
+		{
+			name:     "When the endpoint is empty, it should not match",
+			endpoint: "",
+			expected: false,
+		},
+		{
+			name:     "When the endpoint is a public host, it should not match",
+			endpoint: "ignition-server-clusters-example.apps.management.example.com",
+			expected: false,
+		},
+		{
+			name:     "When the endpoint is only the zone name, it should not match",
+			endpoint: "hypershift.local",
+			expected: false,
+		},
+		{
+			name:     "When the endpoint is only the zone suffix with a leading dot, it should not match",
+			endpoint: ".hypershift.local",
+			expected: false,
+		},
+		{
+			name:     "When the zone name is the end of a longer label, it should not match",
+			endpoint: "ignition-server.apps.examplehypershift.local",
+			expected: false,
+		},
+		{
+			name:     "When the zone name is followed by another domain, it should not match",
+			endpoint: "ignition-server.apps.example.hypershift.local.example.com",
+			expected: false,
+		},
+		{
+			name:     "When the zone name is extended with more letters, it should not match",
+			endpoint: "ignition-server.apps.example.hypershift.localhost",
+			expected: false,
+		},
+		{
+			name:     "When the zone name only appears in the URL path, it should not match",
+			endpoint: "https://ignition-server.apps.management.example.com/ignition-server.apps.example.hypershift.local",
+			expected: false,
+		},
+		{
+			name:     "When the zone name only appears in the URL user info, it should not match",
+			endpoint: "https://ignition-server.apps.example.hypershift.local@ignition-server.apps.management.example.com",
+			expected: false,
+		},
+		{
+			name:     "When the endpoint uses a scheme other than http or https, it should not match",
+			endpoint: "ftp://ignition-server.apps.example.hypershift.local",
+			expected: false,
+		},
+		{
+			name:     "When the endpoint is an IPv6 address with a port, it should not match",
+			endpoint: "[fd00::1]:443",
+			expected: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(isAWSLocalIgnitionEndpoint(tc.endpoint)).To(Equal(tc.expected))
 		})
 	}
 }
