@@ -63,6 +63,7 @@ const (
 
 type KarpenterIgnitionReconciler struct {
 	ManagementClient        client.Client
+	ManagementAPIReader     client.Reader
 	GuestClient             client.Client
 	NodeClassGVK            schema.GroupVersionKind
 	ReleaseProvider         releaseinfo.Provider
@@ -77,6 +78,7 @@ type KarpenterIgnitionReconciler struct {
 func (r *KarpenterIgnitionReconciler) SetupWithManager(mgr ctrl.Manager, managementCluster cluster.Cluster) error {
 	r.GuestClient = mgr.GetClient()
 	r.ManagementClient = managementCluster.GetClient()
+	r.ManagementAPIReader = managementCluster.GetAPIReader()
 	r.CreateOrUpdateProvider = upsert.New(false)
 
 	bldr := ctrl.NewControllerManagedBy(mgr).
@@ -412,25 +414,21 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 		}
 
 		// The config version annotation and status.version are written separately, so
-		// status.version lags when a status write fails after the annotation is recorded.
-		// The recorded target's token Secret stores the release version it was generated for.
-		// When that matches the current version, only status.version lags. Seed the current
-		// version so the token does not treat the recorded target's Secrets as outdated, even
-		// if management-side content has since changed the full hash. A genuine upgrade still
-		// differs from the recorded version. Without the rollout annotation, the token's
-		// migration path already skips cleanup of the recorded Secrets.
-		if currentRolloutConfig != "" && np.Status.Version != cg.Version() {
-			recordedTokenSecret := &corev1.Secret{}
-			recordedTokenSecretKey := client.ObjectKey{
-				Namespace: hcp.Namespace,
-				Name:      fmt.Sprintf("%s-%s-%s", nodepool.TokenSecretPrefix, np.Name, currentConfigVersion),
+		// status.version can disagree with the recorded target when a status write fails after
+		// the annotation is recorded. The recorded target's token Secret stores the release
+		// version it was generated for, so compare against that version when it is available.
+		// This keeps the recorded target's Secrets when only status.version lags, even if
+		// management-side content has since changed the full hash. It also detects a change
+		// back to the version in status.version, such as removing a version pin before the
+		// pinned version reached status. Without the rollout annotation, keep status.version:
+		// the token's migration path already skips cleanup of the recorded Secrets.
+		if currentRolloutConfig != "" {
+			recordedVersion, err := r.recordedTokenReleaseVersion(ctx, hcp.Namespace, np.Name, currentConfigVersion)
+			if err != nil {
+				return err
 			}
-			if err := r.ManagementClient.Get(ctx, recordedTokenSecretKey, recordedTokenSecret); err != nil {
-				if !apierrors.IsNotFound(err) {
-					return fmt.Errorf("failed to get recorded token secret: %w", err)
-				}
-			} else if string(recordedTokenSecret.Data[nodepool.TokenSecretReleaseVersionKey]) == cg.Version() {
-				np.Status.Version = cg.Version()
+			if recordedVersion != "" {
+				np.Status.Version = recordedVersion
 			}
 		}
 	}
@@ -457,8 +455,11 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 	versionChanged := cg.Version() != nodeClassVersion
 	rolloutConfigChanged := currentRolloutConfig != "" && currentRolloutConfig != cg.RolloutHashWithoutVersion()
 	shouldSeedAnnotation := currentRolloutConfig == "" && currentConfigVersion != ""
+	// Also record a new effective hash without a change relative to status.version, such as
+	// when a version pin is removed before the pinned version reached status.version.
+	effectiveHashChanged := currentConfigVersion != "" && hashToRecord != currentConfigVersion
 
-	if versionChanged || rolloutConfigChanged || shouldSeedAnnotation {
+	if versionChanged || rolloutConfigChanged || shouldSeedAnnotation || effectiveHashChanged {
 		if err := r.updateConfigVersionAnnotation(ctx, nodeClass.object, hashToRecord, cg.RolloutHashWithoutVersion()); err != nil {
 			return err
 		}
@@ -466,6 +467,29 @@ func (r *KarpenterIgnitionReconciler) reconcileNodeClassToken(
 	}
 
 	return nil
+}
+
+// recordedTokenReleaseVersion returns the release version stored in the token Secret of the
+// recorded config hash. It returns an empty string when the Secret or the version is missing.
+// A cached NotFound is confirmed with the uncached reader, because the guest cluster cache can
+// observe the recorded hash before the management cluster cache observes the token Secret.
+func (r *KarpenterIgnitionReconciler) recordedTokenReleaseVersion(ctx context.Context, namespace, nodePoolName, configHash string) (string, error) {
+	key := client.ObjectKey{
+		Namespace: namespace,
+		Name:      fmt.Sprintf("%s-%s-%s", nodepool.TokenSecretPrefix, nodePoolName, configHash),
+	}
+	tokenSecret := &corev1.Secret{}
+	err := r.ManagementClient.Get(ctx, key, tokenSecret)
+	if apierrors.IsNotFound(err) && r.ManagementAPIReader != nil {
+		err = r.ManagementAPIReader.Get(ctx, key, tokenSecret)
+	}
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to get recorded token secret %s: %w", key.Name, err)
+	}
+	return string(tokenSecret.Data[nodepool.TokenSecretReleaseVersionKey]), nil
 }
 
 func (r *KarpenterIgnitionReconciler) createInMemoryNodePool(
