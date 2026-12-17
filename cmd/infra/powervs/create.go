@@ -912,7 +912,7 @@ func (infra *Infra) setupVpc(ctx context.Context, logger logr.Logger, options *C
 func (infra *Infra) createVpc(ctx context.Context, logger logr.Logger, options *CreateInfraOptions, resourceGroupID string, v1 *vpcv1.VpcV1) (*vpcv1.VPC, error) {
 	var startTime time.Time
 	vpcName := fmt.Sprintf("%s-%s", options.InfraID, vpcNameSuffix)
-	vpc, err := validateVpc(ctx, vpcName, resourceGroupID, v1)
+	vpc, _ := validateVpc(ctx, vpcName, resourceGroupID, v1)
 
 	// if vpc already exist use it or proceed with creating a new one, no need to validate err
 	if vpc != nil && *vpc.Name == vpcName {
@@ -930,7 +930,7 @@ func (infra *Infra) createVpc(ctx context.Context, logger logr.Logger, options *
 	}
 
 	startTime = time.Now()
-	vpc, _, err = v1.CreateVPCWithContext(ctx, vpcOption)
+	vpc, _, err := v1.CreateVPCWithContext(ctx, vpcOption)
 	if err != nil {
 		return nil, err
 	}

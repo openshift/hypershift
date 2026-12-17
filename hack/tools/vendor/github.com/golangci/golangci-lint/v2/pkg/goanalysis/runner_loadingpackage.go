@@ -39,6 +39,8 @@ type loadingPackage struct {
 	dependents  int32 // number of depending on it packages
 	analyzeOnce sync.Once
 	decUseMutex sync.Mutex
+
+	factProducers *factProducers // index of the runner (see runner_facts.go)
 }
 
 func (lp *loadingPackage) analyzeRecursive(ctx context.Context, cancel context.CancelFunc, loadMode LoadMode, loadSem chan struct{}) {
@@ -91,6 +93,9 @@ func (lp *loadingPackage) analyze(ctx context.Context, cancel context.CancelFunc
 
 		return
 	}
+
+	// The dependents read the facts of this package after the end of its analysis (see runner_facts.go).
+	lp.factProducers.register(lp.pkg, lp.actions)
 
 	actsWg, ctxGroup := errgroup.WithContext(ctx)
 
@@ -296,10 +301,12 @@ func (lp *loadingPackage) loadWithFacts(loadMode LoadMode) error {
 		// Try load cached facts for it.
 
 		for _, act := range lp.actions {
-			if !act.loadCachedFacts() {
+			if !act.loadActionCachedFacts(false) {
 				// Cached facts loading failed: analyze later the action from source.
 				act.needAnalyzeSource = true
-				factsCacheDebugf("Loading of facts for already loaded %s failed, analyze it from source later", act)
+				if isFactsCacheDebug {
+					factsCacheDebugf("Loading of facts for already loaded %s failed, analyze it from source later", act)
+				}
 				act.markDepsForAnalyzingSource()
 			}
 		}
@@ -349,12 +356,14 @@ func (lp *loadingPackage) loadImportedPackageWithFacts(loadMode LoadMode) error 
 
 	needLoadFromSource := false
 	for _, act := range lp.actions {
-		if act.loadCachedFacts() {
+		if act.loadActionCachedFacts(false) {
 			continue
 		}
 
 		// Cached facts loading failed: analyze later the action from source.
-		factsCacheDebugf("Loading of facts for %s failed, analyze it from source later", act)
+		if isFactsCacheDebug {
+			factsCacheDebugf("Loading of facts for %s failed, analyze it from source later", act)
+		}
 		act.needAnalyzeSource = true // can't be set in parallel
 		needLoadFromSource = true
 
@@ -369,7 +378,36 @@ func (lp *loadingPackage) loadImportedPackageWithFacts(loadMode LoadMode) error 
 		if loadMode >= LoadModeTypesInfo {
 			pkg.Types = types.NewPackage(pkg.PkgPath, pkg.Name)
 		}
-		return lp.loadFromSource(loadMode)
+
+		if err := lp.loadFromSource(loadMode); err != nil {
+			return err
+		}
+
+		// As `pkg.Types` has been reassigned (pointer), the facts are related to discarded types.
+		// The fact references need to be updated to use the new types.
+		if loadMode >= LoadModeTypesInfo {
+			for _, act := range lp.actions {
+				// If the action needs an analysis from source, the existing types related to cache are not used.
+				if act.needAnalyzeSource {
+					continue
+				}
+
+				// Resets the current facts and reload them from cache with the updated types.
+				if act.loadActionCachedFacts(true) {
+					continue
+				}
+
+				// This should not happen because the facts has been already successfully loaded in the initial facts loading.
+				// But it can happen if the cache is corrupted.
+				if isFactsCacheDebug {
+					factsCacheDebugf("Reloading of facts for %s failed, analyze it from source later", act)
+				}
+				act.needAnalyzeSource = true
+				act.markDepsForAnalyzingSource()
+			}
+		}
+
+		return nil
 	}
 
 	return nil
@@ -399,6 +437,7 @@ func (lp *loadingPackage) decUse(canClearTypes bool) {
 		pass.ExportPackageFact = nil
 		act.pass = nil
 		act.Deps = nil
+		act.factDeps = nil
 		if act.Result != nil {
 			if isMemoryDebug {
 				debugf("%s: decUse: nilling act result of size %d bytes", act, sizeOfValueTreeBytes(act.Result))
@@ -417,6 +456,9 @@ func (lp *loadingPackage) decUse(canClearTypes bool) {
 	if dependents != 0 {
 		return
 	}
+
+	// The package and all its dependents are done: no action can read the facts of this package anymore.
+	lp.factProducers.unregister(lp.pkg)
 
 	if canClearTypes {
 		// canClearTypes is set to true if we can discard type
@@ -531,8 +573,8 @@ func sizeOfReflectValueTreeBytes(rv reflect.Value, visitedPtrs map[uintptr]struc
 		return sizeOfReflectValueTreeBytes(rv.Elem(), visitedPtrs)
 	case reflect.Struct:
 		ret := 0
-		for i := range rv.NumField() {
-			ret += sizeOfReflectValueTreeBytes(rv.Field(i), visitedPtrs)
+		for _, field := range rv.Fields() {
+			ret += sizeOfReflectValueTreeBytes(field, visitedPtrs)
 		}
 		return ret
 	case reflect.Slice, reflect.Array, reflect.Chan:
