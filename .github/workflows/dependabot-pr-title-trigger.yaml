@@ -1,9 +1,8 @@
 name: Prefix Dependabot PR Titles Trigger
 
 # GitHub blocks pull_request_target by default in public repositories, so this
-# unprivileged pull_request workflow only records that a Dependabot PR wants its
-# title prefixed. The privileged rename runs in dependabot-pr-title.yaml from
-# the default branch via workflow_run, and never checks out pull request code.
+# unprivileged workflow only signals that a bot-authored PR wants its title
+# prefixed; dependabot-pr-title.yaml renames via workflow_run, without code checkout.
 
 on:
   pull_request:
@@ -20,14 +19,19 @@ permissions: {}
 
 jobs:
   trigger:
+    # Bot logins with their immutable IDs; keep in sync with dependabot-pr-title-reusable.yaml.
     if: >-
       github.repository == 'openshift/hypershift' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.user.id == 49699333
+      (
+        (github.event.pull_request.user.login == 'dependabot[bot]' &&
+         github.event.pull_request.user.id == 49699333) ||
+        (github.event.pull_request.user.login == 'red-hat-konflux[bot]' &&
+         github.event.pull_request.user.id == 126015336)
+      )
     runs-on: arc-runner-set
     timeout-minutes: 5
     steps:
-      - name: Record the Dependabot pull request
+      - name: Record the bot pull request
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: echo "Dependabot PR ${PR_NUMBER} is ready for title prefixing"
+        run: echo "Bot PR ${PR_NUMBER} is ready for title prefixing"

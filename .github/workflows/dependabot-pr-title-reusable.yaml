@@ -25,6 +25,7 @@ jobs:
         run: |
           import json
           import os
+          import re
           import subprocess
           from urllib.parse import quote
 
@@ -35,20 +36,27 @@ jobs:
           endpoint = f"repos/{repo}/pulls?state=open&head={owner}:{branch}"
           pulls = json.loads(subprocess.check_output(["gh", "api", endpoint]))
 
-          # Another open pull request can share the head branch; only the
-          # official Dependabot one is eligible. Titles are metadata only, so a
-          # newer head commit does not make the current title stale.
+          allowed_bots = {
+              ("dependabot[bot]", 49699333),
+              ("red-hat-konflux[bot]", 126015336),
+          }
+
+          # Another open pull request can share the head branch; only a
+          # bot-authored one is eligible. Titles are metadata only, so a newer
+          # head commit does not make the current title stale.
           bot_pulls = [
               candidate
               for candidate in pulls
-              if candidate["user"]["login"] == "dependabot[bot]" and candidate["user"]["id"] == 49699333
+              if (candidate["user"]["login"], candidate["user"]["id"]) in allowed_bots
           ]
           if not bot_pulls:
               raise SystemExit(0)
 
           pull = bot_pulls[0]
           title = pull["title"]
-          if title.startswith("NO-JIRA:"):
+          # Skip titles that already lead with a Jira reference; a Konflux PR
+          # retitled with a real key must keep it, or the Jira link is severed.
+          if re.match(r"^(NO-JIRA|[A-Z][A-Z0-9]*-\d+):", title):
               raise SystemExit(0)
 
           patch_endpoint = f"repos/{repo}/pulls/{pull['number']}"
