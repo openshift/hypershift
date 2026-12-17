@@ -1,0 +1,23 @@
+apiVersion: hypershift.openshift.io/v1beta1
+kind: ControlPlaneComponentList
+items:
+- metadata:
+    name: kube-apiserver
+    namespace: clusters-example
+  status:
+    version: 4.21.0
+    conditions:
+    - type: Available
+      status: 'True'
+    - type: RolloutComplete
+      status: 'True'
+- metadata:
+    name: openshift-apiserver
+    namespace: clusters-example
+  status:
+    version: 4.21.0
+    conditions:
+    - type: Available
+      status: 'True'
+    - type: RolloutComplete
+      status: 'True'

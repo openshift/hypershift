@@ -1,0 +1,35 @@
+action: Create
+body:
+  apiVersion: hypershift.openshift.io/v1beta1
+  kind: ControlPlaneComponent
+  metadata:
+    name: ingress-operator
+    namespace: clusters-example
+  spec: {}
+  status:
+    conditions:
+    - message: the server could not find the requested resource (get deployments.apps
+        ingress-operator)
+      reason: NotFound
+      status: "False"
+      type: Available
+    - message: 'failed to get cluster-signer-ca secret: the server could not find
+        the requested resource (get secrets cluster-signer-ca)'
+      reason: ReconciliationError
+      status: "False"
+      type: RolloutComplete
+    resources:
+    - group: monitoring.coreos.com
+      kind: PodMonitor
+      name: ingress-operator
+    - group: ""
+      kind: Secret
+      name: ingress-operator-service-account-kubeconfig
+controllerInstanceName: ingress-operator
+generateName: ""
+name: ingress-operator
+namespace: clusters-example
+resourceType:
+  Group: hypershift.openshift.io
+  Resource: controlplanecomponents
+  Version: v1beta1

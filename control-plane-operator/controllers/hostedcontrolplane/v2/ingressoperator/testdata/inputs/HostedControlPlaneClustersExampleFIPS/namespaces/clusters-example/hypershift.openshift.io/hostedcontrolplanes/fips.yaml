@@ -1,0 +1,10 @@
+apiVersion: hypershift.openshift.io/v1beta1
+kind: HostedControlPlane
+metadata:
+  name: fips
+  namespace: clusters-example
+  uid: hcp-uid
+spec:
+  platform:
+    type: None
+  fips: true

@@ -1,0 +1,10 @@
+apiVersion: hypershift.openshift.io/v1beta1
+kind: HostedControlPlane
+metadata:
+  name: cluster-id
+  namespace: clusters-example
+  uid: hcp-uid
+spec:
+  platform:
+    type: None
+  clusterID: c9243e86-8ab5-48c4-a780-733b216864d1

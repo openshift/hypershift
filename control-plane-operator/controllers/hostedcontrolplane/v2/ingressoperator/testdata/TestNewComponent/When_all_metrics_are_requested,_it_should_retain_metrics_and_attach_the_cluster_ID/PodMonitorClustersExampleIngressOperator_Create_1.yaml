@@ -1,0 +1,46 @@
+action: Create
+body:
+  apiVersion: monitoring.coreos.com/v1
+  kind: PodMonitor
+  metadata:
+    annotations:
+      hypershift.openshift.io/desired-state-hash: c6edbacf2c2889f6a90480576a57df754fbd5c926b175c2dbe204bf501508b42
+    name: ingress-operator
+    namespace: clusters-example
+    ownerReferences:
+    - apiVersion: hypershift.openshift.io/v1beta1
+      blockOwnerDeletion: true
+      controller: true
+      kind: HostedControlPlane
+      name: cluster-id
+      uid: hcp-uid
+  spec:
+    namespaceSelector:
+      matchNames:
+      - clusters-example
+    podMetricsEndpoints:
+    - bearerTokenSecret:
+        key: ""
+      interval: 60s
+      metricRelabelings:
+      - action: replace
+        replacement: c9243e86-8ab5-48c4-a780-733b216864d1
+        targetLabel: _id
+      path: /metrics
+      port: metrics
+      relabelings:
+      - action: replace
+        replacement: c9243e86-8ab5-48c4-a780-733b216864d1
+        targetLabel: _id
+      scheme: http
+    selector:
+      matchLabels:
+        name: ingress-operator
+controllerInstanceName: ingress-operator
+generateName: ""
+name: ingress-operator
+namespace: clusters-example
+resourceType:
+  Group: monitoring.coreos.com
+  Resource: podmonitors
+  Version: v1

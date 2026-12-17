@@ -1,0 +1,13 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingress-operator
+  namespace: clusters-example
+  resourceVersion: '7'
+spec:
+  replicas: 1
+  template:
+    spec:
+      containers:
+      - name: ingress-operator
+        image: quay.io/openshift/origin-cluster-ingress-operator:4.20

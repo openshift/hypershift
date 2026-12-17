@@ -1,0 +1,3 @@
+apiVersion: hypershift.openshift.io/v1beta1
+kind: ControlPlaneComponentList
+items: not-a-list
