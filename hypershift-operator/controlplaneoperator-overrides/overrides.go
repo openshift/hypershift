@@ -22,6 +22,7 @@ type CPOOverrides struct {
 type CPOPlatforms struct {
 	AWS   *CPOPlatformOverrides `yaml:"aws,omitempty"`
 	Azure *CPOPlatformOverrides `yaml:"azure,omitempty"`
+	GCP   *CPOPlatformOverrides `yaml:"gcp,omitempty"`
 }
 
 type CPOPlatformOverrides struct {
@@ -126,6 +127,10 @@ func overrideTestReleases(platform string, o *CPOOverrides) (string, string) {
 		if o.Platforms.Azure != nil && o.Platforms.Azure.Testing != nil {
 			return o.Platforms.Azure.Testing.Latest, o.Platforms.Azure.Testing.Previous
 		}
+	case "gcp":
+		if o.Platforms.GCP != nil && o.Platforms.GCP.Testing != nil {
+			return o.Platforms.GCP.Testing.Latest, o.Platforms.GCP.Testing.Previous
+		}
 	}
 	return "", ""
 }
@@ -139,6 +144,10 @@ func shouldRunOverrideTests(platform string, o *CPOOverrides) bool {
 	case "azure":
 		if o.Platforms.Azure != nil && o.Platforms.Azure.Testing != nil {
 			return o.Platforms.Azure.Testing.RunTests
+		}
+	case "gcp":
+		if o.Platforms.GCP != nil && o.Platforms.GCP.Testing != nil {
+			return o.Platforms.GCP.Testing.RunTests
 		}
 	}
 	return false
@@ -157,7 +166,7 @@ func loadOverrides(yamlContent []byte) (*CPOOverrides, error) {
 	if err := yaml.Unmarshal(yamlContent, result); err != nil {
 		return nil, err
 	}
-	for _, platform := range []*CPOPlatformOverrides{result.Platforms.AWS, result.Platforms.Azure} {
+	for _, platform := range []*CPOPlatformOverrides{result.Platforms.AWS, result.Platforms.Azure, result.Platforms.GCP} {
 		if platform == nil {
 			continue
 		}
@@ -186,6 +195,9 @@ func getOverridesByPlatform(o *CPOOverrides) map[string][]CPOOverride {
 	}
 	if o.Platforms.Azure != nil {
 		result["azure"] = o.Platforms.Azure.Overrides
+	}
+	if o.Platforms.GCP != nil {
+		result["gcp"] = o.Platforms.GCP.Overrides
 	}
 	return result
 }

@@ -20,6 +20,44 @@ GH_REPO="${2:-openshift/hypershift}"
 echo "=== Validating CPO override images for PR #${PR} ==="
 echo ""
 
+OVERRIDES_PATH="hypershift-operator/controlplaneoperator-overrides/assets/overrides.yaml"
+
+# override_entries_unchanged succeeds only when it can show that the PR's
+# overrides.yaml holds the same override entries as at the merge base, so the PR
+# cannot change which CPO image the operator selects. It loads both versions with
+# hack/compare-cpo-overrides, which decodes them strictly with the operator's
+# types and compares each platform's ordered entries; comments, formatting and
+# testing blocks are ignored. Any failure (API, missing Go, decode error) returns
+# non-zero, so the full contract check below still runs.
+override_entries_unchanged() {
+  local base_sha head_sha merge_base tmp rc
+  base_sha=$(gh pr view "$PR" --repo "$GH_REPO" --json baseRefOid -q .baseRefOid) || return 1
+  head_sha=$(gh pr view "$PR" --repo "$GH_REPO" --json headRefOid -q .headRefOid) || return 1
+  merge_base=$(gh api "repos/${GH_REPO}/compare/${base_sha}...${head_sha}" -q .merge_base_commit.sha) || return 1
+  [[ -n "$merge_base" ]] || return 1
+  tmp=$(mktemp -d)
+  rc=1
+  if gh api -H "Accept: application/vnd.github.raw" \
+       "repos/${GH_REPO}/contents/${OVERRIDES_PATH}?ref=${merge_base}" >"$tmp/base.yaml" &&
+     gh api -H "Accept: application/vnd.github.raw" \
+       "repos/${GH_REPO}/contents/${OVERRIDES_PATH}?ref=${head_sha}" >"$tmp/head.yaml"; then
+    echo "  Comparing ${OVERRIDES_PATH} at merge base ${merge_base:0:12} and head ${head_sha:0:12}"
+    (cd "$REPO_ROOT" && go run ./hack/compare-cpo-overrides "$tmp/base.yaml" "$tmp/head.yaml") && rc=0
+  fi
+  rm -rf "$tmp"
+  return $rc
+}
+
+# Step 0: Skip the contract when no override entry changed
+echo "--- Step 0: Comparing override entries with the merge base ---"
+if override_entries_unchanged; then
+  echo ""
+  echo "No override entry was added, changed, removed or reordered; no images to validate."
+  exit 0
+fi
+echo "  Override entries changed (or could not be compared); validating the contract."
+echo ""
+
 # Step 1: Parse PR description for the contract
 echo "--- Step 1: Parsing PR description ---"
 BODY=$(gh pr view "$PR" --repo "$GH_REPO" --json body -q .body | tr -d '\r')
