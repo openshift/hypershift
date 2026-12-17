@@ -89,6 +89,10 @@ func (a *AWSPlatformConfig) DefaultBaseDomain() string {
 //   - upgrade:           starts on n1Image, upgraded to releaseImage.
 //   - karpenter:         AutoNode/Karpenter node provisioning.
 //   - karpenter-upgrade: karpenter, starting on n1Image.
+//   - registry-overrides: public, trusting the CA of the mirror the CI job set
+//     up for the HyperShift operator --registry-overrides; requires
+//     E2E_REGISTRY_OVERRIDES.
+//   - registry-overrides-upgrade: registry-overrides starting on n1Image.
 //
 // Environment inputs:
 //   - EXTRA_ARGS:                       whitespace-split, appended to every variant.
@@ -266,6 +270,33 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 				"--public-only",
 				"--additional-trust-bundle="+filepath.Join(a.sharedDir, "mirror-registry-ca.pem"),
 				"--image-content-sources="+filepath.Join(a.sharedDir, "mirror-registry-ics.yaml"),
+			),
+		},
+		{
+			// Created after the CI job deployed the registry overrides mirror
+			// and installed the HyperShift operator with --registry-overrides.
+			// The workers pull the HCCO image from that mirror, so the guest
+			// trusts the CA the job wrote to SHARED_DIR. The tests read the
+			// configured overrides from E2E_REGISTRY_OVERRIDES.
+			Variant:     "registry-overrides",
+			RequiredEnv: []string{"E2E_REGISTRY_OVERRIDES"},
+			DestroyArgs: destroyArgs,
+			CreateArgs: clusterArgs(append(slices.Clone(publicArgs),
+				"--additional-trust-bundle="+filepath.Join(a.sharedDir, "mirror-registry-ho-ca.crt"),
+			)...),
+		},
+		{
+			// registry-overrides, starting on n1Image to be upgraded to
+			// releaseImage under the overrides (the job mirrors both). Like
+			// upgrade, it has no TechPreviewNoUpgrade feature set, which would
+			// block the upgrade.
+			Variant:      "registry-overrides-upgrade",
+			RequiredEnv:  []string{"E2E_REGISTRY_OVERRIDES"},
+			DestroyArgs:  destroyArgs,
+			ReleaseImage: n1Image,
+			CreateArgs: clusterArgs(
+				"--public-only",
+				"--additional-trust-bundle="+filepath.Join(a.sharedDir, "mirror-registry-ho-ca.crt"),
 			),
 		},
 		// Etcd sharding can only be configured at creation time, so it needs a

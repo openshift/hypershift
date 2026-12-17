@@ -277,4 +277,10 @@ func init() {
 		"Management cluster MetalLB pool expected to allocate the KAS LoadBalancer address. Defaults to deterministic-kas-ip.",
 		false,
 	)
+	// Registry overrides test environment variables
+	RegisterEnvVar(
+		"E2E_REGISTRY_OVERRIDES",
+		"The --registry-overrides value (source=mirror pairs, comma-separated) the job configured on the HyperShift operator before creating the hosted clusters. The registry overrides tests skip when it is unset or empty.",
+		false,
+	)
 }
