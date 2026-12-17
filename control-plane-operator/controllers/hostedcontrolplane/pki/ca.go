@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/openshift/hypershift/support/certs"
 	"github.com/openshift/hypershift/support/config"
@@ -15,6 +17,7 @@ import (
 	"github.com/openshift/library-go/pkg/crypto"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -26,21 +29,72 @@ func reconcileSelfSignedCA(secret *corev1.Secret, ownerRef config.OwnerRef, cn, 
 	return certs.ReconcileSelfSignedCA(secret, cn, ou)
 }
 
+// reconcileAggregateCA writes a CA bundle built from the ca.crt entry of every
+// source. Each source is parsed on its own, so a source without a trailing
+// newline cannot corrupt the PEM boundary with the next one. Certificates are
+// deduplicated by their exact DER bytes, keeping the first appearance, and
+// re-encoded as one PEM block each in source order. Non-CA and expired
+// certificates are kept because the bundle distributes trust as configured.
+// Certificate data that cannot be parsed is left out with a warning naming its
+// source. If no certificate remains, an error is returned and the ConfigMap is
+// left as is.
 func reconcileAggregateCA(configMap *corev1.ConfigMap, ownerRef config.OwnerRef, sources ...*corev1.Secret) error {
-	ownerRef.ApplyTo(configMap)
-	combined := &bytes.Buffer{}
-	for _, src := range sources {
-		caBytes := src.Data[certs.CASignerCertMapKey]
-		_, err := fmt.Fprintf(combined, "%s", string(caBytes))
-		if err != nil {
-			return err
-		}
+	parsed, unparsed := parseCASecrets(sources)
+	parsed = deduplicateCerts(parsed)
+	if len(parsed) == 0 {
+		return fmt.Errorf("refusing to write empty CA bundle to ConfigMap %s/%s: no source contains a parseable certificate [%s]",
+			configMap.Namespace, configMap.Name, strings.Join(unparsed, ", "))
 	}
+	if len(unparsed) > 0 {
+		klog.Warningf("CA bundle ConfigMap %s/%s: leaving out certificate data that could not be parsed: %s",
+			configMap.Namespace, configMap.Name, strings.Join(unparsed, ", "))
+	}
+	caBytes, err := crypto.EncodeCertificates(parsed...)
+	if err != nil {
+		return fmt.Errorf("failed to encode CA bundle for ConfigMap %s/%s: %w", configMap.Namespace, configMap.Name, err)
+	}
+
+	ownerRef.ApplyTo(configMap)
 	if configMap.Data == nil {
 		configMap.Data = map[string]string{}
 	}
-	configMap.Data[certs.CASignerCertMapKey] = combined.String()
+	configMap.Data[certs.CASignerCertMapKey] = string(caBytes)
 	return nil
+}
+
+// parseCASecrets parses the ca.crt entry of each source on its own and returns
+// the certificates in source order, duplicates included. The second result
+// describes every source whose certificate data could not be fully parsed,
+// identifying it by namespace/name or, for an unnamed source, by its 1-based
+// position.
+func parseCASecrets(sources []*corev1.Secret) ([]*x509.Certificate, []string) {
+	var parsed []*x509.Certificate
+	var unparsed []string
+	for i, src := range sources {
+		identity := fmt.Sprintf("source %d", i+1)
+		var data []byte
+		if src != nil {
+			data = src.Data[certs.CASignerCertMapKey]
+			if src.Name != "" {
+				identity = src.Namespace + "/" + src.Name
+			}
+		}
+
+		fromSource := parsePEMCertificates(data)
+		if len(fromSource) == 0 {
+			unparsed = append(unparsed, identity+": no parseable certificate")
+			continue
+		}
+		// Count BEGIN markers rather than decoded blocks so certificates lost to
+		// PEM framing errors, such as a missing newline inside the source, are
+		// reported too.
+		blocks := bytes.Count(data, []byte("-----BEGIN CERTIFICATE-----"))
+		if dropped := blocks - len(fromSource); dropped > 0 {
+			unparsed = append(unparsed, fmt.Sprintf("%s: %d of %d certificates could not be parsed", identity, dropped, blocks))
+		}
+		parsed = append(parsed, fromSource...)
+	}
+	return parsed, unparsed
 }
 
 func ReconcileAggregatorClientSigner(secret *corev1.Secret, ownerRef config.OwnerRef) error {
@@ -76,33 +130,34 @@ func ReconcileAggregatorClientCA(cm *corev1.ConfigMap, ownerRef config.OwnerRef,
 }
 
 func ReconcileTotalClientCA(cm *corev1.ConfigMap, ownerRef config.OwnerRef, additional []*corev1.ConfigMap, signers ...*corev1.Secret) error {
-	// nil map read is safe; reconcileAggregateCA initializes cm.Data below
+	// nil map read is safe; cm.Data is initialized below before it is written
 	previousBundle := cm.Data[certs.CASignerCertMapKey]
 	previousDirectIdentities, hasPreviousDirectIdentities := "", false
 	if cm.Annotations != nil {
 		previousDirectIdentities, hasPreviousDirectIdentities = cm.Annotations[totalClientCADirectCertsAnnotation]
 	}
 
-	if err := reconcileAggregateCA(cm, ownerRef, signers...); err != nil {
-		return err
-	}
-	combined := &bytes.Buffer{}
-	if _, err := combined.WriteString(cm.Data[certs.CASignerCertMapKey]); err != nil {
-		return err
+	// Parse every signer and additional source on its own, so a source without
+	// a trailing newline cannot hide certificates of the source that follows.
+	directCerts, unparsedSigners := parseCASecrets(signers)
+	if len(unparsedSigners) > 0 {
+		klog.Warningf("client CA bundle ConfigMap %s/%s: leaving out signer certificate data that could not be parsed: %s",
+			cm.Namespace, cm.Name, strings.Join(unparsedSigners, ", "))
 	}
 	additionalCerts := make([]*x509.Certificate, 0)
 	for _, add := range additional {
 		caData := add.Data[certs.OCPCASignerCertMapKey]
 		if len(caData) == 0 {
 			klog.Warningf("additional ConfigMap %s/%s has empty %s key", add.Namespace, add.Name, certs.OCPCASignerCertMapKey)
+			continue
 		}
-		if _, err := combined.WriteString(caData); err != nil {
-			return err
+		fromSource := parsePEMCertificates([]byte(caData))
+		if len(fromSource) == 0 {
+			klog.Warningf("additional ConfigMap %s/%s key %s contains no parseable certificate", add.Namespace, add.Name, certs.OCPCASignerCertMapKey)
 		}
-		additionalCerts = append(additionalCerts, parsePEMCertificates([]byte(caData))...)
+		additionalCerts = append(additionalCerts, fromSource...)
 	}
 
-	directCerts := parsePEMCertificates([]byte(cm.Data[certs.CASignerCertMapKey]))
 	previousDirectCerts := previousDirectCertificates(
 		parsePEMCertificates([]byte(previousBundle)),
 		directCerts,
@@ -115,8 +170,7 @@ func ReconcileTotalClientCA(cm *corev1.ConfigMap, ownerRef config.OwnerRef, addi
 	// provenance identifies them as direct CPO signer certificates. This
 	// prevents client certificate breakage when a direct CA rotates while
 	// allowing the authoritative additional source to revoke its own CAs.
-	allCerts := parsePEMCertificates(combined.Bytes())
-	allCerts = append(allCerts, previousDirectCerts...)
+	allCerts := slices.Concat(directCerts, additionalCerts, previousDirectCerts)
 
 	allCerts = crypto.FilterExpiredCerts(allCerts...)
 	allCerts = deduplicateCerts(allCerts)
@@ -134,6 +188,10 @@ func ReconcileTotalClientCA(cm *corev1.ConfigMap, ownerRef config.OwnerRef, addi
 	caBytes, err := crypto.EncodeCertificates(allCerts...)
 	if err != nil {
 		return fmt.Errorf("failed to encode CA bundle: %w", err)
+	}
+	ownerRef.ApplyTo(cm)
+	if cm.Data == nil {
+		cm.Data = map[string]string{}
 	}
 	cm.Data[certs.CASignerCertMapKey] = string(caBytes)
 
@@ -180,6 +238,11 @@ func ReconcileRootCAConfigMap(cm *corev1.ConfigMap, ownerRef config.OwnerRef, ro
 	sources := []*corev1.Secret{rootCA}
 	if observedDefaultIngressCert != nil {
 		sources = append(sources, &corev1.Secret{
+			// Carry the ConfigMap identity so warnings name the source.
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: observedDefaultIngressCert.Namespace,
+				Name:      observedDefaultIngressCert.Name,
+			},
 			Data: map[string][]byte{
 				certs.CASignerCertMapKey: []byte(observedDefaultIngressCert.Data[certs.CASignerCertMapKey]),
 			},

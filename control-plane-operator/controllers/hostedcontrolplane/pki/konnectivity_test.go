@@ -118,11 +118,34 @@ func TestKonnectivitySeparateSigners(t *testing.T) {
 		g.Expect(err).ToNot(HaveOccurred())
 
 		bundle := cm.Data[certs.CASignerCertMapKey]
+		var want []byte
 		for _, signer := range []*corev1.Secret{legacySigner, serverServingSigner, clusterServingSigner, serverAuthSigner, clientAuthSigner} {
 			ca := signer.Data[certs.CASignerCertMapKey]
 			_, err := certs.PemToCertificate(ca)
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(bundle).To(ContainSubstring(string(ca)))
+			want = append(want, ca...)
 		}
+		g.Expect(bundle).To(Equal(string(want)), "bundle should equal the signer certificates in argument order")
+		requireCleanPEMBundle(t, bundle, 5)
+	})
+
+	t.Run("When a signer lacks a trailing newline, it should still emit all five signers in order", func(t *testing.T) {
+		g := NewWithT(t)
+		trimmedSigner := serverServingSigner.DeepCopy()
+		trimmedSigner.Data[certs.CASignerCertMapKey] = withoutTrailingNewline(trimmedSigner.Data[certs.CASignerCertMapKey])
+		cm := &corev1.ConfigMap{}
+
+		err := ReconcileKonnectivityConfigMap(cm, ownerRef,
+			legacySigner, trimmedSigner, clusterServingSigner, serverAuthSigner, clientAuthSigner)
+		g.Expect(err).ToNot(HaveOccurred())
+
+		var want []byte
+		for _, signer := range []*corev1.Secret{legacySigner, serverServingSigner, clusterServingSigner, serverAuthSigner, clientAuthSigner} {
+			want = append(want, signer.Data[certs.CASignerCertMapKey]...)
+		}
+		bundle := cm.Data[certs.CASignerCertMapKey]
+		g.Expect(bundle).To(Equal(string(want)), "bundle should contain each signer as its own PEM block in argument order")
+		requireCleanPEMBundle(t, bundle, 5)
 	})
 }
