@@ -15,6 +15,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/config"
+	"github.com/openshift/hypershift/support/gcputil"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -359,9 +360,18 @@ func (m *FirewallManager) waitOp(ctx context.Context, client firewallClient, op 
 
 // Delete removes the managed firewall rule, verifying ownership first. A missing
 // rule is success. An ownership conflict (a same-named rule without our marker)
-// is a terminal skip: it is logged and returns nil so the caller can finish
+// is a terminal skip: it is logged and treated as done so the caller can finish
 // deletion, since retrying can never change the rule's ownership. Any other
 // failure returns an error so the caller retains the finalizer and retries.
+//
+// When the customer's GCP identity is permanently unavailable (the WIF token
+// exchange fails, or the project is deleted or suspended), deletion is also a
+// terminal skip: a WARNING naming the rule that may remain in the customer
+// project is logged, and nil is returned so finalization is not wedged. The
+// classification is made once, at the boundary around the customer-API
+// workflow (deleteRule), rather than at each API call: client construction
+// performs no token exchange (it is lazy, per-request), so an exchange failure
+// always surfaces from the workflow's first API call.
 //
 // skipOnWIFUnavailableReason lets the caller allow deletion to proceed even
 // though WIF credentials are unavailable (and the rule's existence therefore
@@ -393,6 +403,22 @@ func (m *FirewallManager) Delete(ctx context.Context, skipOnWIFUnavailableReason
 		return fmt.Errorf("cannot delete firewall rule: %w", err)
 	}
 
+	if err := m.deleteRule(ctx, client, name); err != nil {
+		if reason := gcputil.CustomerIdentityGoneReason(err); reason != "" {
+			m.identityGoneSkip(name, reason)
+			return nil //nolint:nilerr // terminal identity failure; retrying cannot succeed
+		}
+		return err
+	}
+	return nil
+}
+
+// deleteRule drives the customer-API workflow that removes the managed rule:
+// get it, verify ownership and VPC compatibility, delete it, wait for the
+// operation, and confirm it is gone. Terminal-but-not-identity states (rule
+// already gone, ownership conflict, incompatible VPC) are logged and return
+// nil; everything else is an error for Delete to classify.
+func (m *FirewallManager) deleteRule(ctx context.Context, client firewallClient, name string) error {
 	getCtx, cancel := context.WithTimeout(ctx, gcpAPITimeout)
 	existing, err := client.GetFirewall(getCtx, m.projectID, name)
 	cancel()
@@ -471,6 +497,14 @@ func (m *FirewallManager) Delete(ctx context.Context, skipOnWIFUnavailableReason
 	}
 	m.logger.Info("Deleted managed worker firewall rule", "name", name)
 	return nil
+}
+
+// identityGoneSkip logs a WARNING for a terminal customer identity failure:
+// the managed rule may remain in the customer project. The reason is the
+// stable string from gcputil.CustomerIdentityGoneReason — not the raw
+// provider error — so the log is a durable record of which classifier fired.
+func (m *FirewallManager) identityGoneSkip(name, reason string) {
+	m.logger.Info(fmt.Sprintf("WARNING: skipped deleting managed worker firewall rule %q in project %s because %s; the rule may remain in the project", name, m.projectID, reason))
 }
 
 // Condition renders the Result as a GCPFirewallRulesReady condition observing
