@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/api/util/ipnet"
 	"github.com/openshift/hypershift/support/awsapi"
 	"github.com/openshift/hypershift/support/globalconfig"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -2883,4 +2885,158 @@ func TestIsAWSThrottleError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAWSEndpointServiceReconciler_ReconcileEndpointStatus(t *testing.T) {
+	testCases := []struct {
+		name                  string
+		result                ctrl.Result
+		reconcileErr          error
+		expectedRequeueAfter  time.Duration
+		expectErr             bool
+		expectedStatus        metav1.ConditionStatus
+		expectedReason        string
+		expectedMessageSubstr string
+	}{
+		{
+			name:                  "When reconcile requests a requeue because VPC endpoint has no DNS entries yet, it should set AWSEndpointAvailable=False and preserve the requeue",
+			result:                ctrl.Result{RequeueAfter: endpointNotReadyRequeueDelay},
+			expectedRequeueAfter:  endpointNotReadyRequeueDelay,
+			expectedStatus:        metav1.ConditionFalse,
+			expectedReason:        hyperv1.AWSErrorReason,
+			expectedMessageSubstr: "VPC endpoint has no DNS entries yet",
+		},
+		{
+			name:                 "When reconcile succeeds with zero result, it should set AWSEndpointAvailable=True and requeue after 5m",
+			result:               ctrl.Result{},
+			expectedRequeueAfter: 5 * time.Minute,
+			expectedStatus:       metav1.ConditionTrue,
+			expectedReason:       hyperv1.AWSSuccessReason,
+		},
+		{
+			name:                  "When reconcile returns an error, it should set AWSEndpointAvailable=False and return the error",
+			reconcileErr:          errors.New("ec2 failure"),
+			expectErr:             true,
+			expectedStatus:        metav1.ConditionFalse,
+			expectedReason:        hyperv1.AWSErrorReason,
+			expectedMessageSubstr: "ec2 failure",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			scheme := runtime.NewScheme()
+			g.Expect(hyperv1.AddToScheme(scheme)).To(Succeed())
+
+			awsEndpointSvc := &hyperv1.AWSEndpointService{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "private-router",
+					Namespace: "clusters-test",
+				},
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(awsEndpointSvc).
+				WithStatusSubresource(awsEndpointSvc).
+				Build()
+
+			reconciler := &AWSEndpointServiceReconciler{Client: fakeClient}
+			oldStatus := awsEndpointSvc.Status.DeepCopy()
+			log := ctrl.Log.WithName("test")
+
+			res, err := reconciler.reconcileEndpointStatus(t.Context(), log, awsEndpointSvc, oldStatus, tc.result, tc.reconcileErr)
+			if tc.expectErr {
+				g.Expect(err).To(HaveOccurred())
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+			}
+			g.Expect(res.RequeueAfter).To(Equal(tc.expectedRequeueAfter))
+
+			updated := &hyperv1.AWSEndpointService{}
+			g.Expect(fakeClient.Get(t.Context(), types.NamespacedName{
+				Name:      awsEndpointSvc.Name,
+				Namespace: awsEndpointSvc.Namespace,
+			}, updated)).To(Succeed())
+
+			cond := meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.AWSEndpointAvailable))
+			g.Expect(cond).ToNot(BeNil())
+			g.Expect(cond.Status).To(Equal(tc.expectedStatus))
+			g.Expect(cond.Reason).To(Equal(tc.expectedReason))
+			if tc.expectedMessageSubstr != "" {
+				g.Expect(cond.Message).To(ContainSubstring(tc.expectedMessageSubstr))
+			}
+		})
+	}
+}
+
+func TestAWSEndpointServiceReconciler_ReconcileAWSEndpointService(t *testing.T) {
+	t.Run("When VPC endpoint has no DNS entries yet, it should requeue after endpointNotReadyRequeueDelay without creating Route53 records", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+		mockCtrl := gomock.NewController(t)
+		mockEC2 := awsapi.NewMockEC2API(mockCtrl)
+		mockRoute53 := awsapi.NewMockROUTE53API(mockCtrl)
+
+		mockEC2.EXPECT().DescribeSecurityGroups(gomock.Any(), gomock.Any()).Return(&ec2v2.DescribeSecurityGroupsOutput{
+			SecurityGroups: []ec2types.SecurityGroup{{
+				GroupId: aws.String("sg-test"),
+			}},
+		}, nil)
+		mockEC2.EXPECT().AuthorizeSecurityGroupIngress(gomock.Any(), gomock.Any()).Return(&ec2v2.AuthorizeSecurityGroupIngressOutput{}, nil)
+		mockEC2.EXPECT().DescribeVpcEndpoints(gomock.Any(), gomock.Any()).Return(&ec2v2.DescribeVpcEndpointsOutput{
+			VpcEndpoints: []ec2types.VpcEndpoint{{
+				VpcEndpointId: aws.String("vpce-provisioning"),
+				ServiceName:   aws.String("com.amazonaws.vpce.us-east-1.vpce-svc-test"),
+				SubnetIds:     []string{"subnet-1"},
+				Groups:        []ec2types.SecurityGroupIdentifier{{GroupId: aws.String("sg-test")}},
+				State:         ec2types.StatePending,
+				DnsEntries:    nil,
+			}},
+		}, nil)
+
+		awsEndpointSvc := &hyperv1.AWSEndpointService{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "private-router",
+				Namespace: "clusters-test",
+			},
+			Spec: hyperv1.AWSEndpointServiceSpec{
+				SubnetIDs: []string{"subnet-1"},
+			},
+			Status: hyperv1.AWSEndpointServiceStatus{
+				EndpointServiceName: "com.amazonaws.vpce.us-east-1.vpce-svc-test",
+				SecurityGroupID:     "sg-test",
+				EndpointID:          "vpce-provisioning",
+			},
+		}
+		hcp := &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-hcp",
+				Namespace: "clusters-test",
+			},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				InfraID: "infra-test",
+				Networking: hyperv1.ClusterNetworking{
+					MachineNetwork: []hyperv1.MachineNetworkEntry{
+						{CIDR: *ipnet.MustParseCIDR("10.0.0.0/16")},
+					},
+				},
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+					AWS: &hyperv1.AWSPlatformSpec{
+						Region: "us-east-1",
+						CloudProviderConfig: &hyperv1.AWSCloudProviderConfig{
+							VPC:    "vpc-123",
+							Subnet: &hyperv1.AWSResourceReference{ID: aws.String("subnet-1")},
+						},
+					},
+				},
+			},
+		}
+
+		reconciler := &AWSEndpointServiceReconciler{}
+		ctx := ctrl.LoggerInto(t.Context(), ctrl.Log.WithName("test"))
+		res, err := reconciler.reconcileAWSEndpointService(ctx, awsEndpointSvc, hcp, mockEC2, mockRoute53)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(res.RequeueAfter).To(Equal(endpointNotReadyRequeueDelay))
+	})
 }
