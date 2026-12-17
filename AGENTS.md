@@ -80,18 +80,21 @@ See [docs/content/how-to/common/global-pull-secret.md](docs/content/how-to/commo
 
 ## Fleet-Wide Rollout Impact
 
-Compare the effective bootstrap rollout hash and the Cluster API machine
-template reference for existing NodePools with unchanged specs. Start with
-[NodePool config](hypershift-operator/controllers/nodepool/config.go),
+For existing NodePools with unchanged specs, compare
+`RolloutHashWithoutVersion()` for config-only changes, `RolloutHash()` for
+versioned rollout targets, and the Cluster API machine template reference.
+Start with [NodePool config](hypershift-operator/controllers/nodepool/config.go),
 [IgnitionPayload hashing](hypershift-operator/controllers/ignitionpayload/hash.go),
 and [CAPI reconciliation](hypershift-operator/controllers/nodepool/capi.go).
-An Ignition payload refresh for new nodes can leave the rollout hash unchanged.
-A machine template change can trigger replacement even when the bootstrap hash
-stays stable.
+An Ignition payload refresh for new nodes can leave both rollout hashes unchanged.
+A machine template change can trigger replacement even when both hashes stay stable.
 
 Check the first reconcile after an HO or payload update, including at the same
 HostedCluster and NodePool release versions after an HO update. A new default,
 image source, or hash formula can change rollout inputs across every existing
 pool that uses the affected path. Identify whether the result is replacement,
 an in-place update, or a change limited to future nodes. If the change affects
-the NodePool config hash, the PR **must** pass `e2e-aws-upgrade-hypershift-operator`.
+`RolloutHashWithoutVersion()` or `RolloutHash()`, the PR **must** pass
+`e2e-aws-upgrade-hypershift-operator`. Changes limited to `Hash()` or
+`HashWithoutVersion()` are exempt from this requirement when both rollout
+hashes stay unchanged.
