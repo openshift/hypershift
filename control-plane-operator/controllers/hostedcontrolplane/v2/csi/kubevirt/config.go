@@ -82,7 +82,9 @@ func adaptConfigMap(cpContext component.WorkloadContext, cm *corev1.ConfigMap) e
 			mapping.VolumeSnapshotClasses = snapshotClasses
 			storageSnapshotMapping = append(storageSnapshotMapping, mapping)
 		}
-		mappingBytes, err := sigyaml.Marshal(storageSnapshotMapping)
+		mappingBytes, err := sigyaml.Marshal(map[string][]StorageSnapshotMapping{
+			"storageSnapshotMapping": storageSnapshotMapping,
+		})
 		if err != nil {
 			return err
 		}
@@ -92,7 +94,7 @@ func adaptConfigMap(cpContext component.WorkloadContext, cm *corev1.ConfigMap) e
 
 		// Sort allowedSC to ensure consistent ordering in allowList
 		sort.Strings(allowedSC)
-		storageClassEnforcement = fmt.Sprintf("allowAll: false\nallowList: [%s]\nstorageSnapshotMapping: \n%s", strings.Join(allowedSC, ", "), string(mappingBytes))
+		storageClassEnforcement = fmt.Sprintf("allowAll: false\nallowList: [%s]\n%s", strings.Join(allowedSC, ", "), string(mappingBytes))
 	case hyperv1.NoneKubevirtStorageDriverConfigType:
 		storageClassEnforcement = "allowDefault: false\nallowAll: false\n"
 	case hyperv1.DefaultKubevirtStorageDriverConfigType:
