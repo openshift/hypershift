@@ -10,7 +10,9 @@ process boundaries, see the [execution model](index.md#execution-model).
 platform configuration, lifecycle orchestration, and
 [test image definition](https://github.com/openshift/hypershift/blob/main/Dockerfile.e2e).
 [openshift/release](https://github.com/openshift/release) owns the CI jobs and step
-registry that consume that image.
+registry that consume that image. For Managed Azure (`e2e-aro-hcp-presubmit`),
+cluster provisioning and RP API scenarios live in `Azure/ARO-HCP`; see
+[ARO HCP Presubmit Testing](aro-hcp.md).
 
 Use the current source for implementation details:
 
