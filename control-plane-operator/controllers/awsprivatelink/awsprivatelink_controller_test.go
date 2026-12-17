@@ -12,8 +12,11 @@ import (
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/api/util/ipnet"
 	"github.com/openshift/hypershift/support/awsapi"
+	supportawsutil "github.com/openshift/hypershift/support/awsutil"
 	"github.com/openshift/hypershift/support/globalconfig"
+	"github.com/openshift/hypershift/support/upsert"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	ec2v2 "github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -23,19 +26,23 @@ import (
 	"github.com/aws/smithy-go"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
+	gomegatypes "github.com/onsi/gomega/types"
 	"go.uber.org/mock/gomock"
 )
 
@@ -681,7 +688,7 @@ func TestDiffPermissions(t *testing.T) {
 	}
 }
 
-func TestReconcileDeletion(t *testing.T) {
+func testReconcileDeletion(t *testing.T) {
 	now := metav1.NewTime(time.Now())
 
 	ingressPermission := ec2types.IpPermission{
@@ -1168,7 +1175,7 @@ func TestReconcileDeletion(t *testing.T) {
 	}
 }
 
-// TestReconcileDeletion_AfterControllerRestart verifies the fix for OCPBUGS-74960.
+// testReconcileDeletionAfterControllerRestart verifies the fix for OCPBUGS-74960.
 //
 // When the controller restarts, a new clientBuilder is created in SetupWithManager
 // with initialized=false. The deletion path now attempts best-effort initialization
@@ -1176,7 +1183,7 @@ func TestReconcileDeletion(t *testing.T) {
 // deleted), getClients returns "clients not initialized". The fix ensures the
 // reconciler returns an error and preserves the finalizer so that AWS resources are
 // not orphaned.
-func TestReconcileDeletion_AfterControllerRestart(t *testing.T) {
+func testReconcileDeletionAfterControllerRestart(t *testing.T) {
 	g := NewGomegaWithT(t)
 	now := metav1.NewTime(time.Now())
 
@@ -1408,24 +1415,6 @@ func TestDeleteSecurityGroup(t *testing.T) {
 	}
 }
 
-// TestReconcileDeletionSharedVPC documents the remaining SharedVPC leak scenario.
-//
-// In SharedVPC clusters, the clientBuilder needs role ARNs from the HostedControlPlane
-// (hcp.Spec.Platform.AWS.SharedVPC.RolesRef) to assume cross-account roles for EC2
-// and Route53 operations. These ARNs are only stored in-memory in the clientBuilder
-// after initializeWithHCP is called.
-//
-// The deletion path now attempts best-effort initialization by listing HCPs in the
-// namespace. However, when the operator restarts during deletion and the HCP has
-// already been deleted:
-//   - The best-effort List finds no HCP, so initializeWithHCP is not called
-//   - getClients fails with "clients not initialized"
-//   - The fix preserves the finalizer, but retries will never succeed
-//   - After 10 minutes, the hypershift-operator force-removes the CPO finalizer,
-//     orphaning the security group, VPC endpoint, and DNS records
-//
-// A proper fix requires persisting the SharedVPC role ARNs in the AWSEndpointService
-// status so the deletion path can authenticate independently of the HCP.
 func TestHasAWSConfig(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -2136,7 +2125,25 @@ func TestReconcileExistingEndpoint(t *testing.T) {
 	}
 }
 
-func TestReconcileDeletionSharedVPC(t *testing.T) {
+// testReconcileDeletionSharedVPC documents the remaining SharedVPC leak scenario.
+//
+// In SharedVPC clusters, the clientBuilder needs role ARNs from the HostedControlPlane
+// (hcp.Spec.Platform.AWS.SharedVPC.RolesRef) to assume cross-account roles for EC2
+// and Route53 operations. These ARNs are only stored in-memory in the clientBuilder
+// after initializeWithHCP is called.
+//
+// The deletion path now attempts best-effort initialization by listing HCPs in the
+// namespace. However, when the operator restarts during deletion and the HCP has
+// already been deleted:
+//   - The best-effort List finds no HCP, so initializeWithHCP is not called
+//   - getClients fails with "clients not initialized"
+//   - The fix preserves the finalizer, but retries will never succeed
+//   - After 10 minutes, the hypershift-operator force-removes the CPO finalizer,
+//     orphaning the security group, VPC endpoint, and DNS records
+//
+// A proper fix requires persisting the SharedVPC role ARNs in the AWSEndpointService
+// status so the deletion path can authenticate independently of the HCP.
+func testReconcileDeletionSharedVPC(t *testing.T) {
 	now := metav1.NewTime(time.Now())
 
 	testCases := []struct {
@@ -2883,4 +2890,334 @@ func TestIsAWSThrottleError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAWSEndpointServiceReconciler_Reconcile(t *testing.T) {
+	const (
+		namespace           = "clusters-example"
+		endpointServiceName = "com.amazonaws.vpce.us-east-1.vpce-svc-0123456789abcdef0"
+		endpointID          = "vpce-0a1b2c3d4e5f60718"
+		securityGroupID     = "sg-0123456789abcdef0"
+		subnetID            = "subnet-0123456789abcdef0"
+		zoneID              = "Z0123456789ABCDEFGHIJ"
+		endpointDNSName     = "vpce-0a1b2c3d4e5f60718-abcdefgh.vpce-svc-0123456789abcdef0.us-east-1.vpce.amazonaws.com"
+		apiHostname         = "api.example.hypershift.example.com"
+		oauthHostname       = "oauth.example.hypershift.example.com"
+		notReadyMessage     = "VPC endpoint has no DNS entries yet"
+	)
+	endpointDNSEntries := []ec2types.DnsEntry{{DnsName: aws.String(endpointDNSName)}}
+	recordFQDNs := []string{"api.example.hypershift.local", "*.apps.example.hypershift.local"}
+
+	hcp := &hyperv1.HostedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: namespace},
+		Spec: hyperv1.HostedControlPlaneSpec{
+			InfraID: "example-x7k2p",
+			Platform: hyperv1.PlatformSpec{
+				Type: hyperv1.AWSPlatform,
+				AWS: &hyperv1.AWSPlatformSpec{
+					Region:         "us-east-1",
+					EndpointAccess: hyperv1.Private,
+					CloudProviderConfig: &hyperv1.AWSCloudProviderConfig{
+						VPC:    "vpc-0123456789abcdef0",
+						Subnet: &hyperv1.AWSResourceReference{ID: aws.String(subnetID)},
+					},
+				},
+			},
+			Networking: hyperv1.ClusterNetworking{
+				MachineNetwork: []hyperv1.MachineNetworkEntry{{CIDR: *ipnet.MustParseCIDR("10.0.0.0/16")}},
+			},
+			Services: []hyperv1.ServicePublishingStrategyMapping{
+				{
+					Service:                   hyperv1.APIServer,
+					ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{Type: hyperv1.Route, Route: &hyperv1.RoutePublishingStrategy{Hostname: apiHostname}},
+				},
+				{
+					Service:                   hyperv1.OAuthServer,
+					ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{Type: hyperv1.Route, Route: &hyperv1.RoutePublishingStrategy{Hostname: oauthHostname}},
+				},
+			},
+		},
+	}
+
+	type recordWrite struct {
+		zoneID, name, value string
+		recordType          route53types.RRType
+	}
+	type reconcileMocks struct {
+		builder *MockawsClientProvider
+		ec2     *awsapi.MockEC2API
+		route53 *awsapi.MockROUTE53API
+		records []recordWrite
+	}
+
+	// expectAWSSetup registers the calls every reconcile makes before it looks up the VPC endpoint.
+	expectAWSSetup := func(m *reconcileMocks) {
+		m.builder.EXPECT().initializeWithHCP(gomock.Any(), gomock.Any())
+		m.builder.EXPECT().getClients(gomock.Any()).Return(m.ec2, m.route53, nil)
+		m.ec2.EXPECT().DescribeSecurityGroups(gomock.Any(), gomock.Any()).Return(&ec2v2.DescribeSecurityGroupsOutput{
+			SecurityGroups: []ec2types.SecurityGroup{{
+				GroupId:       aws.String(securityGroupID),
+				IpPermissions: supportawsutil.VPCEndpointSecurityGroupRules([]string{"10.0.0.0/16"}, 443),
+			}},
+		}, nil)
+	}
+	// expectExistingEndpoint reports the endpoint recorded in status with the given DNS entries.
+	expectExistingEndpoint := func(m *reconcileMocks, dnsEntries []ec2types.DnsEntry) {
+		m.ec2.EXPECT().DescribeVpcEndpoints(gomock.Any(), &ec2v2.DescribeVpcEndpointsInput{VpcEndpointIds: []string{endpointID}}).Return(&ec2v2.DescribeVpcEndpointsOutput{
+			VpcEndpoints: []ec2types.VpcEndpoint{{
+				VpcEndpointId: aws.String(endpointID),
+				ServiceName:   aws.String(endpointServiceName),
+				SubnetIds:     []string{subnetID},
+				Groups:        []ec2types.SecurityGroupIdentifier{{GroupId: aws.String(securityGroupID)}},
+				DnsEntries:    dnsEntries,
+			}},
+		}, nil)
+	}
+	// expectRecordWrites captures every Route53 record write and answers each one with err.
+	expectRecordWrites := func(m *reconcileMocks, err error) {
+		m.builder.EXPECT().getLocalHostedZoneID().Return(zoneID)
+		m.route53.EXPECT().ChangeResourceRecordSets(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
+			func(_ context.Context, in *route53sdk.ChangeResourceRecordSetsInput, _ ...func(*route53sdk.Options)) (*route53sdk.ChangeResourceRecordSetsOutput, error) {
+				for _, change := range in.ChangeBatch.Changes {
+					set := change.ResourceRecordSet
+					m.records = append(m.records, recordWrite{
+						zoneID:     aws.ToString(in.HostedZoneId),
+						name:       aws.ToString(set.Name),
+						value:      aws.ToString(set.ResourceRecords[0].Value),
+						recordType: set.Type,
+					})
+				}
+				return &route53sdk.ChangeResourceRecordSetsOutput{}, err
+			})
+	}
+
+	type reconcileStep struct {
+		setup       func(m *reconcileMocks)
+		wantResult  ctrl.Result
+		wantErr     bool
+		wantStatus  metav1.ConditionStatus
+		wantReason  string
+		wantMessage gomegatypes.GomegaMatcher
+		// wantRecords lists the record names written to Route53, in order.
+		wantRecords []string
+		// wantDNSStatus expects status.dnsNames and status.dnsZoneID to describe the written records.
+		wantDNSStatus bool
+		// wantExternalNameServices expects the api and oauth ExternalName services to point at the endpoint.
+		wantExternalNameServices bool
+	}
+
+	testCases := []struct {
+		name               string
+		endpointID         string
+		conditions         []metav1.Condition
+		failServiceCreates bool
+		steps              []reconcileStep
+	}{
+		{
+			name:       "When the VPC endpoint has no DNS entries yet, it should report AWSEndpointAvailable False until the records and ExternalName services are reconciled",
+			endpointID: endpointID,
+			// A condition left True by an earlier reconcile must not survive while DNS entries are missing.
+			conditions: []metav1.Condition{{
+				Type:               string(hyperv1.AWSEndpointAvailable),
+				Status:             metav1.ConditionTrue,
+				Reason:             hyperv1.AWSSuccessReason,
+				LastTransitionTime: metav1.NewTime(time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)),
+			}},
+			steps: []reconcileStep{
+				{
+					setup: func(m *reconcileMocks) {
+						expectAWSSetup(m)
+						expectExistingEndpoint(m, nil)
+					},
+					wantResult:  ctrl.Result{RequeueAfter: 5 * time.Second},
+					wantStatus:  metav1.ConditionFalse,
+					wantReason:  hyperv1.AWSErrorReason,
+					wantMessage: Equal(notReadyMessage),
+				},
+				{
+					setup: func(m *reconcileMocks) {
+						expectAWSSetup(m)
+						expectExistingEndpoint(m, endpointDNSEntries)
+						expectRecordWrites(m, nil)
+					},
+					wantResult:               ctrl.Result{RequeueAfter: 5 * time.Minute},
+					wantStatus:               metav1.ConditionTrue,
+					wantReason:               hyperv1.AWSSuccessReason,
+					wantMessage:              BeEmpty(),
+					wantRecords:              recordFQDNs,
+					wantDNSStatus:            true,
+					wantExternalNameServices: true,
+				},
+			},
+		},
+		{
+			name: "When a newly created VPC endpoint has no DNS entries yet, it should persist the endpoint ID with AWSEndpointAvailable False",
+			steps: []reconcileStep{{
+				setup: func(m *reconcileMocks) {
+					expectAWSSetup(m)
+					m.ec2.EXPECT().DescribeVpcEndpoints(gomock.Any(), gomock.Any()).Return(&ec2v2.DescribeVpcEndpointsOutput{}, nil)
+					m.ec2.EXPECT().CreateVpcEndpoint(gomock.Any(), gomock.Any()).Return(&ec2v2.CreateVpcEndpointOutput{
+						VpcEndpoint: &ec2types.VpcEndpoint{VpcEndpointId: aws.String(endpointID)},
+					}, nil)
+				},
+				wantResult:  ctrl.Result{RequeueAfter: 5 * time.Second},
+				wantStatus:  metav1.ConditionFalse,
+				wantReason:  hyperv1.AWSErrorReason,
+				wantMessage: Equal(notReadyMessage),
+			}},
+		},
+		{
+			name:       "When a Route53 record write fails, it should set AWSEndpointAvailable False and return the error",
+			endpointID: endpointID,
+			steps: []reconcileStep{{
+				setup: func(m *reconcileMocks) {
+					expectAWSSetup(m)
+					expectExistingEndpoint(m, endpointDNSEntries)
+					expectRecordWrites(m, &smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to change resource record sets"})
+				},
+				wantErr:     true,
+				wantStatus:  metav1.ConditionFalse,
+				wantReason:  hyperv1.AWSErrorReason,
+				wantMessage: ContainSubstring("AccessDenied"),
+				wantRecords: recordFQDNs[:1],
+			}},
+		},
+		{
+			name:       "When Route53 throttles a record write, it should set AWSEndpointAvailable False and requeue after the throttle delay",
+			endpointID: endpointID,
+			steps: []reconcileStep{{
+				setup: func(m *reconcileMocks) {
+					expectAWSSetup(m)
+					expectExistingEndpoint(m, endpointDNSEntries)
+					expectRecordWrites(m, &smithy.GenericAPIError{Code: "Throttling", Message: "Rate exceeded"})
+				},
+				wantResult:  ctrl.Result{RequeueAfter: 2 * time.Minute},
+				wantStatus:  metav1.ConditionFalse,
+				wantReason:  hyperv1.AWSErrorReason,
+				wantMessage: ContainSubstring("Throttling"),
+				wantRecords: recordFQDNs[:1],
+			}},
+		},
+		{
+			name:               "When creating an ExternalName service fails, it should set AWSEndpointAvailable False and return the error",
+			endpointID:         endpointID,
+			failServiceCreates: true,
+			steps: []reconcileStep{{
+				setup: func(m *reconcileMocks) {
+					expectAWSSetup(m)
+					expectExistingEndpoint(m, endpointDNSEntries)
+					expectRecordWrites(m, nil)
+				},
+				wantErr:       true,
+				wantStatus:    metav1.ConditionFalse,
+				wantReason:    hyperv1.AWSErrorReason,
+				wantMessage:   ContainSubstring("failed to create external services for private endpoints"),
+				wantRecords:   recordFQDNs,
+				wantDNSStatus: true,
+			}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			mockCtrl := gomock.NewController(t)
+			m := &reconcileMocks{
+				builder: NewMockawsClientProvider(mockCtrl),
+				ec2:     awsapi.NewMockEC2API(mockCtrl),
+				route53: awsapi.NewMockROUTE53API(mockCtrl),
+			}
+
+			scheme := runtime.NewScheme()
+			g.Expect(hyperv1.AddToScheme(scheme)).To(Succeed())
+			g.Expect(clientgoscheme.AddToScheme(scheme)).To(Succeed())
+			awsEndpointService := &hyperv1.AWSEndpointService{
+				ObjectMeta: metav1.ObjectMeta{Name: "private-router", Namespace: namespace, Finalizers: []string{finalizer}},
+				Spec:       hyperv1.AWSEndpointServiceSpec{SubnetIDs: []string{subnetID}},
+				Status: hyperv1.AWSEndpointServiceStatus{
+					EndpointServiceName: endpointServiceName,
+					EndpointID:          tc.endpointID,
+					SecurityGroupID:     securityGroupID,
+					Conditions:          tc.conditions,
+				},
+			}
+			var funcs interceptor.Funcs
+			if tc.failServiceCreates {
+				funcs.Create = func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.CreateOption) error {
+					if _, ok := obj.(*corev1.Service); ok {
+						return errors.New("service creation rejected")
+					}
+					return c.Create(ctx, obj, opts...)
+				}
+			}
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(hcp.DeepCopy(), awsEndpointService).
+				WithStatusSubresource(&hyperv1.AWSEndpointService{}).
+				WithInterceptorFuncs(funcs).
+				Build()
+			reconciler := &AWSEndpointServiceReconciler{
+				Client:                 fakeClient,
+				CreateOrUpdateProvider: upsert.New(false),
+				awsClientBuilder:       m.builder,
+			}
+			ctx := ctrl.LoggerInto(t.Context(), ctrl.Log.WithName("test"))
+			key := crclient.ObjectKeyFromObject(awsEndpointService)
+
+			for i, step := range tc.steps {
+				m.records = nil
+				step.setup(m)
+
+				result, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				if step.wantErr {
+					g.Expect(err).To(HaveOccurred(), "step %d", i)
+				} else {
+					g.Expect(err).ToNot(HaveOccurred(), "step %d", i)
+				}
+
+				got := &hyperv1.AWSEndpointService{}
+				g.Expect(fakeClient.Get(ctx, key, got)).To(Succeed())
+				condition := meta.FindStatusCondition(got.Status.Conditions, string(hyperv1.AWSEndpointAvailable))
+				g.Expect(condition).ToNot(BeNil(), "step %d", i)
+				g.Expect(condition.Status).To(Equal(step.wantStatus), "step %d: reason %q, message %q", i, condition.Reason, condition.Message)
+				g.Expect(condition.Reason).To(Equal(step.wantReason), "step %d", i)
+				g.Expect(condition.Message).To(step.wantMessage, "step %d", i)
+				g.Expect(result).To(Equal(step.wantResult), "step %d", i)
+				g.Expect(got.Status.EndpointID).To(Equal(endpointID), "step %d", i)
+
+				var wantRecords []recordWrite
+				for _, name := range step.wantRecords {
+					wantRecords = append(wantRecords, recordWrite{zoneID: zoneID, name: name, value: endpointDNSName, recordType: route53types.RRTypeCname})
+				}
+				g.Expect(m.records).To(Equal(wantRecords), "step %d", i)
+
+				if step.wantDNSStatus {
+					g.Expect(got.Status.DNSNames).To(Equal(recordFQDNs), "step %d", i)
+					g.Expect(got.Status.DNSZoneID).To(Equal(zoneID), "step %d", i)
+				} else {
+					g.Expect(got.Status.DNSNames).To(BeEmpty(), "step %d", i)
+					g.Expect(got.Status.DNSZoneID).To(BeEmpty(), "step %d", i)
+				}
+
+				services := &corev1.ServiceList{}
+				g.Expect(fakeClient.List(ctx, services, crclient.InNamespace(namespace), crclient.HasLabels{externalPrivateServiceLabel})).To(Succeed())
+				if !step.wantExternalNameServices {
+					g.Expect(services.Items).To(BeEmpty(), "step %d", i)
+					continue
+				}
+				g.Expect(services.Items).To(HaveLen(2), "step %d", i)
+				var hostnames []string
+				for _, svc := range services.Items {
+					g.Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeExternalName), "step %d", i)
+					g.Expect(svc.Spec.ExternalName).To(Equal(endpointDNSName), "step %d", i)
+					hostnames = append(hostnames, svc.Annotations[hyperv1.ExternalDNSHostnameAnnotation])
+				}
+				g.Expect(hostnames).To(ConsistOf(apiHostname, oauthHostname), "step %d", i)
+			}
+		})
+	}
+
+	t.Run("When the AWSEndpointService is being deleted, it should clean up AWS resources before removing the finalizer", testReconcileDeletion)
+	t.Run("When the controller restarts during deletion without a HostedControlPlane, it should preserve the finalizer", testReconcileDeletionAfterControllerRestart)
+	t.Run("When a SharedVPC AWSEndpointService is deleted without its role ARNs, it should preserve the finalizer", testReconcileDeletionSharedVPC)
 }

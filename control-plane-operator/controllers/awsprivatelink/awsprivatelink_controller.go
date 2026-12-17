@@ -63,8 +63,15 @@ const (
 	// endpointNotReadyRequeueDelay polls a provisioning VPC endpoint whose
 	// DnsEntries AWS has not populated yet, so records are created promptly once
 	// the endpoint becomes available rather than on the coarse drift requeue.
-	endpointNotReadyRequeueDelay = 30 * time.Second
+	endpointNotReadyRequeueDelay = 5 * time.Second
 )
+
+// errVPCEndpointDNSNotReady reports that AWS has not populated the DnsEntries of
+// the VPC endpoint yet, so no DNS records or ExternalName services can be
+// reconciled. Reconcile reports it as AWSEndpointAvailable=False and polls again
+// after endpointNotReadyRequeueDelay instead of returning an error. Its text is
+// used as the condition message, so it must not be wrapped.
+var errVPCEndpointDNSNotReady = errors.New("VPC endpoint has no DNS entries yet")
 
 // PrivateServiceObserver watches a given Service type LB and reconciles
 // an awsEndpointService CR representation for it.
@@ -458,7 +465,7 @@ func (r *AWSEndpointServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 		// the hypershift-operator force-removes it after the grace period — orphaning
 		// AWS resources in the shared VPC account. A proper fix requires persisting the
 		// SharedVPC role ARNs in the AWSEndpointService status. See
-		// TestReconcileDeletionSharedVPC for details.
+		// testReconcileDeletionSharedVPC for details.
 		var hcp *hyperv1.HostedControlPlane
 		hcpList := &hyperv1.HostedControlPlaneList{}
 		if err := r.List(ctx, hcpList, &client.ListOptions{Namespace: req.Namespace}); err == nil && len(hcpList.Items) == 1 {
@@ -531,8 +538,7 @@ func (r *AWSEndpointServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 	// Reconcile the AWSEndpointService
 	oldStatus := awsEndpointService.Status.DeepCopy()
-	result, err := r.reconcileAWSEndpointService(ctx, awsEndpointService, hcp, ec2Client, route53Client)
-	if err != nil {
+	if err := r.reconcileAWSEndpointService(ctx, awsEndpointService, hcp, ec2Client, route53Client); err != nil {
 		meta.SetStatusCondition(&awsEndpointService.Status.Conditions, metav1.Condition{
 			Type:    string(hyperv1.AWSEndpointAvailable),
 			Status:  metav1.ConditionFalse,
@@ -543,6 +549,9 @@ func (r *AWSEndpointServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 			if err := r.Status().Update(ctx, awsEndpointService); err != nil {
 				return ctrl.Result{}, err
 			}
+		}
+		if errors.Is(err, errVPCEndpointDNSNotReady) {
+			return ctrl.Result{RequeueAfter: endpointNotReadyRequeueDelay}, nil
 		}
 		if isAWSThrottleError(err) {
 			log.Info("AWS rate limit hit, backing off", "requeueAfter", throttleRequeueDelay)
@@ -562,11 +571,6 @@ func (r *AWSEndpointServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 		if err := r.Status().Update(ctx, awsEndpointService); err != nil {
 			return ctrl.Result{}, err
 		}
-	}
-
-	// Requeue sooner while the endpoint is still provisioning.
-	if !result.IsZero() {
-		return result, nil
 	}
 
 	// always requeue to catch and report out of band changes in AWS
@@ -724,46 +728,46 @@ func pickOneSubnetPerAZ(subnetIDs []string, azForSubnet map[string]string) []str
 	return deduped
 }
 
-func (r *AWSEndpointServiceReconciler) reconcileAWSEndpointService(ctx context.Context, awsEndpointService *hyperv1.AWSEndpointService, hcp *hyperv1.HostedControlPlane, ec2Client awsapi.EC2API, route53Client awsapi.ROUTE53API) (ctrl.Result, error) {
+func (r *AWSEndpointServiceReconciler) reconcileAWSEndpointService(ctx context.Context, awsEndpointService *hyperv1.AWSEndpointService, hcp *hyperv1.HostedControlPlane, ec2Client awsapi.EC2API, route53Client awsapi.ROUTE53API) error {
 	log, err := logr.FromContext(ctx)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("logger not found: %w", err)
+		return fmt.Errorf("logger not found: %w", err)
 	}
 
 	if len(awsEndpointService.Status.EndpointServiceName) == 0 {
 		log.Info("endpoint service name is not set, ignoring", "name", awsEndpointService.Name)
-		return ctrl.Result{}, nil
+		return nil
 	}
 
 	if err := r.reconcileAWSEndpointSecurityGroup(ctx, ec2Client, awsEndpointService, hcp); err != nil {
-		return ctrl.Result{}, err
+		return err
 	}
 
 	endpointID, endpointDNSEntries, err := r.ensureVPCEndpoint(ctx, ec2Client, awsEndpointService, hcp, log)
 	if err != nil {
-		return ctrl.Result{}, err
+		return err
 	}
 
 	if managesLocalZone(hcp) {
 		if err := r.ensureLocalZone(ctx, route53Client, awsEndpointService, hcp, log); err != nil {
-			return ctrl.Result{}, err
+			return err
 		}
 	}
 
 	if len(endpointDNSEntries) == 0 {
 		log.Info("endpoint has no DNS entries, requeuing until it becomes available", "endpointID", endpointID)
-		return ctrl.Result{RequeueAfter: endpointNotReadyRequeueDelay}, nil
+		return errVPCEndpointDNSNotReady
 	}
 
 	fqdns, zoneID, err := r.reconcileEndpointDNSRecords(ctx, route53Client, awsEndpointService, hcp, endpointDNSEntries, log)
 	if err != nil {
-		return ctrl.Result{}, err
+		return err
 	}
 
 	awsEndpointService.Status.DNSNames = fqdns
 	awsEndpointService.Status.DNSZoneID = zoneID
 
-	return ctrl.Result{}, r.reconcileExternalNameServices(ctx, hcp, endpointDNSEntries, log)
+	return r.reconcileExternalNameServices(ctx, hcp, endpointDNSEntries, log)
 }
 
 func (r *AWSEndpointServiceReconciler) ensureVPCEndpoint(ctx context.Context, ec2Client awsapi.EC2API, awsEndpointService *hyperv1.AWSEndpointService, hcp *hyperv1.HostedControlPlane, log logr.Logger) (string, []ec2types.DnsEntry, error) {
