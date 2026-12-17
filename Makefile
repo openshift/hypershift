@@ -234,7 +234,10 @@ $(CONTROLLER_GEN): $(TOOLS_DIR)/go.mod # Build controller-gen from tools folder.
 	cd $(TOOLS_DIR); $(GO) build -tags=tools -o $(BIN_DIR)/controller-gen sigs.k8s.io/controller-tools/cmd/controller-gen
 
 $(YQ): $(TOOLS_DIR)/go.mod # Build yq v4 from tools folder.
-	cd $(TOOLS_DIR); $(GO) build -tags=tools -o $(BIN_DIR)/yq github.com/mikefarah/yq/v4
+# No -tags=tools here: the tag applies to every dependency in the build, and yq's
+# github.com/hashicorp/hcl/v2 dependency has its own tools-tagged tools.go that
+# imports the golang.org/x/tools/cmd/stringer program, which cannot be imported.
+	cd $(TOOLS_DIR); $(GO) build -o $(BIN_DIR)/yq github.com/mikefarah/yq/v4
 
 $(CODE_GEN): $(TOOLS_DIR)/go.mod # Build code-gen from tools folder.
 	cd $(TOOLS_DIR); $(GO) build -tags=tools -o $(BIN_DIR)/codegen github.com/openshift/api/tools/codegen/cmd
