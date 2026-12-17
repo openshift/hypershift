@@ -8,7 +8,6 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -38,13 +37,6 @@ var gcpRegionChecker = func(ctx context.Context, project, region string) error {
 var errComputeClientUnavailable = fmt.Errorf("GCP compute client unavailable")
 
 func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedControlPlane) (checkOutcome, error) {
-	kasAvailable := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.KubeAPIServerAvailable))
-	if kasAvailable == nil || kasAvailable.Status != metav1.ConditionTrue {
-		setGCPConditions(hcp, metav1.ConditionUnknown, hyperv1.StatusUnknownReason,
-			"Cannot validate GCP credentials while KubeAPIServer is not available")
-		return checkPending, nil
-	}
-
 	if hcp.Spec.Platform.GCP == nil {
 		// Use Unknown rather than False: a missing GCP spec is a configuration
 		// defect, not a credential failure. Setting False would cause

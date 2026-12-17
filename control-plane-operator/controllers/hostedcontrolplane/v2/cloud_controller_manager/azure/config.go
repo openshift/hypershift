@@ -6,13 +6,16 @@ import (
 	"strconv"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	"github.com/openshift/hypershift/support/azureutil"
 	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/secretproviderclass"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	secretsstorev1 "sigs.k8s.io/secrets-store-csi-driver/apis/v1"
 )
 
@@ -21,6 +24,49 @@ const (
 	loadBalancerHealthProbeModeShared          = "shared"
 	loadBalancerHealthProbeModeServiceNodePort = "servicenodeport"
 )
+
+// ReconcileCloudConfig seeds the azure-cloud-config ConfigMap before the
+// azure-cloud-controller-manager component reconciles (which waits on kube-apiserver),
+// so ignition-server can generate node ignition payloads in parallel with control plane startup.
+// Ongoing updates once the ConfigMap exists remain owned by azure-cloud-controller-manager.
+func ReconcileCloudConfig(cpContext component.ControlPlaneContext) error {
+	if cpContext.HCP.Spec.Platform.Type != hyperv1.AzurePlatform || cpContext.HCP.Spec.Platform.Azure == nil {
+		return nil
+	}
+
+	existing := &corev1.ConfigMap{}
+	if err := cpContext.Client.Get(cpContext, client.ObjectKey{Namespace: cpContext.HCP.Namespace, Name: "azure-cloud-config"}, existing); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get azure-cloud-config configmap: %w", err)
+	}
+
+	cm := &corev1.ConfigMap{}
+	if _, _, err := assets.LoadManifestInto(ComponentName, "config.yaml", cm); err != nil {
+		return fmt.Errorf("failed to load azure-cloud-config manifest: %w", err)
+	}
+	cm.SetNamespace(cpContext.HCP.Namespace)
+	if !cpContext.OmitOwnerReference {
+		config.OwnerRefFrom(cpContext.HCP).ApplyTo(cm)
+	}
+	if cm.Data == nil {
+		cm.Data = map[string]string{}
+	}
+
+	workloadCtx := component.WorkloadContext{
+		Context: cpContext.Context,
+		Client:  cpContext.Client,
+		HCP:     cpContext.HCP,
+	}
+	if err := adaptConfig(workloadCtx, cm); err != nil {
+		return err
+	}
+
+	if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, cm); err != nil {
+		return fmt.Errorf("failed to apply azure-cloud-config configmap: %w", err)
+	}
+	return nil
+}
 
 func adaptConfig(cpContext component.WorkloadContext, cm *corev1.ConfigMap) error {
 	cfg, err := azureConfig(cpContext, false)

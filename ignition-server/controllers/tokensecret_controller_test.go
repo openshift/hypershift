@@ -14,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -302,6 +303,53 @@ func TestReconcile(t *testing.T) {
 
 				// Validate that the payload was not stored in the token secret
 				g.Expect(freshSecret.Data[TokenSecretPayloadKey]).To(BeEmpty())
+			},
+		},
+		{
+			name: "When a bootstrap dependency is not found, it should requeue with a fixed interval without error",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-bootstrap-wait",
+					Namespace: "test",
+					Annotations: map[string]string{
+						TokenSecretAnnotation:          "true",
+						TokenSecretTokenGenerationTime: time.Now().Format(time.RFC3339Nano),
+					},
+					CreationTimestamp: metav1.Now(),
+				},
+				Data: map[string][]byte{
+					TokenSecretTokenKey:   []byte("token"),
+					TokenSecretReleaseKey: []byte("release"),
+					TokenSecretConfigKey:  compressedConfigBytes,
+				},
+			},
+			validation: func(t *testing.T, secret client.Object) {
+				ctx := t.Context()
+				g := NewWithT(t)
+
+				notFoundErr := fmt.Errorf("failed to get bootstrap kubeconfig: %w",
+					apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "bootstrap-kubeconfig"))
+
+				r := TokenSecretReconciler{
+					Client:           fake.NewClientBuilder().WithObjects(secret).Build(),
+					IgnitionProvider: &errorIgnitionProvider{err: notFoundErr},
+					PayloadStore:     NewPayloadStore(),
+				}
+
+				// First reconcile patches reason/message and returns a short fixed requeue without error.
+				res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(secret)})
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(res.RequeueAfter).To(Equal(bootstrapDependencyRequeueInterval))
+
+				updated := &corev1.Secret{}
+				g.Expect(r.Client.Get(ctx, client.ObjectKeyFromObject(secret), updated)).To(Succeed())
+				g.Expect(string(updated.Data[TokenSecretReasonKey])).To(Equal(InvalidConfigReason))
+				g.Expect(string(updated.Data[TokenSecretMessageKey])).To(ContainSubstring("bootstrap-kubeconfig"))
+
+				// Repeated reconcile with identical reason/message must also requeue without exponential backoff error.
+				res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(secret)})
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(res.RequeueAfter).To(Equal(bootstrapDependencyRequeueInterval))
 			},
 		},
 	}

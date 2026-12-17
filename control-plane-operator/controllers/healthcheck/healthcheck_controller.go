@@ -8,8 +8,8 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane"
 	"github.com/openshift/hypershift/support/awsapi"
+	"github.com/openshift/hypershift/support/statuspatching"
 
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,6 +23,8 @@ import (
 const (
 	successRequeueInterval = 5 * time.Minute
 	failureRequeueInterval = 30 * time.Second
+	startupRequeueInterval = 3 * time.Second
+	maxFastStartupRetries  = 20
 )
 
 // checkOutcome represents the result of a health check cycle.
@@ -32,9 +34,10 @@ const (
 	// checkFailed is the zero value so uninitialized outcomes fail safe to the
 	// shorter retry interval.
 	checkFailed checkOutcome = iota
-	// checkPending indicates prerequisites were not ready (e.g., KAS unavailable,
-	// cloud client unavailable, or HostedControlPlane not found); the updater should
-	// retry at the shorter interval without logging an error.
+	// checkPending indicates prerequisites were not ready (e.g., cloud client
+	// unavailable or HostedControlPlane not found); the updater should retry
+	// quickly during startup and then fall back to failureRequeueInterval
+	// without logging an error.
 	checkPending
 	// checkSucceeded indicates the health check completed and passed, or no check applies.
 	checkSucceeded
@@ -50,7 +53,8 @@ type HealthCheckUpdater struct {
 	client.Client
 	HostedControlPlane client.ObjectKey
 
-	log logr.Logger
+	log             logr.Logger
+	pendingAttempts int
 }
 
 func (hcu *HealthCheckUpdater) SetupWithManager(mgr ctrl.Manager) error {
@@ -60,14 +64,21 @@ func (hcu *HealthCheckUpdater) SetupWithManager(mgr ctrl.Manager) error {
 func (hcu *HealthCheckUpdater) Start(ctx context.Context) error {
 	hcu.log = ctrl.LoggerFrom(ctx).WithName("health-check-updater")
 	hcu.log.Info("Starting health check updater")
-	ticker := time.NewTicker(failureRequeueInterval)
-	defer ticker.Stop()
+
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	// Run the initial health check immediately so cloud identity conditions
+	// are populated without waiting for the first ticker interval.
+	timer := time.NewTimer(hcu.runCheck(ctx))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-ticker.C:
-			ticker.Reset(hcu.runCheck(ctx))
+		case <-timer.C:
+			timer.Reset(hcu.runCheck(ctx))
 		}
 	}
 }
@@ -79,11 +90,17 @@ func (hcu *HealthCheckUpdater) runCheck(ctx context.Context) time.Duration {
 		return failureRequeueInterval
 	}
 	if outcome == checkSucceeded {
+		hcu.pendingAttempts = 0
 		hcu.log.Info("Health checks succeeded")
 		return successRequeueInterval
 	}
-	hcu.log.Info("Health checks pending prerequisites, retrying")
-	return failureRequeueInterval
+	requeueAfter := failureRequeueInterval
+	if hcu.pendingAttempts < maxFastStartupRetries {
+		hcu.pendingAttempts++
+		requeueAfter = startupRequeueInterval
+	}
+	hcu.log.Info("Health checks pending prerequisites, retrying", "requeueAfter", requeueAfter.String())
+	return requeueAfter
 }
 
 func (hcu *HealthCheckUpdater) update(ctx context.Context) (checkOutcome, error) {
@@ -98,7 +115,7 @@ func (hcu *HealthCheckUpdater) update(ctx context.Context) (checkOutcome, error)
 		return checkFailed, fmt.Errorf("failed to get HostedControlPlane: %w", err)
 	}
 
-	originalHostedControlPlane := hostedControlPlane.DeepCopy()
+	evaluatedHCP := hostedControlPlane.DeepCopy()
 
 	// NOTE: generic health checks (if added in the future) should be gated
 	// behind hostedControlPlane.DeletionTimestamp.IsZero(). Platform-specific
@@ -109,23 +126,35 @@ func (hcu *HealthCheckUpdater) update(ctx context.Context) (checkOutcome, error)
 		outcome  checkOutcome
 		checkErr error
 	)
-	switch hostedControlPlane.Spec.Platform.Type {
+	switch evaluatedHCP.Spec.Platform.Type {
 	case hyperv1.AWSPlatform:
 		// This is the best effort ping to the identity provider
 		// that enables access from the operator to the cloud provider resources.
-		outcome, checkErr = awsHealthCheckIdentityProvider(ctx, hostedControlPlane, ec2ClientGetter(ctx))
+		outcome, checkErr = awsHealthCheckIdentityProvider(ctx, evaluatedHCP, ec2ClientGetter(ctx))
 	case hyperv1.GCPPlatform:
-		outcome, checkErr = gcpHealthCheckIdentityProvider(ctx, hostedControlPlane)
+		outcome, checkErr = gcpHealthCheckIdentityProvider(ctx, evaluatedHCP)
 	default:
 		return checkSucceeded, nil
 	}
 
-	// Update the status even when the check errored so condition updates are persisted,
-	// skipping no-op patches when status is unchanged.
-	if !equality.Semantic.DeepEqual(originalHostedControlPlane.Status, hostedControlPlane.Status) {
-		if err := hcu.Client.Status().Patch(ctx, hostedControlPlane, client.MergeFromWithOptions(originalHostedControlPlane, client.MergeFromWithOptimisticLock{})); err != nil {
-			return checkFailed, fmt.Errorf("failed to update status: %w", err)
+	// Patch only the health-check-owned conditions using conflict-retrying statuspatching
+	// so concurrent HCP status updates from the main reconciler do not stall identity
+	// condition publication for failureRequeueInterval. statuspatching skips no-op patches
+	// when the conditions are unchanged.
+	healthCheckConditionTypes := []hyperv1.ConditionType{
+		hyperv1.ValidAWSIdentityProvider,
+		hyperv1.ValidGCPWorkloadIdentity,
+		hyperv1.ValidGCPCredentials,
+	}
+	if err := statuspatching.PatchStatus(ctx, hcu.Client, hostedControlPlane, func() error {
+		for _, condType := range healthCheckConditionTypes {
+			if cond := meta.FindStatusCondition(evaluatedHCP.Status.Conditions, string(condType)); cond != nil {
+				meta.SetStatusCondition(&hostedControlPlane.Status.Conditions, *cond)
+			}
 		}
+		return nil
+	}); err != nil {
+		return checkFailed, fmt.Errorf("failed to update status: %w", err)
 	}
 
 	if checkErr != nil {

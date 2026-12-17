@@ -21,12 +21,15 @@ import (
 const metricsServerName = "cluster-api"
 
 func metricsProxyTLSReady(cpContext component.WorkloadContext) (bool, error) {
-	serving := &corev1.Secret{}
-	if err := cpContext.Client.Get(cpContext, client.ObjectKey{
-		Namespace: cpContext.HCP.Namespace,
-		Name:      config.CAPIMetricsServingSecretName,
-	}, serving); err != nil {
-		return false, client.IgnoreNotFound(err)
+	serving := cpContext.ReconciledSecret(config.CAPIMetricsServingSecretName)
+	if serving == nil {
+		serving = &corev1.Secret{}
+		if err := cpContext.Client.Get(cpContext, client.ObjectKey{
+			Namespace: cpContext.HCP.Namespace,
+			Name:      config.CAPIMetricsServingSecretName,
+		}, serving); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
 	}
 	if len(serving.Data[corev1.TLSCertKey]) == 0 || len(serving.Data[corev1.TLSPrivateKeyKey]) == 0 {
 		return false, nil

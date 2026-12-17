@@ -108,11 +108,7 @@ func (ga *genericAdapter) reconcile(cpContext ControlPlaneContext, obj client.Ob
 			return err
 		}
 	}
-	if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, obj); err != nil {
-		return err
-	}
-
-	return nil
+	return cpContext.applyResource(obj)
 }
 
 // NewGenericControllerConfigAdapter returns an adapter function that configures

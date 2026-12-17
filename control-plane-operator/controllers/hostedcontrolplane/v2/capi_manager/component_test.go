@@ -364,6 +364,42 @@ authorization:
 			g.Expect(podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)).To(BeNil(), "the manager should stay available if the metrics serving certificate is deleted")
 		})
 	}
+	t.Run("When component writes are not yet cached, it should keep the first manager pod template stable", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+		const ns = "clusters-example"
+		root := manifests.RootCASecret(ns)
+		g.Expect(certs.ReconcileSelfSignedCA(root, "root-ca", "openshift")).To(Succeed())
+		_, ca := metricsProxyTestSecrets(ns)
+		// Simulate an informer that has not observed the component writes yet.
+		stale := true
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(root, ca).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c crclient.WithWatch, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+				if stale && key.Name == "cluster-api-kube-rbac-proxy" {
+					return apierrors.NewNotFound(corev1.Resource("configmaps"), key.Name)
+				}
+				if stale && (key.Name == config.CAPIMetricsServingSecretName || key.Name == "capi-webhooks-tls") {
+					return apierrors.NewNotFound(corev1.Resource("secrets"), key.Name)
+				}
+				gvk := obj.GetObjectKind().GroupVersionKind()
+				defer obj.GetObjectKind().SetGroupVersionKind(gvk)
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+		cp := component.ControlPlaneContext{Context: t.Context(), Client: c, ApplyProvider: upsert.NewApplyProvider(false), ReleaseImageProvider: testutil.FakeImageProvider(), HCP: &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "example"}}, OmitOwnerReference: true}
+		manager := NewComponent("", false)
+		template := func() corev1.PodTemplateSpec {
+			t.Helper()
+			g.Expect(manager.Reconcile(cp)).To(Succeed())
+			deployment := &appsv1.Deployment{}
+			g.Expect(c.Get(t.Context(), crclient.ObjectKey{Namespace: ns, Name: ComponentName}, deployment)).To(Succeed())
+			return deployment.Spec.Template
+		}
+		first := template()
+		g.Expect(podspec.FindContainer("kube-rbac-proxy", first.Spec.Containers)).NotTo(BeNil())
+		stale = false
+		g.Expect(template()).To(Equal(first))
+	})
 }
 
 func metricsProxyTestSecrets(namespace string) (*corev1.Secret, *corev1.Secret) {

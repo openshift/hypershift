@@ -534,6 +534,120 @@ kind: Config`
 			testutil.CompareWithFixture(t, haproxyConfig.Data)
 		})
 	}
+
+	newPublicHC := func() *hyperv1.HostedCluster {
+		return &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "hc", Namespace: "hc-ns"},
+			Spec: hyperv1.HostedClusterSpec{
+				ClusterID: "cluster-id",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+					AWS: &hyperv1.AWSPlatformSpec{
+						EndpointAccess: hyperv1.Public,
+					},
+				},
+				Networking: hyperv1.ClusterNetworking{
+					ServiceNetwork: []hyperv1.ServiceNetworkEntry{{CIDR: *ipnet.MustParseCIDR("192.168.1.0/24")}},
+					ClusterNetwork: []hyperv1.ClusterNetworkEntry{{CIDR: *ipnet.MustParseCIDR("10.128.0.0/14")}},
+				},
+			},
+		}
+	}
+
+	t.Run("When public cluster has ControlPlaneEndpoint and no KubeConfig, it should produce byte-identical config to KubeConfig", func(t *testing.T) {
+		g := NewWithT(t)
+
+		hcEarly := newPublicHC()
+		hcEarly.Status.ControlPlaneEndpoint = hyperv1.APIEndpoint{Host: "api.example.com", Port: 6443}
+
+		hcWithKubeconfig := newPublicHC()
+		hcWithKubeconfig.Status.KubeConfig = &corev1.LocalObjectReference{Name: "admin-kubeconfig"}
+		kubeconfigSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "admin-kubeconfig", Namespace: "hc-ns"},
+			Data: map[string][]byte{
+				"kubeconfig": []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: https://api.example.com:6443
+contexts:
+- name: context
+  context:
+    cluster: cluster
+    user: user
+current-context: context
+users:
+- name: user
+  user: {}
+`),
+			},
+		}
+
+		rEarly := HAProxy{
+			Client:       fake.NewClientBuilder().Build(),
+			HAProxyImage: "some-image",
+		}
+		cfgEarly, err := rEarly.reconcileHAProxyIgnitionConfig(t.Context(), hcEarly, "cpo-image")
+		g.Expect(err).NotTo(HaveOccurred())
+
+		rWithKC := HAProxy{
+			Client:       fake.NewClientBuilder().WithObjects(kubeconfigSecret).Build(),
+			HAProxyImage: "some-image",
+		}
+		cfgWithKC, err := rWithKC.reconcileHAProxyIgnitionConfig(t.Context(), hcWithKubeconfig, "cpo-image")
+		g.Expect(err).NotTo(HaveOccurred())
+
+		g.Expect(cfgEarly).To(Equal(cfgWithKC))
+	})
+
+	t.Run("When public cluster has IPv6 ControlPlaneEndpoint and no KubeConfig, it should render HAProxy config cleanly", func(t *testing.T) {
+		g := NewWithT(t)
+
+		hcIPv6 := newPublicHC()
+		hcIPv6.Status.ControlPlaneEndpoint = hyperv1.APIEndpoint{Host: "2001:db8::1", Port: 6443}
+
+		r := HAProxy{
+			Client:       fake.NewClientBuilder().Build(),
+			HAProxyImage: "some-image",
+		}
+		cfg, err := r.reconcileHAProxyIgnitionConfig(t.Context(), hcIPv6, "cpo-image")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(cfg).NotTo(BeEmpty())
+	})
+
+	t.Run("When ARO shared ingress cluster has no KubeConfig, it should resolve from SharedIngressWorkerAPIEndpoint", func(t *testing.T) {
+		g := NewWithT(t)
+		azureutil.SetAsAroHCPTest(t)
+
+		hcARO := &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "hc", Namespace: "hc-ns"},
+			Spec: hyperv1.HostedClusterSpec{
+				ClusterID: "cluster-id",
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AzurePlatform,
+					Azure: &hyperv1.AzurePlatformSpec{
+						Topology: hyperv1.AzureTopologyPublic,
+						AzureAuthenticationConfig: hyperv1.AzureAuthenticationConfiguration{
+							AzureAuthenticationConfigType: hyperv1.AzureAuthenticationTypeManagedIdentities,
+						},
+					},
+				},
+				Networking: hyperv1.ClusterNetworking{
+					ServiceNetwork: []hyperv1.ServiceNetworkEntry{{CIDR: *ipnet.MustParseCIDR("192.168.1.0/24")}},
+				},
+			},
+		}
+
+		r := HAProxy{
+			Client:                         fake.NewClientBuilder().Build(),
+			HAProxyImage:                   "some-image",
+			SharedIngressWorkerAPIEndpoint: hyperv1.APIEndpoint{Host: "10.0.0.100", Port: 8443},
+		}
+		cfg, err := r.reconcileHAProxyIgnitionConfig(t.Context(), hcARO, "cpo-image")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(cfg).NotTo(BeEmpty())
+	})
 }
 
 func TestHAProxy_StaticPodCPOImage(t *testing.T) {

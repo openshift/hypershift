@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/imageprovider"
@@ -598,8 +599,18 @@ func podSecretNames(spec *corev1.PodSpec) []string {
 	return sets.List(names)
 }
 
-func fetchResource[T client.Object](ctx context.Context, obj T, namespace string, c client.Client) func(string) (T, error) {
+func fetchResource[T client.Object](ctx context.Context, obj T, namespace string, c client.Client, written map[string]T, sharedWritten *sync.Map) func(string) (T, error) {
 	return func(name string) (T, error) {
+		if resource, ok := written[name]; ok {
+			return resource, nil
+		}
+		if sharedWritten != nil {
+			if raw, ok := sharedWritten.Load(name); ok {
+				if resource, ok := raw.(T); ok {
+					return resource, nil
+				}
+			}
+		}
 		resource := obj.DeepCopyObject().(client.Object)
 		resource.SetName(name)
 		resource.SetNamespace(namespace)
@@ -616,8 +627,8 @@ func (c *controlPlaneWorkload[T]) applyWatchedResourcesAnnotation(cpContext Cont
 	configMapNames := podConfigMapNames(&podTemplate.Spec, configMapsToExcludeFromHash)
 
 	hashString, err := computeResourceHash(secretNames, configMapNames,
-		fetchResource(cpContext, &corev1.Secret{}, cpContext.HCP.Namespace, cpContext.Client),
-		fetchResource(cpContext, &corev1.ConfigMap{}, cpContext.HCP.Namespace, cpContext.Client))
+		fetchResource(cpContext, &corev1.Secret{}, cpContext.HCP.Namespace, cpContext.Client, cpContext.reconciledSecrets, cpContext.SharedReconciledSecrets),
+		fetchResource(cpContext, &corev1.ConfigMap{}, cpContext.HCP.Namespace, cpContext.Client, cpContext.reconciledConfigMaps, cpContext.SharedReconciledConfigMaps))
 	if err != nil {
 		return err
 	}
