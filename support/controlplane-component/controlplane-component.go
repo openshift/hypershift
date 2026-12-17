@@ -3,6 +3,7 @@ package controlplanecomponent
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/common"
@@ -92,12 +93,32 @@ type ControlPlaneContext struct {
 	// NativeSidecarContainersEnabled indicates whether the management cluster supports native sidecar containers
 	// (K8s >= 1.29 with SidecarContainers feature gate enabled by default).
 	NativeSidecarContainersEnabled bool
+
+	// TokenMinterOfflineBootstrapEnabled indicates that the token-minter image supports offline
+	// bootstrap JWT signing flags (--bootstrap-signing-key-secret-name, --bootstrap-signing-key-secret-namespace,
+	// --bootstrap-issuer-url) to mint cloud identity tokens before the guest KAS is available.
+	TokenMinterOfflineBootstrapEnabled bool
+
+	// reconciledSecrets and reconciledConfigMaps record Secrets and ConfigMaps
+	// created or updated during the current component reconcile pass so that
+	// applyWatchedResourcesAnnotation hashes their latest data immediately
+	// rather than reading stale/NotFound entries from the informer cache.
+	reconciledSecrets    map[string]*corev1.Secret
+	reconciledConfigMaps map[string]*corev1.ConfigMap
+
+	// SharedReconciledSecrets and SharedReconciledConfigMaps optionally carry
+	// Secrets and ConfigMaps written by earlier reconcile waves (e.g. KAS
+	// kubeconfigs) across concurrent component reconciles so downstream
+	// components do not hash stale/NotFound entries from the informer cache.
+	SharedReconciledSecrets    *sync.Map
+	SharedReconciledConfigMaps *sync.Map
 }
 
 // WorkloadContext is what we pass to the components(adapt, predicate functions, etc..).
 // It is mostly like ControlPlaneContext, but WorkloadContext hides some fields that the component should not know about
 // and has only a Reader client so components can't create resources outside of the framework.
 type WorkloadContext struct {
+	reconciledSecrets map[string]*corev1.Secret
 	context.Context
 
 	// reader client, as workloads should not be creating resources.
@@ -107,32 +128,60 @@ type WorkloadContext struct {
 	UserReleaseImageProvider imageprovider.ReleaseImageProvider
 	ImageMetadataProvider    imageregistry.ImageMetadataProvider
 
-	InfraStatus               infra.InfrastructureStatus
-	SetDefaultSecurityContext bool
-	DefaultSecurityContextUID int64
-	EnableCIDebugOutput       bool
-	MetricsSet                metrics.MetricsSet
-	EnableGMPMonitoring       bool
+	InfraStatus                        infra.InfrastructureStatus
+	SetDefaultSecurityContext          bool
+	DefaultSecurityContextUID          int64
+	EnableCIDebugOutput                bool
+	MetricsSet                         metrics.MetricsSet
+	EnableGMPMonitoring                bool
+	TokenMinterOfflineBootstrapEnabled bool
 
 	// skip generation of certificates for unit tests
 	SkipCertificateSigning bool
 }
 
+// ReconciledSecret returns a copy of a Secret written by this component in
+// the current pass, before the informer cache necessarily reflects the write.
+func (w WorkloadContext) ReconciledSecret(name string) *corev1.Secret {
+	return w.reconciledSecrets[name].DeepCopy()
+}
+
+func (cp *ControlPlaneContext) recordReconciledResource(obj client.Object) {
+	switch typed := obj.(type) {
+	case *corev1.Secret:
+		if cp.reconciledSecrets != nil {
+			cp.reconciledSecrets[typed.Name] = typed
+		}
+		if cp.SharedReconciledSecrets != nil {
+			cp.SharedReconciledSecrets.Store(typed.Name, typed.DeepCopy())
+		}
+	case *corev1.ConfigMap:
+		if cp.reconciledConfigMaps != nil {
+			cp.reconciledConfigMaps[typed.Name] = typed
+		}
+		if cp.SharedReconciledConfigMaps != nil {
+			cp.SharedReconciledConfigMaps.Store(typed.Name, typed.DeepCopy())
+		}
+	}
+}
+
 func (cp *ControlPlaneContext) workloadContext() WorkloadContext {
 	return WorkloadContext{
-		Context:                   cp.Context,
-		Client:                    cp.Client,
-		HCP:                       cp.HCP,
-		ReleaseImageProvider:      cp.ReleaseImageProvider,
-		UserReleaseImageProvider:  cp.UserReleaseImageProvider,
-		InfraStatus:               cp.InfraStatus,
-		SetDefaultSecurityContext: cp.SetDefaultSecurityContext,
-		DefaultSecurityContextUID: cp.DefaultSecurityContextUID,
-		EnableCIDebugOutput:       cp.EnableCIDebugOutput,
-		MetricsSet:                cp.MetricsSet,
-		EnableGMPMonitoring:       cp.EnableGMPMonitoring,
-		ImageMetadataProvider:     cp.ImageMetadataProvider,
-		SkipCertificateSigning:    cp.SkipCertificateSigning,
+		reconciledSecrets:                  cp.reconciledSecrets,
+		Context:                            cp.Context,
+		Client:                             cp.Client,
+		HCP:                                cp.HCP,
+		ReleaseImageProvider:               cp.ReleaseImageProvider,
+		UserReleaseImageProvider:           cp.UserReleaseImageProvider,
+		InfraStatus:                        cp.InfraStatus,
+		SetDefaultSecurityContext:          cp.SetDefaultSecurityContext,
+		DefaultSecurityContextUID:          cp.DefaultSecurityContextUID,
+		EnableCIDebugOutput:                cp.EnableCIDebugOutput,
+		MetricsSet:                         cp.MetricsSet,
+		EnableGMPMonitoring:                cp.EnableGMPMonitoring,
+		TokenMinterOfflineBootstrapEnabled: cp.TokenMinterOfflineBootstrapEnabled,
+		ImageMetadataProvider:              cp.ImageMetadataProvider,
+		SkipCertificateSigning:             cp.SkipCertificateSigning,
 	}
 }
 
@@ -155,6 +204,14 @@ type controlPlaneWorkload[T client.Object] struct {
 	// list of component names that this component depends on.
 	// reconciliation will be blocked until all dependencies are available.
 	dependencies []string
+
+	// list of component names that this component depends on only after its
+	// initial rollout has completed (Status.Version != ""). During initial
+	// cluster install these dependencies are skipped so components can start
+	// and pre-pull images in parallel while waiting on their own
+	// availability-prober checks; on all subsequent upgrades and steady-state
+	// reconciles they are enforced identically to dependencies.
+	upgradeOnlyDependencies []string
 
 	// list of precondition groups: each group is a set of HCP conditions that must
 	// be True before this component reconciles, together with a gate deciding
@@ -181,6 +238,15 @@ type controlPlaneWorkload[T client.Object] struct {
 	// serviceAccountKubeConfigOpts will cause the generation of a secret with a kubeconfig using certificates for the given named service account
 	// and the volume mounts for that secret within the given mountPath.
 	serviceAccountKubeConfigOpts *ServiceAccountKubeConfigOpts
+
+	// excludedSecretsFromHash lists Secret volume names to exclude from the
+	// component.hypershift.openshift.io/config-hash pod template annotation.
+	excludedSecretsFromHash []string
+
+	// prePullContainerImages lists container names from the workload PodSpec
+	// whose images should be pre-pulled by lightweight init containers placed
+	// before availability-prober and all other init containers.
+	prePullContainerImages []string
 
 	customOperandsRolloutCheck   func(cpContext WorkloadContext) (bool, error)
 	monitorOperandsRolloutStatus bool
@@ -313,6 +379,8 @@ func (c *controlPlaneWorkload[T]) delete(cpContext ControlPlaneContext) error {
 func (c *controlPlaneWorkload[T]) update(cpContext ControlPlaneContext) error {
 	hcp := cpContext.HCP
 	ownerRef := config.OwnerRefFrom(hcp)
+	cpContext.reconciledSecrets = make(map[string]*corev1.Secret)
+	cpContext.reconciledConfigMaps = make(map[string]*corev1.ConfigMap)
 	// reconcile resources such as ConfigMaps and Secrets first, as the deployment might depend on them.
 	if err := assets.ForEachManifest(c.AssetDirName(), func(manifestName string) error {
 		obj, _, err := c.loadManifest(manifestName)
@@ -340,8 +408,12 @@ func (c *controlPlaneWorkload[T]) update(cpContext ControlPlaneContext) error {
 			return adapter.reconcile(cpContext, obj)
 		}
 
-		if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, obj); err != nil {
+		op, err := cpContext.ApplyManifest(cpContext, cpContext.Client, obj)
+		if err != nil {
 			return err
+		}
+		if op != controllerutil.OperationResultNone {
+			cpContext.recordReconciledResource(obj)
 		}
 
 		return nil
@@ -363,8 +435,12 @@ func (c *controlPlaneWorkload[T]) update(cpContext ControlPlaneContext) error {
 					return err
 				}
 			}
-			if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, kubeconfigSecret); err != nil {
+			op, err := cpContext.ApplyManifest(cpContext, cpContext.Client, kubeconfigSecret)
+			if err != nil {
 				return err
+			}
+			if op != controllerutil.OperationResultNone {
+				cpContext.recordReconciledResource(kubeconfigSecret)
 			}
 		}
 	}

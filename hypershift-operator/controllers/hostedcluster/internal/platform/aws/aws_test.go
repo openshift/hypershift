@@ -1,6 +1,7 @@
 package aws
 
 import (
+	"slices"
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -412,6 +413,11 @@ func TestCAPIProviderDeploymentSpec(t *testing.T) {
 			}
 			if diff := cmp.Diff(expectedEnv, managerContainer.Env); diff != "" {
 				t.Errorf("manager env differs (-want +got):\n%s", diff)
+			}
+
+			idx := slices.IndexFunc(spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "svc-kubeconfig" })
+			if idx < 0 || spec.Template.Spec.Volumes[idx].Secret == nil || !ptr.Deref(spec.Template.Spec.Volumes[idx].Secret.Optional, false) {
+				t.Fatalf("expected optional svc-kubeconfig secret volume in %v", spec.Template.Spec.Volumes)
 			}
 		})
 	}

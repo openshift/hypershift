@@ -36,7 +36,8 @@ func NewComponent() component.ControlPlaneComponent {
 			"config.yaml",
 			component.WithAdaptFunction(adaptConfigMap),
 		).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
 		InjectAvailabilityProberContainer(podspec.AvailabilityProberOpts{}).
 		Build()
 }

@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 2a6f333101c825844a034be4cb29d282b2f2527f919845fce1b07d9f5baec52b
+    hypershift.openshift.io/desired-state-hash: 6c55539805e8da56c74b32bac229e17c39a3d871a8e5200f19c5ae49bb1a0763
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-image-registry-operator
@@ -73,7 +73,7 @@ spec:
                 break
              fi
              echo "Waiting for client token"
-             sleep 2
+             sleep 1
           done
 
           echo "openshift-image-registry" > "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
@@ -86,7 +86,7 @@ spec:
               break
             fi
             echo "Waiting for access to featuregates resource"
-            sleep 2
+            sleep 1
           done
 
           exec /usr/bin/cluster-image-registry-operator \

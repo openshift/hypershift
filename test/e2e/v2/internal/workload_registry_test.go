@@ -9,8 +9,44 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/utils/ptr"
 )
+
+func TestOVNImagePrePullWorkload(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		jobName string
+		want    []string
+	}{
+		{
+			name:    "When an OVN image pre-pull pod is still present, it should match only its Job",
+			jobName: "ovn-image-prepull",
+			want:    []string{"Job/ovn-image-prepull"},
+		},
+		{
+			name:    "When another Job uses the same component labels, it should remain unrecognized",
+			jobName: "unrelated-job",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			podLabels := labels.Set{
+				"app":                          "ovn-image-prepull",
+				"batch.kubernetes.io/job-name": tc.jobName,
+				"hypershift.openshift.io/control-plane-component": "ovn-image-prepull",
+				"hypershift.openshift.io/hosted-control-plane":    "clusters-example",
+			}
+			var matches []string
+			for _, w := range GetControlPlaneWorkloads() {
+				if labels.SelectorFromSet(w.PodSelector).Matches(podLabels) {
+					matches = append(matches, w.Type+"/"+w.Name)
+				}
+			}
+			g.Expect(matches).To(Equal(tc.want))
+		})
+	}
+}
 
 func TestEtcdShardWorkloads(t *testing.T) {
 	managedWithShards := func(names ...string) *hyperv1.HostedCluster {

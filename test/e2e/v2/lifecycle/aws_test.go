@@ -35,12 +35,12 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 		t.Setenv("HYPERSHIFT_DETERMINISTIC_LB_SUBNET", "subnet-test")
 		g := NewWithT(t)
 		specs := (&AWSPlatformConfig{}).ClusterSpecs(t.Context(), "release-image", "n1-image")
-		g.Expect(specs).To(HaveLen(12))
+		g.Expect(specs).To(HaveLen(14))
 		for _, spec := range specs {
 			switch spec.Variant {
-			case "public", "public-rollouts", "managed-dns", "upgrade", "autoscaling", "external-oidc", "image-mirroring", "etcd-sharded", "kms-reencryption":
+			case "public", "public-rollouts", "public-rollouts-2", "managed-dns", "upgrade", "autoscaling", "external-oidc", "image-mirroring", "etcd-sharded", "kms-reencryption":
 				g.Expect(spec.CreateArgs).To(ContainElement("--public-only"), "variant %s", spec.Variant)
-			case "karpenter", "karpenter-upgrade":
+			case "karpenter", "karpenter-2", "karpenter-upgrade":
 				g.Expect(spec.CreateArgs).NotTo(ContainElement("--public-only"), "variant %s", spec.Variant)
 				g.Expect(spec.CreateArgs).To(ContainElement("--endpoint-access=PublicAndPrivate"), "variant %s", spec.Variant)
 			case "deterministic-lb":
@@ -51,6 +51,8 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 			default:
 				t.Fatalf("unexpected AWS variant %q", spec.Variant)
 			}
+			wantDefer := spec.Variant == "upgrade" || spec.Variant == "karpenter-upgrade"
+			g.Expect(spec.DeferRolloutWait).To(Equal(wantDefer), "variant %s DeferRolloutWait", spec.Variant)
 		}
 	})
 	for _, tc := range []struct{ name, eip, subnet string }{
@@ -152,7 +154,7 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 		// plans in the two steps and cause a mismatch.
 		wantVariants := []string{
 			"autoscaling", "deterministic-lb", "etcd-sharded", "external-oidc", "image-mirroring", "karpenter",
-			"karpenter-upgrade", "kms-reencryption", "managed-dns", "public", "public-rollouts", "upgrade",
+			"karpenter-2", "karpenter-upgrade", "kms-reencryption", "managed-dns", "public", "public-rollouts", "public-rollouts-2", "upgrade",
 		}
 		for _, arn := range []string{"", "arn:aws:kms:us-east-1:123456789012:key/test-key"} {
 			t.Setenv("HYPERSHIFT_ETCD_KMS_KEY_ARN", arn)

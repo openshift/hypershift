@@ -4,10 +4,13 @@ import (
 	"fmt"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
+	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/netutil"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -32,6 +35,49 @@ func adaptTrustedCA(cpContext component.WorkloadContext, cm *corev1.ConfigMap) e
 	caCertData := GetCACertFromCredentialsSecret(credentialsSecret)
 	if caCertData != nil {
 		cm.Data[CABundleKey] = string(caCertData)
+	}
+	return nil
+}
+
+// ReconcileCloudConfig seeds the openstack-cloud-config ConfigMap before the
+// openstack-cloud-controller-manager component reconciles (which waits on kube-apiserver),
+// so ignition-server can generate node ignition payloads in parallel with control plane startup.
+// Ongoing updates once the ConfigMap exists remain owned by openstack-cloud-controller-manager.
+func ReconcileCloudConfig(cpContext component.ControlPlaneContext) error {
+	if cpContext.HCP.Spec.Platform.Type != hyperv1.OpenStackPlatform || cpContext.HCP.Spec.Platform.OpenStack == nil {
+		return nil
+	}
+
+	existing := &corev1.ConfigMap{}
+	if err := cpContext.Client.Get(cpContext, client.ObjectKey{Namespace: cpContext.HCP.Namespace, Name: "openstack-cloud-config"}, existing); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get openstack-cloud-config configmap: %w", err)
+	}
+
+	cm := &corev1.ConfigMap{}
+	if _, _, err := assets.LoadManifestInto(ComponentName, "config.yaml", cm); err != nil {
+		return fmt.Errorf("failed to load openstack-cloud-config manifest: %w", err)
+	}
+	cm.SetNamespace(cpContext.HCP.Namespace)
+	if !cpContext.OmitOwnerReference {
+		config.OwnerRefFrom(cpContext.HCP).ApplyTo(cm)
+	}
+	if cm.Data == nil {
+		cm.Data = map[string]string{}
+	}
+
+	workloadCtx := component.WorkloadContext{
+		Context: cpContext.Context,
+		Client:  cpContext.Client,
+		HCP:     cpContext.HCP,
+	}
+	if err := adaptConfig(workloadCtx, cm); err != nil {
+		return err
+	}
+
+	if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, cm); err != nil {
+		return fmt.Errorf("failed to apply openstack-cloud-config configmap: %w", err)
 	}
 	return nil
 }

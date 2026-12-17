@@ -353,6 +353,15 @@ func GetControlPlaneWorkloads() []WorkloadSpec {
 			},
 		},
 		{
+			Type: "Job",
+			Name: "ovn-image-prepull",
+			PodSelector: map[string]string{
+				"app":                          "ovn-image-prepull",
+				"batch.kubernetes.io/job-name": "ovn-image-prepull",
+				"hypershift.openshift.io/control-plane-component": "ovn-image-prepull",
+			},
+		},
+		{
 			Type: "Deployment",
 			Name: "ovnkube-control-plane",
 			PodSelector: map[string]string{

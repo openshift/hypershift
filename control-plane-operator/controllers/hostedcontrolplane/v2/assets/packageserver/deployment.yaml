@@ -59,7 +59,7 @@ spec:
             path: /healthz
             port: 5443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 1
         resources:

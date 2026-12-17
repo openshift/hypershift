@@ -39,9 +39,9 @@ spec:
               command:
                 - grpc_health_probe
                 - '-addr=:50051'
-            initialDelaySeconds: 5
+            initialDelaySeconds: 2
             timeoutSeconds: 5
-            periodSeconds: 10
+            periodSeconds: 3
             successThreshold: 1
             failureThreshold: 3
           livenessProbe:
@@ -60,9 +60,9 @@ spec:
                 - grpc_health_probe
                 - '-addr=:50051'
             timeoutSeconds: 1
-            periodSeconds: 10
+            periodSeconds: 3
             successThreshold: 1
-            failureThreshold: 15
+            failureThreshold: 50
           resources:
             requests:
               cpu: 10m

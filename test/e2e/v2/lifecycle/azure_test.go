@@ -63,6 +63,11 @@ func TestAzurePlatformConfigClusterSpecs(t *testing.T) {
 			want:    2,
 		},
 		{
+			name:    "When public-rollouts Azure variant is configured, it should request one initial replica",
+			variant: "public-rollouts",
+			want:    1,
+		},
+		{
 			name:    "When the Azure performance variant is configured, it should request two initial replicas",
 			variant: AzurePerformanceVariant,
 			want:    2,
@@ -139,6 +144,7 @@ func TestAzurePlatformConfigClusterSpecs(t *testing.T) {
 			g := NewWithT(t)
 			g.Expect(spec.CreateArgs).To(ContainElement("--diagnostics-storage-account-type=Managed"))
 			g.Expect(spec.DumpArgs).To(Equal([]string{"--azure-creds=/etc/hypershift-ci-jobs-self-managed-azure/credentials.json"}))
+			g.Expect(spec.DeferRolloutWait).To(Equal(tt.variant == "upgrade"), "variant %s DeferRolloutWait", tt.variant)
 		})
 	}
 }

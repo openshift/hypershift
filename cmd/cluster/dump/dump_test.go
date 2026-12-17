@@ -2,6 +2,7 @@ package dump
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -22,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	fakediscovery "k8s.io/client-go/discovery/fake"
+	kubeclient "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	clientgotesting "k8s.io/client-go/testing"
 
@@ -650,6 +653,21 @@ func TestNewDumpCommand(t *testing.T) {
 		g.Expect(capturedOpts.Azure).To(BeNil())
 	})
 
+	t.Run("When skip flags are passed, it should enable SkipManagementCluster and SkipPodLogs", func(t *testing.T) {
+		g := NewWithT(t)
+		var capturedOpts *DumpOptions
+		cmd := NewDumpCommand(func(_ context.Context, opts *DumpOptions) error {
+			capturedOpts = opts
+			return nil
+		})
+		cmd.SetArgs([]string{"--artifact-dir", t.TempDir(), "--skip-management-cluster", "--skip-pod-logs"})
+
+		g.Expect(cmd.Execute()).To(Succeed())
+		g.Expect(capturedOpts).NotTo(BeNil())
+		g.Expect(capturedOpts.SkipManagementCluster).To(BeTrue())
+		g.Expect(capturedOpts.SkipPodLogs).To(BeTrue())
+	})
+
 	t.Run("When using the --dump-guest-cluster flag", func(t *testing.T) {
 		tests := []struct {
 			name               string
@@ -756,6 +774,105 @@ func TestNewDumpCommand(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+func TestOutputLogs(t *testing.T) {
+	t.Run("When containers have no restarts, it should skip previous log requests, fetch restarted containers' previous logs, and invoke LogCheckers safely in parallel", func(t *testing.T) {
+		g := NewWithT(t)
+
+		pods := corev1.PodList{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+			Items: []corev1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "pod-clean", Namespace: "cp-ns"},
+					Spec: corev1.PodSpec{
+						InitContainers: []corev1.Container{{Name: "init-ok"}},
+						Containers:     []corev1.Container{{Name: "main-ok"}, {Name: "sidecar-ok"}},
+					},
+					Status: corev1.PodStatus{
+						InitContainerStatuses: []corev1.ContainerStatus{{Name: "init-ok", RestartCount: 0}},
+						ContainerStatuses: []corev1.ContainerStatus{
+							{Name: "main-ok", RestartCount: 0},
+							{Name: "sidecar-ok", RestartCount: 0},
+						},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "pod-restarted", Namespace: "cp-ns"},
+					Spec: corev1.PodSpec{
+						InitContainers: []corev1.Container{{Name: "init-retried"}},
+						Containers:     []corev1.Container{{Name: "main-crashed"}},
+					},
+					Status: corev1.PodStatus{
+						InitContainerStatuses: []corev1.ContainerStatus{
+							{Name: "init-retried", RestartCount: 1},
+						},
+						ContainerStatuses: []corev1.ContainerStatus{
+							{
+								Name:         "main-crashed",
+								RestartCount: 0,
+								LastTerminationState: corev1.ContainerState{
+									Terminated: &corev1.ContainerStateTerminated{ExitCode: 1},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		var (
+			reqMu        sync.Mutex
+			requestedLog []string
+		)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/namespaces/cp-ns/pods" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(pods)
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/log") {
+				key := r.URL.Path + "?" + r.URL.RawQuery
+				reqMu.Lock()
+				requestedLog = append(requestedLog, key)
+				reqMu.Unlock()
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write([]byte("log-for-" + r.URL.Query().Get("container")))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		kc, err := kubeclient.NewForConfig(&rest.Config{Host: server.URL})
+		g.Expect(err).NotTo(HaveOccurred())
+
+		artifactDir := t.TempDir()
+		var checkedFiles []string
+		opts := &DumpOptions{
+			Log: logr.Discard(),
+			LogCheckers: []LogChecker{
+				// Deliberately unlocked append: outputLogs must serialize LogCheckers calls.
+				func(filename string, _ []byte) {
+					checkedFiles = append(checkedFiles, filepath.Base(filename))
+				},
+			},
+		}
+
+		outputLogs(t.Context(), logr.Discard(), kc, artifactDir, "cp-ns", opts)
+
+		// 5 current logs + 2 previous logs (only init-retried and main-crashed).
+		g.Expect(requestedLog).To(HaveLen(7))
+		g.Expect(checkedFiles).To(ConsistOf(
+			"pod-clean-init-ok.log",
+			"pod-clean-main-ok.log",
+			"pod-clean-sidecar-ok.log",
+			"pod-restarted-init-retried.log",
+			"pod-restarted-init-retried-previous.log",
+			"pod-restarted-main-crashed.log",
+			"pod-restarted-main-crashed-previous.log",
+		))
 	})
 }
 

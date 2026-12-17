@@ -32,7 +32,7 @@ var staticManagerArgs = []string{
 	"--v=4",
 	"--leader-elect=true",
 	"--leader-elect-lease-duration=137s",
-	"--leader-elect-retry-period=26s",
+	"--leader-elect-retry-period=5s",
 	"--leader-elect-renew-deadline=107s",
 }
 

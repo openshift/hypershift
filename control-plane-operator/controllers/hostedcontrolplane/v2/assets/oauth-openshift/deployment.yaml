@@ -47,12 +47,12 @@ spec:
           timeoutSeconds: 10
         name: oauth-openshift
         readinessProbe:
-          failureThreshold: 3
+          failureThreshold: 15
           httpGet:
             path: healthz
             port: 6443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -83,7 +83,7 @@ spec:
         workingDir: /var/run/kubernetes
       - args:
         - -c
-        - |          
+        - |
           set -o errexit
           set -o nounset
           set -o pipefail

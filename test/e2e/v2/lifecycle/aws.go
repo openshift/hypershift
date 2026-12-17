@@ -4,12 +4,14 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	awsutil "github.com/openshift/hypershift/cmd/infra/aws/util"
@@ -85,9 +87,11 @@ func (a *AWSPlatformConfig) DefaultBaseDomain() string {
 //
 // Variants:
 //   - public:            default target for non-lifecycle tests.
-//   - public-rollouts:   identical config to public, dedicated to nodepool rollout tests.
+//   - public-rollouts:   dedicated to nodepool upgrade rollout tests (shard 1).
+//   - public-rollouts-2: dedicated to nodepool config/tuning/repair rollout tests (shard 2).
 //   - upgrade:           starts on n1Image, upgraded to releaseImage.
-//   - karpenter:         AutoNode/Karpenter node provisioning.
+//   - karpenter:         AutoNode/Karpenter node provisioning (shard 1).
+//   - karpenter-2:       AutoNode/Karpenter node provisioning (shard 2: version & interruption queue).
 //   - karpenter-upgrade: karpenter, starting on n1Image.
 //
 // Environment inputs:
@@ -187,14 +191,22 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 			CreateArgs:  clusterArgs(publicArgs...),
 		},
 		{
-			Variant:     "public-rollouts",
-			DestroyArgs: destroyArgs,
-			CreateArgs:  clusterArgs(publicArgs...),
+			Variant:                 "public-rollouts",
+			DestroyArgs:             destroyArgs,
+			InitialNodePoolReplicas: &oneInitialReplica,
+			CreateArgs:              clusterArgs(publicArgs...),
 		},
 		{
-			Variant:      "upgrade",
-			DestroyArgs:  destroyArgs,
-			ReleaseImage: n1Image,
+			Variant:                 "public-rollouts-2",
+			DestroyArgs:             destroyArgs,
+			InitialNodePoolReplicas: &oneInitialReplica,
+			CreateArgs:              clusterArgs(publicArgs...),
+		},
+		{
+			Variant:          "upgrade",
+			DestroyArgs:      destroyArgs,
+			ReleaseImage:     n1Image,
+			DeferRolloutWait: true,
 			CreateArgs: clusterArgs(
 				"--public-only",
 				"--control-plane-availability-policy=HighlyAvailable",
@@ -233,9 +245,21 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 			),
 		},
 		{
-			Variant:      "karpenter-upgrade",
-			DestroyArgs:  destroyArgs,
-			ReleaseImage: n1Image,
+			Variant:     "karpenter-2",
+			DestroyArgs: destroyArgs,
+			CreateArgs: clusterArgs(
+				// Dedicated Karpenter cluster for slow independent specs (version field & interruption queue)
+				"--auto-node",
+				// Required for karpenter to reach the hosted cluster API server from the mgmt cluster
+				"--endpoint-access=PublicAndPrivate",
+				"--feature-set=TechPreviewNoUpgrade",
+			),
+		},
+		{
+			Variant:          "karpenter-upgrade",
+			DestroyArgs:      destroyArgs,
+			ReleaseImage:     n1Image,
+			DeferRolloutWait: true,
 			CreateArgs: clusterArgs(
 				// Enables Karpenter-based node provisioning (AutoNode)
 				"--auto-node",
@@ -309,14 +333,33 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 	return specs
 }
 
+// PreCreateDependentVariants reports variants that read PreCreate artifacts
+// from SHARED_DIR at creation time. All other AWS variants can start creating
+// concurrently while PreCreate deploys Keycloak and the mirror registry.
+func (a *AWSPlatformConfig) PreCreateDependentVariants() []string {
+	return []string{"image-mirroring"}
+}
+
 // PreCreate deploys the external OIDC provider and the mirror registry fixture
-// before any cluster is created. The image-mirroring variant reads the fixture
-// artifacts from SHARED_DIR at creation time.
+// in parallel. The image-mirroring variant waits for PreCreate to finish so it
+// can read the fixture artifacts from SHARED_DIR at creation time.
 func (a *AWSPlatformConfig) PreCreate(ctx context.Context, cl crclient.WithWatch, namespace string) error {
-	if err := a.externalOIDC.preCreate(ctx, cl); err != nil {
-		return err
-	}
-	return a.setupImageMirroring(ctx, cl)
+	var (
+		wg        sync.WaitGroup
+		oidcErr   error
+		mirrorErr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		oidcErr = a.externalOIDC.preCreate(ctx, cl)
+	}()
+	go func() {
+		defer wg.Done()
+		mirrorErr = a.setupImageMirroring(ctx, cl)
+	}()
+	wg.Wait()
+	return errors.Join(oidcErr, mirrorErr)
 }
 
 func (a *AWSPlatformConfig) setupImageMirroring(ctx context.Context, cl crclient.Client) error {
@@ -360,6 +403,10 @@ func (a *AWSPlatformConfig) PostVersionRollout(ctx context.Context, cl crclient.
 	return a.externalOIDC.postVersionRollout(ctx, cl, namespace, clusterNames)
 }
 
+func (a *AWSPlatformConfig) PostVersionRolloutCluster(ctx context.Context, cl crclient.WithWatch, namespace, variant, name string) error {
+	return a.externalOIDC.postVersionRollout(ctx, cl, namespace, map[string]string{variant: name})
+}
+
 func (a *AWSPlatformConfig) DefaultTestPlan() TestPlan {
 	return TestPlan{
 		Name:       "aws-full",
@@ -379,7 +426,12 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 			{
 				Name:        "karpenter",
 				Variant:     "karpenter",
-				LabelFilter: "karpenter",
+				LabelFilter: "karpenter && !karpenter-2",
+			},
+			{
+				Name:        "karpenter-2",
+				Variant:     "karpenter-2",
+				LabelFilter: "karpenter-2",
 			},
 			// TODO: It might be possible to decompose the karpenter upgrade test
 			// into pre and post upgrade specs which communicate with a well defined
@@ -436,8 +488,18 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 						Name:    "public-nodepool-rollouts",
 						Variant: "public-rollouts",
 						LabelFilter: "nodepool-vm-size-rollout || nodepool-replace-version-upgrade || nodepool-inplace-version-upgrade || " +
-							"nodepool-n1-release || nodepool-n2-release || nodepool-auto-repair || nodepool-osimagestream-upgrade || " +
-							"nodepool-nto-replace-rollout || nodepool-nto-inplace-rollout || nodepool-performance-profile || nodepool-mirror-config",
+							"nodepool-n1-release || nodepool-n2-release || nodepool-osimagestream-upgrade",
+					},
+				},
+			},
+			{
+				Name: "public-rollouts-2",
+				Steps: []TestGroup{
+					{
+						Name:    "public-nodepool-rollouts-2",
+						Variant: "public-rollouts-2",
+						LabelFilter: "nodepool-nto-replace-rollout || nodepool-nto-inplace-rollout || nodepool-auto-repair || " +
+							"nodepool-performance-profile || nodepool-mirror-config",
 					},
 				},
 			},

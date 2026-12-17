@@ -1,6 +1,7 @@
 package kas
 
 import (
+	"context"
 	"net"
 	"testing"
 
@@ -9,11 +10,14 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/api/util/ipnet"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/infra"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/certs"
 	"github.com/openshift/hypershift/support/config"
 	controlplanecomponent "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/upsert"
 
 	configv1 "github.com/openshift/api/config/v1"
 
@@ -24,7 +28,10 @@ import (
 	fgtesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 func TestGenerateKubeConfigWithServingCerts(t *testing.T) {
@@ -527,4 +534,105 @@ func TestBootstrapKubeconfigURL(t *testing.T) {
 			g.Expect(bootstrapKubeconfigURL(tc.hcp, infraStatus)).To(Equal(tc.want))
 		})
 	}
+}
+
+func TestReconcileBootstrapKubeconfig(t *testing.T) {
+	t.Parallel()
+
+	const namespace = "test-ns"
+
+	newHCP := func() *hyperv1.HostedControlPlane {
+		return &hyperv1.HostedControlPlane{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: namespace, UID: "hcp-uid"},
+			Spec: hyperv1.HostedControlPlaneSpec{
+				Platform: hyperv1.PlatformSpec{
+					Type: hyperv1.AWSPlatform,
+					AWS:  &hyperv1.AWSPlatformSpec{EndpointAccess: hyperv1.Public},
+				},
+			},
+		}
+	}
+
+	rootCA := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: namespace},
+		Data:       map[string][]byte{certs.CASignerCertMapKey: []byte("root-ca-pem")},
+	}
+	bootstrapCert := manifests.KASMachineBootstrapClientCertSecret(namespace)
+	bootstrapCert.Data = map[string][]byte{
+		corev1.TLSCertKey:       []byte("client-cert-pem"),
+		corev1.TLSPrivateKeyKey: []byte("client-key-pem"),
+	}
+
+	t.Run("When bootstrap-kubeconfig does not exist, it should seed an identical secret to the KAS component manifest", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		hcp := newHCP()
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(rootCA.DeepCopy(), bootstrapCert.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				gvk := obj.GetObjectKind().GroupVersionKind()
+				defer obj.GetObjectKind().SetGroupVersionKind(gvk)
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+		applyProvider := upsert.NewApplyProvider(true)
+		infraStatus := infra.InfrastructureStatus{APIHost: "api.example.com", APIPort: 6443}
+		cpContext := controlplanecomponent.ControlPlaneContext{
+			Context:       t.Context(),
+			Client:        fakeClient,
+			HCP:           hcp,
+			ApplyProvider: applyProvider,
+			InfraStatus:   infraStatus,
+		}
+
+		g.Expect(ReconcileBootstrapKubeconfig(cpContext)).To(Succeed())
+
+		seeded := &corev1.Secret{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: namespace, Name: "bootstrap-kubeconfig"}, seeded)).To(Succeed())
+		g.Expect(seeded.Labels).To(HaveKeyWithValue("hypershift.openshift.io/kubeconfig", "bootstrap"))
+		g.Expect(seeded.Annotations).To(HaveKey(upsert.DesiredStateHashAnnotation))
+		g.Expect(seeded.Data[KubeconfigKey]).NotTo(BeEmpty())
+
+		// Verify a subsequent KAS component ApplyManifest is a no-op (no drift or update loop).
+		kasSecret := &corev1.Secret{}
+		_, _, err := assets.LoadManifestInto(ComponentName, "bootstrap-kubeconfig.yaml", kasSecret)
+		g.Expect(err).NotTo(HaveOccurred())
+		kasSecret.SetNamespace(namespace)
+		config.OwnerRefFrom(hcp).ApplyTo(kasSecret)
+		g.Expect(adaptBootstrapKubeconfigSecret(controlplanecomponent.WorkloadContext{
+			Context:     t.Context(),
+			Client:      fakeClient,
+			HCP:         hcp,
+			InfraStatus: infraStatus,
+		}, kasSecret)).To(Succeed())
+
+		res, err := applyProvider.ApplyManifest(t.Context(), fakeClient, kasSecret)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(res).To(Equal(controllerutil.OperationResultNone))
+		g.Expect(applyProvider.ValidateUpdateEvents(0)).To(Succeed())
+	})
+
+	t.Run("When bootstrap-kubeconfig already exists, it should leave it untouched for the KAS component", func(t *testing.T) {
+		t.Parallel()
+		g := NewWithT(t)
+
+		existing := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "bootstrap-kubeconfig", Namespace: namespace},
+			Data:       map[string][]byte{KubeconfigKey: []byte("existing-kubeconfig")},
+		}
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(existing).Build()
+		cpContext := controlplanecomponent.ControlPlaneContext{
+			Context:       t.Context(),
+			Client:        fakeClient,
+			HCP:           newHCP(),
+			ApplyProvider: upsert.NewApplyProvider(false),
+			InfraStatus:   infra.InfrastructureStatus{APIHost: "api.example.com", APIPort: 6443},
+		}
+
+		g.Expect(ReconcileBootstrapKubeconfig(cpContext)).To(Succeed())
+
+		got := &corev1.Secret{}
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKey{Namespace: namespace, Name: "bootstrap-kubeconfig"}, got)).To(Succeed())
+		g.Expect(got.Data[KubeconfigKey]).To(Equal([]byte("existing-kubeconfig")))
+	})
 }

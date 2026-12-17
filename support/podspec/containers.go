@@ -140,6 +140,29 @@ func AvailabilityProber(target string, image string, spec *corev1.PodSpec, o ...
 	if opts.WaitForClusterRolebinding != "" {
 		availabilityProberContainer.Command = append(availabilityProberContainer.Command, fmt.Sprintf("--wait-for-cluster-rolebinding=%s", opts.WaitForClusterRolebinding))
 	}
+	if opts.InsertAfter != "" {
+		existingIdx := -1
+		for i := range spec.InitContainers {
+			if spec.InitContainers[i].Name == "availability-prober" {
+				existingIdx = i
+				break
+			}
+		}
+		if existingIdx >= 0 {
+			spec.InitContainers = append(spec.InitContainers[:existingIdx], spec.InitContainers[existingIdx+1:]...)
+		}
+		insertIdx := 0
+		for i := range spec.InitContainers {
+			if spec.InitContainers[i].Name == opts.InsertAfter {
+				insertIdx = i + 1
+				break
+			}
+		}
+		spec.InitContainers = append(spec.InitContainers, corev1.Container{})
+		copy(spec.InitContainers[insertIdx+1:], spec.InitContainers[insertIdx:])
+		spec.InitContainers[insertIdx] = availabilityProberContainer
+		return
+	}
 	if len(spec.InitContainers) == 0 || spec.InitContainers[0].Name != "availability-prober" {
 		spec.InitContainers = append([]corev1.Container{{}}, spec.InitContainers...)
 	}
@@ -188,6 +211,11 @@ type AvailabilityProberOpts struct {
 	WaitForInfrastructureResource bool
 	WaitForLabeledPodsGone        string
 	WaitForClusterRolebinding     string
+	// InsertAfter, when non-empty, places the availability-prober initContainer
+	// immediately after the named initContainer instead of at index 0. This
+	// allows independent initContainers (e.g., payload preparation or trust
+	// anchor generation) to run while KAS is still booting.
+	InsertAfter string
 }
 
 type AvailabilityProberOpt func(*AvailabilityProberOpts)
@@ -199,6 +227,7 @@ func WithOptions(opts *AvailabilityProberOpts) AvailabilityProberOpt {
 		o.WaitForInfrastructureResource = opts.WaitForInfrastructureResource
 		o.WaitForLabeledPodsGone = opts.WaitForLabeledPodsGone
 		o.WaitForClusterRolebinding = opts.WaitForClusterRolebinding
+		o.InsertAfter = opts.InsertAfter
 	}
 }
 

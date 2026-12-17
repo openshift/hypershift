@@ -45,7 +45,7 @@ func (ign *ignitionServer) adaptDeployment(cpContext component.WorkloadContext, 
 		}
 		featureGateYAML := featureGateBuffer.String()
 
-		podspec.UpdateContainer("fetch-feature-gate", deployment.Spec.Template.Spec.InitContainers, func(c *corev1.Container) {
+		podspec.UpdateContainer(ComponentName, deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
 			podspec.UpsertEnvVar(c, corev1.EnvVar{
 				Name:  "FEATURE_GATE_YAML",
 				Value: featureGateYAML,

@@ -442,8 +442,8 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		return ctrl.Result{}, err
 	}
 
-	if hcluster.Status.KubeConfig == nil {
-		log.Info("waiting on hostedCluster.status.kubeConfig to be set")
+	if !hasAPIServerEndpoint(hcluster) {
+		log.Info("waiting on hostedCluster.status.controlPlaneEndpoint or hostedCluster.status.kubeConfig to be set")
 		return ctrl.Result{}, nil
 	}
 
@@ -528,7 +528,7 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		var notReadyErr *NotReadyError
 		if coreerrors.As(err, &notReadyErr) {
 			log.Info("Waiting to create machine template", "message", err.Error())
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
 	}

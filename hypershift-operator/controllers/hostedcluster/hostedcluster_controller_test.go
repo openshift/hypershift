@@ -1693,6 +1693,59 @@ func TestReconcileCAPICluster(t *testing.T) {
 	}
 }
 
+func TestWaitForCAPIBootstrapPKI(t *testing.T) {
+	t.Parallel()
+	const ns = "clusters-example"
+	ca := cpomanifests.MetricsClientCertSecret(ns)
+	ca.Data = map[string][]byte{"ca.crt": []byte("ca")}
+	root := cpomanifests.RootCASecret(ns)
+	root.Data = map[string][]byte{"ca.crt": []byte("ca"), "ca.key": []byte("key")}
+	for _, tc := range []struct {
+		name     string
+		objects  []crclient.Object
+		age      time.Duration
+		disabled string
+		wait     bool
+		failRead bool
+	}{
+		{name: "When PKI is pending, it should defer initial manager creation", wait: true},
+		{name: "When the client CA is empty, it should wait", objects: []crclient.Object{cpomanifests.MetricsClientCertSecret(ns), root}, wait: true},
+		{name: "When only the client CA exists, it should wait for the signer", objects: []crclient.Object{ca}, wait: true},
+		{name: "When both CAs are ready, it should start the manager", objects: []crclient.Object{ca, root}},
+		{name: "When the manager already exists, it should keep reconciling", objects: []crclient.Object{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: capimanagerv2.ComponentName}}}},
+		{name: "When PKI is externally managed, it should start immediately", disabled: hyperv1.DisablePKIReconciliationAnnotation},
+		{name: "When machine management is disabled, it should allow cleanup", disabled: hyperv1.DisableMachineManagement},
+		{name: "When the signer takes forty seconds, it should still wait", age: 40 * time.Second, wait: true},
+		{name: "When the bootstrap deadline expires, it should allow the proxyless fallback", age: 61 * time.Second},
+		{name: "When reading the metrics client fails, it should propagate the error", failRead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: ns, CreationTimestamp: metav1.NewTime(time.Now().Add(-tc.age))}}
+			if tc.disabled != "" {
+				hcp.Annotations = map[string]string{tc.disabled: "true"}
+			}
+			builder := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(tc.objects...)
+			if tc.failRead {
+				builder.WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c crclient.WithWatch, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+					if key.Name == ca.Name {
+						return errors.New("read denied")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}})
+			}
+			r := &HostedClusterReconciler{Client: builder.Build()}
+			wait, err := r.waitForCAPIBootstrapPKI(t.Context(), hcp)
+			if tc.failRead {
+				g.Expect(err).To(MatchError(ContainSubstring("read denied")))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			g.Expect(wait).To(Equal(tc.wait))
+		})
+	}
+}
+
 func TestReconcileCAPIManager(t *testing.T) {
 	t.Parallel()
 
@@ -6654,10 +6707,10 @@ func TestHostedClusterReconciler_ReconcileOperatorDeployments(t *testing.T) {
 			}
 			p := aws.New("quay.io/openshift/origin-aws-cluster-api-controllers:4.18.0", &releaseVersion)
 
-			g.Expect(r.reconcileOperatorDeployments(t.Context(), upsert.New(false).CreateOrUpdate,
+			g.Expect(r.reconcileOperatorDeployments(t.Context(), &reconcileReport{}, upsert.New(false).CreateOrUpdate,
 				hcluster, hcp, controlPlaneNamespace, p,
 				"quay.io/openshift/origin-hypershift:4.18.0", "quay.io/openshift/origin-hypershift:4.18.0",
-				true, false, time.Hour, releaseImage, releaseVersion, releaseProvider)).To(Succeed())
+				true, false, false, time.Hour, releaseImage, releaseVersion, releaseProvider)).To(Succeed())
 
 			getPodSpec := func(name string) corev1.PodSpec {
 				deployment := &appsv1.Deployment{}
@@ -6694,7 +6747,7 @@ func nativeSidecarsOnlyCapabilityChecker(supported bool) capabilities.CapabiltyC
 }
 
 // expectCloudTokenMinter asserts how the cloud token minter is wired into a rendered pod spec. A native minter must be a
-// restartable init container that starts after the availability prober and gates the main containers on the token file;
+// restartable init container that gates the main containers on the token file;
 // otherwise it must be a regular sidecar container. It also checks that every volume mount resolves to a declared volume
 // and that no container mounts the same path twice.
 func expectCloudTokenMinter(t *testing.T, podSpec corev1.PodSpec, native bool) {
@@ -6732,7 +6785,7 @@ func expectCloudTokenMinter(t *testing.T, podSpec corev1.PodSpec, native bool) {
 
 	if native {
 		g.Expect(regularMinter).To(BeNil(), "the cloud token minter should not be a regular container")
-		g.Expect(initNames).To(Equal([]string{"availability-prober", "cloud-token-minter"}))
+		g.Expect(initNames).To(Equal([]string{"cloud-token-minter"}))
 		g.Expect(nativeMinter.RestartPolicy).To(HaveValue(Equal(corev1.ContainerRestartPolicyAlways)))
 		g.Expect(nativeMinter.StartupProbe).ToNot(BeNil())
 		g.Expect(nativeMinter.StartupProbe.Exec).ToNot(BeNil())
@@ -12955,6 +13008,45 @@ func TestEffectiveGMPMonitoring(t *testing.T) {
 			} else {
 				g.Expect(logged).To(BeEmpty())
 			}
+		})
+	}
+}
+
+func TestTokenMinterSupportsOfflineBootstrap(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		labels   map[string]string
+		expected bool
+	}{
+		{
+			name:     "When label is set to true, it should return true",
+			labels:   map[string]string{tokenMinterSupportsOfflineBootstrapLabel: "true"},
+			expected: true,
+		},
+		{
+			name:     "When label is set to false, it should return false",
+			labels:   map[string]string{tokenMinterSupportsOfflineBootstrapLabel: "false"},
+			expected: false,
+		},
+		{
+			name:     "When label is absent, it should return false",
+			labels:   map[string]string{"io.openshift.release.operator": "true"},
+			expected: false,
+		},
+		{
+			name:     "When labels map is nil, it should return false",
+			labels:   nil,
+			expected: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			g.Expect(tokenMinterSupportsOfflineBootstrap(tc.labels)).To(Equal(tc.expected))
 		})
 	}
 }

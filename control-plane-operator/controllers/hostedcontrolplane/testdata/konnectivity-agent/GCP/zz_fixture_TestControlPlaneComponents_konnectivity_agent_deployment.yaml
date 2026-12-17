@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 7be4bbfe10bcc0e28780ffc6c06d0f425cd78d7e921a43f190627a42d257c3f1
+    hypershift.openshift.io/desired-state-hash: 10c93bc16598a35069ae8602059cb475b5f5472f2fa5fad6bb5e0bc0df3b2907
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: konnectivity-agent
@@ -125,7 +125,7 @@ spec:
             path: readyz
             port: 2041
             scheme: HTTP
-          periodSeconds: 30
+          periodSeconds: 5
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -140,12 +140,12 @@ spec:
           readOnlyRootFilesystem: true
           runAsNonRoot: true
         startupProbe:
-          failureThreshold: 60
+          failureThreshold: 100
           httpGet:
             path: healthz
             port: 2041
             scheme: HTTP
-          periodSeconds: 5
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         terminationMessagePolicy: FallbackToLogsOnError
