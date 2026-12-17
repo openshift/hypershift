@@ -9,31 +9,38 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	assets "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/podspec"
 
 	configv1 "github.com/openshift/api/config/v1"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestAdaptDeployment(t *testing.T) {
 	testCases := []struct {
-		name                    string
-		additionalTrustBundle   *corev1.LocalObjectReference
-		expectTrustBundleVolume bool
-		expectTrustBundleMount  bool
-		expectedVolumeName      string
-		expectedConfigMapName   string
+		name                          string
+		additionalTrustBundle         *corev1.LocalObjectReference
+		adapt                         func(component.WorkloadContext, *appsv1.Deployment) error
+		hcpAnnotations                map[string]string
+		expectTrustBundleVolume       bool
+		expectTrustBundleMount        bool
+		expectedVolumeName            string
+		expectedConfigMapName         string
+		expectHostedClusterAnnotation bool
 	}{
 		{
 			name:                    "When no additional trust bundle is set, it should not add trust bundle volume",
+			adapt:                   adaptDeployment,
 			additionalTrustBundle:   nil,
 			expectTrustBundleVolume: false,
 			expectTrustBundleMount:  false,
 		},
 		{
-			name: "When additional trust bundle is set, it should add trust bundle volume and mount",
+			name:  "When additional trust bundle is set, it should add trust bundle volume and mount",
+			adapt: adaptDeployment,
 			additionalTrustBundle: &corev1.LocalObjectReference{
 				Name: "custom-ca-bundle",
 			},
@@ -41,6 +48,21 @@ func TestAdaptDeployment(t *testing.T) {
 			expectTrustBundleMount:  true,
 			expectedVolumeName:      "trusted-ca",
 			expectedConfigMapName:   "custom-ca-bundle",
+		},
+		{
+			name:           "When the legacy instance adapts the proxy, it should not stamp the HostedCluster annotation",
+			adapt:          adaptDeployment,
+			hcpAnnotations: map[string]string{k8sutil.HostedClusterAnnotation: "clusters/test-hc"},
+		},
+		{
+			name:                          "When the HyperShift Operator's instance adapts the proxy, it should stamp the HostedCluster annotation",
+			adapt:                         adaptDeploymentWithHostedClusterWatch,
+			hcpAnnotations:                map[string]string{k8sutil.HostedClusterAnnotation: "clusters/test-hc"},
+			expectHostedClusterAnnotation: true,
+		},
+		{
+			name:  "When the HostedControlPlane has no HostedCluster link, it should not stamp the HostedCluster annotation",
+			adapt: adaptDeploymentWithHostedClusterWatch,
 		},
 	}
 
@@ -50,8 +72,9 @@ func TestAdaptDeployment(t *testing.T) {
 
 			hcp := &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-hcp",
-					Namespace: "test-namespace",
+					Name:        "test-hcp",
+					Namespace:   "test-namespace",
+					Annotations: tc.hcpAnnotations,
 				},
 				Spec: hyperv1.HostedControlPlaneSpec{
 					AdditionalTrustBundle: tc.additionalTrustBundle,
@@ -65,7 +88,7 @@ func TestAdaptDeployment(t *testing.T) {
 			deployment, err := assets.LoadDeploymentManifest(ComponentName)
 			g.Expect(err).ToNot(HaveOccurred())
 
-			err = adaptDeployment(cpContext, deployment)
+			err = tc.adapt(cpContext, deployment)
 			g.Expect(err).ToNot(HaveOccurred())
 
 			// Verify trust bundle volume configuration
@@ -97,6 +120,13 @@ func TestAdaptDeployment(t *testing.T) {
 					firstContainer := &deployment.Spec.Template.Spec.Containers[0]
 					g.Expect(podspec.FindVolumeMount("trusted-ca", firstContainer.VolumeMounts)).To(BeNil(), "trust bundle volume mount should not exist")
 				}
+			}
+
+			// Verify HostedCluster annotation scoping: only the HyperShift Operator's instance stamps it.
+			if tc.expectHostedClusterAnnotation {
+				g.Expect(deployment.Annotations).To(HaveKeyWithValue(k8sutil.HostedClusterAnnotation, "clusters/test-hc"))
+			} else {
+				g.Expect(deployment.Annotations).ToNot(HaveKey(k8sutil.HostedClusterAnnotation))
 			}
 		})
 	}
