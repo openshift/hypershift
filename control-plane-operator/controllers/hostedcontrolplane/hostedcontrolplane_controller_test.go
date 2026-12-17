@@ -1622,6 +1622,7 @@ func TestNonReadyInfraTriggersRequeueAfter(t *testing.T) {
 }
 
 type recordingComponent struct {
+	order      *[]string
 	name       string
 	reconciled bool
 }
@@ -1632,6 +1633,9 @@ func (c *recordingComponent) Name() string {
 
 func (c *recordingComponent) Reconcile(controlplanecomponent.ControlPlaneContext) error {
 	c.reconciled = true
+	if c.order != nil {
+		*c.order = append(*c.order, c.name)
+	}
 	return nil
 }
 
@@ -1655,9 +1659,10 @@ func TestPreInfraBootstrap(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp, pullSecret).WithStatusSubresource(&hyperv1.HostedControlPlane{}).Build()
 
-	etcdComp := &recordingComponent{name: etcdv2.ComponentName}
+	var order []string
+	etcdComp := &recordingComponent{name: etcdv2.ComponentName, order: &order}
 	etcdShardComp := &recordingComponent{name: "etcd-events"}
-	fgComp := &recordingComponent{name: fg.ComponentName}
+	fgComp := &recordingComponent{name: fg.ComponentName, order: &order}
 	ignComp := &recordingComponent{name: ignitionserverv2.ComponentName}
 	kasComp := &recordingComponent{name: kasv2.ComponentName}
 
@@ -1681,6 +1686,7 @@ func TestPreInfraBootstrap(t *testing.T) {
 	g.Expect(result.RequeueAfter).To(Equal(infraNotReadyRequeueInterval))
 
 	// Infrastructure-independent components should be reconciled before infra is ready.
+	g.Expect(order).To(Equal([]string{fg.ComponentName, etcdv2.ComponentName}))
 	g.Expect(etcdComp.reconciled).To(BeTrue(), "etcd should bootstrap before infra is ready")
 	g.Expect(etcdShardComp.reconciled).To(BeTrue(), "etcd shard should bootstrap before infra is ready")
 	g.Expect(fgComp.reconciled).To(BeTrue(), "featuregate-generator should bootstrap before infra is ready")

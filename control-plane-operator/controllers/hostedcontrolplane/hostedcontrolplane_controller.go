@@ -288,6 +288,7 @@ func (r *HostedControlPlaneReconciler) SetupWithManager(mgr ctrl.Manager, create
 func (r *HostedControlPlaneReconciler) registerComponents(hcp *hyperv1.HostedControlPlane) {
 	r.components = append(r.components,
 		pkioperatorv2.NewComponent(r.CertRotationScale),
+		fgv2.NewComponent(),
 		etcdv2.NewComponent(),
 	)
 
@@ -299,7 +300,6 @@ func (r *HostedControlPlaneReconciler) registerComponents(hcp *hyperv1.HostedCon
 	}
 
 	r.components = append(r.components,
-		fgv2.NewComponent(),
 		kasv2.NewComponent(),
 		kcmv2.NewComponent(),
 		schedulerv2.NewComponent(),
@@ -1543,6 +1543,22 @@ func (r *HostedControlPlaneReconciler) reconcilePreInfraBootstrap(
 		r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile default service account")
 	}
 
+	// The generator runs as a Job. Give it the PKI and infrastructure setup
+	// interval to publish the feature-gate ConfigMap consumed by etcd.
+	cpContext := r.buildControlPlaneContext(ctx, hcp, infraStatus, releaseImageProvider, userReleaseImageProvider)
+	reconcile := func(c component.ControlPlaneComponent) {
+		r.Log.Info("Pre-infra bootstrap: reconciling component", "component_name", c.Name())
+		if err := c.Reconcile(cpContext); err != nil {
+			r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile component", "component_name", c.Name())
+		}
+	}
+	for _, c := range r.components {
+		if c.Name() == fgv2.ComponentName {
+			reconcile(c)
+			break
+		}
+	}
+
 	if _, exists := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; !exists {
 		if err := r.reconcilePreInfraPKI(ctx, hcp, createOrUpdate); err != nil {
 			r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile internal PKI")
@@ -1569,14 +1585,9 @@ func (r *HostedControlPlaneReconciler) reconcilePreInfraBootstrap(
 		r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile combined pull secret")
 	}
 
-	cpContext := r.buildControlPlaneContext(ctx, hcp, infraStatus, releaseImageProvider, userReleaseImageProvider)
 	for _, c := range r.components {
-		if !isPreInfraComponent(c.Name()) {
-			continue
-		}
-		r.Log.Info("Pre-infra bootstrap: reconciling component", "component_name", c.Name())
-		if err := c.Reconcile(cpContext); err != nil {
-			r.Log.Error(err, "Pre-infra bootstrap: failed to reconcile component", "component_name", c.Name())
+		if isPreInfraComponent(c.Name()) && c.Name() != fgv2.ComponentName {
+			reconcile(c)
 		}
 	}
 }
