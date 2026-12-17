@@ -1202,6 +1202,9 @@ func CreateCluster(ctx context.Context, rawOpts *RawCreateOptions, rawPlatform P
 	if err := verifyDeterministicLBIPPersisted(ctx, client, resources.Cluster, opts); err != nil {
 		return err
 	}
+	if err := verifyAzureOutboundTypePersisted(ctx, client, resources.Cluster); err != nil {
+		return err
+	}
 	if opts.Wait {
 		return waitForClusterRollout(ctx, opts.Log, client, resources.Cluster)
 	}
@@ -1235,6 +1238,28 @@ func verifyDeterministicLBIPPersisted(ctx context.Context, client crclient.Clien
 	}
 	if !maps.Equal(strategy.ServiceAnnotations, expected) || strategy.LoadBalancerClass != opts.KASLoadBalancerClass {
 		return fmt.Errorf("the management cluster did not persist the requested deterministic LoadBalancer fields on HostedCluster %s/%s; verify that the DeterministicLBIP feature gate is enabled and the HostedCluster CRD includes the loadBalancer fields", hc.Namespace, hc.Name)
+	}
+	return nil
+}
+
+// verifyAzureOutboundTypePersisted fails the create when outboundType was requested but did not
+// survive the write. outboundType is gated on AzureOutboundType, which is only enabled in the
+// TechPreviewNoUpgrade feature set, so on a Default management cluster the field is absent from the
+// HostedCluster CRD and the API server prunes it silently instead of rejecting the request. Without
+// this check the cluster would come up with LoadBalancer egress and no indication that the requested
+// UserDefinedRouting was dropped.
+func verifyAzureOutboundTypePersisted(ctx context.Context, client crclient.Client, hc *hyperv1.HostedCluster) error {
+	if hc.Spec.Platform.Azure == nil || hc.Spec.Platform.Azure.OutboundType == "" {
+		return nil
+	}
+
+	fresh := &hyperv1.HostedCluster{}
+	if err := client.Get(ctx, crclient.ObjectKeyFromObject(hc), fresh); err != nil {
+		return fmt.Errorf("failed to read back the created HostedCluster: %w", err)
+	}
+
+	if fresh.Spec.Platform.Azure == nil || fresh.Spec.Platform.Azure.OutboundType != hc.Spec.Platform.Azure.OutboundType {
+		return fmt.Errorf("the management cluster did not persist spec.platform.azure.outboundType=%s on HostedCluster %s/%s; install the HyperShift Operator with --tech-preview-no-upgrade so the AzureOutboundType field is present in the HostedCluster CRD", hc.Spec.Platform.Azure.OutboundType, hc.Namespace, hc.Name)
 	}
 	return nil
 }
