@@ -92,6 +92,9 @@ type envConfig struct {
 	platform         lifecycle.PlatformConfig
 	hypershiftBinary string
 	waitTimeout      time.Duration
+
+	// cpoOverride is set on CPO override lanes (TEST_CPO_OVERRIDE=1).
+	cpoOverride lifecycle.CPOOverrideTest
 }
 
 func main() {
@@ -137,10 +140,27 @@ func loadEnvConfig() envConfig {
 		cfg.n1Image = cfg.releaseImage
 	}
 
+	// CPO override lanes run the guests on the releases from the platform's
+	// testing block, which are the versions override entries target.
+	cfg.cpoOverride = lifecycle.ResolveCPOOverrideTest(platform.Name())
+	cfg.releaseImage, cfg.n1Image = cfg.cpoOverride.ReleaseImages(cfg.releaseImage, cfg.n1Image)
+	if cfg.cpoOverride.Enabled {
+		log.Printf("%s=1: runTests=%t, latest release %s, N-1 release %s",
+			lifecycle.CPOOverrideTestEnvVar, cfg.cpoOverride.RunTests, cfg.releaseImage, cfg.n1Image)
+	}
+
 	return cfg
 }
 
 func run(ctx context.Context, cfg envConfig) error {
+	if cfg.cpoOverride.Skip() {
+		// An empty manifest lets run-tests, dump-guests and destroy-guests
+		// complete without clusters.
+		log.Printf("%s=1 but the %s testing block does not enable override tests; skipping guest creation",
+			lifecycle.CPOOverrideTestEnvVar, cfg.platform.Name())
+		return lifecycle.WriteManifest(cfg.sharedDir, &lifecycle.ClusterManifest{})
+	}
+
 	plan, err := lifecycle.ResolveTestPlan(cfg.testPlanPath, cfg.platform)
 	if err != nil {
 		return fmt.Errorf("resolving test plan: %w", err)
