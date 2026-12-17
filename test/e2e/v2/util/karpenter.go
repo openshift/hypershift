@@ -1,5 +1,3 @@
-//go:build e2ev2
-
 package util
 
 import (
@@ -23,7 +21,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -71,6 +72,105 @@ func BaseNodePool(name, nodeClassName string) *karpenterv1.NodePool {
 			},
 		},
 	}
+}
+
+// CreateKarpenterNodeClass creates a custom NodeClass using the default class's spec.
+// An empty version follows the control plane.
+// The caller must register cleanup for the returned class.
+func CreateKarpenterNodeClass(ctx context.Context, client crclient.Client, platform hyperv1.PlatformType, name, version string) (crclient.Object, error) {
+	apiVersion := "v1"
+	var kind string
+	switch platform {
+	case hyperv1.AWSPlatform:
+		kind = "OpenshiftEC2NodeClass"
+	case hyperv1.AzurePlatform:
+		apiVersion = "v1alpha1"
+		kind = "OpenShiftAzureNodeClass"
+	default:
+		return nil, fmt.Errorf("unsupported Karpenter platform %q", platform)
+	}
+	// Azure's OpenShift NodeClass wrapper API is supplied by the standalone karpenter-operator.
+	defaultClass := &unstructured.Unstructured{}
+	defaultClass.SetGroupVersionKind(schema.GroupVersionKind{Group: "karpenter.hypershift.openshift.io", Version: apiVersion, Kind: kind})
+	if err := client.Get(ctx, crclient.ObjectKey{Name: "default"}, defaultClass); err != nil {
+		return nil, fmt.Errorf("get default %s: %w", kind, err)
+	}
+	spec, found, err := unstructured.NestedMap(defaultClass.Object, "spec")
+	if err != nil {
+		return nil, fmt.Errorf("default %s has no valid spec: %w", kind, err)
+	}
+	if !found {
+		return nil, fmt.Errorf("default %s has no spec", kind)
+	}
+	if version == "" {
+		delete(spec, "version")
+	} else {
+		spec["version"] = version
+	}
+	nodeClass := &unstructured.Unstructured{}
+	nodeClass.SetGroupVersionKind(defaultClass.GroupVersionKind())
+	nodeClass.SetName(name)
+	nodeClass.Object["spec"] = spec
+	if err := client.Create(ctx, nodeClass); err != nil {
+		return nil, fmt.Errorf("create %s %s: %w", kind, name, err)
+	}
+	return nodeClass, nil
+}
+
+// MonitorPinnedKarpenterNode polls the original node and NodeClaim until finish
+// is called and the minimum observation period has elapsed. Defer stop to end
+// polling if the test fails before reaching finish.
+func MonitorPinnedKarpenterNode(ctx context.Context, client crclient.Client, node *corev1.Node, claim *karpenterv1.NodeClaim, interval, duration time.Duration) (finish func() error, stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	finishing := make(chan struct{})
+	done := make(chan struct{})
+	var result error
+	go func() {
+		defer close(done)
+		var observedSince time.Time
+		result = wait.PollUntilContextCancel(ctx, interval, true, func(ctx context.Context) (bool, error) {
+			currentClaim := &karpenterv1.NodeClaim{}
+			if err := client.Get(ctx, crclient.ObjectKeyFromObject(claim), currentClaim); err != nil {
+				return false, fmt.Errorf("get pinned NodeClaim %s: %w", claim.Name, err)
+			}
+			if currentClaim.UID != claim.UID || !currentClaim.DeletionTimestamp.IsZero() {
+				return false, fmt.Errorf("pinned NodeClaim %s was replaced or is being deleted", claim.Name)
+			}
+			for _, condition := range currentClaim.Status.Conditions {
+				if condition.Type == karpenterv1.ConditionTypeDrifted && condition.Status == metav1.ConditionTrue {
+					return false, fmt.Errorf("pinned NodeClaim %s drifted", claim.Name)
+				}
+			}
+			currentNode := &corev1.Node{}
+			if err := client.Get(ctx, crclient.ObjectKeyFromObject(node), currentNode); err != nil {
+				return false, fmt.Errorf("get pinned node %s: %w", node.Name, err)
+			}
+			if currentNode.UID != node.UID || !currentNode.DeletionTimestamp.IsZero() {
+				return false, fmt.Errorf("pinned node %s was replaced or is being deleted", node.Name)
+			}
+
+			if observedSince.IsZero() {
+				observedSince = time.Now()
+			}
+			select {
+			case <-finishing:
+				return time.Since(observedSince) >= duration, nil
+			default:
+				return false, nil
+			}
+		})
+	}()
+
+	finish = func() error {
+		close(finishing)
+		<-done
+		return result
+	}
+	stop = func() {
+		cancel()
+		<-done
+	}
+	return finish, stop
 }
 
 // TestWorkload returns a sleep workload Deployment for Karpenter e2e tests.
@@ -305,8 +405,8 @@ func WaitForReadyKarpenterPods(g Gomega, ctx context.Context, client crclient.Cl
 
 	g.Eventually(func(pollG Gomega, pollCtx context.Context) {
 		pods := &corev1.PodList{}
-		pollG.Expect(client.List(pollCtx, pods, crclient.InNamespace("default"), crclient.MatchingLabels(podLabels))).To(Succeed())
-		pollG.Expect(pods.Items).To(HaveLen(numPods), "expected %d pods, got %d", numPods, len(pods.Items))
+		pollG.Expect(client.List(pollCtx, pods, crclient.InNamespace("default"), crclient.MatchingLabels(podLabels))).To(Succeed(), "list pods matching %v", podLabels)
+		pollG.Expect(pods.Items).To(HaveLen(numPods), "expected %d pods matching %v, got %d", numPods, podLabels, len(pods.Items))
 
 		for i := range pods.Items {
 			pod := &pods.Items[i]
