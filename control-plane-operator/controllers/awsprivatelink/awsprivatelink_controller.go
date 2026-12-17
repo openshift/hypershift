@@ -63,7 +63,7 @@ const (
 	// endpointNotReadyRequeueDelay polls a provisioning VPC endpoint whose
 	// DnsEntries AWS has not populated yet, so records are created promptly once
 	// the endpoint becomes available rather than on the coarse drift requeue.
-	endpointNotReadyRequeueDelay = 30 * time.Second
+	endpointNotReadyRequeueDelay = 5 * time.Second
 )
 
 // PrivateServiceObserver watches a given Service type LB and reconciles
@@ -458,7 +458,7 @@ func (r *AWSEndpointServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 		// the hypershift-operator force-removes it after the grace period — orphaning
 		// AWS resources in the shared VPC account. A proper fix requires persisting the
 		// SharedVPC role ARNs in the AWSEndpointService status. See
-		// TestReconcileDeletionSharedVPC for details.
+		// testReconcileDeletionSharedVPC for details.
 		var hcp *hyperv1.HostedControlPlane
 		hcpList := &hyperv1.HostedControlPlaneList{}
 		if err := r.List(ctx, hcpList, &client.ListOptions{Namespace: req.Namespace}); err == nil && len(hcpList.Items) == 1 {
@@ -551,12 +551,18 @@ func (r *AWSEndpointServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 
-	meta.SetStatusCondition(&awsEndpointService.Status.Conditions, metav1.Condition{
-		Type:    string(hyperv1.AWSEndpointAvailable),
-		Status:  metav1.ConditionTrue,
-		Reason:  hyperv1.AWSSuccessReason,
-		Message: "",
-	})
+	condition := metav1.Condition{Type: string(hyperv1.AWSEndpointAvailable)}
+	if result.IsZero() {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = hyperv1.AWSSuccessReason
+		// Recheck available endpoints for out-of-band changes in AWS.
+		result.RequeueAfter = 5 * time.Minute
+	} else {
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = hyperv1.AWSErrorReason
+		condition.Message = "VPC endpoint has no DNS entries yet"
+	}
+	meta.SetStatusCondition(&awsEndpointService.Status.Conditions, condition)
 
 	if !equality.Semantic.DeepEqual(*oldStatus, awsEndpointService.Status) {
 		if err := r.Status().Update(ctx, awsEndpointService); err != nil {
@@ -564,14 +570,7 @@ func (r *AWSEndpointServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 	}
 
-	// Requeue sooner while the endpoint is still provisioning.
-	if !result.IsZero() {
-		return result, nil
-	}
-
-	// always requeue to catch and report out of band changes in AWS
-	// NOTICE: if the RequeueAfter interval is short enough, it could result in hitting some AWS request limits.
-	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+	return result, nil
 }
 
 func isAWSThrottleError(err error) bool {
