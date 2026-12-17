@@ -16,7 +16,7 @@ GOBIN ?= $(GOPATH)/bin
 GOSEC ?= $(GOBIN)/gosec
 GO_MINOR_VERSION = $(shell $(GO) version | cut -c 14- | cut -d' ' -f1 | cut -d'.' -f2)
 GOVULN_MIN_VERSION = 17
-GO_VERSION = 1.26
+GO_VERSION = 1.27
 LDFLAGS = -ldflags "\
 	-X 'main.Version=$(shell git describe --tags --always)' \
 	-X 'main.GitTag=$(shell git describe --tags --abbrev=0)' \
@@ -32,6 +32,9 @@ install-govulncheck:
 
 test: build-race fmt vet sec govulncheck
 	go run github.com/onsi/ginkgo/v2/ginkgo -- --ginkgo.v --ginkgo.fail-fast
+
+test-nocache: build-race fmt vet sec govulncheck
+	go test -count=1 -v ./...
 
 fmt:
 	@echo "FORMATTING"
@@ -99,4 +102,4 @@ tlsconfig:
 perf-diff:
 	./perf-diff.sh
 
-.PHONY: test build clean release image image-push tlsconfig perf-diff
+.PHONY: test test-nocache build clean release image image-push tlsconfig perf-diff

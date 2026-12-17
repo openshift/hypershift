@@ -46,10 +46,35 @@ func LogInjection() taint.Config {
 			{Package: "log", Method: "Panic"},
 			{Package: "log", Method: "Panicf"},
 			{Package: "log", Method: "Panicln"},
-			{Package: "log/slog", Method: "Info"},
-			{Package: "log/slog", Method: "Warn"},
-			{Package: "log/slog", Method: "Error"},
-			{Package: "log/slog", Method: "Debug"},
+			// log/slog structured logging functions have the signature:
+			//   func Warn(msg string, args ...any)
+			// The variadic `args` are key-value attribute pairs whose values are
+			// automatically escaped by both TextHandler (JSON-quoted) and JSONHandler
+			// (JSON-encoded), making them safe against log injection.
+			// Only the `msg` argument (args[0]) is a real injection vector because
+			// TextHandler writes it verbatim without quoting.
+			// CheckArgs: []int{0} scopes the taint check to the message only,
+			// preventing false positives on: slog.Warn("msg", "key", taintedVal)
+			{Package: "log/slog", Method: "Info", CheckArgs: []int{0}},
+			{Package: "log/slog", Method: "Warn", CheckArgs: []int{0}},
+			{Package: "log/slog", Method: "Error", CheckArgs: []int{0}},
+			{Package: "log/slog", Method: "Debug", CheckArgs: []int{0}},
+			{Package: "log/slog", Method: "InfoContext", CheckArgs: []int{1}},
+			{Package: "log/slog", Method: "WarnContext", CheckArgs: []int{1}},
+			{Package: "log/slog", Method: "ErrorContext", CheckArgs: []int{1}},
+			{Package: "log/slog", Method: "DebugContext", CheckArgs: []int{1}},
+			{Package: "log/slog", Method: "Log", CheckArgs: []int{2}},
+			{Package: "log/slog", Method: "LogAttrs", CheckArgs: []int{2}},
+			{Package: "log/slog", Receiver: "Logger", Method: "Info", Pointer: true, CheckArgs: []int{1}},
+			{Package: "log/slog", Receiver: "Logger", Method: "Warn", Pointer: true, CheckArgs: []int{1}},
+			{Package: "log/slog", Receiver: "Logger", Method: "Error", Pointer: true, CheckArgs: []int{1}},
+			{Package: "log/slog", Receiver: "Logger", Method: "Debug", Pointer: true, CheckArgs: []int{1}},
+			{Package: "log/slog", Receiver: "Logger", Method: "InfoContext", Pointer: true, CheckArgs: []int{2}},
+			{Package: "log/slog", Receiver: "Logger", Method: "WarnContext", Pointer: true, CheckArgs: []int{2}},
+			{Package: "log/slog", Receiver: "Logger", Method: "ErrorContext", Pointer: true, CheckArgs: []int{2}},
+			{Package: "log/slog", Receiver: "Logger", Method: "DebugContext", Pointer: true, CheckArgs: []int{2}},
+			{Package: "log/slog", Receiver: "Logger", Method: "Log", Pointer: true, CheckArgs: []int{3}},
+			{Package: "log/slog", Receiver: "Logger", Method: "LogAttrs", Pointer: true, CheckArgs: []int{3}},
 		},
 		Sanitizers: []taint.Sanitizer{
 			// strings.ReplaceAll can strip newlines/CRLF for log injection
