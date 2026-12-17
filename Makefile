@@ -350,6 +350,20 @@ product-cli-release:
 		done; \
 	done
 
+# Types copied from the openshift/api vendored by the api module. hack/ocp-api-gen/types.yaml lists them and
+# hack/ocp-api-gen/main.go documents the tool. hypershift-api also regenerates them.
+.PHONY: ocp-api-types
+ocp-api-types: ## Regenerate the types copied from openshift/api, with their HyperShift patches applied.
+	$(GO) run ./hack/ocp-api-gen
+
+.PHONY: ocp-api-types-patches
+ocp-api-types-patches: ## Record hand edits to the types copied from openshift/api as their HyperShift patches.
+	$(GO) run ./hack/ocp-api-gen --update-patches
+
+.PHONY: ocp-api-types-upstream
+ocp-api-types-upstream: ## Write the types copied from openshift/api without their HyperShift patches.
+	$(GO) run ./hack/ocp-api-gen --write-upstream
+
 # Run this when updating any of the types in the api package to regenerate the
 # deepcopy code and CRD manifest files.
 .PHONY: api
@@ -362,6 +376,9 @@ hypershift-api: workspace-sync $(CONTROLLER_GEN) $(CODE_GEN)
 	rm -rf ./api/hypershift/v1beta1/zz_generated.featuregated-crd-manifests.yaml
 	# Clean generated assets but preserve tests/ (envtest suites).
 	find cmd/install/assets/crds/hypershift-operator/ -maxdepth 1 -not -name 'hypershift-operator' -not -name 'tests' -not -name 'doc.go' | xargs rm -rf
+
+	# Refresh the types copied from the vendored openshift/api, before generating from them.
+	$(GO) run ./hack/ocp-api-gen
 
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./api/..."
 
@@ -480,9 +497,15 @@ setup-envtest: $(SETUP_ENVTEST) ## Setup envtest binaries (etcd, kube-apiserver)
 NUM_CORES := $(shell getconf _NPROCESSORS_ONLN || echo 1)
 GO_TEST_FLAGS ?= -race
 
-test: generate test-e2ev2-unit
+test: generate test-e2ev2-unit test-api
 	@echo "Running tests with $(NUM_CORES) parallel jobs..."
 	$(GO) test $(GO_TEST_FLAGS) -parallel=$(NUM_CORES) -count=1 -timeout=30m ./... -coverprofile cover.out
+
+# Unit tests of the api module. api/ is a separate Go module, so the plain
+# `go test ./...` in `test` does not reach it.
+.PHONY: test-api
+test-api:
+	cd api && $(GO) test $(GO_TEST_FLAGS) -count=1 -timeout=10m ./...
 
 # Unit tests for the v2 e2e framework itself. These packages are entirely
 # behind the e2ev2 build tag, so the plain `go test ./...` in `test` skips
