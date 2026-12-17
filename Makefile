@@ -724,6 +724,14 @@ vet:
 #promtool: build-promtool
 #	cd $(TOOLS_DIR); $(PROMTOOL) check rules ../../cmd/install/assets/slos/*.yaml ../../cmd/install/assets/recordingrules/*.yaml ../../control-plane-operator/controllers/hostedcontrolplane/kas/assets/*.yaml
 
+# Files that `go mod vendor` copies into hack/tools/vendor but that must not be
+# compiled, removed again right after vendoring (paths relative to hack/tools).
+# - github.com/hashicorp/hcl/v2 (a yq dependency) ships a tools.go with a
+#   //go:build tools constraint that imports the golang.org/x/tools/cmd/stringer
+#   program, so building yq with -tags=tools fails with "is a program, not an
+#   importable package".
+TOOLS_VENDOR_PRUNE := vendor/github.com/hashicorp/hcl/v2/tools.go
+
 # Updates Go modules
 .PHONY: deps
 deps: workspace-sync
@@ -731,7 +739,7 @@ deps: workspace-sync
 	$(GO) mod vendor
 	$(GO) mod verify
 	$(GO) list -m -mod=readonly -json all > /dev/null
-	(cd hack/tools && $(GO) mod tidy && $(GO) mod vendor && $(GO) mod verify && $(GO) list -m -mod=readonly -json all > /dev/null)
+	(cd hack/tools && $(GO) mod tidy && $(GO) mod vendor && rm -f $(TOOLS_VENDOR_PRUNE) && $(GO) mod verify && $(GO) list -m -mod=readonly -json all > /dev/null)
 
 .PHONY: api-deps
 api-deps:
