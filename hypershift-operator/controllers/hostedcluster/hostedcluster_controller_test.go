@@ -2,6 +2,8 @@ package hostedcluster
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -7669,6 +7671,23 @@ func TestServiceAccountSigningKeyBytes(t *testing.T) {
 				hyperv1.ServiceAccountSigningKeySecretKey: []byte("invalid-pem-data"),
 			},
 			expectedError: "cannot decode private key",
+		},
+		{
+			name:         "When secret has a non-RSA private key it should return an error",
+			secretExists: true,
+			secretData: func() map[string][]byte {
+				ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				g.Expect(err).NotTo(HaveOccurred())
+				ecDER, err := x509.MarshalPKCS8PrivateKey(ecKey)
+				g.Expect(err).NotTo(HaveOccurred())
+				return map[string][]byte{
+					hyperv1.ServiceAccountSigningKeySecretKey: pem.EncodeToMemory(&pem.Block{
+						Type:  "PRIVATE KEY",
+						Bytes: ecDER,
+					}),
+				}
+			}(),
+			expectedError: "must be an RSA private key",
 		},
 		{
 			name:         "When only primary key exists it should return combined public key with one key",

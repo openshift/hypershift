@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -6310,9 +6311,13 @@ func (r *HostedClusterReconciler) serviceAccountSigningKeyBytes(ctx context.Cont
 	if !hasKey {
 		return nil, nil, fmt.Errorf("cannot find service account key %q in secret %s", hyperv1.ServiceAccountSigningKeySecretKey, signingKeySecret.Name)
 	}
-	privateKey, err := certs.PemToPrivateKey(privateKeyPEMBytes)
+	signer, err := certs.PemToPrivateKey(privateKeyPEMBytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot decode private key in secret %s: %w", signingKeySecret.Name, err)
+	}
+	privateKey, ok := signer.(*rsa.PrivateKey)
+	if !ok {
+		return nil, nil, fmt.Errorf("service account signing key in secret %s must be an RSA private key, got %T", signingKeySecret.Name, signer)
 	}
 	publicKeyPEMBytes, err := certs.PublicKeyToPem(&privateKey.PublicKey)
 	if err != nil {
