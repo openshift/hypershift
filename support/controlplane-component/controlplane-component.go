@@ -162,7 +162,8 @@ type controlPlaneWorkload[T client.Object] struct {
 	// reconciliation will be blocked until all enforced preconditions are satisfied.
 	preconditionGroups []preconditionGroup
 
-	adapt func(cpContext WorkloadContext, obj T) error
+	adapt             func(cpContext WorkloadContext, obj T) error
+	canCreateWorkload func(WorkloadContext, T) bool
 
 	// adapters for Secret, ConfigMap, Service, ServiceMonitor, etc.
 	manifestsAdapters map[string]genericAdapter
@@ -382,10 +383,10 @@ func (c *controlPlaneWorkload[T]) reconcileWorkload(cpContext ControlPlaneContex
 	workloadObj.SetNamespace(cpContext.HCP.Namespace)
 
 	oldWorkloadObj := c.workloadProvider.NewObject()
-	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(workloadObj), oldWorkloadObj); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to get old workload object: %w", err)
-		}
+	err = cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(workloadObj), oldWorkloadObj)
+	creating := apierrors.IsNotFound(err)
+	if err != nil && !creating {
+		return fmt.Errorf("failed to get old workload object: %w", err)
 	}
 
 	if !cpContext.OmitOwnerReference {
@@ -397,6 +398,10 @@ func (c *controlPlaneWorkload[T]) reconcileWorkload(cpContext ControlPlaneContex
 		if err := c.adapt(cpContext.workloadContext(), workloadObj); err != nil {
 			return err
 		}
+	}
+
+	if creating && c.canCreateWorkload != nil && !c.canCreateWorkload(cpContext.workloadContext(), workloadObj) {
+		return nil
 	}
 
 	// preserve existing resource requirements.
