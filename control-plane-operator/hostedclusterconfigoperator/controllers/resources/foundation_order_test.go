@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -38,6 +39,25 @@ type foundationUpserter struct {
 
 func (provider foundationUpserter) CreateOrUpdate(ctx context.Context, guest client.Client, obj client.Object, mutate controllerutil.MutateFn) (controllerutil.OperationResult, error) {
 	return provider.CreateOrUpdateFN(ctx, guest, obj, mutate)
+}
+
+// expectIntegrationStage asserts that an integration stage ran as one contiguous block, in its own
+// order, between the root steps that immediately surround its call site. Unrelated root phases are
+// not pinned. Gomega records failures and continues, so it returns before any out-of-range index.
+func expectIntegrationStage(assert Gomega, attempts []string, stage, before string, owned []string, after string) {
+	if !assert.Expect(owned).NotTo(BeEmpty(), "%s stage must list its operations", stage) {
+		return
+	}
+	first := slices.Index(attempts, owned[0])
+	if !assert.Expect(first).To(BeNumerically(">", 0), "%s stage start %q must have a preceding root step; attempts: %v", stage, owned[0], attempts) {
+		return
+	}
+	if !assert.Expect(len(attempts)).To(BeNumerically(">", first+len(owned)), "%s stage needs %d operations and a following root step after index %d; attempts: %v", stage, len(owned), first, attempts) {
+		return
+	}
+	assert.Expect(attempts[first-1]).To(Equal(before), "%s stage must follow its preceding root step", stage)
+	assert.Expect(attempts[first:first+len(owned)]).To(Equal(owned), "%s stage order", stage)
+	assert.Expect(attempts[first+len(owned)]).To(Equal(after), "%s stage must precede its following root step", stage)
 }
 
 func TestReconcile(t *testing.T) {
@@ -205,5 +225,110 @@ func TestReconcile(t *testing.T) {
 			assert.Expect(found).To(BeNumerically(">", previous), "operation %s; trace: %v", operation, operations)
 			previous = found
 		}
+	})
+
+	t.Run("When control-plane integration projections run or fail, it should keep their phase positions and individual root aggregate entries", func(t *testing.T) {
+		assert := NewWithT(t)
+		newRoot := func(failures map[string]error) (*reconciler, client.Client, *[]string) {
+			var attempts []string
+			controlPlaneObjects := make([]client.Object, 0, len(cpObjects))
+			for _, object := range cpObjects {
+				controlPlaneObjects = append(controlPlaneObjects, object.DeepCopyObject().(client.Object))
+			}
+			controlPlaneClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(controlPlaneObjects...).WithStatusSubresource(&hyperv1.HostedControlPlane{}).Build()
+			return &reconciler{
+				client:         fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(initialObjects...).WithStatusSubresource(&configv1.Infrastructure{}).Build(),
+				uncachedClient: fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
+				cpClient:       controlPlaneClient,
+				platformType:   hyperv1.NonePlatform, clusterSignerCA: "foobar", hcpName: "foo", hcpNamespace: "bar",
+				oauthAddress: "oauth.example.com", oauthPort: 443,
+				releaseProvider:       &fakereleaseprovider.FakeReleaseProvider{Components: map[string]string{"cli": "quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:cli-fake"}},
+				ImageMetaDataProvider: &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProviderHCCO{},
+				CreateOrUpdateProvider: foundationUpserter{func(ctx context.Context, target client.Client, obj client.Object, mutate controllerutil.MutateFn) (controllerutil.OperationResult, error) {
+					cluster := "hosted"
+					if target == controlPlaneClient {
+						cluster = "control-plane"
+					}
+					key := fmt.Sprintf("%T %s/%s", obj, obj.GetNamespace(), obj.GetName())
+					attempts = append(attempts, fmt.Sprintf("upsert %s %s", cluster, key))
+					if failure := failures[key]; failure != nil {
+						return controllerutil.OperationResultNone, failure
+					}
+					return controllerutil.CreateOrUpdate(ctx, target, obj, mutate)
+				}},
+			}, controlPlaneClient, &attempts
+		}
+		aggregateErrors := func(err error) []error {
+			if err == nil {
+				return nil
+			}
+			var aggregate utilerrors.Aggregate
+			assert.Expect(errors.As(err, &aggregate)).To(BeTrue())
+			return aggregate.Errors()
+		}
+
+		baseline, _, baselineAttempts := newRoot(nil)
+		_, baselineErr := baseline.Reconcile(t.Context(), controllerruntime.Request{})
+		baselineErrors := aggregateErrors(baselineErr)
+		assert.Expect(integrationErrors(baselineErrors)).To(BeEmpty())
+
+		var apiServiceStage []string
+		for _, group := range manifests.OpenShiftAPIServerAPIServiceGroups() {
+			apiServiceStage = append(apiServiceStage, fmt.Sprintf("upsert hosted *v1.APIService /v1.%s.openshift.io", group))
+		}
+		apiServiceStage = append(apiServiceStage, "upsert hosted *v1.Service default/openshift-apiserver", "upsert hosted *v1.Endpoints default/openshift-apiserver")
+		for _, group := range manifests.OpenShiftOAuthAPIServerAPIServiceGroups() {
+			apiServiceStage = append(apiServiceStage, fmt.Sprintf("upsert hosted *v1.APIService /v1.%s.openshift.io", group))
+		}
+		apiServiceStage = append(apiServiceStage,
+			"upsert hosted *v1.Service default/openshift-oauth-apiserver",
+			"upsert hosted *v1.Endpoints default/openshift-oauth-apiserver",
+			"upsert hosted *v1.Secret kube-system/kubeadmin",
+			"upsert control-plane *v1.Secret bar/kubeadmin-password",
+		)
+		expectIntegrationStage(assert, *baselineAttempts, "APIServiceProjections",
+			"upsert hosted *v1.Deployment kube-system/kas-connection-checker",
+			apiServiceStage,
+			"upsert hosted *v1.ServiceMonitor openshift-kube-apiserver/openshift-kube-apiserver")
+		expectIntegrationStage(assert, *baselineAttempts, "OAuthProjections",
+			"upsert hosted *v1.Secret openshift/pull-secret",
+			[]string{
+				"upsert hosted *v1.ConfigMap openshift-config-managed/oauth-serving-cert",
+				"upsert hosted *v1.OAuthClient /openshift-browser-client",
+				"upsert hosted *v1.OAuthClient /openshift-challenging-client",
+				"upsert hosted *v1.OAuthClient /openshift-cli-client",
+				"upsert hosted *v1.Role openshift-config-managed/system:openshift:oauth-servercert-trust",
+				"upsert hosted *v1.RoleBinding openshift-config-managed/system:openshift:oauth-servercert-trust",
+			},
+			"upsert hosted *v1.ConfigMap openshift-controller-manager/openshift-service-ca")
+
+		apiServiceFailure, endpointsFailure, hashFailure, browserFailure, roleFailure := errors.New("apiservice failure"), errors.New("endpoints failure"), errors.New("hash failure"), errors.New("browser failure"), errors.New("role failure")
+		failing, controlPlaneClient, _ := newRoot(map[string]error{
+			"*v1.APIService /v1.apps.openshift.io":                                      apiServiceFailure,
+			"*v1.Endpoints default/openshift-apiserver":                                 endpointsFailure,
+			"*v1.Secret kube-system/kubeadmin":                                          hashFailure,
+			"*v1.OAuthClient /openshift-browser-client":                                 browserFailure,
+			"*v1.Role openshift-config-managed/system:openshift:oauth-servercert-trust": roleFailure,
+		})
+		_, err := failing.Reconcile(t.Context(), controllerruntime.Request{})
+		assert.Expect(err).To(HaveOccurred())
+		failingErrors := aggregateErrors(err)
+		assert.Expect(errorMessages(integrationErrors(failingErrors))).To(Equal([]string{
+			"failed to reconcile openshift apiserver service: failed to reconcile openshift apiserver apiservice (apps): apiservice failure",
+			"failed to reconcile openshift apiserver endpoints: endpoints failure",
+			"failed to reconcile kubeadmin password hash secret: hash failure",
+			"failed to reconcile oauth browser client: browser failure",
+			"failed to reconcile oauth serving cert role: role failure",
+		}))
+		assert.Expect(failingErrors).To(HaveLen(len(baselineErrors) + 5))
+		for _, failure := range []error{apiServiceFailure, endpointsFailure, hashFailure, browserFailure, roleFailure} {
+			assert.Expect(errors.Is(err, failure)).To(BeTrue())
+		}
+		persistedHCP := &hyperv1.HostedControlPlane{}
+		assert.Expect(controlPlaneClient.Get(t.Context(), client.ObjectKeyFromObject(fakeHCP()), persistedHCP)).To(Succeed())
+		condition := meta.FindStatusCondition(persistedHCP.Status.Conditions, string(hyperv1.ConfigOperatorReconciliationSucceeded))
+		assert.Expect(condition).NotTo(BeNil())
+		assert.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+		assert.Expect(condition.Message).To(Equal(err.Error()))
 	})
 }
