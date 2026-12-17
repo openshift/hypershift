@@ -46,6 +46,15 @@ func tlsVersionToHAProxy(version string) (string, error) {
 
 // validateCipherName checks if the given cipher is supported by Go's crypto/tls.
 // This matches library-go's behavior of silently filtering out Go-unsupported ciphers.
+// supportedTLS13CipherSuites are the TLS 1.3 cipher suites that can appear in
+// an OpenShift TLS security profile. Unknown TLS 1.3 names are dropped, the
+// same way validateCipherName drops unknown TLS 1.2 ciphers.
+var supportedTLS13CipherSuites = map[string]bool{
+	"TLS_AES_128_GCM_SHA256":       true,
+	"TLS_AES_256_GCM_SHA384":       true,
+	"TLS_CHACHA20_POLY1305_SHA256": true,
+}
+
 func validateCipherName(cipher string) bool {
 	if cipher == "" {
 		return false
@@ -92,16 +101,30 @@ func adaptHAProxyConfig(cpContext component.WorkloadContext, cm *corev1.ConfigMa
 		}
 	}
 
-	// Filter out TLS 1.3 ciphers (they start with "TLS_") - TLS 1.3 ciphers are not configurable in HAProxy
-	var cipherStr string
+	// HAProxy configures TLS 1.2 and TLS 1.3 separately: TLS 1.2 ciphers go to
+	// "ciphers" and TLS 1.3 suites (names starting with "TLS_") go to
+	// "ciphersuites". If "ciphersuites" is not set, HAProxy falls back to the
+	// OpenSSL default TLS 1.3 list, which can include suites that are not in the
+	// profile (e.g. TLS_AES_128_CCM_SHA256).
+	var cipherStr, cipherSuitesStr string
 	tls12Ciphers := []string{}
+	tls13CipherSuites := []string{}
 	for _, cipher := range ciphers {
-		if !strings.HasPrefix(cipher, "TLS_") && validateCipherName(cipher) {
+		if strings.HasPrefix(cipher, "TLS_") {
+			if supportedTLS13CipherSuites[cipher] {
+				tls13CipherSuites = append(tls13CipherSuites, cipher)
+			}
+			continue
+		}
+		if validateCipherName(cipher) {
 			tls12Ciphers = append(tls12Ciphers, cipher)
 		}
 	}
 	if len(tls12Ciphers) > 0 {
 		cipherStr = strings.Join(tls12Ciphers, ":")
+	}
+	if len(tls13CipherSuites) > 0 {
+		cipherSuitesStr = strings.Join(tls13CipherSuites, ":")
 	}
 
 	bindOptions := "bind :::8443 v4v6 ssl crt /tmp/tls.pem"
@@ -114,6 +137,10 @@ func adaptHAProxyConfig(cpContext component.WorkloadContext, cm *corev1.ConfigMa
 	if cipherStr != "" {
 		bindOptions += fmt.Sprintf(" ciphers %s", cipherStr)
 		serverOptions += fmt.Sprintf(" ciphers %s", cipherStr)
+	}
+	if cipherSuitesStr != "" {
+		bindOptions += fmt.Sprintf(" ciphersuites %s", cipherSuitesStr)
+		serverOptions += fmt.Sprintf(" ciphersuites %s", cipherSuitesStr)
 	}
 
 	bindOptions += " alpn http/1.1"
