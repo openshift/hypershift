@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -178,69 +179,150 @@ func ExtractImageFile(ctx context.Context, imageRef string, pullSecret []byte, f
 }
 
 func ExtractImageFilesToDir(ctx context.Context, imageRef string, pullSecret []byte, pattern string, outputDir string) error {
-	regex, err := regexp.Compile(pattern)
-	if err != nil {
-		return fmt.Errorf("invalid pattern: %w", err)
+	_, err := ExtractImageFilesMulti(ctx, imageRef, pullSecret, nil, pattern, outputDir)
+	return err
+}
+
+// ExtractImageFilesMulti extracts any number of exact file paths (writing each
+// into its corresponding io.Writer in exactFiles) and/or files matching
+// dirPattern (writing them under outputDir) in a single pass through the
+// image's OCI layers. It returns the set of exactFiles keys that were found.
+// When dirPattern is empty, layer traversal stops as soon as all exactFiles
+// have been found.
+func ExtractImageFilesMulti(ctx context.Context, imageRef string, pullSecret []byte, exactFiles map[string]io.Writer, dirPattern string, outputDir string) (map[string]bool, error) {
+	var regex *regexp.Regexp
+	if dirPattern != "" {
+		var err error
+		regex, err = regexp.Compile(dirPattern)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pattern: %w", err)
+		}
 	}
 
 	_, layers, fromBlobs, err := GetMetadata(ctx, imageRef, pullSecret)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// Iterate over layers in reverse order to find the most recent version of files
-	written := map[string]struct{}{}
+	foundExact := make(map[string]bool, len(exactFiles))
+	writtenDir := map[string]struct{}{}
+
+	// Iterate over layers in reverse order to find the most recent version of files.
 	for i := len(layers) - 1; i >= 0; i-- {
-		layer := layers[i]
-		err := func() error {
-			r, err := fromBlobs.Open(ctx, layer.Digest)
-			if err != nil {
-				return fmt.Errorf("unable to access the source layer %s: %w", layer.Digest, err)
-			}
-			defer r.Close()
-			rc, err := dockerarchive.DecompressStream(r)
-			if err != nil {
-				return err
-			}
-			defer rc.Close()
-			tr := tar.NewReader(rc)
-			for {
-				hdr, err := tr.Next()
-				if err != nil {
-					if err == io.EOF {
-						break
-					}
-					return err
-				}
-				if hdr.Typeflag == tar.TypeReg {
-					// Only copy the file once from the most recent layer
-					if _, exists := written[hdr.Name]; exists {
-						continue
-					}
-					if !regex.MatchString(hdr.Name) {
-						continue
-					}
-					dst := filepath.Join(outputDir, hdr.Name)
-					if err := os.MkdirAll(filepath.Clean(filepath.Dir(dst)), 0755); err != nil {
-						return fmt.Errorf("failed to make dir: %w", err)
-					}
-					dstfd, err := os.Create(dst)
-					if err != nil {
-						return err
-					}
-					if _, err = io.Copy(dstfd, tr); err != nil {
-						dstfd.Close()
-						return err
-					}
-					dstfd.Close()
-					written[hdr.Name] = struct{}{}
-				}
-			}
+		if regex == nil && len(foundExact) == len(exactFiles) {
+			break
+		}
+		if err := extractLayerFilesMulti(ctx, fromBlobs, layers[i], exactFiles, foundExact, regex, outputDir, writtenDir); err != nil {
+			return nil, err
+		}
+	}
+	return foundExact, nil
+}
+
+func extractLayerFilesMulti(
+	ctx context.Context,
+	fromBlobs distribution.BlobStore,
+	layer distribution.Descriptor,
+	exactFiles map[string]io.Writer,
+	foundExact map[string]bool,
+	regex *regexp.Regexp,
+	outputDir string,
+	writtenDir map[string]struct{},
+) error {
+	r, err := fromBlobs.Open(ctx, layer.Digest)
+	if err != nil {
+		return fmt.Errorf("unable to access the source layer %s: %w", layer.Digest, err)
+	}
+	defer r.Close()
+	rc, err := dockerarchive.DecompressStream(r)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	tr := tar.NewReader(rc)
+	for {
+		if regex == nil && len(foundExact) == len(exactFiles) {
 			return nil
-		}()
+		}
+		hdr, err := tr.Next()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if err := writeMatchingTarEntry(tr, hdr.Name, exactFiles, foundExact, regex, outputDir, writtenDir); err != nil {
+			return err
+		}
+	}
+}
+
+func writeMatchingTarEntry(
+	tr *tar.Reader,
+	name string,
+	exactFiles map[string]io.Writer,
+	foundExact map[string]bool,
+	regex *regexp.Regexp,
+	outputDir string,
+	writtenDir map[string]struct{},
+) error {
+	exactWriter, wantExact := exactFiles[name]
+	if wantExact && foundExact[name] {
+		wantExact = false
+	}
+
+	wantDir := false
+	if regex != nil && regex.MatchString(name) {
+		if _, exists := writtenDir[name]; !exists {
+			wantDir = true
+		}
+	}
+
+	if !wantExact && !wantDir {
+		return nil
+	}
+
+	var writers []io.Writer
+	var dstfd *os.File
+	if wantExact {
+		writers = append(writers, exactWriter)
+	}
+	if wantDir {
+		dst := filepath.Join(outputDir, name)
+		if err := os.MkdirAll(filepath.Clean(filepath.Dir(dst)), 0755); err != nil {
+			return fmt.Errorf("failed to make dir: %w", err)
+		}
+		var err error
+		dstfd, err = os.Create(dst)
 		if err != nil {
 			return err
 		}
+		writers = append(writers, dstfd)
+	}
+
+	var copyErr error
+	if len(writers) == 1 {
+		_, copyErr = io.Copy(writers[0], tr)
+	} else {
+		_, copyErr = io.Copy(io.MultiWriter(writers...), tr)
+	}
+	if dstfd != nil {
+		closeErr := dstfd.Close()
+		if copyErr == nil && closeErr != nil {
+			copyErr = closeErr
+		}
+	}
+	if copyErr != nil {
+		return copyErr
+	}
+	if wantExact {
+		foundExact[name] = true
+	}
+	if wantDir {
+		writtenDir[name] = struct{}{}
 	}
 	return nil
 }
