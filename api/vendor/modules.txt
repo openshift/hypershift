@@ -13,11 +13,12 @@ github.com/modern-go/concurrent
 # github.com/modern-go/reflect2 v1.0.3-0.20250322232337-35a7c28c31ee
 ## explicit; go 1.12
 github.com/modern-go/reflect2
-# github.com/openshift/api v0.0.0-20261209011803-933acd433154
+# github.com/openshift/api v0.0.0-20261215204011-22fdc63c3a3e
 ## explicit; go 1.26.0
 github.com/openshift/api/config/v1
 github.com/openshift/api/config/v1alpha1
 github.com/openshift/api/operator/v1
+github.com/openshift/api/pki/v1
 # github.com/stretchr/testify v1.12.1
 ## explicit; go 1.17
 # github.com/x448/float16 v0.8.4
