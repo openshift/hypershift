@@ -831,6 +831,9 @@ func (opts *RawCreateOptions) Validate(ctx context.Context, clientProvider *Clie
 	if opts.PullSecretFile == "" {
 		return nil, errors.New("--pull-secret is required")
 	}
+	if err := opts.validateConsoleReleaseImage(); err != nil {
+		return nil, err
+	}
 	if err := opts.validateVersionAndWait(ctx, clientProvider); err != nil {
 		return nil, err
 	}
@@ -1001,10 +1004,7 @@ func (opts *RawCreateOptions) validateCapabilities() error {
 			return fmt.Errorf("unknown enabled capability: %s, accepted values are: %v", capability, acceptedValues.List())
 		}
 	}
-	disabledCaps := sets.NewString(opts.DisableClusterCapabilities...)
-	if disabledCaps.Has(string(hyperv1.IngressCapability)) && !disabledCaps.Has(string(hyperv1.ConsoleCapability)) {
-		return fmt.Errorf("ingress capability can only be disabled if Console capability is also disabled")
-	}
+
 	if len(opts.KubeAPIServerDNSName) > 0 {
 		if err := validation.IsDNS1123Subdomain(opts.KubeAPIServerDNSName); len(err) > 0 {
 			return fmt.Errorf("KubeAPIServerDNSName failed DNS validation: %s", strings.Join(err[:], " "))
@@ -1087,6 +1087,11 @@ type PlatformCompleter interface {
 	Complete(context.Context, *CreateOptions) (Platform, error)
 }
 
+// renderProvisioner reports whether platform completion creates infrastructure during rendering.
+type renderProvisioner interface {
+	ProvisionsOnRender(*CreateOptions) bool
+}
+
 // Platform closes over the work that each platform does when creating a HostedCluster and the associated
 // resources. The Platform knows how to decorate the HostedClusterSpec itself as well as how to add new
 // resources to the list that needs to be applied to the cluster for a functional guest cluster.
@@ -1121,6 +1126,12 @@ func CreateCluster(ctx context.Context, rawOpts *RawCreateOptions, rawPlatform P
 	completer, err := rawPlatform.Validate(ctx, opts)
 	if err != nil {
 		return err
+	}
+	provisioner, reportsRenderProvisioning := completer.(renderProvisioner)
+	if !opts.Render || (reportsRenderProvisioning && provisioner.ProvisionsOnRender(opts)) {
+		if err := opts.validateManagementClusterCapabilities(ctx, clientProvider); err != nil {
+			return err
+		}
 	}
 
 	platform, err := completer.Complete(ctx, opts)

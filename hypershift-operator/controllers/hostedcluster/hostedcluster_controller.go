@@ -1213,15 +1213,22 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// Set ValidConfiguration condition
+	var pendingConsoleReleaseErr error
 	{
 		condition := metav1.Condition{
 			Type:               string(hyperv1.ValidHostedClusterConfiguration),
 			ObservedGeneration: hcluster.Generation,
 		}
-		if err := r.validateConfigAndClusterCapabilities(ctx, hcluster); err != nil {
+		if err := r.validateConfigAndClusterCapabilities(ctx, hcluster, hcp); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Message = err.Error()
 			condition.Reason = hyperv1.InvalidConfigurationReason
+			var configErrors utilerrors.Aggregate
+			if errors.As(err, &configErrors) && len(configErrors.Errors()) == 1 &&
+				errors.Is(err, hyperutil.ErrPullSecretUnavailable) && canKeepAppliedConsoleRelease(hcluster, hcp) {
+				pendingConsoleReleaseErr = err
+				condition.Reason = hyperv1.SecretNotFoundReason
+			}
 		} else {
 			condition.Status = metav1.ConditionTrue
 			condition.Message = "Configuration passes validation"
@@ -1548,7 +1555,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	// Block here if the cluster configuration does not pass validation
 	{
 		validConfig := meta.FindStatusCondition(hcluster.Status.Conditions, string(hyperv1.ValidHostedClusterConfiguration))
-		if validConfig != nil && validConfig.Status == metav1.ConditionFalse {
+		if validConfig != nil && validConfig.Status == metav1.ConditionFalse && pendingConsoleReleaseErr == nil {
 			// an error should be returned here because the ValidHostedClusterConfiguration status may be transient
 			return ctrl.Result{}, fmt.Errorf("configuration is invalid: %s", validConfig.Message)
 		}
@@ -1556,6 +1563,14 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		if supportedHostedCluster != nil && supportedHostedCluster.Status == metav1.ConditionFalse {
 			log.Error(fmt.Errorf("not supported by operator configuration"), "reconciliation is blocked", "message", supportedHostedCluster.Message)
 			return ctrl.Result{}, refreshErr
+		}
+		if pendingConsoleReleaseErr != nil {
+			autoscalingNeeded, terminationHandlerNeeded, reconcileErr := r.hcpComponentNeeds(ctx, hcluster)
+			if reconcileErr == nil {
+				reconcileErr = r.reconcileHCPWithoutPullSecret(ctx, hcluster, controlPlaneNamespace.Name, createOrUpdate,
+					autoscalingNeeded, terminationHandlerNeeded, true)
+			}
+			return ctrl.Result{}, errors.Join(pendingConsoleReleaseErr, reconcileErr)
 		}
 		validReleaseImage := meta.FindStatusCondition(hcluster.Status.Conditions, string(hyperv1.ValidReleaseImage))
 		if validReleaseImage != nil && validReleaseImage.Status == metav1.ConditionFalse {
@@ -1925,6 +1940,48 @@ func (r *HostedClusterReconciler) reconcileDeprecatedConfigurationStatus(hcluste
 	meta.SetStatusCondition(&hcluster.Status.Conditions, condition)
 }
 
+// reconcileHCPWithoutPullSecret applies HCP settings without resolving
+// release-dependent annotations. If the requested release awaits verification,
+// keep the release fields from the HCP read by CreateOrUpdate.
+func (r *HostedClusterReconciler) reconcileHCPWithoutPullSecret(ctx context.Context, hcluster *hyperv1.HostedCluster,
+	controlPlaneNamespace string, createOrUpdate upsert.CreateOrUpdateFN,
+	autoscalingNeeded, terminationHandlerNeeded, keepAppliedRelease bool,
+) error {
+	hcp := controlplaneoperator.HostedControlPlane(controlPlaneNamespace, hcluster.Name)
+	_, err := createOrUpdate(ctx, r.Client, hcp, func() error {
+		config := hcluster
+		if keepAppliedRelease {
+			if !canKeepAppliedConsoleRelease(hcluster, hcp) {
+				return fmt.Errorf("no applied release available for pull secret recovery")
+			}
+			config = hcluster.DeepCopy()
+			config.Spec.Release.Image = hcp.Spec.ReleaseImage
+			config.Spec.ControlPlaneRelease = nil
+			if hcp.Spec.ControlPlaneReleaseImage != nil {
+				config.Spec.ControlPlaneRelease = &hyperv1.Release{Image: *hcp.Spec.ControlPlaneReleaseImage}
+			}
+		}
+		return reconcileHostedControlPlane(hcp, config, autoscalingNeeded, terminationHandlerNeeded,
+			func() (map[string]string, error) { return nil, nil })
+	})
+	if err != nil {
+		return fmt.Errorf("failed to reconcile hostedcontrolplane during pull secret recovery: %w", err)
+	}
+	return nil
+}
+
+func (r *HostedClusterReconciler) hcpComponentNeeds(ctx context.Context, hcluster *hyperv1.HostedCluster) (autoscalingNeeded, terminationHandlerNeeded bool, err error) {
+	autoscalingNeeded, err = r.isAutoscalingNeeded(ctx, hcluster)
+	if err != nil {
+		return false, false, fmt.Errorf("failed to determine if autoscaler is needed: %w", err)
+	}
+	terminationHandlerNeeded, err = r.isAWSNodeTerminationHandlerNeeded(ctx, hcluster)
+	if err != nil {
+		return false, false, fmt.Errorf("failed to determine if AWS node termination handler is needed: %w", err)
+	}
+	return autoscalingNeeded, terminationHandlerNeeded, nil
+}
+
 // reconcileCoreHCPChain reconciles the core HCP chain: reconcile the HCP object,
 // CAPI Infra CR, AWS subnets, and CAPI Cluster. These operations are sequential
 // because each depends on the previous. Returns the (potentially reassigned) HCP
@@ -1935,14 +1992,9 @@ func (r *HostedClusterReconciler) reconcileCoreHCPChain(
 	controlPlaneNamespace string, defaultToControlPlaneV2 bool,
 	p platform.Platform,
 ) (*hyperv1.HostedControlPlane, error) {
-	isAutoscalingNeeded, err := r.isAutoscalingNeeded(ctx, hcluster)
+	isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded, err := r.hcpComponentNeeds(ctx, hcluster)
 	if err != nil {
-		return hcp, fmt.Errorf("failed to determine if autoscaler is needed: %w", err)
-	}
-
-	isAWSNodeTerminationHandlerNeeded, err := r.isAWSNodeTerminationHandlerNeeded(ctx, hcluster)
-	if err != nil {
-		return hcp, fmt.Errorf("failed to determine if AWS node termination handler is needed: %w", err)
+		return hcp, err
 	}
 
 	hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace, hcluster.Name)
@@ -5058,8 +5110,11 @@ func (r *HostedClusterReconciler) reconcileClusterPrometheusRBAC(ctx context.Con
 	return nil
 }
 
-func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx context.Context, hc *hyperv1.HostedCluster) error {
+func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx context.Context, hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) error {
 	var errs []error
+	if err := r.validateConsoleWithoutIngress(ctx, hc, hcp); err != nil {
+		errs = append(errs, err)
+	}
 	for _, svc := range hc.Spec.Services {
 		if svc.Type == hyperv1.Route && !r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute) {
 			errs = append(errs, fmt.Errorf("cluster does not support Routes, but service %q is exposed via a Route", svc.Service))
@@ -5115,6 +5170,49 @@ func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx conte
 	}
 
 	return utilerrors.NewAggregate(errs)
+}
+
+func (r *HostedClusterReconciler) validateConsoleWithoutIngress(ctx context.Context, hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) error {
+	caps := hc.Spec.Capabilities
+	if capabilities.IsIngressCapabilityEnabled(caps) || slices.Contains(caps.Disabled, hyperv1.ConsoleCapability) {
+		return nil
+	}
+
+	image := hc.Spec.Release.Image
+	ref, err := reference.Parse(image)
+	if err != nil || ref.ID == "" {
+		return fmt.Errorf("guest release image %q must be pinned by digest to use Console with Ingress disabled", image)
+	}
+	// The HCP only receives a new digest and capability configuration after
+	// validation. Keep reconciling the applied release if registry access is lost.
+	if hcp != nil && hcp.Spec.ReleaseImage == image && equality.Semantic.DeepEqual(hcp.Spec.Capabilities, caps) {
+		return nil
+	}
+
+	pullSecret, err := hyperutil.GetPullSecretBytes(ctx, r.Client, hc)
+	if err != nil {
+		return fmt.Errorf("checking whether the guest release supports Console with Ingress disabled: %w", err)
+	}
+	release, err := r.RegistryProvider.GetReleaseProvider().Lookup(ctx, image, pullSecret)
+	if err != nil {
+		return fmt.Errorf("looking up guest release image %q for Console compatibility: %w", image, err)
+	}
+	version, err := semver.Parse(release.Version())
+	if err != nil {
+		return fmt.Errorf("parsing guest release version %q for Console compatibility: %w", release.Version(), err)
+	}
+	if !supportedversion.SupportsConsoleWithoutIngress(version) {
+		return fmt.Errorf("guest release %s (image %q) is not verified to support Console with Ingress disabled; use a guest release that contains the fix, keep Ingress enabled, or disable both Ingress and Console", version, image)
+	}
+	return nil
+}
+
+func canKeepAppliedConsoleRelease(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) bool {
+	if hcp == nil || !equality.Semantic.DeepEqual(hcp.Spec.Capabilities, hc.Spec.Capabilities) {
+		return false
+	}
+	ref, err := reference.Parse(hcp.Spec.ReleaseImage)
+	return err == nil && ref.ID != ""
 }
 
 func validateLabels(hc *hyperv1.HostedCluster) []error {

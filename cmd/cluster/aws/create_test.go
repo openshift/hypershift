@@ -173,6 +173,38 @@ func TestCreateCluster(t *testing.T) {
 		t.Fatalf("failed to write pullSecret: %v", err)
 	}
 
+	for _, tc := range []struct {
+		name       string
+		infra, iam string
+	}{
+		{name: "render with pre-provisioned inputs works offline", infra: infraFile, iam: iamFile},
+		{name: "render without infra verifies management support", iam: iamFile},
+		{name: "render without IAM verifies management support", infra: infraFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := core.DefaultOptions()
+			opts.Name = "example"
+			opts.PullSecretFile = pullSecretFile
+			opts.ReleaseImage = "quay.io/example/release@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			opts.InfrastructureJSON = tc.infra
+			opts.RenderInto = filepath.Join(t.TempDir(), "manifests.yaml")
+			opts.DisableClusterCapabilities = []string{string(hyperv1.IngressCapability)}
+			awsOpts := DefaultOptions()
+			flags := pflag.NewFlagSet(tc.name, pflag.ContinueOnError)
+			BindDeveloperOptions(awsOpts, flags)
+			if err := flags.Parse([]string{"--sts-creds=" + credentialsFile, "--iam-json=" + tc.iam, "--role-arn=fakeRoleARN"}); err != nil {
+				t.Fatal(err)
+			}
+			err := core.CreateCluster(ctx, opts, awsOpts, nil)
+			g := NewWithT(t)
+			if tc.infra == "" || tc.iam == "" {
+				g.Expect(err).To(MatchError(ContainSubstring("cannot verify management cluster support")))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+		})
+	}
+
 	for _, testCase := range []struct {
 		name string
 		args []string

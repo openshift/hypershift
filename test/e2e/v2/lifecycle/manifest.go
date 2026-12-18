@@ -11,12 +11,14 @@ import (
 
 const ManifestFileName = "cluster-manifests.json"
 
-// ClusterManifest captures cluster identities, destroy arguments, and test prerequisites for a CI run.
+// ClusterManifest captures the resolved test plan, cluster identities, destroy
+// arguments, and test prerequisites for a CI run.
 // It is written to SHARED_DIR before any infrastructure is provisioned
 // so that destroy-guests can always clean up, even if the HostedCluster
 // CR was never applied to the management cluster.
 type ClusterManifest struct {
 	Clusters []ClusterEntry `json:"clusters"`
+	TestPlan *TestPlan      `json:"testPlan,omitempty"`
 }
 
 // ClusterEntry captures the lifecycle metadata of a single cluster.

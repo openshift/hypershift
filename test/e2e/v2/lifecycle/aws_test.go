@@ -18,6 +18,7 @@ import (
 	"github.com/openshift/hypershift/test/e2e/v2/util/mirrorregistry"
 
 	imagev1 "github.com/openshift/api/image/v1"
+	operatorv1 "github.com/openshift/api/operator/v1"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -25,6 +26,24 @@ import (
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestConfigureIngressDisabledConsole(t *testing.T) {
+	g := NewWithT(t)
+	scheme := runtime.NewScheme()
+	g.Expect(operatorv1.AddToScheme(scheme)).To(Succeed())
+	console := &operatorv1.Console{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+		Spec: operatorv1.ConsoleSpec{
+			Ingress: operatorv1.ConsoleIngress{ClientDownloadsURL: "https://downloads.example.com"},
+		},
+	}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(console).Build()
+
+	g.Expect(configureIngressDisabledConsole(t.Context(), client)).To(Succeed())
+	g.Expect(client.Get(t.Context(), crclient.ObjectKey{Name: "cluster"}, console)).To(Succeed())
+	g.Expect(console.Spec.Ingress.ConsoleURL).To(Equal("https://console.openshift-console.svc"))
+	g.Expect(console.Spec.Ingress.ClientDownloadsURL).To(Equal("https://downloads.example.com"))
+}
 
 func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 	t.Setenv("HYPERSHIFT_ETCD_KMS_KEY_ARN", "")
@@ -35,11 +54,13 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 		t.Setenv("HYPERSHIFT_DETERMINISTIC_LB_SUBNET", "subnet-test")
 		g := NewWithT(t)
 		specs := (&AWSPlatformConfig{}).ClusterSpecs(t.Context(), "release-image", "n1-image")
-		g.Expect(specs).To(HaveLen(12))
+		g.Expect(specs).To(HaveLen(13))
 		for _, spec := range specs {
 			switch spec.Variant {
 			case "public", "public-rollouts", "managed-dns", "upgrade", "autoscaling", "external-oidc", "image-mirroring", "etcd-sharded", "kms-reencryption":
 				g.Expect(spec.CreateArgs).To(ContainElement("--public-only"), "variant %s", spec.Variant)
+			case "ingress-disabled":
+				g.Expect(spec.CreateArgs).To(ContainElements("--public-only", "--disable-cluster-capabilities=Ingress"))
 			case "karpenter", "karpenter-upgrade":
 				g.Expect(spec.CreateArgs).NotTo(ContainElement("--public-only"), "variant %s", spec.Variant)
 				g.Expect(spec.CreateArgs).To(ContainElement("--endpoint-access=PublicAndPrivate"), "variant %s", spec.Variant)
@@ -151,7 +172,7 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 		// separate shells, so any env-var-conditional variant would produce different
 		// plans in the two steps and cause a mismatch.
 		wantVariants := []string{
-			"autoscaling", "deterministic-lb", "etcd-sharded", "external-oidc", "image-mirroring", "karpenter",
+			"autoscaling", "deterministic-lb", "etcd-sharded", "external-oidc", "image-mirroring", "ingress-disabled", "karpenter",
 			"karpenter-upgrade", "kms-reencryption", "managed-dns", "public", "public-rollouts", "upgrade",
 		}
 		for _, arn := range []string{"", "arn:aws:kms:us-east-1:123456789012:key/test-key"} {
@@ -170,6 +191,28 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 }
 
 func TestAWSPlatformConfigTestMatrix(t *testing.T) {
+	t.Run("When the default AWS plan is built, it should include the Ingress-disabled candidate", func(t *testing.T) {
+		plan := (&AWSPlatformConfig{}).DefaultTestPlan()
+		if !slices.Contains(plan.TestMatrix.Variants(), ingressDisabledVariant) {
+			t.Fatal("default AWS plan does not include the Ingress-disabled candidate")
+		}
+	})
+
+	t.Run("When the Ingress-disabled plan is selected, it should use the dedicated guest", func(t *testing.T) {
+		plan, err := ReadTestPlan(filepath.Join("plans", "ingress-disabled.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		specs := (&AWSPlatformConfig{}).ClusterSpecs(t.Context(), "current", "previous")
+		if err := plan.Validate(specs); err != nil {
+			t.Fatal(err)
+		}
+		want := TestGroup{Name: "ingress-disabled", Variant: "ingress-disabled", LabelFilter: "hosted-cluster-ingress-disabled"}
+		if got := plan.TestMatrix.Parallel; !reflect.DeepEqual(got, []TestGroup{want}) {
+			t.Fatalf("Ingress-disabled plan has groups %+v, want %+v", got, want)
+		}
+	})
+
 	t.Run("When the default AWS plan is built, kms-reencryption is always in the parallel group", func(t *testing.T) {
 		cfg := NewAWSPlatformConfig(AWSPlatformOptions{}, t.TempDir())
 		matrix := cfg.TestMatrix()
@@ -229,6 +272,52 @@ func TestAWSPlatformConfigTestMatrix(t *testing.T) {
 		if !reflect.DeepEqual(lanes[0], want) {
 			t.Fatalf("got %+v, want %+v", lanes[0], want)
 		}
+	})
+}
+
+func TestPrepareAWSTestPlan(t *testing.T) {
+	const latest = "quay.io/example/release:latest"
+	const pinned = "quay.io/example/release@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	unverified := errors.New("payload has no verified cutoff")
+
+	t.Run("When the payload qualifies, keep the variant and provision the verified digest", func(t *testing.T) {
+		cfg := &AWSPlatformConfig{}
+		plan := cfg.DefaultTestPlan()
+		specs := cfg.ClusterSpecs(t.Context(), latest, "previous")
+		err := prepareAWSTestPlan(&plan, specs, latest, func(image string) (string, error) {
+			if image != latest {
+				t.Fatalf("verified %q, want %q", image, latest)
+			}
+			return pinned, nil
+		})
+		g := NewWithT(t)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(plan.FilterClusterSpecs(specs)).To(ContainElement(And(
+			HaveField("Variant", ingressDisabledVariant),
+			HaveField("ReleaseImage", pinned),
+		)))
+	})
+
+	t.Run("When the payload is unverified, retain the rest of the AWS plan", func(t *testing.T) {
+		cfg := &AWSPlatformConfig{}
+		plan := cfg.DefaultTestPlan()
+		specs := cfg.ClusterSpecs(t.Context(), latest, "previous")
+		before := plan.FilterClusterSpecs(specs)
+		err := prepareAWSTestPlan(&plan, specs, latest, func(string) (string, error) { return "", unverified })
+		g := NewWithT(t)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(plan.FilterClusterSpecs(specs)).To(ConsistOf(slices.DeleteFunc(before, func(spec ClusterSpec) bool {
+			return spec.Variant == ingressDisabledVariant
+		})))
+	})
+
+	t.Run("When an unverified payload is the only variant in a dedicated plan, report the reason", func(t *testing.T) {
+		plan, err := ReadTestPlan(filepath.Join("plans", "ingress-disabled.yaml"))
+		g := NewWithT(t)
+		g.Expect(err).NotTo(HaveOccurred())
+		specs := (&AWSPlatformConfig{}).ClusterSpecs(t.Context(), latest, "previous")
+		err = prepareAWSTestPlan(plan, specs, latest, func(string) (string, error) { return "", unverified })
+		g.Expect(errors.Is(err, unverified)).To(BeTrue())
 	})
 }
 

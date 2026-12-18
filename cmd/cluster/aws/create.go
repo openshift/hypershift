@@ -110,6 +110,11 @@ type CreateOptions struct {
 	*completedCreateOptions
 }
 
+// ProvisionsOnRender reports whether AWS completion needs to create infrastructure or IAM resources.
+func (o *ValidatedCreateOptions) ProvisionsOnRender(opts *core.CreateOptions) bool {
+	return opts.InfrastructureJSON == "" || o.IAMJSON == ""
+}
+
 func (o *ValidatedCreateOptions) Complete(ctx context.Context, opts *core.CreateOptions) (core.Platform, error) {
 	output := &CreateOptions{
 		completedCreateOptions: &completedCreateOptions{
