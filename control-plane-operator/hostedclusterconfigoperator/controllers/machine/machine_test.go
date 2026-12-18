@@ -141,7 +141,18 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 		}
 	}
 
+	readyConditions := []metav1.Condition{
+		{Type: capiv1.MachineReadyCondition, Status: metav1.ConditionTrue},
+		{Type: capiv1.MachineInfrastructureReadyCondition, Status: metav1.ConditionTrue},
+		{Type: capiv1.MachineNodeHealthyCondition, Status: metav1.ConditionTrue},
+	}
+	readyOnlyConditions := []metav1.Condition{
+		{Type: capiv1.MachineReadyCondition, Status: metav1.ConditionTrue},
+	}
 	pairOfDualStackRunningMachines := pairOfDualStackMachines(capiv1.MachinePhaseRunning, capiv1.MachinePhaseRunning)
+	for i := range pairOfDualStackRunningMachines {
+		pairOfDualStackRunningMachines[i].Status.Conditions = readyConditions
+	}
 
 	defaultIngressService := corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -386,9 +397,6 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 		return machines
 	}
 
-	readyConditions := []metav1.Condition{
-		{Type: capiv1.MachineReadyCondition, Status: metav1.ConditionTrue},
-	}
 	notReadyConditions := []metav1.Condition{
 		{Type: capiv1.MachineReadyCondition, Status: metav1.ConditionFalse},
 	}
@@ -484,8 +492,24 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 		},
 	}
 
+	notReadyMachines := pairOfDualStackMachines(capiv1.MachinePhaseRunning, capiv1.MachinePhaseProvisioned)
+	notReadyMachines[0].Status.Conditions = readyConditions
+	notReadyMachines[1].Status.Conditions = notReadyConditions
+
+	deletingMachines := pairOfDualStackMachines(capiv1.MachinePhaseRunning, capiv1.MachinePhaseDeleting)
+	deletingMachines[0].Status.Conditions = readyConditions
+	deletingMachines[1].Status.Conditions = readyConditions
+
+	for i := range machinesWithLinkLocalAddresses {
+		machinesWithLinkLocalAddresses[i].Status.Conditions = readyConditions
+	}
+	for i := range machinesWithExtraInternalIPs {
+		machinesWithExtraInternalIPs[i].Status.Conditions = readyConditions
+	}
+
 	testCases := []struct {
 		name                          string
+		requests                      []reconcile.Request
 		machines                      []capiv1.Machine
 		virtualMachines               []kubevirtv1.VirtualMachine
 		services                      []corev1.Service
@@ -499,6 +523,15 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 			name:     "Without passthrow services",
 			hcp:      kubevirtHCP,
 			machines: pairOfDualStackRunningMachines,
+		},
+		{
+			name: "When the HostedControlPlane is not found it should return without error",
+			requests: []reconcile.Request{{
+				NamespacedName: types.NamespacedName{
+					Namespace: worker1Meta.Namespace,
+					Name:      worker1Meta.Name,
+				},
+			}},
 		},
 		{
 			name:             "With selector at passthrow service",
@@ -526,8 +559,20 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 			hcp: kubevirtHCP,
 		},
 		{
+			name: "When the Machine is not found it should return without creating endpointslices",
+			requests: []reconcile.Request{{
+				NamespacedName: types.NamespacedName{
+					Namespace: worker1Meta.Namespace,
+					Name:      worker1Meta.Name,
+				},
+			}},
+			services:         []corev1.Service{defaultIngressService},
+			expectedServices: []corev1.Service{defaultIngressService},
+			hcp:              kubevirtHCP,
+		},
+		{
 			name:             "When a machine is not ready it should mark endpointslices as not ready/not serving",
-			machines:         pairOfDualStackMachines(capiv1.MachinePhaseRunning, capiv1.MachinePhaseProvisioned),
+			machines:         notReadyMachines,
 			virtualMachines:  pairOfVirtualMachines,
 			services:         []corev1.Service{defaultIngressService},
 			expectedServices: []corev1.Service{defaultIngressService},
@@ -541,7 +586,7 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 		},
 		{
 			name:             "When a machine is deleting it should mark endpointslices as not ready, not serving, and terminating",
-			machines:         pairOfDualStackMachines(capiv1.MachinePhaseRunning, capiv1.MachinePhaseDeleting),
+			machines:         deletingMachines,
 			virtualMachines:  pairOfVirtualMachines,
 			services:         []corev1.Service{defaultIngressService},
 			expectedServices: []corev1.Service{defaultIngressService},
@@ -554,8 +599,8 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 			hcp: kubevirtHCP,
 		},
 		{
-			name:             "When machines have Ready condition true and no phase it should create ready/serving endpointslices",
-			machines:         pairOfDualStackMachinesWithConditions(readyConditions, readyConditions),
+			name:             "When machines have Ready condition true without data-plane conditions it should create ready endpointslices",
+			machines:         pairOfDualStackMachinesWithConditions(readyOnlyConditions, readyOnlyConditions),
 			virtualMachines:  pairOfVirtualMachines,
 			services:         []corev1.Service{defaultIngressService},
 			expectedServices: []corev1.Service{defaultIngressService},
@@ -683,25 +728,37 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 				endpointSlice := eps // golang bug referencing for loop vars
 				kubevirtInfraClusterObjects = append(kubevirtInfraClusterObjects, &endpointSlice)
 			}
-			mgmtClusterObjects := []client.Object{tc.hcp}
+			mgmtClusterObjects := []client.Object{}
+			if tc.hcp != nil {
+				mgmtClusterObjects = append(mgmtClusterObjects, tc.hcp)
+			}
 			for _, m := range tc.machines {
 				machine := m
 				mgmtClusterObjects = append(mgmtClusterObjects, &machine)
 			}
 			g := NewWithT(t)
+			managementClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mgmtClusterObjects...).Build()
 			r := &reconciler{
-				client:                 fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(mgmtClusterObjects...).Build(),
+				client:                 managementClient,
+				apiReader:              managementClient,
 				kubevirtInfraClient:    fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(kubevirtInfraClusterObjects...).Build(),
 				CreateOrUpdateProvider: &simpleCreateOrUpdater{},
 			}
 			if tc.hcp != nil {
 				r.hcpKey = client.ObjectKeyFromObject(tc.hcp)
 			}
-			for _, m := range tc.machines {
-				_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{
-					Namespace: m.Namespace,
-					Name:      m.Name,
-				}})
+			requests := tc.requests
+			if requests == nil {
+				requests = make([]reconcile.Request, 0, len(tc.machines))
+				for _, m := range tc.machines {
+					requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+						Namespace: m.Namespace,
+						Name:      m.Name,
+					}})
+				}
+			}
+			for _, request := range requests {
+				_, err := r.Reconcile(t.Context(), request)
 				g.Expect(err != nil).To(Equal(tc.error), func() string {
 					if !tc.error {
 						return fmt.Sprintf("unexpected error: %v", err)
@@ -723,6 +780,111 @@ func TestReconcileDefaultIngressEndpoints(t *testing.T) {
 			g.Expect(obtainedServicesList.Items).To(WithTransform(resetResourceVersionFromServices, ConsistOf(tc.expectedServices)))
 		})
 	}
+
+	t.Run("When multiple passthrough services exist it should read each object once per reconcile", func(t *testing.T) {
+		g := NewWithT(t)
+
+		machine := pairOfDualStackRunningMachines[0]
+		virtualMachine := pairOfVirtualMachines[0]
+		managementClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).
+			WithObjects(kubevirtHCP, &machine).
+			Build()
+		kubevirtInfraClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).
+			WithObjects(&virtualMachine, &defaultIngressService, &kccmService).
+			Build()
+
+		hcpReads := 0
+		machineReads := 0
+		cachedClient := &countingClient{
+			Client: managementClient,
+			onGet: func(obj client.Object) {
+				if _, ok := obj.(*hyperv1.HostedControlPlane); ok {
+					hcpReads++
+				}
+			},
+		}
+		apiReader := &countingReader{
+			Reader: managementClient,
+			onGet: func(obj client.Object) {
+				if _, ok := obj.(*capiv1.Machine); ok {
+					machineReads++
+				}
+			},
+		}
+		r := &reconciler{
+			client:                 cachedClient,
+			apiReader:              apiReader,
+			kubevirtInfraClient:    kubevirtInfraClient,
+			hcpKey:                 client.ObjectKeyFromObject(kubevirtHCP),
+			CreateOrUpdateProvider: &simpleCreateOrUpdater{},
+		}
+
+		_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&machine)})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(hcpReads).To(Equal(1))
+		g.Expect(machineReads).To(Equal(1))
+	})
+
+	t.Run("When no passthrough services exist it should not read the Machine", func(t *testing.T) {
+		g := NewWithT(t)
+
+		machine := pairOfDualStackRunningMachines[0]
+		managementClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).
+			WithObjects(kubevirtHCP, &machine).
+			Build()
+		kubevirtInfraClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+
+		hcpReads := 0
+		machineReads := 0
+		cachedClient := &countingClient{
+			Client: managementClient,
+			onGet: func(obj client.Object) {
+				if _, ok := obj.(*hyperv1.HostedControlPlane); ok {
+					hcpReads++
+				}
+			},
+		}
+		apiReader := &countingReader{
+			Reader: managementClient,
+			onGet: func(obj client.Object) {
+				if _, ok := obj.(*capiv1.Machine); ok {
+					machineReads++
+				}
+			},
+		}
+		r := &reconciler{
+			client:                 cachedClient,
+			apiReader:              apiReader,
+			kubevirtInfraClient:    kubevirtInfraClient,
+			hcpKey:                 client.ObjectKeyFromObject(kubevirtHCP),
+			CreateOrUpdateProvider: &simpleCreateOrUpdater{},
+		}
+
+		_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&machine)})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(hcpReads).To(Equal(1))
+		g.Expect(machineReads).To(Equal(0))
+	})
+}
+
+type countingClient struct {
+	client.Client
+	onGet func(client.Object)
+}
+
+func (c *countingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.onGet(obj)
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+type countingReader struct {
+	client.Reader
+	onGet func(client.Object)
+}
+
+func (r *countingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	r.onGet(obj)
+	return r.Reader.Get(ctx, key, obj, opts...)
 }
 
 type simpleCreateOrUpdater struct{}
@@ -754,12 +916,12 @@ func TestMachineToEndpointConditions(t *testing.T) {
 		wantTerm  bool
 	}{
 		{
-			name: "When phase is Running and no conditions it should be ready and serving",
+			name: "When phase is Running and no conditions it should not be ready or serving",
 			machine: &capiv1.Machine{
 				Status: capiv1.MachineStatus{Phase: string(capiv1.MachinePhaseRunning)},
 			},
-			wantReady: true,
-			wantServe: true,
+			wantReady: false,
+			wantServe: false,
 			wantTerm:  false,
 		},
 		{
@@ -772,7 +934,7 @@ func TestMachineToEndpointConditions(t *testing.T) {
 			wantTerm:  false,
 		},
 		{
-			name: "When Ready condition is true and phase is empty it should be ready",
+			name: "When Ready condition is true without InfrastructureReady and NodeHealthy it should be ready",
 			machine: &capiv1.Machine{
 				Status: capiv1.MachineStatus{
 					Conditions: []metav1.Condition{
@@ -785,7 +947,7 @@ func TestMachineToEndpointConditions(t *testing.T) {
 			wantTerm:  false,
 		},
 		{
-			name: "When Ready condition is true but phase is Deleting it should be serving but not ready",
+			name: "When Ready condition is true but phase is Deleting it should not be ready or serving",
 			machine: &capiv1.Machine{
 				Status: capiv1.MachineStatus{
 					Phase: string(capiv1.MachinePhaseDeleting),
@@ -795,7 +957,7 @@ func TestMachineToEndpointConditions(t *testing.T) {
 				},
 			},
 			wantReady: false,
-			wantServe: true,
+			wantServe: false,
 			wantTerm:  true,
 		},
 		{
@@ -813,6 +975,36 @@ func TestMachineToEndpointConditions(t *testing.T) {
 			wantTerm:  false,
 		},
 		{
+			name: "When Ready condition is false but InfrastructureReady and NodeHealthy are true it should not be ready",
+			machine: &capiv1.Machine{
+				Status: capiv1.MachineStatus{
+					Conditions: []metav1.Condition{
+						{Type: capiv1.MachineReadyCondition, Status: metav1.ConditionFalse},
+						{Type: capiv1.MachineInfrastructureReadyCondition, Status: metav1.ConditionTrue},
+						{Type: capiv1.MachineNodeHealthyCondition, Status: metav1.ConditionTrue},
+					},
+				},
+			},
+			wantReady: false,
+			wantServe: false,
+			wantTerm:  false,
+		},
+		{
+			name: "When Ready condition is unknown but InfrastructureReady and NodeHealthy are true it should not be ready",
+			machine: &capiv1.Machine{
+				Status: capiv1.MachineStatus{
+					Conditions: []metav1.Condition{
+						{Type: capiv1.MachineReadyCondition, Status: metav1.ConditionUnknown},
+						{Type: capiv1.MachineInfrastructureReadyCondition, Status: metav1.ConditionTrue},
+						{Type: capiv1.MachineNodeHealthyCondition, Status: metav1.ConditionTrue},
+					},
+				},
+			},
+			wantReady: false,
+			wantServe: false,
+			wantTerm:  false,
+		},
+		{
 			name: "When InfrastructureReady is true but NodeHealthy is false it should not be ready",
 			machine: &capiv1.Machine{
 				Status: capiv1.MachineStatus{
@@ -827,7 +1019,7 @@ func TestMachineToEndpointConditions(t *testing.T) {
 			wantTerm:  false,
 		},
 		{
-			name: "When only InfrastructureReady is true (NodeHealthy absent) and phase is Running it should fall through to phase and be ready",
+			name: "When only InfrastructureReady is true (NodeHealthy absent) and phase is Running it should not be ready",
 			machine: &capiv1.Machine{
 				Status: capiv1.MachineStatus{
 					Phase: string(capiv1.MachinePhaseRunning),
@@ -836,8 +1028,8 @@ func TestMachineToEndpointConditions(t *testing.T) {
 					},
 				},
 			},
-			wantReady: true,
-			wantServe: true,
+			wantReady: false,
+			wantServe: false,
 			wantTerm:  false,
 		},
 		{
@@ -846,6 +1038,20 @@ func TestMachineToEndpointConditions(t *testing.T) {
 				Status: capiv1.MachineStatus{
 					Conditions: []metav1.Condition{
 						{Type: capiv1.MachineInfrastructureReadyCondition, Status: metav1.ConditionTrue},
+					},
+				},
+			},
+			wantReady: false,
+			wantServe: false,
+			wantTerm:  false,
+		},
+		{
+			name: "When only NodeHealthy is true (InfrastructureReady absent) and phase is Running it should not be ready",
+			machine: &capiv1.Machine{
+				Status: capiv1.MachineStatus{
+					Phase: string(capiv1.MachinePhaseRunning),
+					Conditions: []metav1.Condition{
+						{Type: capiv1.MachineNodeHealthyCondition, Status: metav1.ConditionTrue},
 					},
 				},
 			},
@@ -896,7 +1102,7 @@ func TestMachineToEndpointConditions(t *testing.T) {
 			wantTerm:  false,
 		},
 		{
-			name: "When machine has deletionTimestamp it should be terminating regardless of conditions",
+			name: "When machine has deletionTimestamp it should be terminating and not ready or serving",
 			machine: func() *capiv1.Machine {
 				now := metav1.Now()
 				return &capiv1.Machine{
@@ -909,7 +1115,25 @@ func TestMachineToEndpointConditions(t *testing.T) {
 				}
 			}(),
 			wantReady: false,
-			wantServe: true,
+			wantServe: false,
+			wantTerm:  true,
+		},
+		{
+			name: "When machine has deletionTimestamp and InfrastructureReady plus NodeHealthy are true it should not be ready or serving",
+			machine: func() *capiv1.Machine {
+				now := metav1.Now()
+				return &capiv1.Machine{
+					ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: &now},
+					Status: capiv1.MachineStatus{
+						Conditions: []metav1.Condition{
+							{Type: capiv1.MachineInfrastructureReadyCondition, Status: metav1.ConditionTrue},
+							{Type: capiv1.MachineNodeHealthyCondition, Status: metav1.ConditionTrue},
+						},
+					},
+				}
+			}(),
+			wantReady: false,
+			wantServe: false,
 			wantTerm:  true,
 		},
 	}
