@@ -287,13 +287,14 @@ func previousDirectCertificates(previous, currentDirect, currentAdditional []*x5
 
 		retained := make([]*x509.Certificate, 0, len(previous))
 		for _, cert := range previous {
-			if _, ok := currentDirectSubjects[string(cert.RawSubject)]; !ok {
+			subject := string(cert.RawSubject)
+			if _, ok := currentDirectSubjects[subject]; !ok {
 				continue
 			}
-			if _, ok := currentAdditionalSubjects[string(cert.RawSubject)]; ok {
+			if _, ok := currentAdditionalSubjects[subject]; ok {
 				continue
 			}
-			if len(previousIdentitiesBySubject[string(cert.RawSubject)]) != 1 {
+			if len(previousIdentitiesBySubject[subject]) != 1 {
 				continue
 			}
 			retained = append(retained, cert)

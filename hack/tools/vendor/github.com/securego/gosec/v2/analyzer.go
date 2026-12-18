@@ -16,7 +16,6 @@
 package gosec
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,9 +29,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -100,30 +97,50 @@ func (i ignores) parseLine(line string) (int, int) {
 }
 
 func (i ignores) add(file string, line string, suppressions map[string]issue.SuppressionInfo) {
+	is := []ignore{}
+	if _, ok := i[file]; ok {
+		is = i[file]
+	}
+	found := false
 	start, end := i.parseLine(line)
-	ig := ignore{
-		start:        start,
-		end:          end,
-		suppressions: make(map[string][]issue.SuppressionInfo, len(suppressions)),
+	for _, ig := range is {
+		if ig.start <= start && ig.end >= end {
+			found = true
+			for r, s := range suppressions {
+				ss, ok := ig.suppressions[r]
+				if !ok {
+					ss = []issue.SuppressionInfo{}
+				}
+				ss = append(ss, s)
+				ig.suppressions[r] = ss
+			}
+			break
+		}
 	}
-	for r, s := range suppressions {
-		ig.suppressions[r] = []issue.SuppressionInfo{s}
+	if !found {
+		ig := ignore{
+			start:        start,
+			end:          end,
+			suppressions: map[string][]issue.SuppressionInfo{},
+		}
+		for r, s := range suppressions {
+			ig.suppressions[r] = []issue.SuppressionInfo{s}
+		}
+		is = append(is, ig)
 	}
-	// Keep each directive's range intact, even when it is nested in another.
-	i[file] = append(i[file], ig)
+	i[file] = is
 }
 
 func (i ignores) get(file string, line string) map[string][]issue.SuppressionInfo {
 	start, end := i.parseLine(line)
-	suppressions := make(map[string][]issue.SuppressionInfo)
-	for _, ig := range i[file] {
-		if ig.start <= start && ig.end >= end || start <= ig.start && end >= ig.end {
-			for r, ss := range ig.suppressions {
-				suppressions[r] = append(suppressions[r], ss...)
+	if is, ok := i[file]; ok {
+		for _, i := range is {
+			if i.start <= start && i.end >= end || start <= i.start && end >= i.end {
+				return i.suppressions
 			}
 		}
 	}
-	return suppressions
+	return map[string][]issue.SuppressionInfo{}
 }
 
 // The Context is populated with data parsed from the source code as it is scanned.
@@ -418,10 +435,10 @@ func (gosec *Analyzer) load(pkgPath string, buildTags []string) ([]*packages.Pac
 
 	var packageFiles []string
 	for _, filename := range basePackage.GoFiles {
-		packageFiles = append(packageFiles, filepath.Join(abspath, filename))
+		packageFiles = append(packageFiles, path.Join(pkgPath, filename))
 	}
 	for _, filename := range basePackage.CgoFiles {
-		packageFiles = append(packageFiles, filepath.Join(abspath, filename))
+		packageFiles = append(packageFiles, path.Join(pkgPath, filename))
 	}
 
 	if gosec.tests {
@@ -429,7 +446,7 @@ func (gosec *Analyzer) load(pkgPath string, buildTags []string) ([]*packages.Pac
 		testsFiles = append(testsFiles, basePackage.TestGoFiles...)
 		testsFiles = append(testsFiles, basePackage.XTestGoFiles...)
 		for _, filename := range testsFiles {
-			packageFiles = append(packageFiles, filepath.Join(abspath, filename))
+			packageFiles = append(packageFiles, path.Join(pkgPath, filename))
 		}
 	}
 
@@ -694,9 +711,6 @@ func (gosec *Analyzer) buildSSA(pkg *packages.Package) (*buildssa.SSA, error) {
 	if pkg.TypesInfo == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNoPackageTypeInfo, pkg.Name)
 	}
-	if pkg.IllTyped {
-		return nil, fmt.Errorf("package %s has type errors, skipping SSA analysis", pkg.Name)
-	}
 	pass := &analysis.Pass{
 		Fset:             pkg.Fset,
 		Files:            pkg.Syntax,
@@ -744,24 +758,20 @@ func ParseErrors(pkg *packages.Package) (map[string][]Error, error) {
 		return nil, nil
 	}
 	errs := make(map[string][]Error)
-	posRegexp := regexp.MustCompile(`^(.*?)(?::(\w+))?(?::(\w+))?$`)
 	for _, pkgErr := range pkg.Errors {
-		matches := posRegexp.FindStringSubmatch(pkgErr.Pos)
-		file := pkgErr.Pos
+		parts := strings.Split(pkgErr.Pos, ":")
+		file := parts[0]
 		var err error
-		var line, column int
-		if len(matches) > 0 {
-			file = matches[1]
-			file = strings.TrimSuffix(file, ":")
-			if len(matches) > 2 && matches[2] != "" {
-				if line, err = strconv.Atoi(matches[2]); err != nil {
-					return nil, fmt.Errorf("parsing line: %w", err)
-				}
+		var line int
+		if len(parts) > 1 {
+			if line, err = strconv.Atoi(parts[1]); err != nil {
+				return nil, fmt.Errorf("parsing line: %w", err)
 			}
-			if len(matches) > 3 && matches[3] != "" {
-				if column, err = strconv.Atoi(matches[3]); err != nil {
-					return nil, fmt.Errorf("parsing column: %w", err)
-				}
+		}
+		var column int
+		if len(parts) > 2 {
+			if column, err = strconv.Atoi(parts[2]); err != nil {
+				return nil, fmt.Errorf("parsing column: %w", err)
 			}
 		}
 		msg := strings.TrimSpace(pkgErr.Msg)
@@ -785,13 +795,6 @@ func (gosec *Analyzer) AppendError(file string, err error) {
 	ferr := NewError(0, 0, err.Error())
 	errors = append(errors, *ferr)
 	gosec.errors[file] = errors
-}
-
-// appendErrorAt appends an error tied to a specific source location.
-func (gosec *Analyzer) appendErrorAt(file string, line, column int, err error) {
-	errs := gosec.errors[file]
-	errs = append(errs, *NewError(line, column, err.Error()))
-	gosec.errors[file] = errs
 }
 
 // findNoSecDirective checks if the comment group contains `#nosec` or `//gosec:disable` directive.
@@ -893,11 +896,7 @@ func (v *astVisitor) Visit(n ast.Node) ast.Visitor {
 
 // updateIgnores parses comments to find and update ignored rules.
 func (v *astVisitor) updateIgnores() {
-	// Keep tracked suppression justifications in source order.
-	nodes := slices.SortedFunc(maps.Keys(v.context.Comments), func(a, b ast.Node) int {
-		return cmp.Or(cmp.Compare(a.Pos(), b.Pos()), cmp.Compare(a.End(), b.End()))
-	})
-	for _, c := range nodes {
+	for c := range v.context.Comments {
 		v.updateIgnoredRulesForNode(c)
 	}
 }
@@ -961,9 +960,6 @@ func (v *astVisitor) ignore(n ast.Node) (map[string]issue.SuppressionInfo, *ast.
 		noSecAlternativeTag = NoSecTag(noSecAlternativeTag)
 	}
 
-	requireRules, _ := v.gosec.config.IsGlobalEnabled(NoSecRequireRules)
-	requireJustification, _ := v.gosec.config.IsGlobalEnabled(NoSecRequireJustification)
-
 	for _, group := range groups {
 		found, args := findNoSecDirective(group, noSecDefaultTag, noSecAlternativeTag)
 		if !found {
@@ -972,74 +968,54 @@ func (v *astVisitor) ignore(n ast.Node) (map[string]issue.SuppressionInfo, *ast.
 		v.stats.NumNosec++
 
 		justification := ""
-		hasJustificationDelim := false
 		if idx := strings.Index(args, "--"); idx > -1 {
-			hasJustificationDelim = true
 			justification = strings.TrimSpace(strings.TrimLeft(args[idx+2:], "-"))
 			args = args[:idx]
 		}
 
 		directive := strings.TrimSpace(args)
+		// If the directive is empty or contains "block" (legacy), ignore all rules
+		if len(directive) == 0 || directive == "block" {
+			return map[string]issue.SuppressionInfo{
+				aliasOfAllRules: {
+					Kind:          "inSource",
+					Justification: justification,
+				},
+			}, group
+		}
+
 		ignores := make(map[string]issue.SuppressionInfo)
 		suppression := issue.SuppressionInfo{
 			Kind:          "inSource",
 			Justification: justification,
 		}
 
-		// Manually parse identifiers starting with 'G' followed by 3 digits.
-		// A directive that is empty or equals the legacy "block" keyword
-		// suppresses all rules.
-		if len(directive) != 0 && directive != "block" {
-			for i := 0; i < len(directive); {
-				if directive[i] == 'G' && i+4 <= len(directive) {
-					ruleID := directive[i : i+4]
-					valid := true
-					for j := 1; j < 4; j++ {
-						if directive[i+j] < '0' || directive[i+j] > '9' {
-							valid = false
-							break
-						}
-					}
-					if valid {
-						ignores[ruleID] = suppression
-						i += 4
-						continue
+		// Manually parse identifiers starting with 'G' followed by 3 digits
+		for i := 0; i < len(directive); {
+			if directive[i] == 'G' && i+4 <= len(directive) {
+				ruleID := directive[i : i+4]
+				valid := true
+				for j := 1; j < 4; j++ {
+					if directive[i+j] < '0' || directive[i+j] > '9' {
+						valid = false
+						break
 					}
 				}
-				i++
+				if valid {
+					ignores[ruleID] = suppression
+					i += 4
+					continue
+				}
 			}
+			i++
 		}
 
-		naked := len(ignores) == 0
-		justificationMissing := !hasJustificationDelim || justification == ""
-
-		if requireRules && naked {
-			v.reportInvalidDirective(group, "missing rule ID (e.g. G401); naked #nosec / //gosec:disable is disallowed by -nosec-require-rules")
-			continue
-		}
-		if requireJustification && justificationMissing {
-			v.reportInvalidDirective(group, "missing justification (expected `-- <reason>`); required by -nosec-require-justification")
-			continue
-		}
-
-		if naked {
+		if len(ignores) == 0 {
 			ignores[aliasOfAllRules] = suppression
 		}
 		return ignores, group
 	}
 	return nil, nil
-}
-
-// reportInvalidDirective records an error for a malformed nosec directive so
-// it surfaces in reports without suppressing any findings.
-func (v *astVisitor) reportInvalidDirective(group *ast.CommentGroup, reason string) {
-	tokFile := v.context.FileSet.File(group.Pos())
-	if tokFile == nil {
-		return
-	}
-	pos := tokFile.Position(group.Pos())
-	v.gosec.appendErrorAt(tokFile.Name(), pos.Line, pos.Column,
-		fmt.Errorf("invalid nosec directive: %s", reason))
 }
 
 // updateIssues updates the issues list with the given issue, handling suppressions.

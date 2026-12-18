@@ -65,14 +65,11 @@ func (w *lintDeepExit) Visit(node ast.Node) ast.Visitor {
 
 	pkg := id.Name
 	fn := fc.Sel.Name
-	if astutils.IsCallToExitFunction(pkg, fn, ce.Args) {
+	if isCallToExitFunction(pkg, fn, ce.Args) {
 		msg := fmt.Sprintf("calls to %s.%s only in main() or init() functions", pkg, fn)
 
-		switch {
-		case pkg == "flag" && fn == "Parse":
-			msg += "; move the call or refactor to use flag.NewFlagSet with flag.ContinueOnError"
-		case pkg == "flag" && fn == "NewFlagSet" &&
-			len(ce.Args) == 2 && astutils.IsPkgDotName(ce.Args[1], "flag", "ExitOnError"):
+		if pkg == "flag" && fn == "NewFlagSet" &&
+			len(ce.Args) == 2 && astutils.IsPkgDotName(ce.Args[1], "flag", "ExitOnError") {
 			msg = "calls to flag.NewFlagSet with flag.ExitOnError only in main() or init() functions"
 		}
 		w.onFailure(lint.Failure{

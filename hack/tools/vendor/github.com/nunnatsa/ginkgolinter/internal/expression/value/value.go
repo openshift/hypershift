@@ -24,10 +24,6 @@ type Valuer interface {
 }
 
 func GetValuer(orig, clone ast.Expr, pass *analysis.Pass) Valuer {
-	return GetValuerWithError(orig, clone, pass, false)
-}
-
-func GetValuerWithError(orig, clone ast.Expr, pass *analysis.Pass, withErrorMethod bool) Valuer {
 	val := New(orig, clone, pass)
 	unspecified := UnspecifiedValue{
 		Value: val,
@@ -37,7 +33,7 @@ func GetValuerWithError(orig, clone ast.Expr, pass *analysis.Pass, withErrorMeth
 		return unspecified
 	}
 
-	if IsExprError(pass, orig, withErrorMethod) {
+	if IsExprError(pass, orig) {
 		return &ErrValue{
 			Value: val,
 			err:   clone,
@@ -191,7 +187,7 @@ func Is[T any](x any) bool {
 	return matchType
 }
 
-func IsExprError(pass *analysis.Pass, expr ast.Expr, withErrorMethod bool) bool {
+func IsExprError(pass *analysis.Pass, expr ast.Expr) bool {
 	actualArgType := pass.TypesInfo.TypeOf(expr)
 	switch t := actualArgType.(type) {
 	case *gotypes.Named:
@@ -208,14 +204,9 @@ func IsExprError(pass *analysis.Pass, expr ast.Expr, withErrorMethod bool) bool 
 
 	case *gotypes.Tuple:
 		if t.Len() > 0 {
-			retVal := t.At(0).Type()
-			if withErrorMethod {
-				retVal = t.At(t.Len() - 1).Type()
-			}
-
-			switch retVal.(type) {
+			switch t0 := t.At(0).Type().(type) {
 			case *gotypes.Named, *gotypes.Pointer:
-				if typecheck.ImplementsError(retVal) {
+				if typecheck.ImplementsError(t0) {
 					return true
 				}
 			}

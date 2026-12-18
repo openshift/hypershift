@@ -15,7 +15,6 @@ import (
 	"golang.org/x/tools/go/types/typeutil"
 
 	"github.com/timonwong/loggercheck/internal/checkers"
-	"github.com/timonwong/loggercheck/internal/nilness"
 	"github.com/timonwong/loggercheck/internal/rules"
 	"github.com/timonwong/loggercheck/internal/sets"
 )
@@ -42,15 +41,11 @@ type loggercheck struct {
 	requireStringKey bool           // flag -requirestringkey
 	noPrintfLike     bool           // flag -noprintflike
 
-	rules []string // used for external integration, for example golangci-lint
+	rules       []string        // used for external integration, for example golangci-lint
+	rulesetList []rules.Ruleset // populate at runtime
 
-	// The analyzer runs once per package, possibly concurrently, but the
-	// configuration only needs to be processed once. After configOnce the
-	// fields below are read-only.
-	configOnce             sync.Once
-	configErr              error
-	rulesetList            []rules.Ruleset  // populate at runtime
-	rulesetIndicesByImport map[string][]int // ruleset index, populate at runtime
+	rulesetIndicesByImportMu sync.Mutex
+	rulesetIndicesByImport   map[string][]int // ruleset index, populate at runtime
 }
 
 func newLoggerCheck(opts ...Option) *loggercheck {
@@ -86,14 +81,17 @@ func vendorLessPath(ipath string) string {
 	return ipath
 }
 
-func (l *loggercheck) getCheckerForFunc(fn *types.Func) (checker checkers.Checker, rulesetName string) {
+func (l *loggercheck) getCheckerForFunc(fn *types.Func) checkers.Checker {
 	pkg := fn.Pkg()
 	if pkg == nil {
-		return nil, ""
+		return nil
 	}
 
 	pkgPath := vendorLessPath(pkg.Path())
+
+	l.rulesetIndicesByImportMu.Lock()
 	indices := l.rulesetIndicesByImport[pkgPath]
+	l.rulesetIndicesByImportMu.Unlock()
 
 	for _, idx := range indices {
 		rs := &l.rulesetList[idx]
@@ -106,17 +104,17 @@ func (l *loggercheck) getCheckerForFunc(fn *types.Func) (checker checkers.Checke
 			continue
 		}
 
-		checker = checkerByRulesetName[rs.Name]
+		checker := checkerByRulesetName[rs.Name]
 		if checker == nil {
-			return checkers.General{}, rs.Name
+			return checkers.General{}
 		}
-		return checker, rs.Name
+		return checker
 	}
 
-	return nil, ""
+	return nil
 }
 
-func (l *loggercheck) checkLoggerArguments(pass *analysis.Pass, call *ast.CallExpr, nl *nilness.Index) {
+func (l *loggercheck) checkLoggerArguments(pass *analysis.Pass, call *ast.CallExpr) {
 	fn, _ := typeutil.Callee(pass.TypesInfo, call).(*types.Func)
 	if fn == nil {
 		return // function pointer is not supported
@@ -132,7 +130,7 @@ func (l *loggercheck) checkLoggerArguments(pass *analysis.Pass, call *ast.CallEx
 		return
 	}
 
-	checker, rulesetName := l.getCheckerForFunc(fn)
+	checker := l.getCheckerForFunc(fn)
 	if checker == nil {
 		return
 	}
@@ -141,11 +139,9 @@ func (l *loggercheck) checkLoggerArguments(pass *analysis.Pass, call *ast.CallEx
 		Expr:      call,
 		Func:      fn,
 		Signature: sig,
-		Nilness:   nl,
 	}, checkers.Config{
 		RequireStringKey: l.requireStringKey,
 		NoPrintfLike:     l.noPrintfLike,
-		NilStringer:      nilStringerRulesetNames.Has(rulesetName),
 	})
 }
 
@@ -176,28 +172,20 @@ func (l *loggercheck) processConfig() error {
 		indices[rs.PackageImport] = append(indices[rs.PackageImport], i)
 	}
 
+	l.rulesetIndicesByImportMu.Lock()
 	l.rulesetIndicesByImport = indices
+	l.rulesetIndicesByImportMu.Unlock()
 
 	return nil
 }
 
-// loadConfig processes the configuration on the first call and returns the
-// same result on every later call.
-func (l *loggercheck) loadConfig() error {
-	l.configOnce.Do(func() {
-		l.configErr = l.processConfig()
-	})
-	return l.configErr
-}
-
 func (l *loggercheck) run(pass *analysis.Pass) (interface{}, error) {
-	err := l.loadConfig()
+	err := l.processConfig()
 	if err != nil {
 		return nil, err
 	}
 
 	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
-	nl := nilness.NewLazyIndex(pass)
 	nodeFilter := []ast.Node{
 		(*ast.CallExpr)(nil),
 	}
@@ -210,7 +198,7 @@ func (l *loggercheck) run(pass *analysis.Pass) (interface{}, error) {
 			return
 		}
 
-		l.checkLoggerArguments(pass, call, nl)
+		l.checkLoggerArguments(pass, call)
 	})
 
 	return nil, nil

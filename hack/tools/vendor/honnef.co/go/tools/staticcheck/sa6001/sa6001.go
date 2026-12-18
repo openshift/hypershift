@@ -85,18 +85,25 @@ func run(pass *analysis.Pass) (any, error) {
 					continue
 				}
 				refs := ins.Referrers()
-				anyUses := false
-				for _, ref := range *refs {
+				// need at least two (DebugRef) references: the
+				// conversion and the *ast.Ident
+				if refs == nil || len(*refs) < 2 {
+					continue
+				}
+				ident := false
+				// skip first reference, that's the conversion itself
+				for _, ref := range (*refs)[1:] {
 					switch ref := ref.(type) {
-					case *ir.MapLookup:
-						anyUses = true
-						if src, ok := ref.Source().(*ast.IndexExpr); ok {
-							if _, ok := src.Index.(*ast.Ident); !ok {
-								continue insLoop
-							}
-						} else {
+					case *ir.DebugRef:
+						if _, ok := ref.Expr.(*ast.Ident); !ok {
+							// the string seems to be used somewhere
+							// unexpected; the default branch should
+							// catch this already, but be safe
 							continue insLoop
+						} else {
+							ident = true
 						}
+					case *ir.MapLookup:
 					default:
 						// the string is used somewhere else than a
 						// map lookup
@@ -104,7 +111,9 @@ func run(pass *analysis.Pass) (any, error) {
 					}
 				}
 
-				if !anyUses {
+				// the result of the conversion wasn't assigned to an
+				// identifier
+				if !ident {
 					continue
 				}
 				report.Report(pass, ins, "m[string(key)] would be more efficient than k := string(key); m[k]")

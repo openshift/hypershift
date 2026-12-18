@@ -8,22 +8,22 @@ import (
 	"sort"
 	"strings"
 
-	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/packages"
 )
 
-// inexhaustiveError is returned for each occurrence of inexhaustive
+// inexhaustiveError is returned from check for each occurrence of inexhaustive
 // case analysis in a Go type switch statement.
 type inexhaustiveError struct {
-	Position token.Pos
+	Position token.Position
 	Def      sumTypeDef
 	Missing  []types.Object
 }
 
-func (e inexhaustiveError) Pos() token.Pos { return e.Position }
+func (e inexhaustiveError) Pos() token.Position { return e.Position }
 func (e inexhaustiveError) Error() string {
 	return fmt.Sprintf(
-		"exhaustiveness check failed for sum type %q (from %s): missing cases for %s",
-		e.Def.Decl.TypeName, e.Def.Decl.Location, strings.Join(e.Names(), ", "))
+		"%s: exhaustiveness check failed for sum type %q (from %s): missing cases for %s",
+		e.Pos(), e.Def.Decl.TypeName, e.Def.Decl.Pos, strings.Join(e.Names(), ", "))
 }
 
 // Names returns a sorted list of names corresponding to the missing variant
@@ -37,21 +37,22 @@ func (e inexhaustiveError) Names() []string {
 	return list
 }
 
-// checkFile does exhaustiveness checking for the given sum type definitions
-// in a single AST file. Every instance of inexhaustive case analysis is
-// returned.
-func checkFile(pass *analysis.Pass, astfile *ast.File, defs []sumTypeDef, cfg cfg) (errs []error) {
-	ast.Inspect(astfile, func(n ast.Node) bool {
-		swtch, ok := n.(*ast.TypeSwitchStmt)
-		if !ok {
+// check does exhaustiveness checking for the given sum type definitions in the
+// given package. Every instance of inexhaustive case analysis is returned.
+func check(pkg *packages.Package, defs []sumTypeDef, config Config) []error {
+	var errs []error
+	for _, astfile := range pkg.Syntax {
+		ast.Inspect(astfile, func(n ast.Node) bool {
+			swtch, ok := n.(*ast.TypeSwitchStmt)
+			if !ok {
+				return true
+			}
+			if err := checkSwitch(pkg, defs, swtch, config); err != nil {
+				errs = append(errs, err)
+			}
 			return true
-		}
-		err := checkSwitch(pass, defs, swtch, cfg)
-		if err != nil {
-			errs = append(errs, err)
-		}
-		return true
-	})
+		})
+	}
 	return errs
 }
 
@@ -60,18 +61,18 @@ func checkFile(pass *analysis.Pass, astfile *ast.File, defs []sumTypeDef, cfg cf
 // all variants of that sum type, then an error is returned indicating which
 // variants were missed.
 //
-// Note that if the type switch contains a non-panicking default case, then
+// Note that if the type switch contains a non-panicing default case, then
 // exhaustiveness checks are disabled.
 func checkSwitch(
-	pass *analysis.Pass,
+	pkg *packages.Package,
 	defs []sumTypeDef,
 	swtch *ast.TypeSwitchStmt,
-	cfg cfg,
+	config Config,
 ) error {
-	def, missing := missingVariantsInSwitch(pass, defs, swtch, cfg)
+	def, missing := missingVariantsInSwitch(pkg, defs, swtch, config)
 	if len(missing) > 0 {
 		return inexhaustiveError{
-			Position: swtch.Pos(),
+			Position: pkg.Fset.Position(swtch.Pos()),
 			Def:      *def,
 			Missing:  missing,
 		}
@@ -84,30 +85,33 @@ func checkSwitch(
 // returned. (If no sum type definition could be found, then no exhaustiveness
 // checks are performed, and therefore, no missing variants are returned.)
 func missingVariantsInSwitch(
-	pass *analysis.Pass,
+	pkg *packages.Package,
 	defs []sumTypeDef,
 	swtch *ast.TypeSwitchStmt,
-	cfg cfg,
+	config Config,
 ) (*sumTypeDef, []types.Object) {
 	asserted := findTypeAssertExpr(swtch)
-	ty := pass.TypesInfo.TypeOf(asserted)
+	ty := pkg.TypesInfo.TypeOf(asserted)
 	if ty == nil {
 		panic(fmt.Sprintf("no type found for asserted expression: %v", asserted))
 	}
 
 	def := findDef(defs, ty)
 	if def == nil {
+		// We couldn't find a corresponding sum type, so there's
+		// nothing we can do to check it.
 		return nil, nil
 	}
 	variantExprs, hasDefault := switchVariants(swtch)
-	if cfg.defaultSignifiesExhaustive() && hasDefault && !defaultClauseAlwaysPanics(swtch) {
+	if config.DefaultSignifiesExhaustive && hasDefault && !defaultClauseAlwaysPanics(swtch) {
+		// A catch-all case defeats all exhaustiveness checks.
 		return def, nil
 	}
 	variantTypes := make([]types.Type, 0, len(variantExprs))
 	for _, expr := range variantExprs {
-		variantTypes = append(variantTypes, pass.TypesInfo.TypeOf(expr))
+		variantTypes = append(variantTypes, pkg.TypesInfo.TypeOf(expr))
 	}
-	return def, def.missing(variantTypes, cfg.includeSharedInterfaces())
+	return def, def.missing(variantTypes, config.IncludeSharedInterfaces)
 }
 
 // switchVariants returns all case expressions found in a type switch. This
@@ -162,7 +166,7 @@ func defaultClauseAlwaysPanics(swtch *ast.TypeSwitchStmt) bool {
 }
 
 // findTypeAssertExpr extracts the expression that is being type asserted from a
-// type switch statement.
+// type swtich statement.
 func findTypeAssertExpr(swtch *ast.TypeSwitchStmt) ast.Expr {
 	var expr ast.Expr
 	if assign, ok := swtch.Assign.(*ast.AssignStmt); ok {

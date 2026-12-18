@@ -33,8 +33,6 @@ coverage.out
 *.prof
 
 .DS_Store
-.env.local
-.env.*.local
 
 .vscode
 .idea

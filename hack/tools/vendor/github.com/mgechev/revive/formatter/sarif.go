@@ -3,8 +3,6 @@ package formatter
 import (
 	"bytes"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 
 	"codeberg.org/chavacava/garif"
@@ -65,10 +63,17 @@ func newReviveRunLog(cfg lint.Config) *reviveRunLog {
 }
 
 func (l *reviveRunLog) addRules(cfg map[string]lint.RuleConfig) {
-	for _, name := range slices.Sorted(maps.Keys(cfg)) {
+	for name, ruleCfg := range cfg {
 		rule := garif.NewRule(name).WithHelpUri(reviveSite + "/r#" + name)
-		setRuleProperties(rule, cfg[name])
-		l.run.Tool.Driver.Rules = append(l.run.Tool.Driver.Rules, rule)
+		setRuleProperties(rule, ruleCfg)
+		driver := l.run.Tool.Driver
+
+		if driver.Rules == nil {
+			driver.Rules = []*garif.ReportingDescriptor{rule}
+			return
+		}
+
+		driver.Rules = append(driver.Rules, rule)
 	}
 }
 

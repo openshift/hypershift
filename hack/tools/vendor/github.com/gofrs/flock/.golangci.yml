@@ -6,9 +6,7 @@ formatters:
     - goimports
   settings:
     gofumpt:
-      extra:
-        clothe-returns: true
-        group-params: true
+      extra-rules: true
 
 linters:
   enable:

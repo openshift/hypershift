@@ -2,7 +2,6 @@ package goconst
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 
 	goconstAPI "github.com/jgautheron/goconst"
@@ -49,9 +48,8 @@ func New(settings *config.GoConstSettings) *goanalysis.Linter {
 }
 
 func runGoconst(pass *analysis.Pass, settings *config.GoConstSettings) ([]*goanalysis.Issue, error) {
-	cfg := &goconstAPI.Config{
+	cfg := goconstAPI.Config{
 		IgnoreStrings:        settings.IgnoreStringValues,
-		IgnoreTests:          settings.IgnoreTests,
 		MatchWithConstants:   settings.MatchWithConstants,
 		MinStringLength:      settings.MinStringLen,
 		MinOccurrences:       settings.MinOccurrencesCount,
@@ -61,28 +59,16 @@ func runGoconst(pass *analysis.Pass, settings *config.GoConstSettings) ([]*goana
 		ExcludeTypes:         map[goconstAPI.Type]bool{},
 		FindDuplicates:       settings.FindDuplicates,
 		EvalConstExpressions: settings.EvalConstExpressions,
-		IgnoreFunctions:      settings.IgnoreFunctions,
-		IgnoreMapKeys:        settings.IgnoreMapKeys,
+
+		// Should be managed with `linters.exclusions.rules`.
+		IgnoreTests: false,
 	}
 
-	// There is no deprecation log for `IgnoreCalls` because the default is true.
-	// As the default of `ExcludeTypes` contains `call`,
-	// setting `IgnoreCalls` to false is the only way for a user to explicitly use the value `call`.
-	// TODO(ldez): `IgnoreCalls` must be removed if the next major version.
-	if !settings.IgnoreCalls && len(settings.ExcludeTypes) == 1 && strings.EqualFold(settings.ExcludeTypes[0], "call") {
-		settings.ExcludeTypes = nil
+	if settings.IgnoreCalls {
+		cfg.ExcludeTypes[goconstAPI.Call] = true
 	}
 
-	for _, k := range settings.ExcludeTypes {
-		typ, err := toType(k)
-		if err != nil {
-			return nil, err
-		}
-
-		cfg.ExcludeTypes[typ] = true
-	}
-
-	lintIssues, err := goconstAPI.Run(pass.Files, pass.Fset, pass.TypesInfo, cfg)
+	lintIssues, err := goconstAPI.Run(pass.Files, pass.Fset, pass.TypesInfo, &cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -124,29 +110,4 @@ func runGoconst(pass *analysis.Pass, settings *config.GoConstSettings) ([]*goana
 	}
 
 	return res, nil
-}
-
-func toType(v string) (goconstAPI.Type, error) {
-	switch strings.ToLower(v) {
-	case "assignment":
-		return goconstAPI.Assignment, nil
-
-	case "binary":
-		return goconstAPI.Binary, nil
-
-	case "case":
-		return goconstAPI.Case, nil
-
-	case "return":
-		return goconstAPI.Return, nil
-
-	case "call":
-		return goconstAPI.Call, nil
-
-	case "compositelit":
-		return goconstAPI.CompositeLit, nil
-
-	default:
-		return 0, fmt.Errorf("unknown type %s", v)
-	}
 }

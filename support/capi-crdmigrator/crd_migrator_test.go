@@ -381,7 +381,7 @@ func TestCRDMigratorReconcile_CleanupManagedFields(t *testing.T) {
 		Operation:  metav1.ManagedFieldsOperationApply,
 		APIVersion: "testing.crdmigrator.io/v1alpha0",
 		FieldsType: "FieldsV1",
-		FieldsV1:   metav1.NewFieldsV1("{}"),
+		FieldsV1:   &metav1.FieldsV1{Raw: []byte("{}")},
 	}
 	obj.SetManagedFields(append(obj.GetManagedFields(), staleMF))
 	g.Expect(c.Update(ctx, obj)).To(Succeed())

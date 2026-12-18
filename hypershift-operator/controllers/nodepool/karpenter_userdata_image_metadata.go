@@ -14,14 +14,12 @@ import (
 )
 
 // Azure Marketplace annotations identify no-purchase-plan Gen2 images on Karpenter
-// userData Secrets. Each architecture has a complete publisher, offer, SKU, and
-// version group.
-const (
-	azureMarketplacePublisherAnnotation = "hypershift.openshift.io/azure-marketplace-publisher"
-	azureMarketplaceOfferAnnotation     = "hypershift.openshift.io/azure-marketplace-offer"
-	azureMarketplaceSKUAnnotation       = "hypershift.openshift.io/azure-marketplace-sku"
-	azureMarketplaceVersionAnnotation   = "hypershift.openshift.io/azure-marketplace-version"
-)
+// userData Secrets. Each architecture has one complete Marketplace image URN.
+const azureMarketplaceImageURNAnnotation = "azure-marketplace-image-urn.karpenter.hypershift.openshift.io"
+
+func azureMarketplaceImageURNKey(arch string) string {
+	return fmt.Sprintf("%s/%s", azureMarketplaceImageURNAnnotation, arch)
+}
 
 func setKarpenterAMILabels(log logr.Logger, userDataSecret *corev1.Secret, region string, releaseImage *releaseinfo.ReleaseImage, rhelStream string) error {
 	supportedArchitectures, err := karpenterutil.SupportedArchitectures(hyperv1.AWSPlatform)
@@ -73,10 +71,13 @@ func setKarpenterAzureMarketplaceAnnotations(log logr.Logger, userDataSecret *co
 			log.Info("Skipping architecture with incomplete Azure Marketplace Gen2 image metadata", "architecture", arch)
 			continue
 		}
-		resolvedAnnotations[karpenterutil.ArchToImageMetadataKey(arch, azureMarketplacePublisherAnnotation)] = image.Publisher
-		resolvedAnnotations[karpenterutil.ArchToImageMetadataKey(arch, azureMarketplaceOfferAnnotation)] = image.Offer
-		resolvedAnnotations[karpenterutil.ArchToImageMetadataKey(arch, azureMarketplaceSKUAnnotation)] = image.SKU
-		resolvedAnnotations[karpenterutil.ArchToImageMetadataKey(arch, azureMarketplaceVersionAnnotation)] = image.Version
+		urn := fmt.Sprintf("%s:%s:%s:%s",
+			image.Publisher,
+			image.Offer,
+			image.SKU,
+			image.Version,
+		)
+		resolvedAnnotations[azureMarketplaceImageURNKey(arch)] = urn
 	}
 	if len(resolvedAnnotations) == 0 {
 		return fmt.Errorf("no Azure Marketplace Gen2 images found for supported architectures: %v", supportedArchitectures)

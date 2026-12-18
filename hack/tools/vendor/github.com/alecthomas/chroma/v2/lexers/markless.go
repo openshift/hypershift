@@ -70,14 +70,14 @@ func marklessRules() Rules {
 			{`(! )([^ ]+)(.+?)$`, ByGroups(Keyword, NameFunction, NameVariable), nil},
 		},
 		"embed": {
-			{`(\[ )([^ ]+)( )([^,\]\n]+)`, ByGroups(Keyword, NameFunction, TextWhitespace, String), Push("embed-options")},
+			{`(\[ )([^ ]+)( )([^,]+)`, ByGroups(Keyword, NameFunction, TextWhitespace, String), Push("embed-options")},
 		},
 		"embed-options": {
 			{`\\.`, Text, nil},
 			{`,`, Punctuation, nil},
 			{`\]?$`, Keyword, Pop(1)},
 			// Generic key or key/value pair
-			{`( *)([^, \]\n]+)([^,\]\n]+)?`, ByGroups(TextWhitespace, NameFunction, String), nil},
+			{`( *)([^, \]]+)([^,\]]+)?`, ByGroups(TextWhitespace, NameFunction, String), nil},
 			{`.`, Text, nil},
 		},
 		"footnote": {

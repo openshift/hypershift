@@ -1,4 +1,4 @@
-<style name="catppuccin-mocha" counterpart="catppuccin-latte">
+<style name="catppuccin-mocha">
   <entry type="Background" style="bg:#1e1e2e #cdd6f4"/>
   <entry type="CodeLine" style="#cdd6f4"/>
   <entry type="Error" style="#f38ba8"/>

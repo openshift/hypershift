@@ -12,9 +12,6 @@ var defaultLintersSettings = LintersSettings{
 	Asasalint: AsasalintSettings{
 		UseBuiltinExclusions: true,
 	},
-	CanonicalHeader: CanonicalHeaderSettings{
-		UseDefaultExclusions: true,
-	},
 	Decorder: DecorderSettings{
 		DecOrder:                  []string{"type", "const", "var", "func"},
 		DisableDecNumCheck:        true,
@@ -44,11 +41,6 @@ var defaultLintersSettings = LintersSettings{
 		ExplicitExhaustiveMap:      false,
 		ExplicitExhaustiveSwitch:   false,
 	},
-	Fatcontext: FatcontextSettings{
-		CheckStructPointers:   false,
-		CheckLoops:            true,
-		CheckFunctionLiterals: true,
-	},
 	Forbidigo: ForbidigoSettings{
 		ExcludeGodocExamples: true,
 	},
@@ -71,7 +63,6 @@ var defaultLintersSettings = LintersSettings{
 		MinOccurrencesCount: 3,
 		NumberMin:           3,
 		NumberMax:           3,
-		ExcludeTypes:        []string{"Call"},
 		IgnoreCalls:         true,
 	},
 	Gocritic: GoCriticSettings{
@@ -88,7 +79,7 @@ var defaultLintersSettings = LintersSettings{
 		Period: true,
 	},
 	Gosec: GoSecSettings{
-		Concurrency: runtime.GOMAXPROCS(0),
+		Concurrency: runtime.NumCPU(),
 	},
 	Gosmopolitan: GosmopolitanSettings{
 		AllowTimeLocal:  false,
@@ -149,22 +140,18 @@ var defaultLintersSettings = LintersSettings{
 	},
 	Predeclared: PredeclaredSettings{
 		Qualified: false,
-		Mode:      []string{"shadow"},
 	},
-	Sloglint: SloglintSettings{
-		NoGlobal:       "",
-		Context:        "",
-		StaticMsg:      false,
-		MsgStyle:       "",
+	SlogLint: SlogLintSettings{
 		NoMixedArgs:    true,
 		KVOnly:         false,
 		AttrOnly:       false,
-		ArgsOnSepLines: false,
+		NoGlobal:       "",
+		Context:        "",
+		StaticMsg:      false,
 		NoRawKeys:      false,
-		AllowedKeys:    []string{},
-		ForbiddenKeys:  []string{},
 		KeyNamingCase:  "",
-		CustomFuncs:    []SloglintCustomFunc{},
+		ForbiddenKeys:  nil,
+		ArgsOnSepLines: false,
 	},
 	TagAlign: TagAlignSettings{
 		Align:  true,
@@ -239,14 +226,13 @@ var defaultLintersSettings = LintersSettings{
 		ForceExclusiveShortDeclarations:  false,
 	},
 	WSLv5: WSLv5Settings{
-		AllowFirstInBlock:   true,
-		AllowWholeBlock:     false,
-		BranchMaxLines:      2,
-		CaseMaxLines:        0,
-		CuddleMaxStatements: 1,
-		Default:             "default",
-		Enable:              nil,
-		Disable:             nil,
+		AllowFirstInBlock: true,
+		AllowWholeBlock:   false,
+		BranchMaxLines:    2,
+		CaseMaxLines:      0,
+		Default:           "default",
+		Enable:            nil,
+		Disable:           nil,
 	},
 }
 
@@ -255,8 +241,6 @@ type LintersSettings struct {
 
 	Asasalint                AsasalintSettings                `mapstructure:"asasalint"`
 	BiDiChk                  BiDiChkSettings                  `mapstructure:"bidichk"`
-	BodyClose                BodyCloseSettings                `mapstructure:"bodyclose"`
-	CanonicalHeader          CanonicalHeaderSettings          `mapstructure:"canonicalheader"`
 	CopyLoopVar              CopyLoopVarSettings              `mapstructure:"copyloopvar"`
 	Cyclop                   CyclopSettings                   `mapstructure:"cyclop"`
 	Decorder                 DecorderSettings                 `mapstructure:"decorder"`
@@ -270,7 +254,6 @@ type LintersSettings struct {
 	ErrorLint                ErrorLintSettings                `mapstructure:"errorlint"`
 	Exhaustive               ExhaustiveSettings               `mapstructure:"exhaustive"`
 	Exhaustruct              ExhaustructSettings              `mapstructure:"exhaustruct"`
-	Exhaustructv5            ExhaustructV5Settings            `mapstructure:"exhaustruct_v5"`
 	Fatcontext               FatcontextSettings               `mapstructure:"fatcontext"`
 	Forbidigo                ForbidigoSettings                `mapstructure:"forbidigo"`
 	FuncOrder                FuncOrderSettings                `mapstructure:"funcorder"`
@@ -287,7 +270,6 @@ type LintersSettings struct {
 	Goheader                 GoHeaderSettings                 `mapstructure:"goheader"`
 	GoModDirectives          GoModDirectivesSettings          `mapstructure:"gomoddirectives"`
 	Gomodguard               GoModGuardSettings               `mapstructure:"gomodguard"`
-	Gomodguardv2             GoModGuardv2Settings             `mapstructure:"gomodguard_v2"`
 	Gosec                    GoSecSettings                    `mapstructure:"gosec"`
 	Gosmopolitan             GosmopolitanSettings             `mapstructure:"gosmopolitan"`
 	Unqueryvet               UnqueryvetSettings               `mapstructure:"unqueryvet"`
@@ -324,7 +306,7 @@ type LintersSettings struct {
 	Recvcheck                RecvcheckSettings                `mapstructure:"recvcheck"`
 	Revive                   ReviveSettings                   `mapstructure:"revive"`
 	RowsErrCheck             RowsErrCheckSettings             `mapstructure:"rowserrcheck"`
-	Sloglint                 SloglintSettings                 `mapstructure:"sloglint"`
+	SlogLint                 SlogLintSettings                 `mapstructure:"sloglint"`
 	Spancheck                SpancheckSettings                `mapstructure:"spancheck"`
 	Staticcheck              StaticCheckSettings              `mapstructure:"staticcheck"`
 	TagAlign                 TagAlignSettings                 `mapstructure:"tagalign"`
@@ -377,15 +359,6 @@ type BiDiChkSettings struct {
 	PopDirectionalIsolate    bool `mapstructure:"pop-directional-isolate"`
 }
 
-type BodyCloseSettings struct {
-	CheckConsumption bool `mapstructure:"check-consumption"`
-}
-
-type CanonicalHeaderSettings struct {
-	Exclusions           []string `mapstructure:"exclusions"`
-	UseDefaultExclusions bool     `mapstructure:"use-default-exclusions"`
-}
-
 type CopyLoopVarSettings struct {
 	CheckAlias bool `mapstructure:"check-alias"`
 }
@@ -431,10 +404,9 @@ type DuplSettings struct {
 }
 
 type DupWordSettings struct {
-	Keywords       []string `mapstructure:"keywords"`
-	Ignore         []string `mapstructure:"ignore"`
-	CommentsOnly   bool     `mapstructure:"comments-only"`
-	SkipRawStrings bool     `mapstructure:"skip-raw-strings"`
+	Keywords     []string `mapstructure:"keywords"`
+	Ignore       []string `mapstructure:"ignore"`
+	CommentsOnly bool     `mapstructure:"comments-only"`
 }
 
 type EmbeddedStructFieldCheckSettings struct {
@@ -471,28 +443,15 @@ type ErrorLintAllowPair struct {
 
 type ExhaustiveSettings struct {
 	Check                      []string `mapstructure:"check"`
-	ExplicitExhaustive         bool     `mapstructure:"explicit-exhaustive"`
-	OnlyTypes                  []string `mapstructure:"only-types"`
-	IgnoreTypes                []string `mapstructure:"ignore-types"`
-	IgnoreConstants            []string `mapstructure:"ignore-constants"`
 	DefaultSignifiesExhaustive bool     `mapstructure:"default-signifies-exhaustive"`
-	DefaultCaseRequired        bool     `mapstructure:"default-case-required"`
-	CaseNilRequired            bool     `mapstructure:"case-nil-required"`
+	IgnoreEnumMembers          string   `mapstructure:"ignore-enum-members"`
+	IgnoreEnumTypes            string   `mapstructure:"ignore-enum-types"`
 	PackageScopeOnly           bool     `mapstructure:"package-scope-only"`
-	OnlyIotaConstants          bool     `mapstructure:"only-iota-constants"`
-	DisregardConstantsBitwise  bool     `mapstructure:"disregard-constants-bitwise"`
-
-	// Deprecated: use IgnoreConstants instead.
-	IgnoreEnumMembers string `mapstructure:"ignore-enum-members"`
-	// Deprecated: use IgnoreTypes instead.
-	IgnoreEnumTypes string `mapstructure:"ignore-enum-types"`
-	// Deprecated: use ExplicitExhaustive instead.
-	ExplicitExhaustiveMap bool `mapstructure:"explicit-exhaustive-map"`
-	// Deprecated: use ExplicitExhaustive instead.
-	ExplicitExhaustiveSwitch bool `mapstructure:"explicit-exhaustive-switch"`
+	ExplicitExhaustiveMap      bool     `mapstructure:"explicit-exhaustive-map"`
+	ExplicitExhaustiveSwitch   bool     `mapstructure:"explicit-exhaustive-switch"`
+	DefaultCaseRequired        bool     `mapstructure:"default-case-required"`
 }
 
-// Deprecated: use ExhaustructV5Settings instead.
 type ExhaustructSettings struct {
 	Include                []string `mapstructure:"include"`
 	Exclude                []string `mapstructure:"exclude"`
@@ -502,22 +461,8 @@ type ExhaustructSettings struct {
 	AllowEmptyDeclarations bool     `mapstructure:"allow-empty-declarations"`
 }
 
-type ExhaustructV5Settings struct {
-	EnforcePatterns            []string `mapstructure:"enforce-patterns"`
-	IgnorePatterns             []string `mapstructure:"ignore-patterns"`
-	OptionalPatterns           []string `mapstructure:"optional-patterns"`
-	AllowEmpty                 bool     `mapstructure:"allow-empty"`
-	AllowEmptyPatterns         []string `mapstructure:"allow-empty-patterns"`
-	AllowEmptyReturns          bool     `mapstructure:"allow-empty-returns"`
-	AllowEmptyDeclarations     bool     `mapstructure:"allow-empty-declarations"`
-	AllowEmptyBlankAssignments bool     `mapstructure:"allow-empty-blank-assignments"`
-	ExplicitMode               bool     `mapstructure:"explicit-mode"`
-}
-
 type FatcontextSettings struct {
-	CheckStructPointers   bool `mapstructure:"check-struct-pointers"`
-	CheckLoops            bool `mapstructure:"check-loops"`
-	CheckFunctionLiterals bool `mapstructure:"check-function-literals"`
+	CheckStructPointers bool `mapstructure:"check-struct-pointers"`
 }
 
 type ForbidigoSettings struct {
@@ -536,7 +481,6 @@ type FuncOrderSettings struct {
 	Constructor  bool `mapstructure:"constructor,omitempty"`
 	StructMethod bool `mapstructure:"struct-method,omitempty"`
 	Alphabetical bool `mapstructure:"alphabetical,omitempty"`
-	Function     bool `mapstructure:"function,omitempty"`
 }
 
 type FunlenSettings struct {
@@ -579,20 +523,9 @@ type GoConstSettings struct {
 	ParseNumbers         bool     `mapstructure:"numbers"`
 	NumberMin            int      `mapstructure:"min"`
 	NumberMax            int      `mapstructure:"max"`
-	ExcludeTypes         []string `mapstructure:"exclude-types"`
+	IgnoreCalls          bool     `mapstructure:"ignore-calls"`
 	FindDuplicates       bool     `mapstructure:"find-duplicates"`
 	EvalConstExpressions bool     `mapstructure:"eval-const-expressions"`
-	IgnoreFunctions      []string `mapstructure:"ignore-functions"`
-	IgnoreMapKeys        bool     `mapstructure:"ignore-map-keys"`
-
-	// This option cannot be managed with `linters.exclusions.rules`.
-	// Because the linter counts occurrences across all files in the package.
-	IgnoreTests bool `mapstructure:"ignore-tests"`
-
-	// NOTE(ldez): `ignore-calls` was here to have the same options as goconst as CLI.
-	//
-	// Deprecated: use ExcludeTypes instead.
-	IgnoreCalls bool `mapstructure:"ignore-calls"`
 
 	// Deprecated: use IgnoreStringValues instead.
 	IgnoreStrings string `mapstructure:"ignore-strings"`
@@ -653,9 +586,7 @@ type GoHeaderSettings struct {
 type GoModDirectivesSettings struct {
 	ReplaceAllowList          []string `mapstructure:"replace-allow-list"`
 	ReplaceLocal              bool     `mapstructure:"replace-local"`
-	ReplaceAllowAll           bool     `mapstructure:"replace-allow-all"`
 	ExcludeForbidden          bool     `mapstructure:"exclude-forbidden"`
-	IgnoreForbidden           bool     `mapstructure:"ignore-forbidden"`
 	RetractAllowNoExplanation bool     `mapstructure:"retract-allow-no-explanation"`
 	ToolchainForbidden        bool     `mapstructure:"toolchain-forbidden"`
 	ToolchainPattern          string   `mapstructure:"toolchain-pattern"`
@@ -665,26 +596,6 @@ type GoModDirectivesSettings struct {
 	CheckModulePath           bool     `mapstructure:"check-module-path"`
 }
 
-type GoModGuardv2Settings struct {
-	Allowed                []GoModGuardv2Base    `mapstructure:"allowed"`
-	Blocked                []GoModGuardv2Blocked `mapstructure:"blocked"`
-	LocalReplaceDirectives bool                  `mapstructure:"local-replace-directives"`
-}
-
-type GoModGuardv2Base struct {
-	Module    string `mapstructure:"module"`
-	Version   string `mapstructure:"version"`
-	MatchType string `mapstructure:"match-type"`
-}
-
-type GoModGuardv2Blocked struct {
-	GoModGuardv2Base `mapstructure:",squash"`
-
-	Recommendations []string `mapstructure:"recommendations"`
-	Reason          string   `mapstructure:"reason"`
-}
-
-// Deprecated: use GoModGuardv2Settings instead.
 type GoModGuardSettings struct {
 	Allowed GoModGuardAllowed `mapstructure:"allowed"`
 	Blocked GoModGuardBlocked `mapstructure:"blocked"`
@@ -881,15 +792,13 @@ type NoLintLintSettings struct {
 }
 
 type NoNamedReturnsSettings struct {
-	ReportErrorInDefer      bool `mapstructure:"report-error-in-defer"`
-	AllowUnusedNamedReturns bool `mapstructure:"allow-unused-named-returns"`
+	ReportErrorInDefer bool `mapstructure:"report-error-in-defer"`
 }
 
 type ParallelTestSettings struct {
 	Go                    string `mapstructure:"-"`
 	IgnoreMissing         bool   `mapstructure:"ignore-missing"`
 	IgnoreMissingSubtests bool   `mapstructure:"ignore-missing-subtests"`
-	CheckCleanup          bool   `mapstructure:"check-cleanup"`
 }
 
 type PerfSprintSettings struct {
@@ -920,7 +829,6 @@ type PreallocSettings struct {
 type PredeclaredSettings struct {
 	Ignore    []string `mapstructure:"ignore"`
 	Qualified bool     `mapstructure:"qualified-name"`
-	Mode      []string `mapstructure:"mode"`
 }
 
 type PromlinterSettings struct {
@@ -974,26 +882,18 @@ type RowsErrCheckSettings struct {
 	Packages []string `mapstructure:"packages"`
 }
 
-type SloglintSettings struct {
-	NoGlobal       string               `mapstructure:"no-global"`
-	Context        string               `mapstructure:"context"`
-	StaticMsg      bool                 `mapstructure:"static-msg"`
-	MsgStyle       string               `mapstructure:"msg-style"`
-	NoMixedArgs    bool                 `mapstructure:"no-mixed-args"`
-	KVOnly         bool                 `mapstructure:"kv-only"`
-	AttrOnly       bool                 `mapstructure:"attr-only"`
-	ArgsOnSepLines bool                 `mapstructure:"args-on-sep-lines"`
-	NoRawKeys      bool                 `mapstructure:"no-raw-keys"`
-	AllowedKeys    []string             `mapstructure:"allowed-keys"`
-	ForbiddenKeys  []string             `mapstructure:"forbidden-keys"`
-	KeyNamingCase  string               `mapstructure:"key-naming-case"`
-	CustomFuncs    []SloglintCustomFunc `mapstructure:"custom-funcs"`
-}
-
-type SloglintCustomFunc struct {
-	Name    string `mapstructure:"name"`
-	MsgPos  int    `mapstructure:"msg-pos"`
-	ArgsPos int    `mapstructure:"args-pos"`
+type SlogLintSettings struct {
+	NoMixedArgs    bool     `mapstructure:"no-mixed-args"`
+	KVOnly         bool     `mapstructure:"kv-only"`
+	AttrOnly       bool     `mapstructure:"attr-only"`
+	NoGlobal       string   `mapstructure:"no-global"`
+	Context        string   `mapstructure:"context"`
+	StaticMsg      bool     `mapstructure:"static-msg"`
+	MsgStyle       string   `mapstructure:"msg-style"`
+	NoRawKeys      bool     `mapstructure:"no-raw-keys"`
+	KeyNamingCase  string   `mapstructure:"key-naming-case"`
+	ForbiddenKeys  []string `mapstructure:"forbidden-keys"`
+	ArgsOnSepLines bool     `mapstructure:"args-on-sep-lines"`
 }
 
 type SpancheckSettings struct {
@@ -1231,14 +1131,13 @@ type WSLv4Settings struct {
 }
 
 type WSLv5Settings struct {
-	AllowFirstInBlock   bool     `mapstructure:"allow-first-in-block"`
-	AllowWholeBlock     bool     `mapstructure:"allow-whole-block"`
-	BranchMaxLines      int      `mapstructure:"branch-max-lines"`
-	CaseMaxLines        int      `mapstructure:"case-max-lines"`
-	CuddleMaxStatements int      `mapstructure:"cuddle-max-statements"`
-	Default             string   `mapstructure:"default"`
-	Enable              []string `mapstructure:"enable"`
-	Disable             []string `mapstructure:"disable"`
+	AllowFirstInBlock bool     `mapstructure:"allow-first-in-block"`
+	AllowWholeBlock   bool     `mapstructure:"allow-whole-block"`
+	BranchMaxLines    int      `mapstructure:"branch-max-lines"`
+	CaseMaxLines      int      `mapstructure:"case-max-lines"`
+	Default           string   `mapstructure:"default"`
+	Enable            []string `mapstructure:"enable"`
+	Disable           []string `mapstructure:"disable"`
 }
 
 // CustomLinterSettings encapsulates the meta-data of a private linter.

@@ -80,23 +80,14 @@ func findEnclosingPackageLevelFunction(pkg *Package, path []ast.Node) *Function 
 			}
 
 		case *ast.FuncDecl:
-			if decl.Recv == nil && decl.Name.Name == "init" {
-				// Explicit init() function.
-				for _, b := range pkg.init.Blocks {
-					for _, instr := range b.Instrs {
-						if instr, ok := instr.(*Call); ok {
-							if callee, ok := instr.Call.Value.(*Function); ok && callee.Pkg == pkg && callee.Pos() == decl.Name.NamePos {
-								return callee
-							}
-						}
-					}
-				}
+			// Declared function/method.
+			fn := findNamedFunc(pkg, decl.Pos())
+			if fn == nil && decl.Recv == nil && decl.Name.Name == "init" {
 				// Hack: return non-nil when IR is not yet
 				// built so that HasEnclosingFunction works.
 				return pkg.init
 			}
-			// Declared function/method.
-			return findNamedFunc(pkg, decl.Name.NamePos)
+			return fn
 		}
 	}
 	return nil // not in any function
@@ -105,25 +96,9 @@ func findEnclosingPackageLevelFunction(pkg *Package, path []ast.Node) *Function 
 // findNamedFunc returns the named function whose FuncDecl.Ident is at
 // position pos.
 func findNamedFunc(pkg *Package, pos token.Pos) *Function {
-	// Look at all package members and method sets of named types.
-	// Not very efficient.
-	for _, mem := range pkg.Members {
-		switch mem := mem.(type) {
-		case *Function:
-			if mem.Pos() == pos {
-				return mem
-			}
-		case *Type:
-			mset := pkg.Prog.MethodSets.MethodSet(types.NewPointer(mem.Type()))
-			for i, n := 0, mset.Len(); i < n; i++ {
-				// Don't call Program.Method: avoid creating wrappers.
-				obj := mset.At(i).Obj().(*types.Func)
-				if obj.Pos() == pos {
-					// obj from MethodSet may not be the origin type.
-					m := obj.Origin()
-					return pkg.values[m].(*Function)
-				}
-			}
+	for _, fn := range pkg.Functions {
+		if fn.Pos() == pos {
+			return fn
 		}
 	}
 	return nil
@@ -152,9 +127,19 @@ func findNamedFunc(pkg *Package, pos token.Pos) *Function {
 // EnclosingFunction to locate the Function, then ValueForExpr to find
 // the ir.Value.)
 func (f *Function) ValueForExpr(e ast.Expr) (value Value, isAddr bool) {
-	e = ast.Unparen(e)
-	entry := f.exprToValue[e]
-	return entry.v, entry.isAddr
+	if f.debugInfo() { // (opt)
+		e = unparen(e)
+		for _, b := range f.Blocks {
+			for _, instr := range b.Instrs {
+				if ref, ok := instr.(*DebugRef); ok {
+					if ref.Expr == e {
+						return ref.X, ref.IsAddr
+					}
+				}
+			}
+		}
+	}
+	return
 }
 
 // --- Lookup functions for source-level named entities (types.Objects) ---
@@ -166,26 +151,25 @@ func (prog *Program) Package(obj *types.Package) *Package {
 	return prog.packages[obj]
 }
 
-// packageLevelMember returns the package-level member corresponding
-// to the specified symbol, which may be a package-level const
-// (*NamedConst), var (*Global) or func/method (*Function) of some
-// package in prog.
-//
-// It returns nil if the object belongs to a package that has not been
-// created by prog.CreatePackage.
-func (prog *Program) packageLevelMember(obj types.Object) Member {
+// packageLevelValue returns the package-level value corresponding to
+// the specified named object, which may be a package-level const
+// (*Const), var (*Global) or func (*Function) of some package in
+// prog.  It returns nil if the object is not found.
+func (prog *Program) packageLevelValue(obj types.Object) Value {
 	if pkg, ok := prog.packages[obj.Pkg()]; ok {
 		return pkg.values[obj]
 	}
 	return nil
 }
 
-// FuncValue returns the SSA function or (non-interface) method
-// denoted by the specified func symbol. It returns nil if the symbol
-// denotes an interface method, or belongs to a package that was not
-// created by prog.CreatePackage.
+// FuncValue returns the concrete Function denoted by the source-level
+// named function obj, or nil if obj denotes an interface method.
+//
+// TODO(adonovan): check the invariant that obj.Type() matches the
+// result's Signature, both in the params/results and in the receiver.
 func (prog *Program) FuncValue(obj *types.Func) *Function {
-	fn, _ := prog.packageLevelMember(obj).(*Function)
+	obj = obj.Origin()
+	fn, _ := prog.packageLevelValue(obj).(*Function)
 	return fn
 }
 
@@ -200,8 +184,8 @@ func (prog *Program) ConstValue(obj *types.Const) *Const {
 		return NewConst(obj.Val(), obj.Type(), nil)
 	}
 	// Package-level named constant?
-	if v := prog.packageLevelMember(obj); v != nil {
-		return v.(*NamedConst).Value
+	if v := prog.packageLevelValue(obj); v != nil {
+		return v.(*Const)
 	}
 	return NewConst(obj.Val(), obj.Type(), nil)
 }
@@ -260,12 +244,18 @@ func (prog *Program) VarValue(obj *types.Var, pkg *Package, ref []ast.Node) (val
 	}
 
 	// Other ident?
-	if v, ok := fn.exprToValue[id]; ok {
-		return v.v, v.isAddr
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			if dr, ok := instr.(*DebugRef); ok {
+				if dr.Pos() == id.Pos() {
+					return dr.X, dr.IsAddr
+				}
+			}
+		}
 	}
 
 	// Defining ident of package-level var?
-	if v := prog.packageLevelMember(obj); v != nil {
+	if v := prog.packageLevelValue(obj); v != nil {
 		return v.(*Global), true
 	}
 

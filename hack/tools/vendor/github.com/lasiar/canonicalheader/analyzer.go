@@ -1,7 +1,6 @@
 package canonicalheader
 
 import (
-	"flag"
 	"fmt"
 	"go/ast"
 	"go/types"
@@ -15,33 +14,16 @@ import (
 )
 
 const (
-	httpHeaderPkg  = "net/http"
-	httpHeaderName = "Header"
+	pkgPath = "net/http"
+	name    = "Header"
 )
 
-//nolint:gochecknoglobals // for backward compatibility.
-var Analyzer = New()
-
-func New() *analysis.Analyzer {
-	c := &canonicalHeader{}
-
-	a := &analysis.Analyzer{
-		Name:     "canonicalheader",
-		Doc:      "canonicalheader checks whether net/http.Header uses canonical header",
-		Requires: []*analysis.Analyzer{inspect.Analyzer},
-		Run:      c.run,
-	}
-
-	a.Flags.Init("canonicalheader", flag.ExitOnError)
-	a.Flags.Var(&c.exclusions, "exclusions", "comma-separated list of exclusion rules")
-	a.Flags.BoolVar(&c.useDefaultExclusion, "useDefaultExclusion", true, "use default exclusion rules")
-
-	return a
-}
-
-type canonicalHeader struct {
-	useDefaultExclusion bool
-	exclusions          stringSet
+//nolint:gochecknoglobals // struct is not big, can be skip.
+var Analyzer = &analysis.Analyzer{
+	Name:     "canonicalheader",
+	Doc:      "canonicalheader checks whether net/http.Header uses canonical header",
+	Run:      run,
+	Requires: []*analysis.Analyzer{inspect.Analyzer},
 }
 
 type argumenter interface {
@@ -49,38 +31,39 @@ type argumenter interface {
 	value() string
 }
 
-func (c *canonicalHeader) buildExclusions() map[string]string {
-	var defEx map[string]string
-	if c.useDefaultExclusion {
-		defEx = initialism()
+func run(pass *analysis.Pass) (any, error) {
+	var headerObject types.Object
+	for _, object := range pass.TypesInfo.Uses {
+		if object.Pkg() != nil &&
+			object.Pkg().Path() == pkgPath &&
+			object.Name() == name {
+			headerObject = object
+			break
+		}
 	}
 
-	result := make(map[string]string, len(c.exclusions)+len(defEx))
-
-	for canonical, noCanonical := range defEx {
-		result[canonical] = noCanonical
+	if headerObject == nil {
+		//nolint:nilnil // nothing to do here, because http.Header{} not usage.
+		return nil, nil
 	}
 
-	for _, ex := range c.exclusions {
-		result[http.CanonicalHeaderKey(ex)] = ex
-	}
-
-	return result
-}
-
-func (c *canonicalHeader) run(pass *analysis.Pass) (any, error) {
 	spctor, ok := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	if !ok {
 		return nil, fmt.Errorf("want %T, got %T", spctor, pass.ResultOf[inspect.Analyzer])
 	}
 
-	exclusions := c.buildExclusions()
+	wellKnownHeaders := initialism()
 
 	nodeFilter := []ast.Node{
 		(*ast.CallExpr)(nil),
 	}
+	var outerErr error
 
 	spctor.Preorder(nodeFilter, func(n ast.Node) {
+		if outerErr != nil {
+			return
+		}
+
 		callExp, ok := n.(*ast.CallExpr)
 		if !ok {
 			return
@@ -108,15 +91,8 @@ func (c *canonicalHeader) run(pass *analysis.Pass) (any, error) {
 			if recv == nil {
 				return
 			}
-
 			gotType = recv.Type()
-
-			sel := astcast.ToSelectorExpr(callExp.Fun).Sel
-			if sel == nil {
-				return
-			}
-
-			gotMethodName = sel.Name
+			gotMethodName = astcast.ToSelectorExpr(callExp.Fun).Sel.Name
 
 		// h := http.Header{}
 		// f := h.Get
@@ -161,10 +137,6 @@ func (c *canonicalHeader) run(pass *analysis.Pass) (any, error) {
 				return
 			}
 
-			if sel.Sel == nil {
-				return
-			}
-
 			gotMethodName = sel.Sel.Name
 			ident, ok = sel.X.(*ast.Ident)
 			if !ok {
@@ -179,7 +151,7 @@ func (c *canonicalHeader) run(pass *analysis.Pass) (any, error) {
 		}
 
 		// It is not net/http.Header{}.
-		if !isHTTPHeader(gotType) {
+		if !types.Identical(gotType, headerObject.Type()) {
 			return
 		}
 
@@ -256,28 +228,31 @@ func (c *canonicalHeader) run(pass *analysis.Pass) (any, error) {
 		}
 
 		argValue := arg.value()
-
-		headerKeyCanonical := canonicalHeaderKey(argValue, exclusions)
+		headerKeyCanonical := http.CanonicalHeaderKey(argValue)
 		if argValue == headerKeyCanonical {
+			return
+		}
+
+		headerKeyCanonical, isWellKnown := canonicalHeaderKey(argValue, wellKnownHeaders)
+		if argValue == headerKeyCanonical || isWellKnown {
 			return
 		}
 
 		pass.Report(arg.diagnostic(headerKeyCanonical))
 	})
 
-	//nolint:nilnil // This is expected by the signature of the callback.
-	return nil, nil
+	return nil, outerErr
 }
 
-func canonicalHeaderKey(s string, m map[string]string) string {
+func canonicalHeaderKey(s string, m map[string]string) (string, bool) {
 	canonical := http.CanonicalHeaderKey(s)
 
 	wellKnown, ok := m[canonical]
 	if !ok {
-		return canonical
+		return canonical, ok
 	}
 
-	return wellKnown
+	return wellKnown, ok
 }
 
 func isValidMethod(name string) bool {
@@ -287,23 +262,4 @@ func isValidMethod(name string) bool {
 	default:
 		return false
 	}
-}
-
-func isHTTPHeader(t types.Type) bool {
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok {
-		return false
-	}
-
-	obj := named.Obj()
-	if obj == nil {
-		return false
-	}
-
-	pkg := obj.Pkg()
-	if pkg == nil {
-		return false
-	}
-
-	return pkg.Path() == httpHeaderPkg && obj.Name() == httpHeaderName
 }

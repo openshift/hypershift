@@ -34,7 +34,7 @@ func TestCompressDecompress(t *testing.T) {
 		{
 			name:       "When compressing text data, it should encode it correctly",
 			payload:    []byte("The quick brown fox jumps over the lazy dog."),
-			compressed: []byte("H4sIAAAAAAAC/wrJSFUoLM1MzlZIKsovz1NIy69QyCrNLShWyC9LLVIoyUhVyEmsqlRIyU/XAwwA6SWQUSwAAAA="),
+			compressed: []byte("H4sIAAAAAAAC/wrJSFUoLM1MzlZIKsovz1NIy69QyCrNLShWyC9LLVIoyUhVyEmsqlRIyU/XAwQAAP//6SWQUSwAAAA="),
 		},
 		{
 			name:       "When compressing empty data, it should return empty data",

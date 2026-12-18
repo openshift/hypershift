@@ -529,16 +529,16 @@ func (t *Token) effectiveSecrets(outdated bool) (*corev1.Secret, *corev1.Secret)
 
 func (t *Token) secretsForHash(hash string) (*corev1.Secret, *corev1.Secret) {
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: t.controlplaneNamespace,
-			Name:      fmt.Sprintf("%s-%s-%s", TokenSecretPrefix, t.nodePool.GetName(), hash),
-		},
-	}, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: t.controlplaneNamespace,
-			Name:      fmt.Sprintf("%s-%s-%s", UserDataSecrePrefix, t.nodePool.GetName(), hash),
-		},
-	}
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: t.controlplaneNamespace,
+				Name:      fmt.Sprintf("%s-%s-%s", TokenSecretPrefix, t.nodePool.GetName(), hash),
+			},
+		}, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: t.controlplaneNamespace,
+				Name:      fmt.Sprintf("%s-%s-%s", UserDataSecrePrefix, t.nodePool.GetName(), hash),
+			},
+		}
 }
 
 const UserDataSecrePrefix = "user-data"

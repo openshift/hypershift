@@ -56,17 +56,17 @@ type DirectivesConfig = map[string]DirectiveConfig
 
 // Config defines the config of the linter.
 type Config struct {
-	IgnoreGeneratedHeader bool             `toml:"ignore-generated-header"`
+	IgnoreGeneratedHeader bool             `toml:"ignoreGeneratedHeader"`
 	Confidence            float64          `toml:"confidence"`
 	Severity              Severity         `toml:"severity"`
-	EnableAllRules        bool             `toml:"enable-all-rules"`
-	EnableDefaultRules    bool             `toml:"enable-default-rules"`
+	EnableAllRules        bool             `toml:"enableAllRules"`
+	EnableDefaultRules    bool             `toml:"enableDefaultRules"`
 	Rules                 RulesConfig      `toml:"rule"`
-	ErrorCode             int              `toml:"error-code"`
-	WarningCode           int              `toml:"warning-code"`
+	ErrorCode             int              `toml:"errorCode"`
+	WarningCode           int              `toml:"warningCode"`
 	Directives            DirectivesConfig `toml:"directive"`
 	Exclude               []string         `toml:"exclude"`
 	// If set, overrides the go language version specified in go.mod of
 	// packages being linted, and assumes this specific language version.
-	GoVersion *goversion.Version `toml:"go-version"`
+	GoVersion *goversion.Version `toml:"goVersion"`
 }

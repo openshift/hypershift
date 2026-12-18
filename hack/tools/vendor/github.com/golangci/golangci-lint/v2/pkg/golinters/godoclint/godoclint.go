@@ -46,18 +46,18 @@ func New(settings *config.GodoclintSettings) *goanalysis.Linter {
 			Disable: settings.Disable,
 			Options: &glconfig.PlainRuleOptions{
 				MaxLenLength:                     settings.Options.MaxLen.Length,
-				MaxLenIncludeTests:               new(true),
+				MaxLenIncludeTests:               pointer(true),
 				MaxLenIgnorePatterns:             []string{`^\+kubebuilder:`},
-				PkgDocIncludeTests:               new(false),
-				SinglePkgDocIncludeTests:         new(true),
-				RequirePkgDocIncludeTests:        new(false),
-				RequireDocIncludeTests:           new(true),
+				PkgDocIncludeTests:               pointer(false),
+				SinglePkgDocIncludeTests:         pointer(true),
+				RequirePkgDocIncludeTests:        pointer(false),
+				RequireDocIncludeTests:           pointer(true),
 				RequireDocIgnoreExported:         settings.Options.RequireDoc.IgnoreExported,
 				RequireDocIgnoreUnexported:       settings.Options.RequireDoc.IgnoreUnexported,
-				StartWithNameIncludeTests:        new(false),
+				StartWithNameIncludeTests:        pointer(false),
 				StartWithNameIncludeUnexported:   settings.Options.StartWithName.IncludeUnexported,
-				RequireStdlibDoclinkIncludeTests: new(true),
-				NoUnusedLinkIncludeTests:         new(true),
+				RequireStdlibDoclinkIncludeTests: pointer(true),
+				NoUnusedLinkIncludeTests:         pointer(true),
 			},
 		}
 
@@ -106,6 +106,8 @@ func checkSettings(settings *config.GodoclintSettings) error {
 
 	return nil
 }
+
+func pointer[T any](v T) *T { return &v }
 
 func deref[T any](v *T) T {
 	if v == nil {

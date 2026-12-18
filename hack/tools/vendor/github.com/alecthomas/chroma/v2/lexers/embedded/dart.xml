@@ -81,7 +81,7 @@
       <rule pattern="[^\S\n]+">
         <token type="Text"/>
       </rule>
-      <rule pattern="//[^\n]*\n?">
+      <rule pattern="//.*?\n">
         <token type="CommentSingle"/>
       </rule>
       <rule pattern="/\*.*?\*/">

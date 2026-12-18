@@ -155,7 +155,8 @@ func (l *BaseLoader) getConfigSearchPaths() []string {
 
 func (l *BaseLoader) parseConfig() error {
 	if err := l.viper.ReadInConfig(); err != nil {
-		if _, ok := errors.AsType[viper.ConfigFileNotFoundError](err); ok {
+		var configFileNotFoundError viper.ConfigFileNotFoundError
+		if errors.As(err, &configFileNotFoundError) {
 			// Load configuration from flags only.
 			err = l.viper.Unmarshal(l.cfg, customDecoderHook())
 			if err != nil {

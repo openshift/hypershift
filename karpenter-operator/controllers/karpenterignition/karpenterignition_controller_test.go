@@ -1135,10 +1135,13 @@ func TestReconcileVersionResolution(t *testing.T) {
 			g.Expect(userDataSecret.Annotations).To(HaveKeyWithValue("hypershift.openshift.io/nodePool",
 				testNamespace+"/"+karpenterutil.KarpenterNodePoolName(nodeClass)))
 			for key, value := range map[string]string{
-				"hypershift.openshift.io/azure-marketplace-publisher": tc.image.Publisher,
-				"hypershift.openshift.io/azure-marketplace-offer":     tc.image.Offer,
-				"hypershift.openshift.io/azure-marketplace-sku":       tc.image.SKU,
-				"hypershift.openshift.io/azure-marketplace-version":   tc.image.Version,
+				"azure-marketplace-image-urn.karpenter.hypershift.openshift.io/amd64": fmt.Sprintf(
+					"%s:%s:%s:%s",
+					tc.image.Publisher,
+					tc.image.Offer,
+					tc.image.SKU,
+					tc.image.Version,
+				),
 			} {
 				g.Expect(userDataSecret.Annotations).To(HaveKeyWithValue(key, value))
 			}

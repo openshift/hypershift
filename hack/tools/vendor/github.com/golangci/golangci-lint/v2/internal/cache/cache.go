@@ -121,8 +121,8 @@ func (c *Cache) pkgActionID(pkg *packages.Package, mode HashMode) (cache.ActionI
 		return cache.ActionID{}, fmt.Errorf("failed to make a hash: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(key, "pkgpath %s\n", pkg.PkgPath)
-	_, _ = fmt.Fprintf(key, "pkghash %s\n", hash)
+	fmt.Fprintf(key, "pkgpath %s\n", pkg.PkgPath)
+	fmt.Fprintf(key, "pkghash %s\n", hash)
 
 	return key.Sum(), nil
 }
@@ -164,16 +164,15 @@ func (c *Cache) computePkgHash(pkg *packages.Package) (hashResults, error) {
 
 	hashRes := hashResults{}
 
-	_, _ = fmt.Fprintf(key, "pkgpath %s\n", pkg.PkgPath)
+	fmt.Fprintf(key, "pkgpath %s\n", pkg.PkgPath)
 
-	err = c.computeFilesHash("CompiledGoFiles", pkg.CompiledGoFiles, pkg, key)
-	if err != nil {
-		return nil, err
-	}
+	for _, f := range slices.Concat(pkg.CompiledGoFiles, pkg.IgnoredFiles) {
+		h, fErr := c.fileHash(f)
+		if fErr != nil {
+			return nil, fmt.Errorf("failed to calculate file %s hash: %w", f, fErr)
+		}
 
-	err = c.computeFilesHash("IgnoredFiles", pkg.IgnoredFiles, pkg, key)
-	if err != nil {
-		return nil, err
+		fmt.Fprintf(key, "file %s %x\n", f, h)
 	}
 
 	curSum := key.Sum()
@@ -200,23 +199,6 @@ func (c *Cache) computePkgHash(pkg *packages.Package) (hashResults, error) {
 	return hashRes, nil
 }
 
-func (c *Cache) computeFilesHash(src string, files []string, pkg *packages.Package, key *cache.Hash) error {
-	for _, f := range files {
-		h, err := c.fileHash(f)
-		if err != nil {
-			return fmt.Errorf("failed to calculate file %s hash: %w", f, err)
-		}
-
-		if rel, ok := toRelativePath(pkg.Module, f); ok {
-			f = pkg.Module.Path + "/" + rel
-		}
-
-		_, _ = fmt.Fprintf(key, "%s=%s %x\n", src, f, h)
-	}
-
-	return nil
-}
-
 func (c *Cache) computeDepsHash(depMode HashMode, imps []*packages.Package, key *cache.Hash) error {
 	for _, dep := range imps {
 		if dep.PkgPath == "unsafe" {
@@ -228,7 +210,7 @@ func (c *Cache) computeDepsHash(depMode HashMode, imps []*packages.Package, key 
 			return fmt.Errorf("failed to calculate hash for dependency %s with mode %d: %w", dep.Name, depMode, err)
 		}
 
-		_, _ = fmt.Fprintf(key, "import %s %s\n", dep.PkgPath, depHash)
+		fmt.Fprintf(key, "import %s %s\n", dep.PkgPath, depHash)
 	}
 
 	return nil
@@ -308,7 +290,7 @@ func SetSalt(b *bytes.Buffer) {
 	cache.SetSalt(b.Bytes())
 }
 
-func DefaultDir() (string, error) {
-	cacheDir, _, err := cache.DefaultDir()
-	return cacheDir, err
+func DefaultDir() string {
+	cacheDir, _ := cache.DefaultDir()
+	return cacheDir
 }

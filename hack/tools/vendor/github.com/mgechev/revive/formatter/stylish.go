@@ -42,7 +42,7 @@ func (*Stylish) Format(failures <-chan lint.Failure, config lint.Config) (string
 
 	for f := range failures {
 		total++
-		currentType := f.SeverityFor(&config)
+		currentType := severity(config, f)
 		if currentType == lint.SeverityError {
 			totalErrors++
 		}

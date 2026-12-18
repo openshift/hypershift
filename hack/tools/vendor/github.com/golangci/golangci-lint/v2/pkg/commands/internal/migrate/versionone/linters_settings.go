@@ -246,7 +246,7 @@ type ForbidigoPattern struct {
 
 func (p *ForbidigoPattern) UnmarshalText(text []byte) error {
 	// Validation happens when instantiating forbidigo.
-	p.patternString = new(string(text))
+	p.patternString = ptr.Pointer(string(text))
 	return nil
 }
 

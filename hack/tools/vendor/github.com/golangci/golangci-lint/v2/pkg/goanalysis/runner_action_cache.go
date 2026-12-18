@@ -16,71 +16,49 @@ type Fact struct {
 	Fact analysis.Fact
 }
 
-func (act *action) loadActionCachedFacts(reload bool) bool {
-	if reload {
-		if !act.loadCachedFactsOk {
-			return act.loadCachedFactsOk
-		}
-	} else if act.loadCachedFactsDone { // can't be set in parallel
+func (act *action) loadCachedFacts() bool {
+	if act.loadCachedFactsDone { // can't be set in parallel
 		return act.loadCachedFactsOk
 	}
 
-	act.loadCachedFactsOk = act.loadCacheFacts(reload)
+	res := func() bool {
+		if act.isInitialPkg {
+			return true // load cached facts only for non-initial packages
+		}
+
+		if len(act.Analyzer.FactTypes) == 0 {
+			return true // no need to load facts
+		}
+
+		return act.loadPersistedFacts()
+	}()
 	act.loadCachedFactsDone = true
-
-	return act.loadCachedFactsOk
-}
-
-func (act *action) loadCacheFacts(reset bool) bool {
-	if act.isInitialPkg {
-		return true // load cached facts only for non-initial packages
-	}
-
-	if len(act.Analyzer.FactTypes) == 0 {
-		return true // no need to load facts
-	}
-
-	if reset {
-		act.objectFacts = make(map[objectFactKey]analysis.Fact)
-		act.packageFacts = make(map[packageFactKey]analysis.Fact)
-	}
-
-	// The cache only stores the facts a package produces about its own objects.
-	// The facts about the dependencies are read from the actions of the dependencies (see runner_facts.go).
-	return act.loadPersistedFacts()
+	act.loadCachedFactsOk = res
+	return res
 }
 
 func (act *action) persistFactsToCache() error {
 	analyzer := act.Analyzer
-
 	if len(analyzer.FactTypes) == 0 {
 		return nil
 	}
 
-	// Persist only the facts this package produces about its own objects.
-	// An action only holds facts about its own package (see runner_facts.go),
-	// the checks below are a safeguard: the facts about other packages must not be persisted,
-	// doing so duplicates them in every cache entry along the import graph and makes the cache grow quadratically.
-
+	// Merge new facts into the package and persist them.
 	var facts []Fact
-
 	for key, fact := range act.packageFacts {
 		if key.pkg != act.Package.Types {
-			// The fact is inherited from another package.
+			// The fact is from inherited facts from another package
 			continue
 		}
-
 		facts = append(facts, Fact{
 			Path: "",
 			Fact: fact,
 		})
 	}
-
 	for key, fact := range act.objectFacts {
 		obj := key.obj
-
 		if obj.Pkg() != act.Package.Types {
-			// The fact is inherited from another package.
+			// The fact is from inherited facts from another package
 			continue
 		}
 
@@ -96,9 +74,7 @@ func (act *action) persistFactsToCache() error {
 		})
 	}
 
-	if isFactsCacheDebug {
-		factsCacheDebugf("Caching %d facts for package %q and analyzer %s", len(facts), act.Package.Name, act.Analyzer.Name)
-	}
+	factsCacheDebugf("Caching %d facts for package %q and analyzer %s", len(facts), act.Package.Name, act.Analyzer.Name)
 
 	return act.runner.pkgCache.Put(act.Package, cache.HashModeNeedAllDeps, factCacheKey(analyzer), facts)
 }
@@ -112,16 +88,11 @@ func (act *action) loadPersistedFacts() bool {
 			act.runner.log.Warnf("Failed to get persisted facts: %s", err)
 		}
 
-		if isFactsCacheDebug {
-			factsCacheDebugf("No cached facts for package %q and analyzer %s", act.Package.Name, act.Analyzer.Name)
-		}
-
+		factsCacheDebugf("No cached facts for package %q and analyzer %s", act.Package.Name, act.Analyzer.Name)
 		return false
 	}
 
-	if isFactsCacheDebug {
-		factsCacheDebugf("Loaded %d cached facts for package %q and analyzer %s", len(facts), act.Package.Name, act.Analyzer.Name)
-	}
+	factsCacheDebugf("Loaded %d cached facts for package %q and analyzer %s", len(facts), act.Package.Name, act.Analyzer.Name)
 
 	for _, f := range facts {
 		if f.Path == "" { // this is a package fact
@@ -129,7 +100,6 @@ func (act *action) loadPersistedFacts() bool {
 			act.packageFacts[key] = f.Fact
 			continue
 		}
-
 		obj, err := objectpath.Object(act.Package.Types, objectpath.Path(f.Path))
 		if err != nil {
 			// Be lenient about these errors.
