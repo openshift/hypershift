@@ -42,6 +42,8 @@ type HostedControlPlane struct {
 // +kubebuilder:validation:XValidation:rule="self.platform.type == 'IBMCloud' ? size(self.services) >= 3 : size(self.services) >= 4",message="spec.services in body should have at least 4 items or 3 for IBMCloud"
 // +kubebuilder:validation:XValidation:rule="!has(self.operatorConfiguration) || !has(self.operatorConfiguration.clusterNetworkOperator) || !has(self.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork) || !self.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork || self.networking.networkType == 'Other'",message="disableMultiNetwork can only be set to true when networkType is 'Other'"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.secretEncryption) || has(self.secretEncryption)",message="secretEncryption cannot be removed once configured"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.pki) || has(self.pki)",message="pki cannot be removed once set"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.pki) || ((has(self.pki.managementType) ? self.pki.managementType : 'Managed') == (has(oldSelf.pki.managementType) ? oldSelf.pki.managementType : 'Managed'))",message="managementType is immutable"
 type HostedControlPlaneSpec struct {
 	// releaseImage is the release image applied to the hosted control plane.
 	// +required
@@ -208,6 +210,30 @@ type HostedControlPlaneSpec struct {
 	// cluster when applicable.
 	// +optional
 	SecretEncryption *SecretEncryptionSpec `json:"secretEncryption,omitempty"`
+
+	// pki specifies the PKI policy for the hosted control plane: the certificates
+	// the control plane operator generates and rotates (such as root-ca and the API
+	// server and etcd signers). It is set by the service provider and reconciled by
+	// the control plane operator on the management cluster. The named entries of
+	// managed.configuration use the hypershift.openshift.io/ prefix.
+	//
+	// managementType determines who reconciles the control plane PKI: Managed (the
+	// default) has HyperShift generate and rotate all control plane certificates;
+	// Unmanaged disables HyperShift's PKI reconciliation and certificate material
+	// must be supplied externally. managementType is immutable. The
+	// managed.configuration policy may be changed after creation; the control plane
+	// operator re-issues affected certificates at the next rotation.
+	//
+	// When pki is omitted, HyperShift generates certificates with its built-in
+	// defaults, matching the behavior of clusters that do not set it.
+	//
+	// This is distinct from spec.configuration.pki: that field seeds the PKI object
+	// inside the hosted cluster for the guest's own operators, is owned by the
+	// hosted cluster administrator after seeding, and uses the openshift.io/
+	// prefix. The two planes hold independent policies.
+	//
+	// +optional
+	PKI PKIManagementSpec `json:"pki,omitzero"`
 
 	// pausedUntil is a field that can be used to pause reconciliation on a resource.
 	// Either a date can be provided in RFC3339 format or a boolean. If a date is

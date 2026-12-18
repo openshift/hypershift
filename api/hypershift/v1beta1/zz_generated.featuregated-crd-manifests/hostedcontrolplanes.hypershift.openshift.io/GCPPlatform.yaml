@@ -4347,6 +4347,70 @@ spec:
                   provided: reconciliation is paused on the resource until the field is removed.
                 maxLength: 255
                 type: string
+              pki:
+                description: |-
+                  pki specifies the PKI policy for the hosted control plane: the certificates
+                  the control plane operator generates and rotates (such as root-ca and the API
+                  server and etcd signers). It is set by the service provider and reconciled by
+                  the control plane operator on the management cluster. The named entries of
+                  managed.configuration use the hypershift.openshift.io/ prefix.
+
+                  managementType determines who reconciles the control plane PKI: Managed (the
+                  default) has HyperShift generate and rotate all control plane certificates;
+                  Unmanaged disables HyperShift's PKI reconciliation and certificate material
+                  must be supplied externally. managementType is immutable. The
+                  managed.configuration policy may be changed after creation; the control plane
+                  operator re-issues affected certificates at the next rotation.
+
+                  When pki is omitted, HyperShift generates certificates with its built-in
+                  defaults, matching the behavior of clusters that do not set it.
+
+                  This is distinct from spec.configuration.pki: that field seeds the PKI object
+                  inside the hosted cluster for the guest's own operators, is owned by the
+                  hosted cluster administrator after seeding, and uses the openshift.io/
+                  prefix. The two planes hold independent policies.
+                minProperties: 1
+                properties:
+                  managed:
+                    description: |-
+                      managed holds the PKI policy HyperShift applies when it manages the control
+                      plane PKI. When omitted, HyperShift's built-in defaults apply.
+                    minProperties: 1
+                    type: object
+                  managementType:
+                    default: Managed
+                    description: |-
+                      managementType determines who reconciles the control plane PKI.
+
+                      Managed (the default): HyperShift generates and rotates all control plane
+                      certificates. Unmanaged: HyperShift's PKI reconciliation is disabled entirely
+                      and certificate material must be supplied externally, matching the
+                      hypershift.openshift.io/disable-pki-reconciliation annotation on the
+                      HostedCluster.
+
+                      Switching modes after creation is not supported: changing it silently could
+                      clobber externally supplied certificate material or strand components
+                      mid-rotation. This field is immutable. It may be set once on a cluster that
+                      never set spec.pki, so existing clusters can adopt it.
+                    enum:
+                    - Managed
+                    - Unmanaged
+                    type: string
+                    x-kubernetes-validations:
+                    - message: managementType is immutable
+                      rule: self == oldSelf
+                  unmanaged:
+                    description: |-
+                      unmanaged is an empty marker; certificate material must be supplied
+                      externally.
+                    minProperties: 0
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: managed may only be set when managementType is Managed
+                  rule: '!has(self.managed) || self.managementType == ''Managed'''
+                - message: unmanaged may only be set when managementType is Unmanaged
+                  rule: '!has(self.unmanaged) || self.managementType == ''Unmanaged'''
               platform:
                 description: platform is the platform configuration for the cluster.
                 properties:
@@ -7693,6 +7757,12 @@ spec:
                 || self.networking.networkType == ''Other'''
             - message: secretEncryption cannot be removed once configured
               rule: '!has(oldSelf.secretEncryption) || has(self.secretEncryption)'
+            - message: pki cannot be removed once set
+              rule: '!has(oldSelf.pki) || has(self.pki)'
+            - message: managementType is immutable
+              rule: '!has(oldSelf.pki) || ((has(self.pki.managementType) ? self.pki.managementType
+                : ''Managed'') == (has(oldSelf.pki.managementType) ? oldSelf.pki.managementType
+                : ''Managed''))'
           status:
             description: status is the status of the HostedControlPlane.
             properties:
