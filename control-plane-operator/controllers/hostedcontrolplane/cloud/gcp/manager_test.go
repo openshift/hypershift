@@ -3,6 +3,8 @@ package gcp
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -10,10 +12,12 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/config"
+	"github.com/openshift/hypershift/support/testutil"
 
 	configv1 "github.com/openshift/api/config/v1"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
 )
@@ -124,6 +128,14 @@ func testManager(client firewallClient) *FirewallManager {
 		newClient:     func(context.Context) (firewallClient, error) { return client, nil },
 		wifAvailable:  func() (bool, error) { return true, nil },
 	}
+}
+
+// testManagerWithLogger returns a testManager whose logger records what was
+// logged, so tests can assert on the shape of terminal-skip WARNINGs.
+func testManagerWithLogger(client firewallClient, logger logr.Logger) *FirewallManager {
+	m := testManager(client)
+	m.logger = logger
+	return m
 }
 
 func TestServiceNodePortRange(t *testing.T) {
@@ -455,6 +467,15 @@ func TestFirewallManagerReconcile(t *testing.T) {
 func TestFirewallManagerDelete(t *testing.T) {
 	ctx := context.Background()
 
+	// retrieveError builds the terminal token-exchange error the oauth2 layer
+	// returns when the customer's WIF pool/provider/service account is gone.
+	retrieveError := func(code int) error {
+		return &oauth2.RetrieveError{
+			Response: &http.Response{StatusCode: code},
+			Body:     []byte(`{"error":"invalid_grant","error_description":"pool does not exist"}`),
+		}
+	}
+
 	t.Run("When the owned rule exists, it should delete it", func(t *testing.T) {
 		g := NewWithT(t)
 		client := newFakeClient()
@@ -555,6 +576,106 @@ func TestFirewallManagerDelete(t *testing.T) {
 		m.wifAvailable = func() (bool, error) { return false, errors.New("permission denied reading token") }
 
 		err := m.Delete(ctx, "the rule was never created")
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(client.deleteCalled).To(BeFalse())
+	})
+
+	t.Run("When getting the rule fails with a WIF exchange failure, it should skip terminally", func(t *testing.T) {
+		g := NewWithT(t)
+		client := newFakeClient()
+		client.getFirewallErr = fmt.Errorf("failed to get firewall rule: %w", retrieveError(http.StatusBadRequest))
+
+		logSink := &testutil.RecordingLogSink{}
+		err := testManagerWithLogger(client, logr.New(logSink)).Delete(ctx, "")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(client.deleteCalled).To(BeFalse())
+		// The skip WARNING is the durable record of what may remain: rule name,
+		// project, and a stable reason — not raw provider error text.
+		joined := strings.Join(logSink.InfoMsgs, "\n")
+		g.Expect(joined).To(ContainSubstring("WARNING: skipped deleting managed worker firewall rule"))
+		g.Expect(joined).To(ContainSubstring(firewallRuleName(testInfraID)))
+		g.Expect(joined).To(ContainSubstring(testProject))
+		g.Expect(joined).To(ContainSubstring("the customer workload identity is permanently unavailable"))
+		g.Expect(joined).ToNot(ContainSubstring("invalid_grant"))
+	})
+
+	t.Run("When getting the rule fails because the project is deleted, it should skip terminally", func(t *testing.T) {
+		g := NewWithT(t)
+		client := newFakeClient()
+		client.getFirewallErr = &googleapi.Error{
+			Code:    http.StatusForbidden,
+			Message: "permission denied",
+			Errors:  []googleapi.ErrorItem{{Reason: "PROJECT_DELETED"}},
+		}
+
+		logSink := &testutil.RecordingLogSink{}
+		err := testManagerWithLogger(client, logr.New(logSink)).Delete(ctx, "")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(client.deleteCalled).To(BeFalse())
+		joined := strings.Join(logSink.InfoMsgs, "\n")
+		g.Expect(joined).To(ContainSubstring("the customer GCP project is deleted or suspended"))
+	})
+
+	t.Run("When resolving the VPC fails with a WIF exchange failure, it should skip terminally", func(t *testing.T) {
+		g := NewWithT(t)
+		client := newFakeClient()
+		name := firewallRuleName(testInfraID)
+		marker, _ := ownershipMarker(testInfraID)
+		client.firewalls[name] = &compute.Firewall{Name: name, Description: marker, Network: client.network.SelfLink, Direction: "INGRESS"}
+		client.getNetworkErr = retrieveError(http.StatusBadRequest)
+
+		err := testManager(client).Delete(ctx, "")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(client.deleteCalled).To(BeFalse())
+		g.Expect(client.firewalls).To(HaveKey(name))
+	})
+
+	t.Run("When deleting the rule fails with a WIF exchange failure, it should skip terminally", func(t *testing.T) {
+		g := NewWithT(t)
+		client := newFakeClient()
+		name := firewallRuleName(testInfraID)
+		marker, _ := ownershipMarker(testInfraID)
+		client.firewalls[name] = &compute.Firewall{Name: name, Description: marker, Network: client.network.SelfLink, Direction: "INGRESS"}
+		client.deleteErr = fmt.Errorf("failed to delete firewall rule: %w", retrieveError(http.StatusBadRequest))
+
+		err := testManager(client).Delete(ctx, "")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(client.firewalls).To(HaveKey(name))
+	})
+
+	t.Run("When a plain 403 is returned, it should error so the finalizer is retained and deletion retries", func(t *testing.T) {
+		g := NewWithT(t)
+		client := newFakeClient()
+		client.getFirewallErr = &googleapi.Error{Code: http.StatusForbidden, Message: "permission denied"}
+
+		// A plain IAM 403 on a live project is fixable by the customer; it must
+		// not be treated as project deletion.
+		err := testManager(client).Delete(ctx, "")
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(client.deleteCalled).To(BeFalse())
+	})
+
+	t.Run("When the exchange failure is ambiguous, it should error so the finalizer is retained and deletion retries", func(t *testing.T) {
+		g := NewWithT(t)
+		client := newFakeClient()
+		client.getFirewallErr = fmt.Errorf("failed to get firewall rule: %w", &oauth2.RetrieveError{
+			Response: &http.Response{StatusCode: http.StatusBadRequest},
+			Body:     []byte(`{"error":"invalid_grant","error_description":"subject token is invalid"}`),
+		})
+
+		// A 400 invalid_grant without a gone-signal is also what a stale
+		// subject token produces; it must not terminally skip cleanup.
+		err := testManager(client).Delete(ctx, "")
+		g.Expect(err).To(HaveOccurred())
+		g.Expect(client.deleteCalled).To(BeFalse())
+	})
+
+	t.Run("When a 5xx exchange error is returned, it should error so deletion retries", func(t *testing.T) {
+		g := NewWithT(t)
+		client := newFakeClient()
+		client.getFirewallErr = fmt.Errorf("failed to get firewall rule: %w", retrieveError(http.StatusInternalServerError))
+
+		err := testManager(client).Delete(ctx, "")
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(client.deleteCalled).To(BeFalse())
 	})

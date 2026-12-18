@@ -7,13 +7,12 @@ import (
 	"os"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/gcputil"
 
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 
-	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
@@ -37,14 +36,19 @@ var gcpRegionChecker = func(ctx context.Context, project, region string) error {
 // compute client cannot be initialized (e.g. missing credentials file).
 var errComputeClientUnavailable = fmt.Errorf("GCP compute client unavailable")
 
+// gcpHealthCheckIdentityProvider validates the customer's GCP Workload Identity
+// Federation credentials. It deliberately does not gate on the guest
+// KubeAPIServerAvailable condition: the kubeconfig Secret lookup is served by
+// the management cluster's kube-apiserver, and while the subject token is
+// minted via TokenRequest against the hosted KAS
+// (service-network-admin-kubeconfig) — so it can be stale once the guest KAS
+// is down — an ambiguous exchange failure is classified Unknown and retried
+// rather than False (see gcputil.IsWIFExchangeFailure). Staying fresh during
+// deletion matters: the hypershift-operator latches on
+// ValidGCPWorkloadIdentity=False/InvalidIdentityProvider (or
+// ValidGCPCredentials=False for a gone project) to strip GCPMachine finalizers
+// (DeleteOrphanedMachines) when the customer's identity or project is gone.
 func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedControlPlane) (checkOutcome, error) {
-	kasAvailable := meta.FindStatusCondition(hcp.Status.Conditions, string(hyperv1.KubeAPIServerAvailable))
-	if kasAvailable == nil || kasAvailable.Status != metav1.ConditionTrue {
-		setGCPConditions(hcp, metav1.ConditionUnknown, hyperv1.StatusUnknownReason,
-			"Cannot validate GCP credentials while KubeAPIServer is not available")
-		return checkPending, nil
-	}
-
 	if hcp.Spec.Platform.GCP == nil {
 		// Use Unknown rather than False: a missing GCP spec is a configuration
 		// defect, not a credential failure. Setting False would cause
@@ -65,7 +69,7 @@ func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedCont
 				"GCP compute client is not available")
 			return checkPending, nil //nolint:nilerr // missing compute client is not a reconciler error; conditions are set to Unknown
 		}
-		if isWIFTokenError(err) {
+		if gcputil.IsWIFExchangeFailure(err) {
 			// WIF token exchange failed: the workload identity configuration is
 			// invalid. Credentials cannot be validated because the token cannot
 			// be obtained; mark ValidGCPCredentials as Unknown.
@@ -75,15 +79,23 @@ func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedCont
 				hyperv1.StatusUnknownReason, "Cannot validate GCP credentials: WIF token exchange failed")
 			return checkFailed, fmt.Errorf("error health checking GCP identity provider: %w", err)
 		}
-		if isComputeAuthError(err) {
-			// The WIF token was obtained successfully (WorkloadIdentity is valid)
-			// but the Compute API rejected the resulting credential with HTTP 401.
-			// Only ValidGCPCredentials is False; ValidGCPWorkloadIdentity stays True
-			// because the token exchange itself succeeded.
+		projectGone := gcputil.IsProjectDeletionError(err)
+		if projectGone || isComputeAuthError(err) {
+			// The WIF token was obtained (the exchange itself succeeded) but the
+			// Compute API rejected the resulting credential: the project is
+			// deleted or suspended, or the credential was rejected with HTTP 401.
+			// Only ValidGCPCredentials is False; ValidGCPWorkloadIdentity stays
+			// True because the token exchange succeeded. Setting False with
+			// InvalidIdentityProvider lets DeleteOrphanedMachines strip GCPMachine
+			// finalizers during teardown, same as the exchange-failure case.
+			credMessage := "GCP credential validation failed: Compute API rejected the credential"
+			if projectGone {
+				credMessage = "GCP credential validation failed: the project is deleted or suspended"
+			}
 			setCondition(hcp, hyperv1.ValidGCPWorkloadIdentity, metav1.ConditionTrue,
 				hyperv1.AsExpectedReason, "GCP Workload Identity Federation token exchange succeeded")
 			setCondition(hcp, hyperv1.ValidGCPCredentials, metav1.ConditionFalse,
-				hyperv1.InvalidIdentityProvider, "GCP credential validation failed: Compute API rejected the credential")
+				hyperv1.InvalidIdentityProvider, credMessage)
 			return checkFailed, fmt.Errorf("error health checking GCP identity provider: %w", err)
 		}
 
@@ -99,19 +111,6 @@ func gcpHealthCheckIdentityProvider(ctx context.Context, hcp *hyperv1.HostedCont
 func setGCPConditions(hcp *hyperv1.HostedControlPlane, status metav1.ConditionStatus, reason, message string) {
 	setCondition(hcp, hyperv1.ValidGCPWorkloadIdentity, status, reason, message)
 	setCondition(hcp, hyperv1.ValidGCPCredentials, status, reason, message)
-}
-
-// isWIFTokenError returns true if the error indicates a non-transient WIF
-// token-exchange failure (oauth2.RetrieveError with HTTP 400/401/403).
-// These errors mean the workload identity pool/provider/SA is misconfigured;
-// no Compute API call was made yet.
-func isWIFTokenError(err error) bool {
-	var retrieveErr *oauth2.RetrieveError
-	if errors.As(err, &retrieveErr) && retrieveErr.Response != nil {
-		code := retrieveErr.Response.StatusCode
-		return code == 400 || code == 401 || code == 403
-	}
-	return false
 }
 
 // isComputeAuthError returns true if the Compute API itself rejected the

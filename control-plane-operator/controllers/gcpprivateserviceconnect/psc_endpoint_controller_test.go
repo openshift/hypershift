@@ -8,10 +8,13 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/testutil"
 	"github.com/openshift/hypershift/support/upsert"
 
 	corev1 "k8s.io/api/core/v1"
@@ -24,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -32,6 +36,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2/google"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -838,8 +843,26 @@ func TestIsNotFoundError(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "When given a GCP 400 error, it should return false",
+			err:      &googleapi.Error{Code: 400, Message: "bad request"},
+			expected: false,
+		},
+		{
 			name:     "When given a GCP 500 error, it should return false",
 			err:      &googleapi.Error{Code: 500, Message: "internal error"},
+			expected: false,
+		},
+		{
+			// Typed-only by design: an untyped error mentioning "not found" must
+			// not be read as an already-deleted resource — e.g. a WIF
+			// token-exchange failure describing a missing pool.
+			name:     "When an untyped error message contains 'not found', it should return false",
+			err:      errors.New("the resource was not found"),
+			expected: false,
+		},
+		{
+			name:     "When an untyped error message contains 'error 404', it should return false",
+			err:      errors.New("error 404: resource not found"),
 			expected: false,
 		},
 		{
@@ -1548,4 +1571,211 @@ func TestReconcileACMECNAMECondition(t *testing.T) {
 			assert.Equal(t, tt.expected.Message, condition.Message)
 		})
 	}
+}
+
+// newFakeSTS stands up an httptest server that plays the Workload Identity
+// Federation token endpoints (sts.googleapis.com and the service-account
+// impersonation endpoint), and points an external_account credential file at
+// it via GOOGLE_APPLICATION_CREDENTIALS. Every GCP client built in-process
+// (compute and DNS) then fails its token exchange against this server before
+// any request reaches a real Google endpoint, reproducing the exact runtime
+// error shape a deleted WIF pool produces.
+func newFakeSTS(t *testing.T, status int, body string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+
+	// Subject token file read by the external-account credential source.
+	dir := t.TempDir()
+	subjectTokenPath := filepath.Join(dir, "subject-token")
+	require.NoError(t, os.WriteFile(subjectTokenPath, []byte("fake-subject-token"), 0o600))
+
+	// External-account credential config pointing at the fake STS server.
+	credsPath := filepath.Join(dir, "credentials.json")
+	creds := map[string]any{
+		"type":                              "external_account",
+		"audience":                          "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/test-pool/providers/test-provider",
+		"subject_token_type":                "urn:ietf:params:oauth:token-type:jwt",
+		"token_url":                         server.URL + "/v1/token",
+		"service_account_impersonation_url": server.URL + "/v1/projects/-/serviceAccounts/customer@test-project.iam.gserviceaccount.com:generateAccessToken",
+		"credential_source": map[string]any{
+			"file":   subjectTokenPath,
+			"format": map[string]any{"type": "text"},
+		},
+	}
+	credsJSON, err := json.Marshal(creds)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(credsPath, credsJSON, 0o600))
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credsPath)
+	return server
+}
+
+// newWIFComputeService builds the compute service the same way
+// InitCustomerGCPClient does (oauth2 DefaultClient over the external-account
+// credentials), with API calls pointed at the fake server so no test ever
+// reaches a real Google endpoint.
+func newWIFComputeService(ctx context.Context, t *testing.T, server *httptest.Server) *compute.Service {
+	t.Helper()
+	httpClient, err := google.DefaultClient(ctx, compute.CloudPlatformScope)
+	require.NoError(t, err)
+	computeService, err := compute.NewService(ctx, option.WithEndpoint(server.URL), option.WithHTTPClient(httpClient))
+	require.NoError(t, err)
+	return computeService
+}
+
+// newPSCDeletionFixture returns a fake client seeded with an HCP and a
+// deleting GCPPrivateServiceConnect (finalizer present, deletionTimestamp
+// set) that still has DNS zones, a forwarding rule, and a reserved IP to
+// clean up in the customer project.
+func newPSCDeletionFixture(t *testing.T) (client.Client, *hyperv1.GCPPrivateServiceConnect) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, hyperv1.AddToScheme(scheme))
+	scheme.AddKnownTypeWithName(
+		schema.GroupVersionKind{Group: "externaldns.k8s.io", Version: "v1alpha1", Kind: "DNSEndpoint"},
+		&unstructured.Unstructured{},
+	)
+
+	hcp := &hyperv1.HostedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-hcp",
+			Namespace: "clusters",
+			UID:       types.UID("test-uid"),
+		},
+		Spec: hyperv1.HostedControlPlaneSpec{
+			Platform: hyperv1.PlatformSpec{
+				Type: hyperv1.GCPPlatform,
+				GCP: &hyperv1.GCPPlatformSpec{
+					Project: "customer-project",
+					Region:  "us-central1",
+				},
+			},
+		},
+	}
+
+	gcpPSC := &hyperv1.GCPPrivateServiceConnect{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "private-router-psc",
+			Namespace: hcp.Namespace,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: hyperv1.GroupVersion.String(),
+				Kind:       "HostedControlPlane",
+				Name:       hcp.Name,
+				UID:        hcp.UID,
+			}},
+			Finalizers: []string{pscEndpointFinalizer},
+		},
+		Status: hyperv1.GCPPrivateServiceConnectStatus{
+			ServiceAttachmentName: "private-router-psc-sa",
+			ServiceAttachmentURI:  "projects/management-project/regions/us-central1/serviceAttachments/private-router-psc-sa",
+			EndpointIP:            "10.0.0.10",
+			DNSZones: []hyperv1.DNSZoneStatus{
+				{Name: "test-hcp-hypershift-local"},
+				{Name: "test-hcp-in-public"},
+				{Name: "test-hcp-in-private"},
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(hcp, gcpPSC).
+		WithStatusSubresource(&hyperv1.GCPPrivateServiceConnect{}).
+		Build()
+
+	// Mark the PSC for deletion; the finalizer keeps it around.
+	require.NoError(t, c.Delete(context.Background(), gcpPSC))
+	return c, gcpPSC
+}
+
+func TestGCPPrivateServiceConnectReconciler_ReconcileDelete(t *testing.T) {
+	newReconciler := func(c client.Client) *GCPPrivateServiceConnectReconciler {
+		return &GCPPrivateServiceConnectReconciler{
+			Client: c,
+			gcpClientBuilder: gcpClientBuilder{
+				initialized:     true,
+				customerProject: "customer-project",
+				region:          "us-central1",
+			},
+		}
+	}
+
+	t.Run("When the customer identity is gone, it should skip cleanup terminally and complete deletion", func(t *testing.T) {
+		// The customer's WIF pool is gone: every token exchange against the fake
+		// STS server fails with a terminal 400 invalid_grant, the exact error
+		// shape produced at runtime by a deleted pool/provider/service account.
+		server := newFakeSTS(t, http.StatusBadRequest, `{"error":"invalid_grant","error_description":"workload identity pool not found"}`)
+
+		c, gcpPSC := newPSCDeletionFixture(t)
+		computeService := newWIFComputeService(context.Background(), t, server)
+
+		logSink := &testutil.RecordingLogSink{}
+		// cleanupDNS derives its logger from ctx while reconcileDelete takes
+		// one, so the sink must be injected both ways to capture every skip.
+		ctx := ctrl.LoggerInto(context.Background(), logr.New(logSink))
+		completed, err := newReconciler(c).reconcileDelete(ctx, gcpPSC, computeService, logr.New(logSink))
+		require.NoError(t, err, "a terminal identity failure must complete deletion, not wedge it")
+		assert.True(t, completed, "reconcileDelete must report completed for terminally skipped cleanup")
+
+		// The skip WARNINGs are the durable record of what may remain: resource
+		// name, project, and a stable reason — not raw provider error text.
+		joined := strings.Join(logSink.InfoMsgs, "\n")
+		assert.Contains(t, joined, "WARNING: skipped deleting")
+		assert.Contains(t, joined, "DNS zone test-hcp-hypershift-local")
+		assert.Contains(t, joined, "PSC endpoint (forwarding rule) private-router-psc-sa-endpoint")
+		assert.Contains(t, joined, "customer-project")
+		assert.Contains(t, joined, "the customer workload identity is permanently unavailable")
+		assert.NotContains(t, joined, "invalid_grant")
+	})
+
+	t.Run("When the token exchange error is transient, it should return an error so deletion retries", func(t *testing.T) {
+		// A 5xx from the token endpoint is transient: cleanup must keep failing
+		// so the finalizer is retained and deletion retries.
+		server := newFakeSTS(t, http.StatusInternalServerError, `{"error":"internal"}`)
+
+		c, gcpPSC := newPSCDeletionFixture(t)
+		computeService := newWIFComputeService(context.Background(), t, server)
+
+		completed, err := newReconciler(c).reconcileDelete(context.Background(), gcpPSC, computeService, logr.Discard())
+		assert.Error(t, err, "a transient exchange failure must be returned so deletion retries")
+		assert.False(t, completed)
+	})
+
+	t.Run("When the token exchange error is ambiguous, it should return an error so deletion retries", func(t *testing.T) {
+		// A 400 invalid_grant without a gone-signal body is ambiguous — it is
+		// also what a stale subject token produces — so cleanup must keep
+		// failing rather than silently skipping customer resources.
+		server := newFakeSTS(t, http.StatusBadRequest, `{"error":"invalid_grant","error_description":"subject token is invalid"}`)
+
+		c, gcpPSC := newPSCDeletionFixture(t)
+		computeService := newWIFComputeService(context.Background(), t, server)
+
+		completed, err := newReconciler(c).reconcileDelete(context.Background(), gcpPSC, computeService, logr.Discard())
+		assert.Error(t, err, "an ambiguous exchange failure must be returned so deletion retries")
+		assert.False(t, completed)
+	})
+}
+
+func TestGCPPrivateServiceConnectReconciler_Reconcile(t *testing.T) {
+	t.Run("When the customer identity is gone, it should complete deletion and remove the finalizer", func(t *testing.T) {
+		// End-to-end over Reconcile: the deleting PSC must lose its finalizer and
+		// be removed even though every customer API call fails terminally.
+		newFakeSTS(t, http.StatusBadRequest, `{"error":"invalid_grant","error_description":"workload identity pool not found"}`)
+
+		c, gcpPSC := newPSCDeletionFixture(t)
+		r := &GCPPrivateServiceConnectReconciler{Client: c}
+
+		_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(gcpPSC)})
+		require.NoError(t, err, "Reconcile must complete deletion when the customer identity is gone")
+
+		err = c.Get(context.Background(), client.ObjectKeyFromObject(gcpPSC), &hyperv1.GCPPrivateServiceConnect{})
+		assert.True(t, apierrors.IsNotFound(err), "the GCPPrivateServiceConnect must be deleted, got: %v", err)
+	})
 }

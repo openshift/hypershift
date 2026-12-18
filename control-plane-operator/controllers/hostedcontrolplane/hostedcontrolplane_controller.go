@@ -3356,7 +3356,9 @@ func (r *HostedControlPlaneReconciler) reconcileGCPWorkerFirewallRules(ctx conte
 // proceed). If WIF credentials are unavailable, deletion normally returns an
 // error so the caller retains the HCP finalizer and retries; see
 // gcpFirewallSkipOnWIFUnavailableReason for the narrow cases where it is safe to
-// skip instead.
+// skip instead. A permanently-gone customer identity (WIF exchange failure or
+// deleted/disabled project) is also a terminal skip: the manager logs a WARNING
+// naming the rule that may remain in the customer project.
 func (r *HostedControlPlaneReconciler) destroyGCPWorkerFirewallRules(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
 	if hcp.Spec.Platform.Type != hyperv1.GCPPlatform {
 		return nil

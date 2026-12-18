@@ -1,15 +1,12 @@
 package gcpprivateserviceconnect
 
 import (
-	"errors"
-	"fmt"
 	"testing"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/api/googleapi"
 )
 
 func TestEnsureDNSDot(t *testing.T) {
@@ -53,82 +50,6 @@ func TestEnsureDNSDot(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := ensureDNSDot(tt.input)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func TestIsNotFound(t *testing.T) {
-	tests := []struct {
-		name     string
-		err      error
-		expected bool
-	}{
-		{
-			name:     "When error is googleapi 404, it should return true",
-			err:      &googleapi.Error{Code: 404, Message: "not found"},
-			expected: true,
-		},
-		{
-			name:     "When error is googleapi 403, it should return false",
-			err:      &googleapi.Error{Code: 403, Message: "forbidden"},
-			expected: false,
-		},
-		{
-			name:     "When error is googleapi 500, it should return false",
-			err:      &googleapi.Error{Code: 500, Message: "internal error"},
-			expected: false,
-		},
-		{
-			name:     "When error is googleapi 400, it should return false",
-			err:      &googleapi.Error{Code: 400, Message: "bad request"},
-			expected: false,
-		},
-		{
-			name:     "When error message contains 'error 404', it should return true",
-			err:      errors.New("error 404: resource not found"),
-			expected: true,
-		},
-		{
-			name:     "When error message contains 'notfound', it should return true",
-			err:      errors.New("googleapi: Error 404: notfound"),
-			expected: true,
-		},
-		{
-			name:     "When error message contains 'not found', it should return true",
-			err:      errors.New("the resource was not found"),
-			expected: true,
-		},
-		{
-			name:     "When error message contains 'NOT FOUND' in uppercase, it should return true",
-			err:      errors.New("RESOURCE NOT FOUND"),
-			expected: true,
-		},
-		{
-			name:     "When error is a wrapped googleapi 404, it should return true",
-			err:      fmt.Errorf("operation failed: %w", &googleapi.Error{Code: 404, Message: "not found"}),
-			expected: true,
-		},
-		{
-			name:     "When error is a wrapped googleapi 500, it should return false",
-			err:      fmt.Errorf("operation failed: %w", &googleapi.Error{Code: 500, Message: "internal error"}),
-			expected: false,
-		},
-		{
-			name:     "When error is generic without 404, it should return false",
-			err:      errors.New("connection timeout"),
-			expected: false,
-		},
-		{
-			name:     "When error is permission denied, it should return false",
-			err:      errors.New("permission denied"),
-			expected: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isNotFound(tt.err)
 			assert.Equal(t, tt.expected, result)
 		})
 	}

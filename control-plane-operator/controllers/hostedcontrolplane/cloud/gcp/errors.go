@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/gcputil"
 
-	"github.com/googleapis/gax-go/v2/apierror"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
 )
@@ -104,13 +104,13 @@ func (m *FirewallManager) classifyOpError(op *compute.Operation, action string) 
 // the intended integration pattern.
 //
 // Reasons are stored and matched in a separator-stripped, lowercase form (see
-// normalizeReason) so the UPPER_SNAKE_CASE spelling from the error catalog /
-// structured ErrorInfo (e.g. "RESOURCE_NOT_READY") and the lowerCamelCase
-// spelling from the legacy Compute v1 REST error.errors[].reason field (e.g.
-// "resourceNotReady") both match the same entry.
+// gcputil.NormalizeReason) so the UPPER_SNAKE_CASE spelling from the error
+// catalog / structured ErrorInfo (e.g. "RESOURCE_NOT_READY") and the
+// lowerCamelCase spelling from the legacy Compute v1 REST error.errors[].reason
+// field (e.g. "resourceNotReady") both match the same entry.
 var transientBadRequestReasons = map[string]struct{}{
-	normalizeReason("RESOURCE_NOT_READY"):                  {},
-	normalizeReason("RESOURCE_IN_USE_BY_ANOTHER_RESOURCE"): {},
+	gcputil.NormalizeReason("RESOURCE_NOT_READY"):                  {},
+	gcputil.NormalizeReason("RESOURCE_IN_USE_BY_ANOTHER_RESOURCE"): {},
 }
 
 // isTransientBadRequest reports whether a 400 error can plausibly succeed on
@@ -120,61 +120,16 @@ var transientBadRequestReasons = map[string]struct{}{
 // mixed transient+terminal response is classified terminal rather than being
 // masked as waiting-for-infra.
 func isTransientBadRequest(err error) bool {
-	reasons := errorReasons(err)
+	reasons := gcputil.ErrorReasons(err)
 	if len(reasons) == 0 {
 		return false
 	}
 	for _, reason := range reasons {
-		if _, ok := transientBadRequestReasons[normalizeReason(reason)]; !ok {
+		if _, ok := transientBadRequestReasons[gcputil.NormalizeReason(reason)]; !ok {
 			return false
 		}
 	}
 	return true
-}
-
-// errorReasons collects the machine-readable reason strings a GCP API error
-// carries, from both the structured ErrorInfo.Reason (exposed by
-// apierror.APIError, which the compute/v1 REST client wires up) and the legacy
-// free-form googleapi.Error.Errors[].Reason. These are distinct fields in the
-// response body (error.details[].reason vs error.errors[].reason) and either may
-// be absent, so both are consulted and the caller requires every reason to be
-// transient — a terminal signal on either surface makes the error terminal.
-func errorReasons(err error) []string {
-	var reasons []string
-	var apiErr *apierror.APIError
-	if errors.As(err, &apiErr) {
-		if r := apiErr.Reason(); r != "" {
-			reasons = append(reasons, r)
-		}
-	}
-	var googleErr *googleapi.Error
-	if errors.As(err, &googleErr) {
-		for _, e := range googleErr.Errors {
-			if e.Reason != "" {
-				reasons = append(reasons, e.Reason)
-			}
-		}
-	}
-	return reasons
-}
-
-// normalizeReason reduces a reason to a lowercase, separator-free form so the
-// UPPER_SNAKE_CASE, camelCase, and hyphenated spellings of the same reason all
-// compare equal (e.g. "RESOURCE_NOT_READY" and "resourceNotReady" both become
-// "resourcenotready").
-func normalizeReason(reason string) string {
-	var b strings.Builder
-	for _, r := range reason {
-		switch {
-		case r >= 'a' && r <= 'z':
-			b.WriteRune(r)
-		case r >= 'A' && r <= 'Z':
-			b.WriteRune(r + ('a' - 'A'))
-		case r >= '0' && r <= '9':
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }
 
 // isNotFoundError reports whether err is a GCP 404.

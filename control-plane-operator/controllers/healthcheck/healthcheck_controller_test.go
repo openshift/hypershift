@@ -12,6 +12,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/awsapi"
+	"github.com/openshift/hypershift/support/testutil"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/smithy-go"
@@ -27,22 +28,6 @@ import (
 	"go.uber.org/mock/gomock"
 	"golang.org/x/oauth2"
 )
-
-type recordingLogSink struct {
-	infoMsgs []string
-	errs     []error
-}
-
-func (s *recordingLogSink) Init(logr.RuntimeInfo) {}
-func (s *recordingLogSink) Enabled(int) bool      { return true }
-func (s *recordingLogSink) Info(_ int, msg string, _ ...any) {
-	s.infoMsgs = append(s.infoMsgs, msg)
-}
-func (s *recordingLogSink) Error(err error, _ string, _ ...any) {
-	s.errs = append(s.errs, err)
-}
-func (s *recordingLogSink) WithValues(...any) logr.LogSink { return s }
-func (s *recordingLogSink) WithName(string) logr.LogSink   { return s }
 
 func TestHealthCheckUpdater_RunCheck(t *testing.T) {
 	hcpKey := client.ObjectKey{Namespace: "clusters-test", Name: "test-hcp"}
@@ -96,11 +81,29 @@ func TestHealthCheckUpdater_RunCheck(t *testing.T) {
 			expectedInterval: failureRequeueInterval,
 		},
 		{
-			name: "When GCP KAS is not available, it should set Unknown and requeue at failureRequeueInterval without error log",
+			// The check no longer gates on the guest KAS: with KAS down during
+			// teardown, a WIF exchange failure must still be reported as False so
+			// DeleteOrphanedMachines can act on it.
+			name: "When GCP KAS is not available and the WIF token exchange fails, it should persist False and requeue at failureRequeueInterval",
 			hcp: newHCP(hyperv1.PlatformSpec{
 				Type: hyperv1.GCPPlatform,
 				GCP:  &hyperv1.GCPPlatformSpec{Project: "test-project", Region: "us-central1"},
 			}),
+			gcpRegionErr:     &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadRequest}, Body: []byte(`{"error":"invalid_grant","error_description":"pool does not exist"}`)},
+			expectErrorLog:   true,
+			expectedInterval: failureRequeueInterval,
+			expectedConditions: map[hyperv1.ConditionType]metav1.ConditionStatus{
+				hyperv1.ValidGCPWorkloadIdentity: metav1.ConditionFalse,
+				hyperv1.ValidGCPCredentials:      metav1.ConditionUnknown,
+			},
+		},
+		{
+			name: "When GCP KAS is not available and the compute client is unavailable, it should set Unknown and requeue at failureRequeueInterval without error log",
+			hcp: newHCP(hyperv1.PlatformSpec{
+				Type: hyperv1.GCPPlatform,
+				GCP:  &hyperv1.GCPPlatformSpec{Project: "test-project", Region: "us-central1"},
+			}),
+			gcpRegionErr:     errComputeClientUnavailable,
 			expectedInfoLog:  "Health checks pending prerequisites, retrying",
 			expectedInterval: failureRequeueInterval,
 			expectedConditions: map[hyperv1.ConditionType]metav1.ConditionStatus{
@@ -128,7 +131,7 @@ func TestHealthCheckUpdater_RunCheck(t *testing.T) {
 				Type: hyperv1.GCPPlatform,
 				GCP:  &hyperv1.GCPPlatformSpec{Project: "test-project", Region: "us-central1"},
 			}, kasAvailable),
-			gcpRegionErr:     &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusUnauthorized}},
+			gcpRegionErr:     &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadRequest}, Body: []byte(`{"error":"invalid_grant","error_description":"pool does not exist"}`)},
 			expectErrorLog:   true,
 			expectedInterval: failureRequeueInterval,
 			expectedConditions: map[hyperv1.ConditionType]metav1.ConditionStatus{
@@ -261,7 +264,7 @@ func TestHealthCheckUpdater_RunCheck(t *testing.T) {
 				t.Cleanup(func() { gcpRegionChecker = old })
 			}
 
-			logSink := &recordingLogSink{}
+			logSink := &testutil.RecordingLogSink{}
 			hcu := &HealthCheckUpdater{
 				Client:             fakeClient,
 				HostedControlPlane: hcpKey,
@@ -276,16 +279,16 @@ func TestHealthCheckUpdater_RunCheck(t *testing.T) {
 				t.Error("expected no status patch call for platform without identity health checks")
 			}
 
-			if tc.expectErrorLog && len(logSink.errs) == 0 {
+			if tc.expectErrorLog && len(logSink.Errs) == 0 {
 				t.Error("expected an error log entry, got none")
 			}
-			if !tc.expectErrorLog && len(logSink.errs) > 0 {
-				t.Errorf("expected no error logs, got: %v", logSink.errs)
+			if !tc.expectErrorLog && len(logSink.Errs) > 0 {
+				t.Errorf("expected no error logs, got: %v", logSink.Errs)
 			}
-			if tc.expectedInfoLog != "" && !slices.Contains(logSink.infoMsgs, tc.expectedInfoLog) {
-				t.Errorf("expected info log %q, got %v", tc.expectedInfoLog, logSink.infoMsgs)
+			if tc.expectedInfoLog != "" && !slices.Contains(logSink.InfoMsgs, tc.expectedInfoLog) {
+				t.Errorf("expected info log %q, got %v", tc.expectedInfoLog, logSink.InfoMsgs)
 			}
-			if tc.expectedInterval != successRequeueInterval && slices.Contains(logSink.infoMsgs, "Health checks succeeded") {
+			if tc.expectedInterval != successRequeueInterval && slices.Contains(logSink.InfoMsgs, "Health checks succeeded") {
 				t.Errorf("expected not to log %q when requeuing at %v", "Health checks succeeded", tc.expectedInterval)
 			}
 
@@ -337,7 +340,7 @@ func assertConsecutivePendingGCPChecks(t *testing.T, hcpKey client.ObjectKey, hc
 		}).
 		Build()
 
-	logSink := &recordingLogSink{}
+	logSink := &testutil.RecordingLogSink{}
 	hcu := &HealthCheckUpdater{
 		Client:             fakeClient,
 		HostedControlPlane: hcpKey,
@@ -356,18 +359,18 @@ func assertConsecutivePendingGCPChecks(t *testing.T, hcpKey client.ObjectKey, hc
 	}
 
 	// Second pending check with unchanged status skips PATCH while still retrying at 30s.
-	logSink.infoMsgs = nil
-	logSink.errs = nil
+	logSink.InfoMsgs = nil
+	logSink.Errs = nil
 	if got := hcu.runCheck(t.Context()); got != failureRequeueInterval {
 		t.Fatalf("second check: expected requeue interval %v, got %v", failureRequeueInterval, got)
 	}
 	if patchCalls != 1 {
 		t.Errorf("second check: expected no additional status patch (total 1), got %d", patchCalls)
 	}
-	if len(logSink.errs) > 0 {
-		t.Errorf("second check: expected no error logs, got %v", logSink.errs)
+	if len(logSink.Errs) > 0 {
+		t.Errorf("second check: expected no error logs, got %v", logSink.Errs)
 	}
-	if !slices.Contains(logSink.infoMsgs, "Health checks pending prerequisites, retrying") {
-		t.Errorf("second check: expected pending info log, got %v", logSink.infoMsgs)
+	if !slices.Contains(logSink.InfoMsgs, "Health checks pending prerequisites, retrying") {
+		t.Errorf("second check: expected pending info log, got %v", logSink.InfoMsgs)
 	}
 }
