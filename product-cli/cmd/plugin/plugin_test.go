@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -102,6 +103,14 @@ func TestHandleCommand(t *testing.T) {
 			expectLookup: true,
 		},
 		{
+			name: "When the first argument is the cobra completion callback, it should not dispatch to a plugin",
+			args: []string{cobra.ShellCompRequestCmd, "create", "clu"},
+		},
+		{
+			name: "When the first argument is the no-description completion callback, it should not dispatch to a plugin",
+			args: []string{cobra.ShellCompNoDescRequestCmd, "cre"},
+		},
+		{
 			name:         "When plugin resolution fails, it should return the error and not run the plugin",
 			args:         []string{"../evil"},
 			lookupErr:    fmt.Errorf("invalid plugin name %q", "../evil"),
@@ -140,8 +149,41 @@ func TestHandleCommand(t *testing.T) {
 			}
 		})
 	}
+
+	// Regression test for dispatch stealing cobra's hidden completion
+	// callbacks: when HandleCommand declines to dispatch, the same root
+	// command must go on to produce completions through cobra's Execute,
+	// exactly as hcp's main does.
+	for _, callback := range []string{cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd} {
+		t.Run("When the first argument is "+callback+", cobra should still produce completions", func(t *testing.T) {
+			g := NewWithT(t)
+			// The real handler rejects these names as invalid plugin names;
+			// if dispatch steals the callback, HandleCommand surfaces that
+			// error instead of letting cobra produce completions.
+			handler := &fakeHandler{
+				lookupErr: fmt.Errorf("invalid plugin name %q", callback),
+			}
+			root := newTestRoot()
+			var out bytes.Buffer
+			root.SetOut(&out)
+
+			args := []string{callback, "cre"}
+			found, err := HandleCommand(root, handler, args)
+			g.Expect(found).To(BeFalse())
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(handler.lookedUp).To(BeEmpty())
+
+			root.SetArgs(args)
+			g.Expect(root.Execute()).To(Succeed())
+			g.Expect(out.String()).To(ContainSubstring("create"))
+		})
+	}
 }
 
+// TestHandleCommandCompletionCallbacks is a regression test for dispatch
+// stealing cobra's hidden completion callbacks: when HandleCommand declines
+// to dispatch, the same root command must go on to produce completions
+// through cobra's Execute for both callbacks, exactly as hcp's main does.
 func writeExecutable(t *testing.T, dir, name string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {

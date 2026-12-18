@@ -103,6 +103,14 @@ func HandleCommand(root *cobra.Command, handler Handler, args []string) (bool, e
 		return false, nil
 	}
 
+	// Cobra handles its hidden completion callbacks (__complete and
+	// __completeNoDesc) itself during Execute; they are not registered
+	// commands, so root.Find does not recognize them and dispatch must not
+	// steal them, or shell completion for every built-in command breaks.
+	if args[0] == cobra.ShellCompRequestCmd || args[0] == cobra.ShellCompNoDescRequestCmd {
+		return false, nil
+	}
+
 	// help and completion are only added by cobra at Execute time.
 	root.InitDefaultHelpCmd()
 	root.InitDefaultCompletionCmd()
