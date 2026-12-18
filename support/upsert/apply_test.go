@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -33,6 +35,8 @@ func TestApplyManifest(t *testing.T) {
 	testApplyManifestSuccessfulWrites(t)
 	testApplyManifestMetadataWrites(t)
 	testApplyManifestExisting(t)
+
+	t.Run("When updating a StatefulSet with claim templates, it should keep their resources", testApplyStatefulSetClaims)
 }
 
 func testApplyManifestRejectedWrites(t *testing.T) {
@@ -824,4 +828,157 @@ func TestToUnstructured(t *testing.T) {
 	if metadata["name"] != "test" {
 		t.Error("expected name to be preserved")
 	}
+}
+
+func testApplyStatefulSetClaims(t *testing.T) {
+	const (
+		etcdImage    = "registry.k8s.io/etcd:3.5.21-0"
+		newEtcdImage = "registry.k8s.io/etcd:3.5.24-0"
+	)
+	claim := func(name, size string) corev1.PersistentVolumeClaim {
+		return corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)}},
+			},
+		}
+	}
+	statefulSet := func(image string, claims ...corev1.PersistentVolumeClaim) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "etcd", Namespace: "test-ns"},
+			Spec: appsv1.StatefulSetSpec{
+				Template:             corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "etcd", Image: image}}}},
+				VolumeClaimTemplates: claims,
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name           string
+		desired        *appsv1.StatefulSet
+		withoutHash    bool
+		expectedResult controllerutil.OperationResult
+		expectedSizes  map[string]string
+	}{
+		{
+			name:           "When the StatefulSet claim size is unchanged, it should not update",
+			desired:        statefulSet(etcdImage, claim("data", "8Gi")),
+			expectedResult: controllerutil.OperationResultNone,
+			expectedSizes:  map[string]string{"data": "8Gi"},
+		},
+		{
+			name:           "When only the claim size grows, it should not update",
+			desired:        statefulSet(etcdImage, claim("data", "16Gi")),
+			expectedResult: controllerutil.OperationResultNone,
+			expectedSizes:  map[string]string{"data": "8Gi"},
+		},
+		{
+			name:           "When the claim size grows along with the pod template, it should update and keep the existing claim size",
+			desired:        statefulSet(newEtcdImage, claim("data", "16Gi")),
+			expectedResult: controllerutil.OperationResultUpdated,
+			expectedSizes:  map[string]string{"data": "8Gi"},
+		},
+		{
+			name:           "When the live object has no desired state hash, it should update and keep the existing claim size",
+			desired:        statefulSet(etcdImage, claim("data", "16Gi")),
+			withoutHash:    true,
+			expectedResult: controllerutil.OperationResultUpdated,
+			expectedSizes:  map[string]string{"data": "8Gi"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewClientBuilder().Build()
+			provider := &applyProvider{}
+			if _, err := provider.ApplyManifest(t.Context(), client, statefulSet(etcdImage, claim("data", "8Gi"))); err != nil {
+				t.Fatal(err)
+			}
+			if tc.withoutHash {
+				live := &appsv1.StatefulSet{}
+				if err := client.Get(t.Context(), crclient.ObjectKeyFromObject(tc.desired), live); err != nil {
+					t.Fatal(err)
+				}
+				live.Annotations = nil
+				if err := client.Update(t.Context(), live); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Apply twice: the first apply may update once, the second must be a no-op.
+			for attempt, expected := range []controllerutil.OperationResult{tc.expectedResult, controllerutil.OperationResultNone} {
+				result, err := provider.ApplyManifest(t.Context(), client, tc.desired.DeepCopy())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result != expected {
+					t.Errorf("apply %d: expected %q, got %q", attempt, expected, result)
+				}
+			}
+
+			live := &appsv1.StatefulSet{}
+			if err := client.Get(t.Context(), crclient.ObjectKeyFromObject(tc.desired), live); err != nil {
+				t.Fatal(err)
+			}
+			sizes := map[string]string{}
+			for _, c := range live.Spec.VolumeClaimTemplates {
+				sizes[c.Name] = c.Spec.Resources.Requests.Storage().String()
+			}
+			if !maps.Equal(sizes, tc.expectedSizes) {
+				t.Errorf("expected claim sizes %v, got %v", tc.expectedSizes, sizes)
+			}
+			if got, want := live.Spec.Template.Spec.Containers[0].Image, tc.desired.Spec.Template.Spec.Containers[0].Image; got != want {
+				t.Errorf("expected image %s, got %s", want, got)
+			}
+		})
+	}
+}
+
+func TestPreserveVolumeClaimResources(t *testing.T) {
+	statefulSet := func(name, size, storageClass string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: ptr.To(storageClass),
+				Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)}},
+			},
+		}}}}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		original     *appsv1.StatefulSet
+		expectedSize string
+	}{
+		{name: "When a claim template with the same name exists, it should keep its resources only", original: statefulSet("data", "8Gi", "gp2-csi"), expectedSize: "8Gi"},
+		{name: "When no claim template has the same name, it should keep the desired resources", original: statefulSet("other", "8Gi", "gp2-csi"), expectedSize: "16Gi"},
+		{name: "When the live object has no claim templates, it should keep the desired resources", original: &appsv1.StatefulSet{}, expectedSize: "16Gi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := statefulSet("data", "16Gi", "gp3-csi")
+			preserveVolumeClaimResources(tc.original, mutated)
+			claim := mutated.Spec.VolumeClaimTemplates[0]
+			if got := claim.Spec.Resources.Requests.Storage().String(); got != tc.expectedSize {
+				t.Errorf("expected size %s, got %s", tc.expectedSize, got)
+			}
+			if got := *claim.Spec.StorageClassName; got != "gp3-csi" {
+				t.Errorf("expected storageClassName to be untouched, got %s", got)
+			}
+		})
+	}
+
+	t.Run("When claim templates are in a different order, it should match them by name", func(t *testing.T) {
+		original := statefulSet("data", "8Gi", "gp2-csi")
+		original.Spec.VolumeClaimTemplates = append(original.Spec.VolumeClaimTemplates, statefulSet("other", "1Gi", "gp2-csi").Spec.VolumeClaimTemplates...)
+		mutated := statefulSet("other", "2Gi", "gp2-csi")
+		mutated.Spec.VolumeClaimTemplates = append(mutated.Spec.VolumeClaimTemplates, statefulSet("data", "16Gi", "gp2-csi").Spec.VolumeClaimTemplates...)
+
+		preserveVolumeClaimResources(original, mutated)
+
+		sizes := map[string]string{}
+		for _, c := range mutated.Spec.VolumeClaimTemplates {
+			sizes[c.Name] = c.Spec.Resources.Requests.Storage().String()
+		}
+		if expected := map[string]string{"data": "8Gi", "other": "1Gi"}; !maps.Equal(sizes, expected) {
+			t.Errorf("expected claim sizes %v, got %v", expected, sizes)
+		}
+	})
 }

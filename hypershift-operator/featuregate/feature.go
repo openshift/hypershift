@@ -103,6 +103,15 @@ const (
 	// alpha: v0.1.79
 	// beta: x.y.z
 	HostedClusterAutoscalerConfiguration featuregate.Feature = "HostedClusterAutoscalerConfiguration"
+
+	// EtcdVolumeExpansion lets the managed etcd persistent volume size of an existing
+	// HostedCluster be increased. When disabled the CRD rejects a size change. Should a
+	// larger size still reach the operator, the HostedControlPlane keeps the previous one.
+	// The CRD rule is switched off by EtcdVolumeSizeImmutable, an API-only inverse gate in
+	// api/hypershift/v1beta1/featuregates that must be disabled when this gate becomes default.
+	// owner: @TomerKarniol
+	// alpha: v0.1.90
+	EtcdVolumeExpansion featuregate.Feature = "EtcdVolumeExpansion"
 )
 
 // Initialize new features here
@@ -122,6 +131,7 @@ var (
 	ignitionPayloadSystemFeature                = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	configurablePKIFeature                      = featuregates.NewFeature(ConfigurablePKI, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	hostedClusterAutoscalerConfigurationFeature = featuregates.NewFeature(HostedClusterAutoscalerConfiguration, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	etcdVolumeExpansionFeature                  = featuregates.NewFeature(EtcdVolumeExpansion, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -139,6 +149,7 @@ func init() {
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
 	allFeatures.AddFeature(configurablePKIFeature)
 	allFeatures.AddFeature(hostedClusterAutoscalerConfigurationFeature)
+	allFeatures.AddFeature(etcdVolumeExpansionFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))

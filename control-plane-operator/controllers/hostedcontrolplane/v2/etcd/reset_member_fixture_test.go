@@ -16,10 +16,13 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/etcd/testdata/fake-etcdctl/mock"
+	"github.com/openshift/hypershift/support/api"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 const resetMemberNamespace = "test-ns"
@@ -42,7 +45,8 @@ func loadResetMemberScript(t *testing.T, shard bool) resetMemberScript {
 	sts, err := assets.LoadStatefulSetManifestTemplated(ComponentName, etcdTemplateData(name))
 	g.Expect(err).NotTo(HaveOccurred())
 	if shard {
-		cpContext := component.WorkloadContext{HCP: &hyperv1.HostedControlPlane{
+		// An EmptyDir shard reads its live StatefulSet to keep the current size.
+		cpContext := component.WorkloadContext{Context: t.Context(), Client: fake.NewClientBuilder().WithScheme(api.Scheme).Build(), HCP: &hyperv1.HostedControlPlane{
 			ObjectMeta: metav1.ObjectMeta{Namespace: resetMemberNamespace},
 			Spec: hyperv1.HostedControlPlaneSpec{
 				Networking: hyperv1.ClusterNetworking{ClusterNetwork: []hyperv1.ClusterNetworkEntry{

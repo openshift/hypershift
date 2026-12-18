@@ -14,8 +14,14 @@
     "status": {
         "featureGates": [
             {
-                "disabled": [],
+                "disabled": [
+                    {
+                        "name": "EtcdVolumeSizeImmutable"
+                    }],
                 "enabled": [
+                    {
+                        "name": "EtcdVolumeExpansion"
+                    },
                     {
                         "name": "ExternalOIDC"
                     },

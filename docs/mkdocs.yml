@@ -250,6 +250,7 @@ nav:
       - how-to/powervs/create-infra-separately.md
       - 'Global Pull Secret': how-to/powervs/global-pull-secret.md
       - how-to/powervs/prerequisites-and-env-guide.md
+  - 'Resize Etcd Volumes': how-to/etcd-volume-resize.md
   - how-to/resource-based-control-plane-autoscaling.md
   - how-to/restart-control-plane-components.md
   - how-to/troubleshooting-general.md

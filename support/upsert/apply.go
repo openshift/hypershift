@@ -128,6 +128,10 @@ func (p *applyProvider) update(ctx context.Context, c crclient.Client, obj crcli
 		if existingTyped.Spec.Selector != nil {
 			obj.(*appsv1.Deployment).Spec.Selector = existingTyped.Spec.Selector
 		}
+	case *appsv1.StatefulSet:
+		// volumeClaimTemplates are immutable. This happens before hashing so that a size
+		// change alone does not trigger an update.
+		preserveVolumeClaimResources(existingTyped, obj.(*appsv1.StatefulSet))
 	}
 
 	// Compute desired hash BEFORE preserveOriginalMetadata merges existing
@@ -258,6 +262,17 @@ func preserveOriginalMetadata(original, mutated crclient.Object) {
 	mutated.SetFinalizers(sets.List(finalizers))
 
 	mutated.SetResourceVersion(original.GetResourceVersion())
+}
+
+func preserveVolumeClaimResources(original, mutated *appsv1.StatefulSet) {
+	for i := range mutated.Spec.VolumeClaimTemplates {
+		claim := &mutated.Spec.VolumeClaimTemplates[i]
+		for _, existing := range original.Spec.VolumeClaimTemplates {
+			if existing.Name == claim.Name {
+				claim.Spec.Resources = *existing.Spec.Resources.DeepCopy()
+			}
+		}
+	}
 }
 
 func preserveServiceAccountPullSecrets(original, mutated *corev1.ServiceAccount) {

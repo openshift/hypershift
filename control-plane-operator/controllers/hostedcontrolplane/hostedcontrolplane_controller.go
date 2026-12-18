@@ -796,7 +796,13 @@ func (r *HostedControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	if err := r.reconcileEtcdStatus(ctx, hostedControlPlane); err != nil {
+		r.markEtcdVolumeSizeUnknown(ctx, hostedControlPlane)
 		return ctrl.Result{}, err
+	}
+	// Not fatal: a volume resize must not block the status update or the rest of the reconcile.
+	// The periodic requeue retries and tracks progress.
+	if err := r.reconcileEtcdVolumeSize(ctx, hostedControlPlane); err != nil {
+		r.Log.Error(err, "failed to reconcile etcd volume size")
 	}
 
 	switch hostedControlPlane.Spec.Platform.Type {
