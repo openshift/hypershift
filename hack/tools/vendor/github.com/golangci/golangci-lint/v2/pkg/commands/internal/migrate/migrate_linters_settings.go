@@ -268,7 +268,7 @@ func toForbidigoSettings(old versionone.ForbidigoSettings) versiontwo.ForbidigoS
 			}
 
 			settings.Forbid = append(settings.Forbid, versiontwo.ForbidigoPattern{
-				Pattern: new(string(buffer)),
+				Pattern: ptr.Pointer(string(buffer)),
 			})
 
 			continue

@@ -30989,11 +30989,11 @@ places the cli tool within the /usr/local/bin directory.
 
     The command below is the same if you use docker. The container image tag
     matches the Go version required by the repository's `go.mod` at the time of
-    writing; replace `1.27.5` if the required version has changed.
+    writing; replace `1.26.3` if the required version has changed.
 
 ```shell
 podman run --rm --privileged -it -v \
-$PWD:/output docker.io/library/golang:1.27.5 /bin/bash -c \
+$PWD:/output docker.io/library/golang:1.26.3 /bin/bash -c \
 'git clone https://github.com/openshift/hypershift.git && \
 cd hypershift/ && \
 make hypershift product-cli && \
@@ -49554,10 +49554,6 @@ other than the one specified in ResourceGroupName, but it must exist under the s
 SubscriptionID.</p>
 <p>In ARO HCP, this will be the ID of the customer provided VNET.</p>
 <p>Example: /subscriptions/<subscriptionID>/resourceGroups/<resourceGroupName>/providers/Microsoft.Network/virtualNetworks/<vnetName></p>
-<p>The length limit accounts for 76 fixed ARM path characters, 38 for a braced subscription UUID,
-90 for the resource group name, and 64 for the virtual network name.
-See <a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork">https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork</a>.
-The API enforces the length of this ID without validating its format.</p>
 </td>
 </tr>
 <tr>
@@ -49601,10 +49597,6 @@ string
 <p>securityGroupID is the ID of an existing security group on the SubnetID. This field is provided as part of the
 configuration for the Azure cloud provider, aka Azure cloud controller manager (CCM). This security group is
 expected to exist under the same subscription as SubscriptionID.</p>
-<p>The length limit accounts for 82 fixed ARM path characters, 38 for a braced subscription UUID,
-90 for the resource group name, and 80 for the network security group name.
-See <a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork">https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork</a>.
-The API enforces the length of this ID without validating its format.</p>
 </td>
 </tr>
 <tr>

@@ -121,28 +121,14 @@ func (i InspectionInstance) Print(w io.Writer, replacer *strings.Replacer) (int,
 	return fmt.Fprintf(w, "##teamcity[inspection typeId='%s' message='%s' file='%s' line='%d' SEVERITY='%s']\n",
 		cutVal(i.typeID, smallLimit),
 		cutVal(replacer.Replace(i.message), largeLimit),
-		cutVal(replacer.Replace(i.file), largeLimit),
+		cutVal(i.file, largeLimit),
 		i.line, i.severity)
 }
 
 func cutVal(s string, limit int) string {
-	if limit <= 0 {
-		return ""
-	}
-
 	runes := []rune(s)
-	if len(runes) <= limit {
-		return s
+	if len(runes) > limit {
+		return string(runes[:limit])
 	}
-
-	var count int
-	for i := limit - 1; i >= 0 && runes[i] == '|'; i-- {
-		count++
-	}
-
-	if count%2 == 1 {
-		limit--
-	}
-
-	return string(runes[:limit])
+	return s
 }

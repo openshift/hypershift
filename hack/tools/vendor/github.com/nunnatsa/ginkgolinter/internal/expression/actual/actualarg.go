@@ -32,7 +32,6 @@ const (
 	TBParamArgType
 	MultiRetsArgType
 	ErrorMethodArgType
-	ErrorMethodNoErrArgType
 
 	ErrorTypeArgType
 
@@ -52,10 +51,10 @@ func getActualArgPayload(actualExprClone *ast.CallExpr, pass *analysis.Pass, inf
 
 	var arg ArgPayload
 
-	if value.IsExprError(pass, origArgExpr, info.HasErrorMethod) {
-		arg = newErrPayload(origArgExpr, argExprClone, pass, info.HasErrorMethod)
-	} else if info.HasErrorMethod {
-		arg = &ErrorMethodNoErrPayload{}
+	if info.HasErrorMethod {
+		arg = &ErrorMethodPayload{}
+	} else if value.IsExprError(pass, origArgExpr) {
+		arg = newErrPayload(origArgExpr, argExprClone, pass)
 	} else {
 		switch expr := origArgExpr.(type) {
 		case *ast.CallExpr:
@@ -180,17 +179,9 @@ type ErrPayload struct {
 	value.Valuer
 }
 
-func newErrPayload(orig, clone ast.Expr, pass *analysis.Pass, withErrorMethod bool) ArgPayload {
-	v := value.GetValuerWithError(orig, clone, pass, withErrorMethod)
-
-	if withErrorMethod {
-		return &ErrorMethodPayload{
-			Valuer: v,
-		}
-	}
-
+func newErrPayload(orig, clone ast.Expr, pass *analysis.Pass) *ErrPayload {
 	return &ErrPayload{
-		Valuer: v,
+		Valuer: value.GetValuer(orig, clone, pass),
 	}
 }
 
@@ -198,18 +189,10 @@ func (*ErrPayload) ArgType() ArgType {
 	return ErrActualArgType | ErrorTypeArgType
 }
 
-type ErrorMethodNoErrPayload struct{}
-
-func (ErrorMethodNoErrPayload) ArgType() ArgType {
-	return ErrorMethodNoErrArgType
-}
-
-type ErrorMethodPayload struct {
-	value.Valuer
-}
+type ErrorMethodPayload struct{}
 
 func (ErrorMethodPayload) ArgType() ArgType {
-	return ErrorMethodArgType | ErrActualArgType | ErrorTypeArgType
+	return ErrorMethodArgType | ErrorTypeArgType
 }
 
 func parseBinaryExpr(origActualExpr, argExprClone *ast.BinaryExpr, pass *analysis.Pass) ArgPayload {

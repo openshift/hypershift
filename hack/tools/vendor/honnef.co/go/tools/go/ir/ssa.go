@@ -5,7 +5,7 @@
 package ir
 
 // This package defines a high-level intermediate representation for
-// Go programs using static single-assignment (SSA) form.
+// Go programs using static single-information (SSI) form.
 
 import (
 	"fmt"
@@ -13,16 +13,10 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
-	"iter"
 	"math/big"
-	"reflect"
-	"slices"
-	"strings"
 	"sync"
-	"unsafe"
 
 	"honnef.co/go/tools/go/types/typeutil"
-	"honnef.co/go/tools/internal/xtools-internal/typeparams"
 )
 
 const (
@@ -36,31 +30,18 @@ type ID int
 // A Program is a partial or complete Go program converted to IR form.
 type Program struct {
 	Fset       *token.FileSet              // position information for the files of this Program
+	PrintFunc  string                      // create ir.html for function specified in PrintFunc
 	imported   map[string]*Package         // all importable Packages, keyed by import path
-	packages   map[*types.Package]*Package // all created Packages
+	packages   map[*types.Package]*Package // all loaded Packages, keyed by object
 	mode       BuilderMode                 // set of mode bits for IR construction
 	MethodSets typeutil.MethodSetCache     // cache of type-checker's method-sets
 
-	canon *canonizer     // type canonicalization map
-	ctxt  *types.Context // cache for type checking instantiations
+	methodsMu    sync.Mutex               // guards the following maps:
+	methodSets   typeutil.Map[*methodSet] // maps type to its concrete methodSet
+	runtimeTypes typeutil.Map[bool]       // types for which rtypes are needed
+	canon        typeutil.Map[types.Type] // type canonicalization map
 
-	methodsMu  sync.Mutex
-	methodSets typeutil.Map[*methodSet] // maps type to its concrete *methodSet
-
-	// memoization of whether a type refers to type parameters
-	hasParamsMu sync.Mutex
-	hasParams   typeparams.Free
-
-	// set of concrete types used as MakeInterface operands
-	makeInterfaceTypesMu sync.Mutex
-	makeInterfaceTypes   map[types.Type]unit // (may contain redundant identical types)
-
-	// objectMethods is a memoization of objectMethod
-	// to avoid creation of duplicate methods from type information.
-	objectMethodsMu sync.Mutex
-	objectMethods   map[*types.Func]*Function
-
-	noReturn func(*types.Func) bool // (optional) predicate that decides whether a given call cannot return
+	noReturn func(*types.Func) bool
 }
 
 // A Package is a single analyzed Go package containing Members for
@@ -72,14 +53,14 @@ type Program struct {
 // initializer) and "init#%d", the nth declared init function,
 // and unspecified other things too.
 type Package struct {
-	Prog      *Program                // the owning program
-	Pkg       *types.Package          // the corresponding go/types.Package
-	Members   map[string]Member       // all package members keyed by name (incl. init and init#%d)
-	Functions []*Function             // all functions, excluding anonymous ones
-	values    map[types.Object]Member // mapping of package objects to members (incl. methods). Contains *NamedConst, *Global, *Function (values but not types)
-	init      *Function               // Func("init"); the package's init function
-	debug     bool                    // include full debug info in this package
-	syntax    bool                    // package was loaded from syntax
+	Prog      *Program               // the owning program
+	Pkg       *types.Package         // the corresponding go/types.Package
+	Members   map[string]Member      // all package members keyed by name (incl. init and init#%d)
+	Functions []*Function            // all functions, excluding anonymous ones
+	values    map[types.Object]Value // package members (incl. types and methods), keyed by object
+	init      *Function              // Func("init"); the package's init function
+	debug     bool                   // include full debug info in this package
+	printFunc string                 // which function to print in HTML form
 
 	// The following fields are set transiently, then cleared
 	// after building.
@@ -87,7 +68,6 @@ type Package struct {
 	ninit       int32               // number of init functions
 	info        *types.Info         // package type information
 	files       []*ast.File         // package ASTs
-	created     []*Function         // members created as a result of building this package (includes declared functions, wrappers)
 	initVersion map[ast.Expr]string // goversion to use for each global var init expr
 }
 
@@ -126,6 +106,8 @@ type NamedConst struct {
 
 // A Value is an IR value that can be referenced by an instruction.
 type Value interface {
+	setID(ID)
+
 	// Name returns the name of this value, and determines how
 	// this Value appears when used as an operand of an
 	// Instruction.
@@ -139,6 +121,17 @@ type Value interface {
 	// The name of an IR Value is not semantically significant,
 	// and may not even be unique within a function.
 	Name() string
+
+	// ID returns the ID of this value. IDs are unique within a single
+	// function and are densely numbered, but may contain gaps.
+	// Values and other Instructions share the same ID space.
+	// Globally, values are identified by their addresses. However,
+	// IDs exist to facilitate efficient storage of mappings between
+	// values and data when analysing functions.
+	//
+	// NB: IDs are allocated late in the IR construction process and
+	// are not available to early stages of said process.
+	ID() ID
 
 	// If this value is an Instruction, String returns its
 	// disassembled form; otherwise it returns unspecified
@@ -200,15 +193,15 @@ type Instruction interface {
 	// String returns the disassembled form of this value.
 	//
 	// Examples of Instructions that are Values:
-	//       "x + y"     (BinOp)
-	//       "len([])"   (Call)
+	//       "BinOp <int> {+} t1 t2"  (BinOp)
+	//       "Call <int> len t1"      (Call)
 	// Note that the name of the Value is not printed.
 	//
 	// Examples of Instructions that are not Values:
-	//       "return x"  (Return)
-	//       "*y = x"    (Store)
+	//       "Return t1"              (Return)
+	//       "Store {int} t2 t1"      (Store)
 	//
-	// (The separation Value.Name() from Value.String() is useful
+	// (The separation of Value.Name() from Value.String() is useful
 	// for some analyses which distinguish the operation from the
 	// value it defines, e.g., 'y = local int' is both an allocation
 	// of memory 'local int' and a definition of a pointer y.)
@@ -277,7 +270,10 @@ type Instruction interface {
 // use the more specific and informative Value or Instruction
 // interfaces where appropriate.
 type Node interface {
+	setID(ID)
+
 	// Common methods:
+	ID() ID
 	String() string
 	Source() ast.Node
 	Pos() token.Pos
@@ -286,6 +282,39 @@ type Node interface {
 	// Partial methods:
 	Operands(rands []*Value) []*Value // nil for non-Instructions
 	Referrers() *[]Instruction        // nil for non-Values
+}
+
+type Synthetic int
+
+const (
+	SyntheticLoadedFromExportData Synthetic = iota + 1
+	SyntheticPackageInitializer
+	SyntheticThunk
+	SyntheticWrapper
+	SyntheticBound
+	SyntheticGeneric
+	SyntheticRangeOverFuncYield
+)
+
+func (syn Synthetic) String() string {
+	switch syn {
+	case SyntheticLoadedFromExportData:
+		return "loaded from export data"
+	case SyntheticPackageInitializer:
+		return "package initializer"
+	case SyntheticThunk:
+		return "thunk"
+	case SyntheticWrapper:
+		return "wrapper"
+	case SyntheticBound:
+		return "bound"
+	case SyntheticGeneric:
+		return "generic"
+	case SyntheticRangeOverFuncYield:
+		return "range-over-func yield"
+	default:
+		return fmt.Sprintf("Synthetic(%d)", syn)
+	}
 }
 
 // Function represents the parameters, results, and code of a function
@@ -302,11 +331,6 @@ type Node interface {
 // the disassembly.
 // To iterate over the blocks in dominance order, use DomPreorder().
 //
-// Recover is an optional second entry point to which control resumes
-// after a recovered panic.  The Recover block may contain only a return
-// statement, preceded by a load of the function's named return
-// parameters, if any.
-//
 // A nested function (Parent()!=nil) that refers to one or more
 // lexically enclosing local variables ("free variables") has FreeVars.
 // Such functions cannot be called directly but require a
@@ -322,7 +346,7 @@ type Node interface {
 //
 // Pos() returns the declaring ast.FuncLit.Type.Func or the position
 // of the ast.FuncDecl.Name, if the function was explicit in the
-// source. Synthetic wrappers, for which Synthetic != "", may share
+// source.  Synthetic wrappers, for which Synthetic != "", may share
 // the same position as the function they wrap.
 // Syntax.Pos() always returns the position of the declaring "func" token.
 //
@@ -330,7 +354,6 @@ type Node interface {
 // the loop body is transformed into a synthetic anonymous function
 // that is passed as the yield argument in a call to the iterator.
 // In that case, Function.Source() is the ast.RangeStmt.
-// and Function.Syntax is the ast.RangeStmt.
 //
 // Synthetic functions, for which Synthetic != "", are functions
 // that do not appear in the source AST. These include:
@@ -338,47 +361,23 @@ type Node interface {
 //   - thunks,
 //   - bound functions,
 //   - empty functions built from loaded type information,
-//   - yield functions created from range-over-func loops,
-//   - package init functions, and
-//   - instantiations of generic functions.
-//
-// Synthetic wrapper functions may share the same position
-// as the function they wrap.
+//   - yield functions created from range-over-func loops, and
+//   - package init functions.
 //
 // Type() returns the function's Signature.
-//
-// A generic function is a function or method that has uninstantiated type
-// parameters (TypeParams() != nil). Consider a hypothetical generic
-// method, (*Map[K,V]).Get. It may be instantiated with all
-// non-parameterized types as (*Map[string,int]).Get or with
-// parameterized types as (*Map[string,U]).Get, where U is a type parameter.
-// In both instantiations, Origin() refers to the instantiated generic
-// method, (*Map[K,V]).Get, TypeParams() refers to the parameters [K,V] of
-// the generic method. TypeArgs() refers to [string,U] or [string,int],
-// respectively, and is nil in the generic method.
 type Function struct {
+	node
+
 	name      string
-	object    *types.Func // symbol for declared function (nil for FuncLit or synthetic init)
-	method    *selection  // info about provenance of synthetic methods; thunk => non-nil
+	object    *types.Func      // symbol for declared function (nil for FuncLit or synthetic init)
+	method    *types.Selection // info about provenance of synthetic methods
 	Signature *types.Signature
-	pos       token.Pos
-	syntax    ast.Node
+	generics  instanceWrapperMap
 
-	// source information
-	Synthetic string      // provenance of synthetic function; "" for true source functions
-	info      *types.Info // type annotations (if syntax != nil)
-	goversion string      // Go version of syntax (NB: init is special)
-
-	parent *Function // enclosing function if anon; nil if global
-	Pkg    *Package  // enclosing package; nil for shared funcs (wrappers and error.Error)
-	Prog   *Program  // enclosing program
-
-	exprToValue map[ast.Expr]struct {
-		v      Value
-		isAddr bool
-	}
-
-	buildshared *task // wait for a shared function to be done building (may be nil if <=1 builder ever needs to wait)
+	Synthetic Synthetic // provenance of synthetic function; 0 for true source functions
+	parent    *Function // enclosing function if anon; nil if global
+	Pkg       *Package  // enclosing package; nil for shared funcs (wrappers and error.Error)
+	Prog      *Program  // enclosing program
 
 	// These fields are populated only when the function body is built:
 
@@ -386,37 +385,123 @@ type Function struct {
 	FreeVars  []*FreeVar    // free variables whose values must be supplied by closure
 	Locals    []*Alloc      // frame-allocated variables of this function
 	Blocks    []*BasicBlock // basic blocks of the function; nil => external
-	Recover   *BasicBlock   // optional; control transfers here after recovered panic
+	Exit      *BasicBlock   // The function's exit block
 	AnonFuncs []*Function   // anonymous functions (from FuncLit, RangeStmt) directly beneath this one
 	referrers []Instruction // referring instructions (iff Parent() != nil)
-	anonIdx   int32         // position of a nested function in parent's AnonFuncs. fn.Parent()!=nil => fn.Parent().AnonFunc[fn.anonIdx] == fn.
 
-	SCCs []*SCC // SCC DAG in reverse topological order
+	goversion string // Go version of syntax (NB: init is special)
 
-	recvtypeparams *types.TypeParamList // receiver type parameters of this function. recvtypeparams.Len() > 0 => method on generic or instance of generic type
-	recvtypeargs   []types.Type         // type arguments that instantiated recvtypeparams. len(recvtypeargs) > 0 => method on instance of generic type
-	typeparams     *types.TypeParamList // type parameters of this function. typeparams.Len() > 0 => generic or instance of generic function or method
-	typeargs       []types.Type         // type arguments that instantiated typeparams. len(typeargs) > 0 => instance of generic function or method
-	topLevelOrigin *Function            // the origin function if this is an instance of a source function. nil if Parent()!=nil.
-	generic        *generic             // instances of this function, if generic
+	// uniq is not stored in functionBody because we need it after function building finishes
+	uniq int64 // source of unique ints within the source tree while building
 
-	// The following fields are cleared after building.
-	build            buildFunc                // algorithm to build function body (nil => built)
-	currentBlock     *BasicBlock              // where to emit code
-	vars             map[*types.Var]Value     // addresses of local variables
-	results          []*Alloc                 // result allocations of the current function
-	returnVars       []*types.Var             // variables for a return statement. Either results or for range-over-func a parent's results
-	targets          *targets                 // linked stack of branch targets
-	lblocks          map[*types.Label]*lblock // labelled blocks
-	subst            *subster                 // type parameter substitutions (if non-nil)
-	jump             *types.Var               // synthetic variable for the yield state (non-nil => range-over-func)
-	deferstack       *types.Var               // synthetic variable holding enclosing ssa:deferstack()
-	source           *Function                // nearest enclosing source function
-	exits            []*exit                  // exits of the function that need to be resolved
-	uniq             int64                    // source of unique ints within the source tree while building
-	liftableBlockMap BlockMap[liftableBlockDesc]
+	*functionBody
+}
 
-	blocksets [4]BlockSet
+type instanceWrapperMap struct {
+	h       typeutil.Hasher
+	entries map[uint32][]struct {
+		key *types.TypeList
+		val *Function
+	}
+	len int
+}
+
+func typeListIdentical(l1, l2 *types.TypeList) bool {
+	if l1.Len() != l2.Len() {
+		return false
+	}
+	for i := 0; i < l1.Len(); i++ {
+		t1 := l1.At(i)
+		t2 := l2.At(i)
+		if !types.Identical(t1, t2) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *instanceWrapperMap) At(key *types.TypeList) *Function {
+	if m.entries == nil {
+		m.entries = make(map[uint32][]struct {
+			key *types.TypeList
+			val *Function
+		})
+		m.h = typeutil.MakeHasher()
+	}
+
+	var hash uint32
+	for t := range key.Types() {
+		hash += m.h.Hash(t)
+	}
+
+	for _, e := range m.entries[hash] {
+		if typeListIdentical(e.key, key) {
+			return e.val
+		}
+	}
+	return nil
+}
+
+func (m *instanceWrapperMap) Set(key *types.TypeList, val *Function) {
+	if m.entries == nil {
+		m.entries = make(map[uint32][]struct {
+			key *types.TypeList
+			val *Function
+		})
+		m.h = typeutil.MakeHasher()
+	}
+
+	var hash uint32
+	for t := range key.Types() {
+		hash += m.h.Hash(t)
+	}
+	for i, e := range m.entries[hash] {
+		if typeListIdentical(e.key, key) {
+			m.entries[hash][i].val = val
+			return
+		}
+	}
+	m.entries[hash] = append(m.entries[hash], struct {
+		key *types.TypeList
+		val *Function
+	}{key, val})
+	m.len++
+}
+
+func (m *instanceWrapperMap) Len() int {
+	return m.len
+}
+
+type constValue struct {
+	c   Constant
+	idx int
+}
+
+type functionBody struct {
+	// The following fields are set transiently during building,
+	// then cleared.
+	currentBlock *BasicBlock              // where to emit code
+	vars         map[*types.Var]Value     // addresses of local variables
+	results      []*Alloc                 // result allocations of the current function
+	returnVars   []*types.Var             // variables for a return statement. Either results or for range-over-func a parent's results
+	targets      *targets                 // linked stack of branch targets
+	lblocks      map[*types.Label]*lblock // labelled blocks
+	jump         *types.Var               // synthetic variable for the yield state (non-nil => range-over-func)
+	deferstack   *types.Var               // synthetic variable holding enclosing ssa:deferstack()
+	sourceFn     *Function                // nearest enclosing source function
+	exits        []*exit                  // exits of the function that need to be resolved
+
+	consts          map[constKey]constValue
+	aggregateConsts typeutil.Map[[]*AggregateConst]
+
+	wr        *HTMLWriter
+	fakeExits BlockSet
+	blocksets [5]BlockSet
+	hasDefer  bool
+
+	// a contiguous block of instructions that will be used by blocks,
+	// to avoid making multiple allocations.
+	scratchInstructions []Instruction
 }
 
 // BasicBlock represents an IR basic block.
@@ -444,18 +529,12 @@ type BasicBlock struct {
 	parent       *Function      // parent function
 	Instrs       []Instruction  // instructions in order
 	Preds, Succs []*BasicBlock  // predecessors and successors
-	SCC          *SCC           // strongly connected component
 	succs2       [2]*BasicBlock // initial space for Succs
 	dom          domInfo        // dominator tree info
-	gaps         int            // number of nil Instrs (transient)
-	rundefers    int            // number of rundefers (transient)
-}
-
-type SCC struct {
-	Index        int
-	Blocks       []*BasicBlock
-	Preds, Succs []*SCC
-	reachable    big.Int
+	pdom         domInfo        // post-dominator tree info
+	post         int
+	gaps         int // number of nil Instrs (transient)
+	rundefers    int // number of rundefers (transient)
 }
 
 // Pure values ----------------------------------------
@@ -489,46 +568,42 @@ type FreeVar struct {
 
 // A Parameter represents an input parameter of a function.
 type Parameter struct {
-	node
+	register
 
-	name      string
-	object    *types.Var // non-nil
-	typ       types.Type
-	parent    *Function
-	referrers []Instruction
+	name   string
+	object *types.Var // non-nil
 }
 
-// A Const represents a value known at build time.
+// A Const represents the value of a constant expression.
 //
-// Consts include true constants of boolean, numeric, and string types, as
-// defined by the Go spec; these are represented by a non-nil Value field.
+// The underlying type of a constant may be any boolean, numeric, or
+// string type.  In addition, a Const may represent the nil value of
+// any reference type---interface, map, channel, pointer, slice, or
+// function---but not "untyped nil".
 //
-// Consts also include the "zero" value of any type, of which the nil values
-// of various pointer-like types are a special case; these are represented
-// by a nil Value field.
+// All source-level constant expressions are represented by a Const
+// of the same type and value.
+//
+// Value holds the exact value of the constant, independent of its
+// Type(), using the same representation as package go/constant uses for
+// constants, or nil for a typed nil value.
+//
+// Pos() returns token.NoPos.
 //
 // Example printed form:
 //
-//	42:int
-//	"hello":untyped string
-//	3+4i:MyComplex
-//	nil:*int
-//	nil:[]string
-//	[3]int{}:[3]int
-//	struct{x string}{}:struct{x string}
-//	0:interface{int|int64}
-//	nil:interface{bool|int} // no go/constant representation
+//	Const <int> {42}
+//	Const <untyped string> {"test"}
+//	Const <MyComplex> {(3 + 4i)}
 type Const struct {
-	node
+	register
 
-	typ   types.Type
 	Value constant.Value
 }
 
 type AggregateConst struct {
-	node
+	register
 
-	typ    types.Type
 	Values []Value
 }
 
@@ -538,20 +613,33 @@ type CompositeValue struct {
 	// Bitmap records which elements were explicitly provided. For example, [4]byte{2: x} would have a bitmap of 0010.
 	Bitmap big.Int
 	// The number of bits set in Bitmap
-	// TODO(dh): remove NumSet. we can just query the bitmap.
 	NumSet int
 	// Dense list of values in the composite literal. Omitted elements are filled in with zero values.
 	Values []Value
 }
 
+// TODO add the element's zero constant to ArrayConst
+type ArrayConst struct {
+	register
+}
+
+type GenericConst struct {
+	register
+}
+
 type Constant interface {
+	Instruction
 	Value
 	aConstant()
 	RelString(*types.Package) string
+	equal(Constant) bool
+	setType(types.Type)
 }
 
 func (*Const) aConstant()          {}
 func (*AggregateConst) aConstant() {}
+func (*ArrayConst) aConstant()     {}
+func (*GenericConst) aConstant()   {}
 
 // A Global is a named Value holding the address of a package-level
 // variable.
@@ -624,17 +712,60 @@ type Builtin struct {
 //
 // Example printed form:
 //
-//	t0 = local int
-//	t1 = new int
+//	t1 = StackAlloc <*int>
+//	t2 = HeapAlloc <*int> (new)
 type Alloc struct {
 	register
 	Heap  bool
 	index int // dense numbering; for lifting
 }
 
+var _ Instruction = (*Sigma)(nil)
+var _ Value = (*Sigma)(nil)
+
+// The Sigma instruction represents an SSI σ-node, which splits values
+// at branches in the control flow.
+//
+// Conceptually, σ-nodes exist at the end of blocks that branch and
+// constitute parallel assignments to one value per destination block.
+// However, such a representation would be awkward to work with, so
+// instead we place σ-nodes at the beginning of branch targets. The
+// From field denotes to which incoming edge the node applies.
+//
+// Within a block, all σ-nodes must appear before all non-σ nodes.
+//
+// Example printed form:
+//
+//	t2 = Sigma <int> [#0] t1 (x)
+type Sigma struct {
+	register
+	From *BasicBlock
+	X    Value
+
+	live bool // used during lifting
+}
+
+type CopyInfo uint64
+
+const (
+	CopyInfoUnspecified CopyInfo = 0
+	CopyInfoNotNil      CopyInfo = 1 << iota
+	CopyInfoNotZeroLength
+	CopyInfoNotNegative
+	CopyInfoSingleConcreteType
+	CopyInfoClosed
+)
+
+type Copy struct {
+	register
+	X    Value
+	Why  Instruction
+	Info CopyInfo
+}
+
 // The Phi instruction represents an SSA φ-node, which combines values
 // that differ across incoming control-flow edges and yields a new
-// value.  Within a block, all φ-nodes must appear before all non-φ
+// value.  Within a block, all φ-nodes must appear before all non-φ, non-σ
 // nodes.
 //
 // Pos() returns the position of the && or || for short-circuit
@@ -643,7 +774,7 @@ type Alloc struct {
 //
 // Example printed form:
 //
-//	t2 = phi [0: t0, 1: t1]
+//	t3 = Phi <int> 2:t1 4:t2 (x)
 type Phi struct {
 	register
 	Edges []Value // Edges[i] is value for Block().Preds[i]
@@ -663,9 +794,9 @@ type Phi struct {
 //
 // Example printed form:
 //
-//	t2 = println(t0, t1)
-//	t4 = t3()
-//	t7 = invoke t5.Println(...t6)
+//	t3 = Call <()> println t1 t2
+//	t4 = Call <()> foo$1
+//	t6 = Invoke <string> t5.String
 type Call struct {
 	register
 	Call CallCommon
@@ -677,7 +808,7 @@ type Call struct {
 //
 // Example printed form:
 //
-//	t1 = t0 + 1:int
+//	t3 = BinOp <int> {+} t2 t1
 type BinOp struct {
 	register
 	// One of:
@@ -695,7 +826,7 @@ type BinOp struct {
 //
 // Example printed form:
 //
-//	t0 = ^x
+//	t2 = UnOp <int> {^} t1
 type UnOp struct {
 	register
 	Op token.Token // One of: NOT SUB XOR ! - ^
@@ -725,23 +856,15 @@ type Load struct {
 //   - between (possibly named) pointers to identical base types.
 //   - from a bidirectional channel to a read- or write-channel,
 //     optionally adding/removing a name.
-//   - between a type (t) and an instance of the type (tσ), i.e.
-//     Type() == σ(X.Type()) (or X.Type()== σ(Type())) where
-//     σ is the type substitution of Parent().TypeParams by
-//     Parent().TypeArgs.
 //
 // This operation cannot fail dynamically.
-//
-// Type changes may to be to or from a type parameter (or both). All
-// types in the type set of X.Type() have a value-preserving type
-// change to all types in the type set of Type().
 //
 // Pos() returns the ast.CallExpr.Lparen, if the instruction arose
 // from an explicit conversion in the source.
 //
 // Example printed form:
 //
-//	t1 = changetype *int <- IntPtr (t0)
+//	t2 = ChangeType <*T> t1
 type ChangeType struct {
 	register
 	X Value
@@ -761,10 +884,6 @@ type ChangeType struct {
 //
 // A conversion may imply a type name change also.
 //
-// Conversions may to be to or from a type parameter. All types in
-// the type set of X.Type() can be converted to all types in the type
-// set of Type().
-//
 // This operation cannot fail dynamically.
 //
 // Conversions of untyped string/number/bool constants to a specific
@@ -775,7 +894,7 @@ type ChangeType struct {
 //
 // Example printed form:
 //
-//	t1 = convert []byte <- string (t0)
+//	t2 = Convert <[]byte> t1
 type Convert struct {
 	register
 	X Value
@@ -796,8 +915,9 @@ type Convert struct {
 //	t1 = multiconvert D <- S (t0) [*[2]rune <- []rune | string <- []rune]
 type MultiConvert struct {
 	register
-	X        Value
-	from, to types.Type
+	X    Value
+	from typeutil.TypeSet
+	to   typeutil.TypeSet
 }
 
 // ChangeInterface constructs a value of one interface type from a
@@ -811,7 +931,7 @@ type MultiConvert struct {
 //
 // Example printed form:
 //
-//	t1 = change interface interface{} <- I (t0)
+//	t2 = ChangeInterface <I1> t1
 type ChangeInterface struct {
 	register
 	X Value
@@ -823,17 +943,9 @@ type ChangeInterface struct {
 // Pos() returns the ast.CallExpr.Lparen, if the instruction arose
 // from an explicit conversion in the source.
 //
-// Conversion may to be to or from a type parameter. All types in
-// the type set of X.Type() must be a slice types that can be converted to
-// all types in the type set of Type() which must all be pointer to array
-// types.
-//
-// This operation can fail dynamically if the length of the slice is less
-// than the length of the array.
-//
 // Example printed form:
 //
-//	t1 = slice to array pointer *[4]byte <- []byte (t0)
+//	t2 = SliceToArrayPointer <*[4]byte> t1
 type SliceToArrayPointer struct {
 	register
 	X Value
@@ -868,8 +980,7 @@ type SliceToArray struct {
 //
 // Example printed form:
 //
-//	t1 = make interface{} <- int (42:int)
-//	t1 = make Stringer <- t0
+//	t2 = MakeInterface <interface{}> t1
 type MakeInterface struct {
 	register
 	X Value
@@ -885,8 +996,8 @@ type MakeInterface struct {
 //
 // Example printed form:
 //
-//	t0 = make closure anon@1.2 [x y z]
-//	t1 = make closure bound$(main.I).add [i]
+//	t1 = MakeClosure <func()> foo$1 t1 t2
+//	t5 = MakeClosure <func(int)> (T).foo$bound t4
 type MakeClosure struct {
 	register
 	Fn       Value   // always a *Function
@@ -903,8 +1014,8 @@ type MakeClosure struct {
 //
 // Example printed form:
 //
-//	t1 = make map[string]int t0
-//	t1 = make StringIntMap t0
+//	t1 = MakeMap <map[string]int>
+//	t2 = MakeMap <StringIntMap> t1
 type MakeMap struct {
 	register
 	Reserve Value // initial space reservation; nil => default
@@ -920,8 +1031,8 @@ type MakeMap struct {
 //
 // Example printed form:
 //
-//	t1 = make chan int t0
-//	t1 = make IntChan t0
+//	t3 = MakeChan <chan int> t1
+//	t4 = MakeChan <chan IntChan> t2
 type MakeChan struct {
 	register
 	Size Value // int; size of buffer; zero => synchronous.
@@ -942,8 +1053,8 @@ type MakeChan struct {
 //
 // Example printed form:
 //
-//	t2 = make []string t1 t0
-//	t2 = make StringSlice t1 t0
+//	t3 = MakeSlice <[]string> t1 t2
+//	t4 = MakeSlice <StringSlice> t1 t2
 type MakeSlice struct {
 	register
 	Len Value
@@ -965,7 +1076,7 @@ type MakeSlice struct {
 //
 // Example printed form:
 //
-//	t2 = slice t0[t1:]
+//	t4 = Slice <[]int> t3 t2 t1 <nil>
 type Slice struct {
 	register
 	X              Value // slice, string, or *array
@@ -983,18 +1094,15 @@ type Slice struct {
 // Type() returns a (possibly named) *types.Pointer.
 //
 // Pos() returns the position of the ast.SelectorExpr.Sel for the
-// field, if explicit in the source. For implicit selections, returns
-// the position of the inducing explicit selection. If produced for a
-// struct literal S{f: e}, it returns the position of the colon; for
-// S{e} it returns the start of expression e.
+// field, if explicit in the source.
 //
 // Example printed form:
 //
-//	t1 = &t0.name [#1]
+//	t2 = FieldAddr <*int> [0] (X) t1
 type FieldAddr struct {
 	register
 	X     Value // *struct
-	Field int   // index into CoreType(CoreType(X.Type()).(*types.Pointer).Elem()).(*types.Struct).Fields
+	Field int   // field is X.Type().Underlying().(*types.Pointer).Elem().Underlying().(*types.Struct).Field(Field)
 }
 
 // The Field instruction yields the Field of struct X.
@@ -1004,23 +1112,22 @@ type FieldAddr struct {
 // package-local identifiers and permit compact representations.
 //
 // Pos() returns the position of the ast.SelectorExpr.Sel for the
-// field, if explicit in the source. For implicit selections, returns
-// the position of the inducing explicit selection.
+// field, if explicit in the source.
 //
 // Example printed form:
 //
-//	t1 = t0.name [#1]
+//	t2 = FieldAddr <int> [0] (X) t1
 type Field struct {
 	register
 	X     Value // struct
-	Field int   // index into CoreType(X.Type()).(*types.Struct).Fields
+	Field int   // index into X.Type().(*types.Struct).Fields
 }
 
 // The IndexAddr instruction yields the address of the element at
 // index Index of collection X.  Index is an integer expression.
 //
-// The elements of maps and strings are not addressable; use Lookup (map),
-// Index (string), or MapUpdate instead.
+// The elements of maps and strings are not addressable; use StringLookup, MapLookup or
+// MapUpdate instead.
 //
 // Dynamically, this instruction panics if X evaluates to a nil *array
 // pointer.
@@ -1032,31 +1139,28 @@ type Field struct {
 //
 // Example printed form:
 //
-//	t2 = &t0[t1]
+//	t3 = IndexAddr <*int> t2 t1
 type IndexAddr struct {
 	register
-	X     Value // *array, slice or type parameter with types array, *array, or slice.
+	X     Value // slice or *array,
 	Index Value // numeric index
 }
 
-// The Index instruction yields element Index of collection X, an array,
-// string or type parameter containing an array, a string, a pointer to an,
-// array or a slice.
+// The Index instruction yields element Index of array X.
 //
 // Pos() returns the ast.IndexExpr.Lbrack for the index operation, if
 // explicit in the source.
 //
 // Example printed form:
 //
-//	t2 = t0[t1]
+//	t3 = Index <int> t2 t1
 type Index struct {
 	register
-	X     Value // array, string or type parameter with types array, *array, slice, or string.
+	X     Value // array
 	Index Value // integer index
 }
 
 // The MapLookup instruction yields element Index of collection X, a map.
-// Index is the appropriate key type.
 //
 // If CommaOk, the result is a 2-tuple of the value above and a
 // boolean indicating the result of a map membership test for the key.
@@ -1066,8 +1170,8 @@ type Index struct {
 //
 // Example printed form:
 //
-//	t2 = t0[t1]
-//	t5 = t3[t4],ok
+//	t4 = MapLookup <string> t3 t1
+//	t6 = MapLookup <(string, bool)> t3 t2
 type MapLookup struct {
 	register
 	X       Value // map
@@ -1134,8 +1238,8 @@ type SelectState struct {
 //
 // Example printed form:
 //
-//	t3 = select nonblocking [<-t0, t1<-t2]
-//	t4 = select blocking []
+//	t6 = SelectNonBlocking <(index int, ok bool, int)> [<-t4, t5<-t1]
+//	t11 = SelectBlocking <(index int, ok bool)> []
 type Select struct {
 	register
 	States   []*SelectState
@@ -1153,7 +1257,7 @@ type Select struct {
 //
 // Example printed form:
 //
-//	t0 = range "hello":string
+//	t2 = Range <iter> t1
 type Range struct {
 	register
 	X Value // string or map
@@ -1176,7 +1280,8 @@ type Range struct {
 //
 // Example printed form:
 //
-//	t1 = next t0
+//	t5 = Next <(ok bool, k int, v rune)> t2
+//	t5 = Next <(ok bool, k invalid type, v invalid type)> t2
 type Next struct {
 	register
 	Iter     Value
@@ -1194,9 +1299,6 @@ type Next struct {
 // is AssertedType's zero value.  The components of the pair must be
 // accessed using the Extract instruction.
 //
-// If Underlying: tests whether interface value X has the underlying
-// type AssertedType.
-//
 // If AssertedType is a concrete type, TypeAssert checks whether the
 // dynamic type in interface X is equal to it, and if so, the result
 // of the conversion is a copy of the value in the interface.
@@ -1211,17 +1313,16 @@ type Next struct {
 // Type() reflects the actual type of the result, possibly a
 // 2-types.Tuple; AssertedType is the asserted type.
 //
-// Depending on the TypeAssert's purpose, Pos may return:
-//   - the ast.CallExpr.Lparen of an explicit T(e) conversion;
-//   - the ast.TypeAssertExpr.Lparen of an explicit e.(T) operation;
-//   - the ast.CaseClause.Case of a case of a type-switch statement;
-//   - the Ident(m).NamePos of an interface method value i.m
-//     (for which TypeAssert may be used to effect the nil check).
+// Pos() returns the ast.CallExpr.Lparen if the instruction arose from
+// an explicit T(e) conversion; the ast.TypeAssertExpr.Lparen if the
+// instruction arose from an explicit e.(T) operation; or the
+// ast.CaseClause.Case if the instruction arose from a case of a
+// type-switch statement.
 //
 // Example printed form:
 //
-//	t1 = typeassert t0.(int)
-//	t3 = typeassert,ok t2.(T)
+//	t2 = TypeAssert <int> t1
+//	t4 = TypeAssert <(value fmt.Stringer, ok bool)> t1
 type TypeAssert struct {
 	register
 	X            Value
@@ -1237,7 +1338,7 @@ type TypeAssert struct {
 //
 // Example printed form:
 //
-//	t1 = extract t0 #1
+//	t7 = Extract <bool> [1] (ok) t4
 type Extract struct {
 	register
 	Tuple Value
@@ -1255,7 +1356,7 @@ type Extract struct {
 //
 // Example printed form:
 //
-//	jump done
+//	Jump → b1
 type Jump struct {
 	anInstruction
 }
@@ -1264,12 +1365,15 @@ type Jump struct {
 // continue after the preceding function call because it terminates
 // the process.
 //
+// The instruction acts as a control instruction, jumping to the exit
+// block. However, this jump will never execute.
+//
 // An Unreachable instruction must be the last instruction of its
-// containing BasicBlock, which must have no successors.
+// containing BasicBlock.
 //
 // Example printed form:
 //
-//	Unreachable
+//	Unreachable → b1
 type Unreachable struct {
 	anInstruction
 }
@@ -1285,7 +1389,7 @@ type Unreachable struct {
 //
 // Example printed form:
 //
-//	if t0 goto done else body
+//	If t2 → b1 b2
 type If struct {
 	anInstruction
 	Cond Value
@@ -1325,8 +1429,8 @@ type TypeSwitch struct {
 //
 // Example printed form:
 //
-//	return
-//	return t0, t1
+//	Return
+//	Return t1 t2
 type Return struct {
 	anInstruction
 	Results []Value
@@ -1343,7 +1447,7 @@ type Return struct {
 //
 // Example printed form:
 //
-//	rundefers
+//	RunDefers
 type RunDefers struct {
 	anInstruction
 }
@@ -1351,7 +1455,7 @@ type RunDefers struct {
 // The Panic instruction initiates a panic with value X.
 //
 // A Panic instruction must be the last instruction of its containing
-// BasicBlock, which must have no successors.
+// BasicBlock, which must have one successor, the exit block.
 //
 // NB: 'go panic(x)' and 'defer panic(x)' do not use this instruction;
 // they are treated as calls to a built-in function.
@@ -1361,7 +1465,7 @@ type RunDefers struct {
 //
 // Example printed form:
 //
-//	panic t0
+//	Panic t1
 type Panic struct {
 	anInstruction
 	X Value // an interface{}
@@ -1376,9 +1480,9 @@ type Panic struct {
 //
 // Example printed form:
 //
-//	go println(t0, t1)
-//	go t3()
-//	go invoke t5.Println(...t6)
+//	Go println t1
+//	Go t3
+//	GoInvoke t4.Bar t2
 type Go struct {
 	anInstruction
 	Call CallCommon
@@ -1387,10 +1491,10 @@ type Go struct {
 // The Defer instruction pushes the specified call onto a stack of
 // functions to be called by a RunDefers instruction or by a panic.
 //
-// If DeferStack != nil, it indicates the defer list that the defer is
+// If _DeferStack != nil, it indicates the defer list that the defer is
 // added to. Defer list values come from the Builtin function
 // ssa:deferstack. Calls to ssa:deferstack() produces the defer stack
-// of the current function frame. DeferStack allows for deferring into an
+// of the current function frame. _DeferStack allows for deferring into an
 // alternative function stack than the current function.
 //
 // See CallCommon for generic function call documentation.
@@ -1399,13 +1503,15 @@ type Go struct {
 //
 // Example printed form:
 //
-//	defer println(t0, t1)
-//	defer t3()
-//	defer invoke t5.Println(...t6)
+//	Defer println t1
+//	Defer t3
+//	DeferInvoke t4.Bar t2
 type Defer struct {
 	anInstruction
-	Call       CallCommon
-	DeferStack Value // stack of deferred functions (from ssa:deferstack() intrinsic) onto which this function is pushed
+	Call        CallCommon
+	_DeferStack Value // stack (from ssa:deferstack() intrinsic) onto which this function is pushed
+
+	// TODO: Exporting _DeferStack and possibly making _DeferStack != nil awaits proposal https://github.com/golang/go/issues/66601.
 }
 
 // The Send instruction sends X on channel Chan.
@@ -1414,7 +1520,7 @@ type Defer struct {
 //
 // Example printed form:
 //
-//	send t0 <- t1
+//	Send t2 t1
 type Send struct {
 	anInstruction
 	Chan, X Value
@@ -1450,7 +1556,7 @@ type Recv struct {
 //
 // Example printed form:
 //
-//	*x = y
+//	Store {int} t2 t1
 type Store struct {
 	anInstruction
 	Addr Value
@@ -1480,7 +1586,7 @@ type BlankStore struct {
 //
 // Example printed form:
 //
-//	t0[t1] = t2
+//	MapUpdate t3 t1 t2
 type MapUpdate struct {
 	anInstruction
 	Map   Value
@@ -1488,21 +1594,16 @@ type MapUpdate struct {
 	Value Value
 }
 
-// A debugRef instruction maps a source-level expression Expr to the
+// A DebugRef instruction maps a source-level expression Expr to the
 // IR value X that represents the value (!IsAddr) or address (IsAddr)
 // of that expression.
 //
-// debugRef is a pseudo-instruction: it has no dynamic effect.
+// DebugRef is a pseudo-instruction: it has no dynamic effect.
 //
 // Pos() returns Expr.Pos(), the start position of the source-level
 // expression.  This is not the same as the "designated" token as
 // documented at Value.Pos(). e.g. CallExpr.Pos() does not return the
 // position of the ("designated") Lparen token.
-//
-// If Expr is an *ast.Ident denoting a var or func, Object() returns
-// the object; though this information can be obtained from the type
-// checker, including it here greatly facilitates debugging.
-// For non-Ident expressions, Object() returns nil.
 //
 // DebugRefs are generated only for functions built with debugging
 // enabled; see Package.SetDebugMode() and the GlobalDebug builder
@@ -1521,7 +1622,7 @@ type MapUpdate struct {
 //	; *ast.CallExpr @ 102:9 is t5
 //	; var x float64 @ 109:72 is x
 //	; address of *ast.CompositeLit @ 216:10 is t0
-type debugRef struct {
+type DebugRef struct {
 	anInstruction
 	Expr   ast.Expr     // the referring expression (never *ast.ParenExpr)
 	object types.Object // the identity of the source var/func
@@ -1546,7 +1647,11 @@ type register struct {
 
 type node struct {
 	source ast.Node
+	id     ID
 }
+
+func (n *node) setID(id ID) { n.id = id }
+func (n node) ID() ID       { return n.id }
 
 func (n *node) setSource(source ast.Node) { n.source = source }
 func (n *node) Source() ast.Node          { return n.source }
@@ -1562,17 +1667,8 @@ func (n *node) Pos() token.Pos {
 // It provides the implementations of the Block and setBlock methods.
 type anInstruction struct {
 	node
-	id      ID
 	block   *BasicBlock // the basic block of this instruction
 	comment string
-}
-
-func (instr *anInstruction) setID(id ID) {
-	instr.id = id
-}
-
-func (instr anInstruction) ID() ID {
-	return instr.id
 }
 
 func (instr anInstruction) Comment() string {
@@ -1610,17 +1706,16 @@ func (instr anInstruction) Comment() string {
 //
 // Example printed form:
 //
-//	t2 = println(t0, t1)
-//	go t3()
-//	defer t5(...t6)
+//	t3 = Call <()> println t1 t2
+//	Go t3
+//	Defer t3
 //
 // 2. "invoke" mode: when Method is non-nil (IsInvoke), a CallCommon
 // represents a dynamically dispatched call to an interface method.
 // In this mode, Value is the interface value and Method is the
-// interface's abstract method. The interface value may be a type
-// parameter. Note: an interface method may be shared by multiple
-// interfaces due to embedding; Value.Type() provides the specific
-// interface used for this call.
+// interface's abstract method.  Note: an abstract method may be
+// shared by multiple interfaces due to embedding; Value.Type()
+// provides the specific interface used for this call.
 //
 // Value is implicitly supplied to the concrete method implementation
 // as the receiver parameter; in other words, Args[0] holds not the
@@ -1628,30 +1723,23 @@ func (instr anInstruction) Comment() string {
 //
 // Example printed form:
 //
-//	t1 = invoke t0.String()
-//	go invoke t3.Run(t2)
-//	defer invoke t4.Handle(...t5)
+//	t6 = Invoke <string> t5.String
+//	GoInvoke t4.Bar t2
+//	DeferInvoke t4.Bar t2
 //
 // For all calls to variadic functions (Signature().Variadic()),
 // the last element of Args is a slice.
 type CallCommon struct {
-	Value  Value       // receiver (invoke mode) or func value (call mode)
-	Method *types.Func // interface method (invoke mode)
-	Args   []Value     // actual parameters (in static method call, includes receiver)
-
-	source ast.Node
+	Value    Value       // receiver (invoke mode) or func value (call mode)
+	Method   *types.Func // abstract method (invoke mode)
+	Args     []Value     // actual parameters (in static method call, includes receiver)
+	TypeArgs []types.Type
+	Results  Value
 }
 
 // IsInvoke returns true if this call has "invoke" (not "call") mode.
 func (c *CallCommon) IsInvoke() bool {
 	return c.Method != nil
-}
-
-func (c *CallCommon) Pos() token.Pos {
-	if c.source != nil {
-		return c.source.Pos()
-	}
-	return token.NoPos
 }
 
 // Signature returns the signature of the called function.
@@ -1713,10 +1801,6 @@ func (s *Call) Common() *CallCommon  { return &s.Call }
 func (s *Defer) Common() *CallCommon { return &s.Call }
 func (s *Go) Common() *CallCommon    { return &s.Call }
 
-func (s *Call) setSource(source ast.Node)  { s.source = source; s.Call.source = source }
-func (s *Defer) setSource(source ast.Node) { s.source = source; s.Call.source = source }
-func (s *Go) setSource(source ast.Node)    { s.source = source; s.Call.source = source }
-
 func (s *Call) Value() *Call  { return s }
 func (s *Defer) Value() *Call { return nil }
 func (s *Go) Value() *Call    { return nil }
@@ -1762,187 +1846,7 @@ func (v *Function) Referrers() *[]Instruction {
 	return nil
 }
 
-// Returns returns an iterator over all blocks containing return statements.
-func (v *Function) Returns() iter.Seq[*BasicBlock] {
-	return func(yield func(*BasicBlock) bool) {
-		for _, b := range v.Blocks {
-			if _, ok := b.Control().(*Return); ok {
-				if !yield(b) {
-					return
-				}
-			}
-		}
-	}
-}
-
-// Exits returns an iterator over all blocks that have no successors.
-func (v *Function) Exits() iter.Seq[*BasicBlock] {
-	return func(yield func(*BasicBlock) bool) {
-		for _, b := range v.Blocks {
-			if len(b.Succs) == 0 {
-				if !yield(b) {
-					return
-				}
-			}
-		}
-	}
-}
-
-// Nodes returns an iterator over the basic block indices.
-func (v *Function) Nodes() iter.Seq[int] {
-	return func(yield func(int) bool) {
-		for i := range v.Blocks {
-			if !yield(i) {
-				return
-			}
-		}
-	}
-}
-
-// NumNodes returns the number of basic blocks in the graph.
-func (v *Function) NumNodes() int { return len(v.Blocks) }
-
-// Out returns an iterator over the successor block indices of a given node.
-func (v *Function) Out(node int) iter.Seq[int] {
-	return func(yield func(int) bool) {
-		for _, succ := range v.Blocks[node].Succs {
-			if !yield(succ.Index) {
-				return
-			}
-		}
-	}
-}
-
-func (v *Parameter) Type() types.Type          { return v.typ }
-func (v *Parameter) Name() string              { return v.name }
-func (v *Parameter) Object() types.Object      { return v.object }
-func (v *Parameter) Referrers() *[]Instruction { return &v.referrers }
-func (v *Parameter) Pos() token.Pos            { return v.object.Pos() }
-func (v *Parameter) Parent() *Function         { return v.parent }
-
-// TypeParams are the function's type parameters if generic or the
-// type parameters that were instantiated if fn is an instantiation.
-//
-// Specifically, the resulting list behaves like:
-//
-//	func        f       // []
-//	func        f[P]    // [P]
-//	func (T)    m       // []
-//	func (T)    m[P]    // [P]
-//	func (T[P]) m       // [P]
-//	func (T[P]) m[Q]    // [P (index=0), Q (index=0)]
-//
-// Note that receiver type parameters precede other type parameters.
-// Also, type parameters may have the same index if they come from
-// different source type parameter lists.
-func (fn *Function) TypeParams() *types.TypeParamList {
-	return consTypeParamLists(fn.recvtypeparams, fn.typeparams)
-}
-
-func consTypeParamLists(l, r *types.TypeParamList) *types.TypeParamList {
-	if l.Len() == 0 {
-		return r
-	}
-	if r.Len() == 0 {
-		return l
-	}
-
-	tpars := make([]*types.TypeParam, l.Len()+r.Len())
-	for i := range l.Len() {
-		tpars[i] = l.At(i)
-	}
-	for i := range r.Len() {
-		tpars[i+l.Len()] = r.At(i)
-	}
-	// This logic unsafely assumes (and asserts) that the layout of the
-	// TypeParamList is identical to that of a slice of TypeParams. This
-	// is a hack while we work on getting a constructor for TypeParamList
-	// approved (see go.dev/issue/79603).
-	t := reflect.TypeFor[types.TypeParamList]()
-	if t.NumField() != 1 {
-		panic("TypeParamList has unexpected fields")
-	}
-	if f := t.Field(0); f.Offset != 0 || f.Type != reflect.TypeFor[[]*types.TypeParam]() {
-		panic("TypeParamList field is not []*TypeParam")
-	}
-	return (*types.TypeParamList)(unsafe.Pointer(&tpars))
-}
-
-// TypeArgs are the types that TypeParams() were instantiated by to create fn
-// from fn.Origin().
-//
-// Specifically, the resulting slice behaves like:
-//
-//	f                   // []
-//	f[int]              // [int]
-//	T.m                 // []
-//	T.m[int]            // [int]
-//	T[int].m            // [int]
-//	T[int].m[uint]      // [int, uint]
-//
-// Note that receiver type arguments precede other type arguments.
-func (fn *Function) TypeArgs() []types.Type {
-	return slices.Concat(fn.recvtypeargs, fn.typeargs)
-}
-
-// Origin returns the generic function from which fn was instantiated,
-// or nil if fn is not an instantiation.
-func (fn *Function) Origin() *Function {
-	if fn.parent != nil && fn.parent.hasTypeArgs() {
-		// Nested functions are BUILT at a different time than their instances.
-		// Build declared package if not yet BUILT. This is not an expected use
-		// case, but is simple and robust.
-		fn.declaredPackage().Build()
-	}
-	return origin(fn)
-}
-
-// hasTypeParams returns whether fn has any type parameters
-func (fn *Function) hasTypeParams() bool {
-	return fn.recvtypeparams.Len()+fn.typeparams.Len() > 0
-}
-
-// hasTypeArgs returns whether fn has any type arguments
-func (fn *Function) hasTypeArgs() bool {
-	return len(fn.recvtypeargs)+len(fn.typeargs) > 0
-}
-
-// subrtargs returns fn's receiver type parameters substituted with receiver type arguments
-func (fn *Function) subrtargs(m *types.Func) []types.Type {
-	return fn.subst.types(receiverTypeArgs(m))
-}
-
-// subtargs returns fn's type parameters substituted with (possibly implied) type arguments
-func (fn *Function) subtargs(id *ast.Ident) []types.Type {
-	return fn.subst.types(instanceArgs(fn.info, id))
-}
-
-// targstr returns a comma-separated string of the types in targs
-func targstr(targs []types.Type) string {
-	var sb strings.Builder
-	if len(targs) > 0 {
-		sb.WriteString("[")
-		for i := range targs {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteString(targs[i].String())
-		}
-		sb.WriteString("]")
-	}
-	return sb.String()
-}
-
-// origin is the function that fn is an instantiation of. Returns nil if fn is
-// not an instantiation.
-//
-// Precondition: fn and the origin function are done building.
-func origin(fn *Function) *Function {
-	if fn.parent != nil && fn.parent.hasTypeArgs() {
-		return origin(fn.parent).AnonFuncs[fn.anonIdx]
-	}
-	return fn.topLevelOrigin
-}
+func (v *Parameter) Object() types.Object { return v.object }
 
 func (v *Alloc) Type() types.Type          { return v.typ }
 func (v *Alloc) Referrers() *[]Instruction { return &v.referrers }
@@ -1975,11 +1879,6 @@ func (c *NamedConst) Object() types.Object                 { return c.object }
 func (c *NamedConst) Package() *Package                    { return c.pkg }
 func (c *NamedConst) RelString(from *types.Package) string { return relString(c, from) }
 
-func (v *Function) Pos() token.Pos   { return v.pos }
-func (v *Function) Source() ast.Node { return v.syntax }
-
-func (d *debugRef) Object() types.Object { return d.object }
-
 // Func returns the package-level function of the specified name,
 // or nil if not found.
 func (p *Package) Func(name string) (f *Function) {
@@ -2008,7 +1907,7 @@ func (p *Package) Type(name string) (t *Type) {
 	return
 }
 
-func (s *debugRef) Pos() token.Pos { return s.Expr.Pos() }
+func (s *DebugRef) Pos() token.Pos { return s.Expr.Pos() }
 
 // Operands.
 
@@ -2037,7 +1936,7 @@ func (s *Call) Operands(rands []*Value) []*Value {
 }
 
 func (s *Defer) Operands(rands []*Value) []*Value {
-	return append(s.Call.Operands(rands), &s.DeferStack)
+	return append(s.Call.Operands(rands), &s._DeferStack)
 }
 
 func (v *ChangeInterface) Operands(rands []*Value) []*Value {
@@ -2064,7 +1963,11 @@ func (v *SliceToArray) Operands(rands []*Value) []*Value {
 	return append(rands, &v.X)
 }
 
-func (s *debugRef) Operands(rands []*Value) []*Value {
+func (s *DebugRef) Operands(rands []*Value) []*Value {
+	return append(rands, &s.X)
+}
+
+func (s *Copy) Operands(rands []*Value) []*Value {
 	return append(rands, &s.X)
 }
 
@@ -2157,6 +2060,10 @@ func (s *Panic) Operands(rands []*Value) []*Value {
 	return append(rands, &s.X)
 }
 
+func (v *Sigma) Operands(rands []*Value) []*Value {
+	return append(rands, &v.X)
+}
+
 func (v *Phi) Operands(rands []*Value) []*Value {
 	for i := range v.Edges {
 		rands = append(rands, &v.Edges[i])
@@ -2233,9 +2140,11 @@ func (v *CompositeValue) Operands(rands []*Value) []*Value {
 }
 
 // Non-Instruction Values:
-func (v *Builtin) Operands(rands []*Value) []*Value   { return rands }
-func (v *FreeVar) Operands(rands []*Value) []*Value   { return rands }
-func (v *Const) Operands(rands []*Value) []*Value     { return rands }
-func (v *Function) Operands(rands []*Value) []*Value  { return rands }
-func (v *Global) Operands(rands []*Value) []*Value    { return rands }
-func (v *Parameter) Operands(rands []*Value) []*Value { return rands }
+func (v *Builtin) Operands(rands []*Value) []*Value      { return rands }
+func (v *FreeVar) Operands(rands []*Value) []*Value      { return rands }
+func (v *Const) Operands(rands []*Value) []*Value        { return rands }
+func (v *ArrayConst) Operands(rands []*Value) []*Value   { return rands }
+func (v *GenericConst) Operands(rands []*Value) []*Value { return rands }
+func (v *Function) Operands(rands []*Value) []*Value     { return rands }
+func (v *Global) Operands(rands []*Value) []*Value       { return rands }
+func (v *Parameter) Operands(rands []*Value) []*Value    { return rands }

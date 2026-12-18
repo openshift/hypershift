@@ -287,7 +287,11 @@ func (h hasher) hash(t types.Type) uint32 {
 		}
 
 		// Hash type restrictions.
-		hash += h.hashTypeSet(typeparams.TypeSetOf(t))
+		terms, err := typeparams.InterfaceTermSet(t)
+		// if err != nil t has invalid type restrictions.
+		if err == nil {
+			hash += h.hashTermSet(terms)
+		}
 
 		return hash
 
@@ -327,12 +331,18 @@ func (h hasher) hashTuple(tuple *types.Tuple) uint32 {
 
 func (h hasher) hashUnion(t *types.Union) uint32 {
 	// Hash type restrictions.
-	return h.hashTypeSet(typeparams.TypeSetOf(t))
+	terms, err := typeparams.UnionTermSet(t)
+	// if err != nil t has invalid type restrictions. Fall back on a non-zero
+	// hash.
+	if err != nil {
+		return 9151
+	}
+	return h.hashTermSet(terms)
 }
 
-func (h hasher) hashTypeSet(ts typeparams.TypeSet) uint32 {
-	hash := 9157 + 2*uint32(ts.Len())
-	for term := range ts.Terms() {
+func (h hasher) hashTermSet(terms []*types.Term) uint32 {
+	hash := 9157 + 2*uint32(len(terms))
+	for _, term := range terms {
 		// term order is not significant.
 		termHash := h.hash(term.Type())
 		if term.Tilde() {

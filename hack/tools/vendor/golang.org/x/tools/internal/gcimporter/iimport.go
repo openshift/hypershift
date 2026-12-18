@@ -44,10 +44,9 @@ const (
 	iexportVersionGo1_18         = 2
 	iexportVersionGenerics       = 2
 	iexportVersionGenericMethods = 3
-	iexportVersionRationalFloats = 4 // allow float constants to be represented as multiprecision rationals
-	iexportVersion               = iexportVersionRationalFloats
+	iexportVersion               = iexportVersionGenericMethods
 
-	iexportVersionCurrent = 4
+	iexportVersionCurrent = 3
 )
 
 type ident struct {
@@ -58,18 +57,6 @@ type ident struct {
 const predeclReserved = 32
 
 type itag uint64
-
-// Tags for the encoding of float constant values
-// (iexportVersionRationalFloats and later); see (*exportWriter).float.
-const (
-	floatTagInt   = iota // integer-valued big.Rat: mpint (untyped sizing)
-	floatTagRat          // other big.Rat: numerator and denominator, each a bigInt
-	floatTagFloat        // big.Float: mpfloat
-
-	// untypedMaxBytes is the maximum magnitude size of an mpint
-	// encoded with untyped sizing; see [intSize].
-	untypedMaxBytes = 64
-)
 
 const (
 	// Types
@@ -106,11 +93,16 @@ const (
 // If the export data version is not recognized or the format is otherwise
 // compromised, an error is returned.
 func IImportData(fset *token.FileSet, imports map[string]*types.Package, data []byte, path string) (*types.Package, error) {
-	pkgs, err := iimportCommon(fset, GetPackagesFromMap(imports), data, path, false, nil)
+	pkgs, err := iimportCommon(fset, GetPackagesFromMap(imports), data, false, path, false, nil)
 	if err != nil {
 		return nil, err
 	}
 	return pkgs[0], nil
+}
+
+// IImportBundle imports a set of packages from the serialized package bundle.
+func IImportBundle(fset *token.FileSet, imports map[string]*types.Package, data []byte) ([]*types.Package, error) {
+	return iimportCommon(fset, GetPackagesFromMap(imports), data, true, "", false, nil)
 }
 
 // A GetPackagesFunc function obtains the non-nil symbols for a set of
@@ -152,13 +144,15 @@ func GetPackagesFromMap(m map[string]*types.Package) GetPackagesFunc {
 	}
 }
 
-func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte, path string, shallow bool, reportf ReportFunc) (pkgs []*types.Package, err error) {
+func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte, bundle bool, path string, shallow bool, reportf ReportFunc) (pkgs []*types.Package, err error) {
 	const currentVersion = iexportVersionCurrent
 	version := int64(-1)
 	if !debug {
 		defer func() {
 			if e := recover(); e != nil {
-				if version > currentVersion {
+				if bundle {
+					err = fmt.Errorf("%v", e)
+				} else if version > currentVersion {
 					err = fmt.Errorf("cannot import %q (%v), export data is newer version - update tool", path, e)
 				} else {
 					err = fmt.Errorf("internal error while importing %q (%v); please report an issue", path, e)
@@ -169,13 +163,17 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 
 	r := &intReader{bytes.NewReader(data), path}
 
+	if bundle {
+		if v := r.uint64(); v != bundleVersion {
+			errorf("unknown bundle format version %d", v)
+		}
+	}
+
 	version = int64(r.uint64())
 	switch version {
-	case iexportVersionRationalFloats, iexportVersionGenericMethods, iexportVersionGo1_18, iexportVersionPosCol, iexportVersionGo1_11:
-		// known version
+	case iexportVersionGenericMethods, iexportVersionGo1_18, iexportVersionPosCol, iexportVersionGo1_11:
 	default:
-		// unknown version
-		if version > iexportVersionRationalFloats {
+		if version > iexportVersionGenericMethods {
 			errorf("unstable iexport format version %d, just rebuild compiler and std library", version)
 		} else {
 			errorf("unknown iexport format version %d", version)
@@ -289,16 +287,29 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 		pkgList[i] = pkg
 	}
 
-	if len(pkgList) == 0 {
-		errorf("no packages found for %s", path)
-		panic("unreachable")
-	}
-	pkgs = pkgList[:1]
+	if bundle {
+		pkgs = make([]*types.Package, r.uint64())
+		for i := range pkgs {
+			pkg := p.pkgAt(r.uint64())
+			imps := make([]*types.Package, r.uint64())
+			for j := range imps {
+				imps[j] = p.pkgAt(r.uint64())
+			}
+			pkg.SetImports(imps)
+			pkgs[i] = pkg
+		}
+	} else {
+		if len(pkgList) == 0 {
+			errorf("no packages found for %s", path)
+			panic("unreachable")
+		}
+		pkgs = pkgList[:1]
 
-	// record all referenced packages as imports
-	list := slices.Clone(pkgList[1:])
-	sort.Sort(byPath(list))
-	pkgs[0].SetImports(list)
+		// record all referenced packages as imports
+		list := slices.Clone(pkgList[1:])
+		sort.Sort(byPath(list))
+		pkgs[0].SetImports(list)
+	}
 
 	for _, pkg := range pkgs {
 		if pkg.Complete() {
@@ -599,7 +610,7 @@ func (r *importReader) obj(pkg *types.Package, name string) {
 				if r.p.version >= iexportVersionGenericMethods && r.bool() {
 					tpars = r.tparamList()
 				}
-				recv := r.param(pkg, types.RecvVar)
+				recv := r.param(pkg)
 
 				// If the receiver has any targs, set those as the
 				// rparams of the method (since those are the
@@ -676,10 +687,7 @@ func (r *importReader) value() (typ types.Type, val constant.Value) {
 	typ = r.typ()
 	if r.p.version >= iexportVersionGo1_18 {
 		// TODO: add support for using the kind.
-		if constant.Kind(r.int64()) == constant.Unknown {
-			// The exporter writes no value for unknown constants (go.dev/issue/60605).
-			return typ, constant.MakeUnknown()
-		}
+		_ = constant.Kind(r.int64())
 	}
 
 	switch b := typ.Underlying().(*types.Basic); b.Info() & types.IsConstType {
@@ -695,11 +703,11 @@ func (r *importReader) value() (typ types.Type, val constant.Value) {
 		val = constant.Make(&x)
 
 	case types.IsFloat:
-		val = r.float(b)
+		val = r.mpfloat(b)
 
 	case types.IsComplex:
-		re := r.float(b)
-		im := r.float(b)
+		re := r.mpfloat(b)
+		im := r.mpfloat(b)
 		val = constant.BinaryOp(re, token.ADD, constant.MakeImag(im))
 
 	default:
@@ -716,7 +724,7 @@ func (r *importReader) value() (typ types.Type, val constant.Value) {
 
 func intSize(b *types.Basic) (signed bool, maxBytes uint) {
 	if (b.Info() & types.IsUntyped) != 0 {
-		return true, untypedMaxBytes
+		return true, 64
 	}
 
 	switch b.Kind() {
@@ -789,41 +797,6 @@ func (r *importReader) mpfloat(typ *types.Basic) constant.Value {
 		f.SetMantExp(&f, int(r.int64()))
 	}
 	return constant.Make(&f)
-}
-
-// float decodes a float constant encoded by (*exportWriter).float.
-func (r *importReader) float(typ *types.Basic) constant.Value {
-	if r.p.version < iexportVersionRationalFloats {
-		// 512-bit binary f.p. (legacy)
-		return r.mpfloat(typ)
-	}
-	switch tag := r.uint64(); tag {
-	case floatTagInt:
-		// exact integer
-		var n big.Int
-		r.mpint(&n, types.Typ[types.UntypedFloat])
-		return constant.ToFloat(constant.Make(&n))
-	case floatTagRat:
-		// exact rational
-		num := r.bigInt()
-		denom := r.bigInt()
-		return constant.Make(new(big.Rat).SetFrac(num, denom))
-	case floatTagFloat:
-		// 512-bit binary f.p.
-		return r.mpfloat(typ)
-	default:
-		errorf("unknown float tag %d", tag)
-		panic("unreachable")
-	}
-}
-
-// bigInt decodes an integer encoded by (*exportWriter).bigInt.
-func (r *importReader) bigInt() *big.Int {
-	v := new(big.Int).SetBytes([]byte(r.string())) // (big endian)
-	if r.bool() {
-		v.Neg(v)
-	}
-	return v
 }
 
 func (r *importReader) ident() string {
@@ -989,7 +962,6 @@ func (r *importReader) doType(base *types.Named) (res types.Type) {
 			var recv *types.Var
 			if base != nil {
 				recv = types.NewVar(token.NoPos, methodPkg, "", base)
-				recv.SetKind(types.RecvVar)
 			}
 			msig := r.signature(methodPkg, recv, nil, nil)
 
@@ -1076,8 +1048,8 @@ func (r *importReader) objectPathObject() types.Object {
 }
 
 func (r *importReader) signature(paramPkg *types.Package, recv *types.Var, rparams []*types.TypeParam, tparams []*types.TypeParam) *types.Signature {
-	params := r.paramList(paramPkg, types.ParamVar)
-	results := r.paramList(paramPkg, types.ResultVar)
+	params := r.paramList(paramPkg)
+	results := r.paramList(paramPkg)
 	variadic := params.Len() > 0 && r.bool()
 	return types.NewSignatureType(recv, rparams, tparams, params, results, variadic)
 }
@@ -1096,21 +1068,19 @@ func (r *importReader) tparamList() []*types.TypeParam {
 	return xs
 }
 
-func (r *importReader) paramList(pkg *types.Package, kind types.VarKind) *types.Tuple {
+func (r *importReader) paramList(pkg *types.Package) *types.Tuple {
 	xs := make([]*types.Var, r.uint64())
 	for i := range xs {
-		xs[i] = r.param(pkg, kind)
+		xs[i] = r.param(pkg)
 	}
 	return types.NewTuple(xs...)
 }
 
-func (r *importReader) param(pkg *types.Package, kind types.VarKind) *types.Var {
+func (r *importReader) param(pkg *types.Package) *types.Var {
 	pos := r.pos()
 	name := r.ident()
 	typ := r.typ()
-	param := types.NewParam(pos, pkg, name, typ)
-	param.SetKind(kind) // ∈ {Recv,Param,Result}Var
-	return param
+	return types.NewParam(pos, pkg, name, typ)
 }
 
 func (r *importReader) bool() bool {

@@ -84,7 +84,7 @@ func (a *parallelAnalyzer) analyzeTestRun(pass *analysis.Pass, n ast.Node, testV
 						analysis.hasParallel = methodParallelIsCalledInTestFunction(p, innerTestVar)
 					}
 					if !analysis.cantParallel {
-						analysis.cantParallel = parallelBlockingMethodIsCalledInTestFunction(p, innerTestVar)
+						analysis.cantParallel = methodSetenvIsCalledInTestFunction(p, innerTestVar)
 					}
 					return true
 				})
@@ -147,7 +147,7 @@ func (a *parallelAnalyzer) analyzeTestFunction(pass *analysis.Pass, funcDecl *as
 					analysis.funcHasParallelMethod = methodParallelIsCalledInTestFunction(n, testVar)
 				}
 				if !analysis.funcCantParallelMethod {
-					analysis.funcCantParallelMethod = parallelBlockingMethodIsCalledInTestFunction(n, testVar)
+					analysis.funcCantParallelMethod = methodSetenvIsCalledInTestFunction(n, testVar)
 				}
 				runAnalysis := a.analyzeTestRun(pass, n, testVar)
 				analysis.numberOfTestRun += runAnalysis.numberOfTestRun
@@ -175,7 +175,7 @@ func (a *parallelAnalyzer) analyzeTestFunction(pass *analysis.Pass, funcDecl *as
 							analysis.rangeStatementHasParallelMethod = methodParallelIsCalledInMethodRun(r.X, innerTestVar)
 						}
 						if !analysis.rangeStatementCantParallelMethod {
-							analysis.rangeStatementCantParallelMethod = parallelBlockingMethodIsCalledInMethodRun(r.X, innerTestVar)
+							analysis.rangeStatementCantParallelMethod = methodSetenvIsCalledInMethodRun(r.X, innerTestVar)
 						}
 						if !a.ignoreLoopVar && analysis.loopVariableUsedInRun == nil {
 							if run, ok := r.X.(*ast.CallExpr); ok {
@@ -334,9 +334,8 @@ func methodParallelIsCalledInMethodRun(node ast.Node, testVar string) bool {
 	return targetMethodIsCalledInMethodRun(node, testVar, "Parallel")
 }
 
-func parallelBlockingMethodIsCalledInMethodRun(node ast.Node, testVar string) bool {
-	return targetMethodIsCalledInMethodRun(node, testVar, "Setenv") ||
-		targetMethodIsCalledInMethodRun(node, testVar, "Chdir")
+func methodSetenvIsCalledInMethodRun(node ast.Node, testVar string) bool {
+	return targetMethodIsCalledInMethodRun(node, testVar, "Setenv")
 }
 
 func targetMethodIsCalledInMethodRun(node ast.Node, testVar, targetMethod string) bool {
@@ -371,9 +370,8 @@ func methodRunIsCalledInTestFunction(node ast.Node, testVar string) bool {
 	return exprCallHasMethod(node, testVar, "Run")
 }
 
-func parallelBlockingMethodIsCalledInTestFunction(node ast.Node, testVar string) bool {
-	return exprCallHasMethod(node, testVar, "Setenv") ||
-		exprCallHasMethod(node, testVar, "Chdir")
+func methodSetenvIsCalledInTestFunction(node ast.Node, testVar string) bool {
+	return exprCallHasMethod(node, testVar, "Setenv")
 }
 
 func exprCallHasMethod(node ast.Node, receiverName, methodName string) bool {

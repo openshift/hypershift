@@ -1,17 +1,25 @@
 package gochecksumtype
 
 import (
+	"flag"
 	"fmt"
 	"go/token"
 	"go/types"
-
-	"golang.org/x/tools/go/analysis"
+	"log"
 )
 
-// Error as returned by the analyzer
+var debug = flag.Bool("debug", false, "enable debug logging")
+
+func debugf(format string, args ...interface{}) {
+	if *debug {
+		log.Printf(format, args...)
+	}
+}
+
+// Error as returned by Run()
 type Error interface {
 	error
-	Pos() token.Pos
+	Pos() token.Position
 }
 
 // unsealedError corresponds to a declared sum type whose interface is not
@@ -20,12 +28,12 @@ type unsealedError struct {
 	Decl sumTypeDecl
 }
 
-func (e unsealedError) Pos() token.Pos { return e.Decl.Pos }
+func (e unsealedError) Pos() token.Position { return e.Decl.Pos }
 func (e unsealedError) Error() string {
 	return fmt.Sprintf(
-		"interface '%s' is not sealed "+
+		"%s: interface '%s' is not sealed "+
 			"(sealing requires at least one unexported method)",
-		e.Decl.TypeName)
+		e.Decl.Location(), e.Decl.TypeName)
 }
 
 // notFoundError corresponds to a declared sum type whose type definition
@@ -34,9 +42,9 @@ type notFoundError struct {
 	Decl sumTypeDecl
 }
 
-func (e notFoundError) Pos() token.Pos { return e.Decl.Pos }
+func (e notFoundError) Pos() token.Position { return e.Decl.Pos }
 func (e notFoundError) Error() string {
-	return fmt.Sprintf("type '%s' is not defined", e.Decl.TypeName)
+	return fmt.Sprintf("%s: type '%s' is not defined", e.Decl.Location(), e.Decl.TypeName)
 }
 
 // notInterfaceError corresponds to a declared sum type that does not
@@ -45,9 +53,9 @@ type notInterfaceError struct {
 	Decl sumTypeDecl
 }
 
-func (e notInterfaceError) Pos() token.Pos { return e.Decl.Pos }
+func (e notInterfaceError) Pos() token.Position { return e.Decl.Pos }
 func (e notInterfaceError) Error() string {
-	return fmt.Sprintf("type '%s' is not an interface", e.Decl.TypeName)
+	return fmt.Sprintf("%s: type '%s' is not an interface", e.Decl.Location(), e.Decl.TypeName)
 }
 
 // sumTypeDef corresponds to the definition of a Go interface that is
@@ -62,11 +70,11 @@ type sumTypeDef struct {
 // findSumTypeDefs attempts to find a Go type definition for each of the given
 // sum type declarations. If no such sum type definition could be found for
 // any of the given declarations, then an error is returned.
-func findSumTypeDefs(pass *analysis.Pass, decls []sumTypeDecl) ([]sumTypeDef, []error) {
+func findSumTypeDefs(decls []sumTypeDecl) ([]sumTypeDef, []error) {
 	defs := make([]sumTypeDef, 0, len(decls))
-	errs := make([]error, 0, len(decls))
+	var errs []error
 	for _, decl := range decls {
-		def, err := newSumTypeDef(pass, decl)
+		def, err := newSumTypeDef(decl.Package.Types, decl)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -86,8 +94,7 @@ func findSumTypeDefs(pass *analysis.Pass, decls []sumTypeDecl) ([]sumTypeDef, []
 //
 // If the decl corresponds to a type that isn't an interface containing at
 // least one unexported method, then this returns an error.
-func newSumTypeDef(pass *analysis.Pass, decl sumTypeDecl) (*sumTypeDef, error) {
-	pkg := pass.Pkg
+func newSumTypeDef(pkg *types.Package, decl sumTypeDecl) (*sumTypeDef, error) {
 	obj := pkg.Scope().Lookup(decl.TypeName)
 	if obj == nil {
 		return nil, nil
@@ -97,8 +104,8 @@ func newSumTypeDef(pass *analysis.Pass, decl sumTypeDecl) (*sumTypeDef, error) {
 		return nil, notInterfaceError{decl}
 	}
 	hasUnexported := false
-	for method := range iface.Methods() {
-		if !method.Exported() {
+	for i := range iface.NumMethods() {
+		if !iface.Method(i).Exported() {
 			hasUnexported = true
 			break
 		}
@@ -106,29 +113,26 @@ func newSumTypeDef(pass *analysis.Pass, decl sumTypeDecl) (*sumTypeDef, error) {
 	if !hasUnexported {
 		return nil, unsealedError{decl}
 	}
-	names := pkg.Scope().Names()
 	def := &sumTypeDef{
-		Decl:     decl,
-		Ty:       iface,
-		Variants: make([]types.Object, 0, len(names)),
+		Decl: decl,
+		Ty:   iface,
 	}
-	for _, name := range names {
+	debugf("searching for variants of %s.%s\n", pkg.Path(), decl.TypeName)
+	for _, name := range pkg.Scope().Names() {
 		obj, ok := pkg.Scope().Lookup(name).(*types.TypeName)
 		if !ok {
 			continue
 		}
-		ty, ok := obj.Type().(*types.Named)
-		if !ok {
-			continue
-		}
+		ty := obj.Type()
 		if types.Identical(ty.Underlying(), iface) {
 			continue
 		}
 		// Skip generic types.
-		if ty.TypeParams() != nil {
+		if named, ok := ty.(*types.Named); ok && named.TypeParams() != nil {
 			continue
 		}
 		if types.Implements(ty, iface) || types.Implements(types.NewPointer(ty), iface) {
+			debugf("  found variant: %s.%s\n", pkg.Path(), obj.Name())
 			def.Variants = append(def.Variants, obj)
 		}
 	}

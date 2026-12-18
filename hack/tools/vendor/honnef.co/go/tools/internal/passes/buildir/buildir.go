@@ -11,6 +11,7 @@
 package buildir
 
 import (
+	"go/types"
 	"reflect"
 
 	"honnef.co/go/tools/go/ir"
@@ -62,10 +63,20 @@ func run(pass *analysis.Pass) (any, error) {
 
 	prog.SetNoReturn(cfgs.NoReturn)
 
-	// Create IR packages for direct imports.
-	for _, p := range pass.Pkg.Imports() {
-		prog.CreatePackage(p, nil, nil, true)
+	// Create IR packages for all imports.
+	// Order is not significant.
+	created := make(map[*types.Package]bool)
+	var createAll func(pkgs []*types.Package)
+	createAll = func(pkgs []*types.Package) {
+		for _, p := range pkgs {
+			if !created[p] {
+				created[p] = true
+				prog.CreatePackage(p, nil, nil, true)
+				createAll(p.Imports())
+			}
+		}
 	}
+	createAll(pass.Pkg.Imports())
 
 	// Create and build the primary package.
 	irpkg := prog.CreatePackage(pass.Pkg, pass.Files, pass.TypesInfo, false)

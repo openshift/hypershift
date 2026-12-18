@@ -28,8 +28,8 @@ import (
 
 // A linter lints Go source code.
 type linter struct {
-	analyzers map[caseFoldedString]*lint.Analyzer
-	cache     cache.Cache
+	analyzers map[string]*lint.Analyzer
+	cache     *cache.Cache
 	opts      options
 }
 
@@ -66,11 +66,11 @@ func newLinter(opts options) (*linter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not compute salt for cache: %s", err)
 	}
-	cache.SetSalt(salt)
+	c.SetSalt(salt)
 
-	analyzers := make(map[caseFoldedString]*lint.Analyzer, len(opts.analyzers))
+	analyzers := make(map[string]*lint.Analyzer, len(opts.analyzers))
 	for _, a := range opts.analyzers {
-		analyzers[makeCaseFoldedString(a.Analyzer.Name)] = a
+		analyzers[a.Analyzer.Name] = a
 	}
 
 	return &linter{
@@ -174,7 +174,7 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 		}
 	}
 
-	analyzerNames := make([]caseFoldedString, 0, len(l.analyzers))
+	analyzerNames := make([]string, 0, len(l.analyzers))
 	for name := range l.analyzers {
 		analyzerNames = append(analyzerNames, name)
 	}
@@ -197,8 +197,7 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 			}
 
 			out.CheckedFiles = append(out.CheckedFiles, res.Package.GoFiles...)
-			resChecks := makeCaseFoldedStrings(res.Config.Checks)
-			allowedAnalyzers := filterAnalyzerNames(analyzerNames, resChecks)
+			allowedAnalyzers := filterAnalyzerNames(analyzerNames, res.Config.Checks)
 			resd, err := res.Load()
 			if err != nil {
 				return out, err
@@ -210,7 +209,7 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 			}
 			// OPT move this code into the 'success' function.
 			for i, diag := range filtered {
-				a := l.analyzers[makeCaseFoldedString(diag.Category)]
+				a := l.analyzers[diag.Category]
 				// Some diag.Category don't map to analyzers, such as "staticcheck"
 				if a != nil {
 					filtered[i].MergeIf = a.Doc.MergeIf
@@ -234,7 +233,7 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 				used[key] = true
 			}
 
-			if allowedAnalyzers[makeCaseFoldedString("U1000")] {
+			if allowedAnalyzers["U1000"] {
 				for _, obj := range resd.Unused.Unused {
 					key := unusedKey{
 						pkgPath: res.Package.PkgPath,
@@ -268,14 +267,10 @@ func (l *linter) lint(r *runner.Runner, cfg *packages.Config, patterns []string)
 	return out, nil
 }
 
-func filterIgnored(
-	diagnostics []diagnostic,
-	res runner.ResultData,
-	allowedAnalyzers map[caseFoldedString]bool,
-) ([]diagnostic, error) {
+func filterIgnored(diagnostics []diagnostic, res runner.ResultData, allowedAnalyzers map[string]bool) ([]diagnostic, error) {
 	couldHaveMatched := func(ig *lineIgnore) bool {
 		for _, c := range ig.Checks {
-			if c.String() == "u1000" {
+			if c == "U1000" {
 				// We never want to flag ignores for U1000,
 				// because U1000 isn't local to a single
 				// package. For example, an identifier may
@@ -331,7 +326,7 @@ type ignore interface {
 type lineIgnore struct {
 	File    string
 	Line    int
-	Checks  []caseFoldedString
+	Checks  []string
 	Matched bool
 	Pos     token.Position
 }
@@ -342,7 +337,7 @@ func (li *lineIgnore) match(p diagnostic) bool {
 		return false
 	}
 	for _, c := range li.Checks {
-		if m, _ := filepath.Match(c.String(), makeCaseFoldedString(p.Category).String()); m {
+		if m, _ := filepath.Match(c, p.Category); m {
 			li.Matched = true
 			return true
 		}
@@ -350,9 +345,17 @@ func (li *lineIgnore) match(p diagnostic) bool {
 	return false
 }
 
+func (li *lineIgnore) String() string {
+	matched := "not matched"
+	if li.Matched {
+		matched = "matched"
+	}
+	return fmt.Sprintf("%s:%d %s (%s)", li.File, li.Line, strings.Join(li.Checks, ", "), matched)
+}
+
 type fileIgnore struct {
 	File   string
-	Checks []caseFoldedString
+	Checks []string
 }
 
 func (fi *fileIgnore) match(p diagnostic) bool {
@@ -360,7 +363,7 @@ func (fi *fileIgnore) match(p diagnostic) bool {
 		return false
 	}
 	for _, c := range fi.Checks {
-		if m, _ := filepath.Match(c.String(), makeCaseFoldedString(p.Category).String()); m {
+		if m, _ := filepath.Match(c, p.Category); m {
 			return true
 		}
 	}
@@ -402,7 +405,7 @@ func (p diagnostic) equal(o diagnostic) bool {
 	return p.Position == o.Position &&
 		p.End == o.End &&
 		p.Message == o.Message &&
-		makeCaseFoldedString(p.Category) == makeCaseFoldedString(o.Category) &&
+		p.Category == o.Category &&
 		p.Severity == o.Severity &&
 		p.MergeIf == o.MergeIf &&
 		p.BuildName == o.BuildName
@@ -493,11 +496,11 @@ type unusedPair struct {
 	obj unused.Object
 }
 
-func success(allowedAnalyzers map[caseFoldedString]bool, res runner.ResultData) []diagnostic {
+func success(allowedAnalyzers map[string]bool, res runner.ResultData) []diagnostic {
 	diags := res.Diagnostics
 	var diagnostics []diagnostic
 	for _, diag := range diags {
-		if !allowedAnalyzers[makeCaseFoldedString(diag.Category)] {
+		if !allowedAnalyzers[diag.Category] {
 			continue
 		}
 		diagnostics = append(diagnostics, diagnostic{Diagnostic: diag})
@@ -505,36 +508,36 @@ func success(allowedAnalyzers map[caseFoldedString]bool, res runner.ResultData) 
 	return diagnostics
 }
 
-func filterAnalyzerNames(allAnalyzers []caseFoldedString, selection []caseFoldedString) map[caseFoldedString]bool {
-	allowedChecks := map[caseFoldedString]bool{}
+func filterAnalyzerNames(analyzers []string, checks []string) map[string]bool {
+	allowedChecks := map[string]bool{}
 
-	for _, check := range selection {
+	for _, check := range checks {
 		b := true
-		if check.Length() > 1 && check.Index(0) == '-' {
+		if len(check) > 1 && check[0] == '-' {
 			b = false
-			check = check.Slice(1, -1)
+			check = check[1:]
 		}
-		if check.String() == "*" || check.String() == "all" {
+		if check == "*" || check == "all" {
 			// Match all
-			for _, a := range allAnalyzers {
-				allowedChecks[a] = b
+			for _, c := range analyzers {
+				allowedChecks[c] = b
 			}
-		} else if strings.HasSuffix(check.String(), "*") {
+		} else if strings.HasSuffix(check, "*") {
 			// Glob
-			prefix := check.Slice(0, check.Length()-1)
-			isCat := strings.IndexFunc(prefix.String(), unicode.IsNumber) == -1
+			prefix := check[:len(check)-1]
+			isCat := strings.IndexFunc(prefix, func(r rune) bool { return unicode.IsNumber(r) }) == -1
 
-			for _, a := range allAnalyzers {
-				idx := strings.IndexFunc(a.String(), unicode.IsNumber)
+			for _, a := range analyzers {
+				idx := strings.IndexFunc(a, func(r rune) bool { return unicode.IsNumber(r) })
 				if isCat {
 					// Glob is S*, which should match S1000 but not SA1000
-					cat := a.Slice(0, idx)
+					cat := a[:idx]
 					if prefix == cat {
 						allowedChecks[a] = b
 					}
 				} else {
 					// Glob is S1*
-					if strings.HasPrefix(a.String(), prefix.String()) {
+					if strings.HasPrefix(a, prefix) {
 						allowedChecks[a] = b
 					}
 				}

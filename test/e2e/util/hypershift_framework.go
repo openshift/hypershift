@@ -156,7 +156,7 @@ func (h *hypershiftTest) Execute(opts *PlatformAgnosticOptions, platform hyperv1
 		}
 
 		h.teardown(hostedCluster, opts, artifactDir, false)
-		h.postTeardown(hostedCluster)
+		h.postTeardown(hostedCluster, opts, platform)
 	}()
 
 	// fail safe to guarantee teardown() is always executed.
@@ -343,7 +343,7 @@ func (h *hypershiftTest) teardown(hostedCluster *hyperv1.HostedCluster, opts *Pl
 	})
 }
 
-func (h *hypershiftTest) postTeardown(hostedCluster *hyperv1.HostedCluster) {
+func (h *hypershiftTest) postTeardown(hostedCluster *hyperv1.HostedCluster, opts *PlatformAgnosticOptions, platform hyperv1.PlatformType) {
 	// don't run if test has already failed
 	if h.Failed() {
 		h.Logf("skipping postTeardown()")

@@ -39,13 +39,13 @@ func parseDirectives(dirs []runner.SerializedDirective) ([]ignore, []diagnostic)
 			ig = &lineIgnore{
 				File:   pos.Filename,
 				Line:   pos.Line,
-				Checks: makeCaseFoldedStrings(checks),
+				Checks: checks,
 				Pos:    dir.DirectivePosition,
 			}
 		case "file-ignore":
 			ig = &fileIgnore{
 				File:   pos.Filename,
-				Checks: makeCaseFoldedStrings(checks),
+				Checks: checks,
 			}
 		}
 		ignores = append(ignores, ig)

@@ -1,6 +1,6 @@
 module github.com/openshift/hypershift/hack/capi-vendor/openstack
 
-go 1.27.0
+go 1.26.0
 
 require sigs.k8s.io/cluster-api-provider-openstack v0.15.2-0.20261110103409-1781dc07413e
 

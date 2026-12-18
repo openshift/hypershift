@@ -1,6 +1,6 @@
 module github.com/openshift/hypershift/hack/capi-vendor/kubevirt
 
-go 1.27.0
+go 1.26.0
 
 require sigs.k8s.io/cluster-api-provider-kubevirt v0.0.0-20261028113314-e7108cdb8ccb
 

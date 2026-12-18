@@ -290,7 +290,11 @@ func lockPath(tpkg *types.Package, typ types.Type, seen map[types.Type]bool) typ
 	seen[typ] = true
 
 	if tpar, ok := types.Unalias(typ).(*types.TypeParam); ok {
-		for term := range typeparams.TypeSetOf(tpar).Terms() {
+		terms, err := typeparams.StructuralTerms(tpar)
+		if err != nil {
+			return nil // invalid type
+		}
+		for _, term := range terms {
 			subpath := lockPath(tpkg, term.Type(), seen)
 			if len(subpath) > 0 {
 				if term.Tilde() {

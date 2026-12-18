@@ -47,11 +47,16 @@ func run(pass *analysis.Pass) (any, error) {
 			}
 
 			block := site.Block()
-			for b := range fn.Exits() {
+			for _, b := range fn.Blocks {
 				if block.Dominates(b) {
 					continue
 				}
-				return
+				if len(b.Instrs) == 0 {
+					continue
+				}
+				if _, ok := b.Control().(*ir.Return); ok {
+					return
+				}
 			}
 			report.Report(pass, site, "infinite recursive call")
 		})

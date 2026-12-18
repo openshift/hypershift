@@ -20,7 +20,7 @@ func TestVerifyAllowedAPIDependencies(t *testing.T) {
 			goMod: `
 module github.com/openshift/hypershift/api
 
-go 1.27.0
+go 1.26.0
 
 require (
 	github.com/openshift/api v0.0.0-20260922100147-3a6e03c5a473
@@ -33,7 +33,7 @@ require (
 			goMod: `
 module github.com/openshift/hypershift/api
 
-go 1.27.0
+go 1.26.0
 
 require github.com/openshift/client-go v0.0.0-20261001003915-dcaad1dc7fe8
 `,
@@ -340,11 +340,11 @@ func TestVerifySharedDependenciesLocalTargets(t *testing.T) {
 }
 
 func goModWith(body string) string {
-	return "module github.com/openshift/hypershift\n\ngo 1.27.0\n\n" + body
+	return "module github.com/openshift/hypershift\n\ngo 1.26.0\n\n" + body
 }
 
 func apiGoModWith(body string) string {
-	return "module github.com/openshift/hypershift/api\n\ngo 1.27.0\n\n" + body
+	return "module github.com/openshift/hypershift/api\n\ngo 1.26.0\n\n" + body
 }
 
 func replacementError(entries string) string {

@@ -120,23 +120,16 @@ linters:
         path: 'support/thirdparty/'
       - linters:
           - staticcheck
-        text: 'SA1019: \(github\.com/openshift/hypershift/api/hypershift/v1beta1\.HostedControlPlaneStatus\)\.Version is deprecated: Use versionStatus\.desired\.version instead\.'
+        text: 'SA1019: hcp.Status.Version is deprecated: Use versionStatus.desired.version instead.'
       - linters:
           - staticcheck
-        text: 'SA1019: \(github\.com/openshift/hypershift/api/hypershift/v1beta1\.HostedControlPlaneStatus\)\.ReleaseImage is deprecated: Use versionStatus\.desired\.image instead\.'
+        text: 'SA1019: hcp.Status.ReleaseImage is deprecated: Use versionStatus.desired.image instead.'
       - linters:
           - staticcheck
-        text: 'SA1019: \(github\.com/openshift/hypershift/api/hypershift/v1beta1\.HostedControlPlaneStatus\)\.LastReleaseImageTransitionTime is deprecated'
+        text: 'SA1019: hcp.Status.LastReleaseImageTransitionTime is deprecated'
       - linters:
           - staticcheck
-        text: 'SA1019: \(github\.com/openshift/api/config/v1\.InfrastructureStatus\)\.Platform is deprecated: Use platformStatus\.type instead'
-      # Backward-compatibility tests for deprecated API fields
-      - linters:
-          - staticcheck
-        text: 'SA1019: \(github\.com/openshift/hypershift/api/hypershift/v1beta1\.(AESCBCSpec|AWSKMSSpec|AzureKMSSpec)\)\.BackupKey is deprecated'
-      - linters:
-          - staticcheck
-        text: 'SA1019: \(github\.com/openshift/hypershift/api/hypershift/v1beta1\.CapacityReservationOptions\)\.MarketType is deprecated'
+        text: 'SA1019: infra.Status.Platform is deprecated: Use platformStatus.type instead'
       - linters:
           - unused
         text: const tuningConfigKey is unused
@@ -164,32 +157,23 @@ linters:
       # aws-sdk-go v1 is deprecated but migration to v2 is a separate effort
       - linters:
           - staticcheck
-        text: 'SA1019: github\.com/aws/aws-sdk-go'
+        text: 'SA1019: "github.com/aws/aws-sdk-go'
       # GetEventRecorderFor is deprecated in controller-runtime v0.24 but migration to events.EventRecorder is a separate effort
       - linters:
           - staticcheck
-        text: 'SA1019: \(sigs\.k8s\.io/controller-runtime\.Manager\)\.GetEventRecorderFor is deprecated'
-      # Result.Requeue is deprecated in controller-runtime but migration to RequeueAfter is a separate effort
-      - linters:
-          - staticcheck
-        text: 'SA1019: \(sigs\.k8s\.io/controller-runtime(/pkg/reconcile)?\.Result\)\.Requeue is deprecated'
+        text: 'SA1019: mgr.GetEventRecorderFor is deprecated'
       # client.Apply is deprecated in controller-runtime v0.24 but migration to client.Client.Apply() is a separate effort
       - linters:
           - staticcheck
         text: 'SA1019: (.*)\.Apply is deprecated'
-      # IBMPowerVS*.ServiceInstanceID is deprecated but migration is a separate effort
+      # ibmCluster.Spec.ServiceInstanceID is deprecated but migration is a separate effort
       - linters:
           - staticcheck
-        text: 'SA1019: \(sigs\.k8s\.io/cluster-api-provider-ibmcloud/api/v1beta2\.IBMPowerVS(Cluster|Machine|Image)Spec\)\.ServiceInstanceID is deprecated'
+        text: 'SA1019: ibmCluster.Spec.ServiceInstanceID is deprecated'
       # cluster-api v1beta1 is deprecated but migration to v1beta2 is a separate effort
       - linters:
           - staticcheck
-        text: 'SA1019: sigs\.k8s\.io/cluster-api/(.*) is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped\.'
-      # cluster-api-provider-azure v1beta1 deprecated fields asserted in unit tests
-      - linters:
-          - staticcheck
-        path: '^hypershift-operator/controllers/nodepool/azure_test\.go$'
-        text: 'SA1019: \(sigs\.k8s\.io/cluster-api-provider-azure/api/v1beta1\.(Image|AzureMachineSpec)\)\.(SharedGallery|RoleAssignmentName|AcceleratedNetworking|SubnetName) is deprecated'
+        text: 'SA1019: "sigs.k8s.io/cluster-api/(.*)" is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
       # The rules below baseline findings in build-tagged main-module sources that were not
       # previously linted. Keep them file-scoped and remove paths as the findings are fixed.
       - linters:

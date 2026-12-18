@@ -45,6 +45,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"iter"
 
 	"golang.org/x/tools/go/types/typeutil"
 	"golang.org/x/tools/internal/typeparams"
@@ -135,7 +136,7 @@ func (f *Finder) exprN(e ast.Expr) types.Type {
 	case *ast.CallExpr:
 		// x, err := f(args)
 		if sig := hasUnderlyingTermOf[*types.Signature](f.expr(e.Fun)); sig != nil {
-			f.call(sig, e.Args, e.Ellipsis.IsValid())
+			f.call(sig, e.Args)
 		}
 
 	case *ast.IndexExpr:
@@ -166,16 +167,13 @@ func (f *Finder) exprN(e ast.Expr) types.Type {
 	return tInvalid
 }
 
-// call visits the arguments of a call to a function with signature sig.
-// dots indicates a "spread" call f(x, y...), whose final argument
-// provides the entire variadic slice.
-func (f *Finder) call(sig *types.Signature, args []ast.Expr, dots bool) {
+func (f *Finder) call(sig *types.Signature, args []ast.Expr) {
 	if len(args) == 0 {
 		return
 	}
 
 	// Ellipsis call?  e.g. f(x, y, z...)
-	if dots {
+	if _, ok := args[len(args)-1].(*ast.Ellipsis); ok {
 		for i, arg := range args {
 			// The final arg is a slice, and so is the final param.
 			f.assign(sig.Params().At(i).Type(), f.expr(arg))
@@ -183,8 +181,21 @@ func (f *Finder) call(sig *types.Signature, args []ast.Expr, dots bool) {
 		return
 	}
 
+	var argtypes []types.Type
+
 	// Gather the effective actual parameter types.
-	argtypes := f.argTypes(args)
+	if tuple, ok := f.info.Types[args[0]].Type.(*types.Tuple); ok {
+		// f(g()) call where g has multiple results?
+		f.expr(args[0])
+		// unpack the tuple
+		for v := range tuple.Variables() {
+			argtypes = append(argtypes, v.Type())
+		}
+	} else {
+		for _, arg := range args {
+			argtypes = append(argtypes, f.expr(arg))
+		}
+	}
 
 	// Assign the actuals to the formals.
 	if !sig.Variadic() {
@@ -206,8 +217,7 @@ func (f *Finder) call(sig *types.Signature, args []ast.Expr, dots bool) {
 }
 
 // builtin visits the arguments of a builtin type with signature sig.
-// dots indicates a "spread" call such as append(x, y...).
-func (f *Finder) builtin(obj *types.Builtin, sig *types.Signature, args []ast.Expr, dots bool) {
+func (f *Finder) builtin(obj *types.Builtin, sig *types.Signature, args []ast.Expr) {
 	switch obj.Name() {
 	case "make", "new":
 		for i, arg := range args {
@@ -218,57 +228,30 @@ func (f *Finder) builtin(obj *types.Builtin, sig *types.Signature, args []ast.Ex
 		}
 
 	case "append":
-		if dots {
+		s := f.expr(args[0])
+		if _, ok := args[len(args)-1].(*ast.Ellipsis); ok && len(args) == 2 {
 			// append(x, y...)   including append([]byte, "foo"...)
-			f.expr(args[0])
 			f.expr(args[1])
 		} else {
 			// append(x, y, z)
-			// append(f()) where f has multiple results
-			argtypes := f.argTypes(args)
-			if s := hasUnderlyingTermOf[*types.Slice](argtypes[0]); s != nil {
-				for _, argtype := range argtypes[1:] {
-					f.assign(s.Elem(), argtype)
+			if s := hasUnderlyingTermOf[*types.Slice](s); s != nil {
+				for _, arg := range args[1:] {
+					f.assign(s.Elem(), f.expr(arg))
 				}
 			}
 		}
 
 	case "delete":
-		// delete(m, k)
-		// delete(f()) where f has multiple results
-		argtypes := f.argTypes(args)
-		if len(argtypes) == 2 {
-			if m := hasUnderlyingTermOf[*types.Map](argtypes[0]); m != nil {
-				f.assign(m.Key(), argtypes[1])
-			}
+		m := f.expr(args[0])
+		k := f.expr(args[1])
+		if m := hasUnderlyingTermOf[*types.Map](m); m != nil {
+			f.assign(m.Key(), k)
 		}
 
 	default:
 		// ordinary call
-		f.call(sig, args, dots)
+		f.call(sig, args)
 	}
-}
-
-// argTypes visits the arguments of a call and returns their effective
-// types. A single multi-valued argument, as in f(g()), is unpacked
-// into the types of its results.
-func (f *Finder) argTypes(args []ast.Expr) []types.Type {
-	var argtypes []types.Type
-	if len(args) == 1 {
-		if tuple, ok := f.info.Types[args[0]].Type.(*types.Tuple); ok {
-			// f(g()) call where g has multiple results?
-			f.expr(args[0])
-			// unpack the tuple
-			for v := range tuple.Variables() {
-				argtypes = append(argtypes, v.Type())
-			}
-			return argtypes
-		}
-	}
-	for _, arg := range args {
-		argtypes = append(argtypes, f.expr(arg))
-	}
-	return argtypes
 }
 
 func (f *Finder) extract(tuple types.Type, i int) types.Type {
@@ -396,8 +379,8 @@ func (f *Finder) expr(e ast.Expr) types.Type {
 		f.sig = saved
 
 	case *ast.CompositeLit:
-		for under := range typeparams.TypeSetOf(typeparams.Deref(tv.Type)).UnderlyingTypes() {
-			switch T := under.(type) {
+		for term := range terms(typeparams.Deref(tv.Type)) {
+			switch T := term.Underlying().(type) {
 			case *types.Struct:
 				for i, elem := range e.Elts {
 					if kv, ok := elem.(*ast.KeyValueExpr); ok {
@@ -510,7 +493,7 @@ func (f *Finder) expr(e ast.Expr) types.Type {
 			if s, ok := ast.Unparen(e.Fun).(*ast.SelectorExpr); ok {
 				if obj, ok := f.info.Uses[s.Sel].(*types.Builtin); ok && obj.Pkg().Path() == "unsafe" {
 					sig := f.info.Types[e.Fun].Type.(*types.Signature)
-					f.call(sig, e.Args, e.Ellipsis.IsValid())
+					f.call(sig, e.Args)
 					return tv.Type
 				}
 			}
@@ -519,14 +502,14 @@ func (f *Finder) expr(e ast.Expr) types.Type {
 			if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok {
 				if obj, ok := f.info.Uses[id].(*types.Builtin); ok {
 					sig := f.info.Types[id].Type.(*types.Signature)
-					f.builtin(obj, sig, e.Args, e.Ellipsis.IsValid())
+					f.builtin(obj, sig, e.Args)
 					return tv.Type
 				}
 			}
 
 			// ordinary call
 			if sig := hasUnderlyingTermOf[*types.Signature](f.expr(e.Fun)); sig != nil {
-				f.call(sig, e.Args, e.Ellipsis.IsValid())
+				f.call(sig, e.Args)
 			}
 		}
 
@@ -744,8 +727,8 @@ func (f *Finder) stmt(s ast.Stmt) {
 				k := f.expr(s.Key)
 				// Keys of array, *array, slice, string aren't interesting
 				// since the RHS key type is just an int.
-				for under := range typeparams.TypeSetOf(x).UnderlyingTypes() {
-					switch term := under.(type) {
+				for term := range terms(x) {
+					switch term := term.Underlying().(type) {
 					case *types.Chan:
 						f.assign(k, term.Elem())
 					case *types.Map:
@@ -757,11 +740,11 @@ func (f *Finder) stmt(s ast.Stmt) {
 				val := f.expr(s.Value)
 				// Values of type strings aren't interesting because
 				// the RHS value type is just a rune.
-				for under := range typeparams.TypeSetOf(x).UnderlyingTypes() {
-					switch term := under.(type) {
+				for term := range terms(x) {
+					switch term := term.Underlying().(type) {
 					case *types.Pointer:
-						for under := range typeparams.TypeSetOf(term.Elem()).UnderlyingTypes() {
-							if array, ok := under.(*types.Array); ok {
+						for term := range terms(term.Elem()) {
+							if array, ok := term.Underlying().(*types.Array); ok {
 								f.assign(val, array.Elem())
 							}
 						}
@@ -800,7 +783,7 @@ func instance(info *types.Info, expr ast.Expr) bool {
 
 // -- type-set helpers --
 
-// hasUnderlyingTermOf reports whether the type set of t contains a
+// hasUnderlyingTermOf reports whether terms(t) contains a
 // term whose underlying type has top-level type constructor T
 // (e.g. *types.Map for a map).
 // If so, it returns an arbitrary one.
@@ -812,10 +795,25 @@ func instance(info *types.Info, expr ast.Expr) bool {
 // component types to be identical across all terms in the operand's
 // type set.
 func hasUnderlyingTermOf[T types.Type](t types.Type) T {
-	for under := range typeparams.TypeSetOf(t).UnderlyingTypes() {
-		if under, ok := under.(T); ok {
+	for term := range terms(t) {
+		if under, ok := term.Underlying().(T); ok {
 			return under
 		}
 	}
 	return *new(T) // e.g. (*types.Map)(nil)
+}
+
+// terms returns the sequence of terms in the type set of t.
+// The boolean reports whether the term has a tilde.
+// TODO(adonovan): replace with solution to go.dev/issue/61013.
+func terms(t types.Type) iter.Seq2[types.Type, bool] {
+	return func(yield func(types.Type, bool) bool) {
+		if terms, err := typeparams.NormalTerms(t); err == nil {
+			for _, term := range terms {
+				if !yield(term.Type(), term.Tilde()) {
+					break
+				}
+			}
+		}
+	}
 }

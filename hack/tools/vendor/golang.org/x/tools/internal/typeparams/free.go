@@ -90,7 +90,11 @@ func (w *Free) Has(typ types.Type) (res bool) {
 				return true
 			}
 		}
-		for term := range TypeSetOf(t).Terms() {
+		terms, err := InterfaceTermSet(t)
+		if err != nil {
+			return false // ill typed
+		}
+		for _, term := range terms {
 			if w.Has(term.Type()) {
 				return true
 			}

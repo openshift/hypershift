@@ -17,6 +17,7 @@ import (
 	"golang.org/x/tools/go/ast/edge"
 	"golang.org/x/tools/go/ast/inspector"
 	"golang.org/x/tools/go/types/typeutil"
+	"golang.org/x/tools/internal/astutil"
 	"golang.org/x/tools/internal/typesinternal"
 )
 
@@ -228,16 +229,16 @@ func (ix *Index) Calls(callee types.Object) iter.Seq[inspector.Cursor] {
 			// Avoiding Enclosing is also significantly faster.
 
 			// inverse unparen: f -> (f)
-			cur = cur.UnparenEnclosing()
+			cur = astutil.UnparenEnclosingCursor(cur)
 
 			// ascend selector (or qualified identifier): f -> x.f
 			if cur.ParentEdgeKind() == edge.SelectorExpr_Sel {
-				cur = cur.Parent().UnparenEnclosing()
+				cur = astutil.UnparenEnclosingCursor(cur.Parent())
 			}
 
 			// ascend typeparams: f -> f[T]; f -> f[T1, T2]
 			if ek := cur.ParentEdgeKind(); ek == edge.IndexExpr_X || ek == edge.IndexListExpr_X {
-				cur = cur.Parent().UnparenEnclosing()
+				cur = astutil.UnparenEnclosingCursor(cur.Parent())
 			}
 
 			// ascend from f or x.f to call
