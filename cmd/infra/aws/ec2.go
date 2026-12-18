@@ -443,18 +443,35 @@ func (o *CreateInfraOptions) CreatePrivateRouteTable(ctx context.Context, l logr
 		isRetriable := func(err error) bool {
 			var apiErr smithy.APIError
 			if errors.As(err, &apiErr) {
-				return strings.EqualFold(apiErr.ErrorCode(), invalidNATGatewayError)
+				return strings.EqualFold(apiErr.ErrorCode(), invalidNATGatewayError) ||
+					strings.EqualFold(apiErr.ErrorCode(), invalidRouteTableID)
 			}
 			return false
 		}
-		err = retry.OnError(retryBackoff, isRetriable, func() error {
-			_, err = client.CreateRoute(ctx, &ec2.CreateRouteInput{
+		// Retry on AWS eventual-consistency errors, honoring ctx so that a
+		// canceled context (e.g. the cluster-create timeout) stops the retry
+		// loop immediately instead of sleeping out the remaining backoff.
+		var lastErr error
+		err = wait.ExponentialBackoffWithContext(ctx, retryBackoff, func(ctx context.Context) (bool, error) {
+			_, lastErr = client.CreateRoute(ctx, &ec2.CreateRouteInput{
 				RouteTableId:         routeTable.RouteTableId,
 				NatGatewayId:         aws.String(natGatewayID),
 				DestinationCidrBlock: aws.String("0.0.0.0/0"),
 			})
-			return err
+			switch {
+			case lastErr == nil:
+				return true, nil
+			case isRetriable(lastErr):
+				return false, nil
+			default:
+				return false, lastErr
+			}
 		})
+		// On backoff exhaustion or ctx cancellation, surface the underlying AWS
+		// error rather than a generic wait-timeout/context error.
+		if err != nil && lastErr != nil {
+			err = lastErr
+		}
 		if err != nil {
 			return "", fmt.Errorf("cannot create nat gateway route in private route table: %w", err)
 		}
