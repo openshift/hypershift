@@ -11,6 +11,14 @@ func NewOrderedMap() *OrderedMap {
 	}
 }
 
+// NewOrderedMapWithCapacity creates a map with enough pre-allocated space to
+// hold the specified number of elements.
+func NewOrderedMapWithCapacity(capacity int) *OrderedMap {
+	return &OrderedMap{
+		kv: make(map[interface{}]*Element, capacity),
+	}
+}
+
 // Get returns the value for a key. If the key does not exist, the second return
 // parameter will be false and the value will be nil.
 func (m *OrderedMap) Get(key interface{}) (interface{}, bool) {
@@ -101,11 +109,33 @@ func (m *OrderedMap) Back() *Element {
 // Copy returns a new OrderedMap with the same elements.
 // Using Copy while there are concurrent writes may mangle the result.
 func (m *OrderedMap) Copy() *OrderedMap {
-	m2 := NewOrderedMap()
+	m2 := NewOrderedMapWithCapacity(m.Len())
 
 	for el := m.Front(); el != nil; el = el.Next() {
 		m2.Set(el.Key, el.Value)
 	}
 
 	return m2
+}
+
+// Has checks if a key exists in the map.
+func (m *OrderedMap) Has(key interface{}) bool {
+	_, exists := m.kv[key]
+	return exists
+}
+
+// Swap swaps the positions of two elements in the ordered map by their keys.
+// If either key does not exist, it returns false.
+// If both keys exist and are swapped (or are the same key), it returns true.
+func (m *OrderedMap) Swap(key1, key2 interface{}) bool {
+	e1, ok1 := m.kv[key1]
+	e2, ok2 := m.kv[key2]
+	if !ok1 || !ok2 {
+		return false
+	}
+	if e1 == e2 {
+		return true
+	}
+	m.ll.Swap(e1, e2)
+	return true
 }
