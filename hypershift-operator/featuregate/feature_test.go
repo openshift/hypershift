@@ -81,6 +81,40 @@ func TestConfigurablePKIFeatureGate(t *testing.T) {
 	}
 }
 
+//nolint:hypershiftlinter // testfuncstructure: behavioral test of the ClusterWideCertRotation gate wiring across ConfigureFeatureSet/Gate, not one production function
+func TestClusterWideCertRotationFeatureGate(t *testing.T) {
+	testCases := []struct {
+		name       string
+		featureSet configv1.FeatureSet
+		expected   bool
+	}{
+		{
+			name:       "When the feature set is Default, it should disable ClusterWideCertRotation",
+			featureSet: configv1.Default,
+			expected:   false,
+		},
+		{
+			name:       "When the feature set is TechPreviewNoUpgrade, it should enable ClusterWideCertRotation",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			expected:   true,
+		},
+		{
+			name:       "When the feature set is DevPreviewNoUpgrade, it should disable ClusterWideCertRotation",
+			featureSet: configv1.DevPreviewNoUpgrade,
+			expected:   false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregate.ConfigureFeatureSet(string(tc.featureSet))
+			actual := featuregate.Gate().Enabled(featuregate.ClusterWideCertRotation)
+			assert.Equal(t, tc.expected, actual,
+				"ClusterWideCertRotation feature gate enabled state should match expected value for feature set %s", tc.featureSet)
+		})
+	}
+}
+
 //nolint:hypershiftlinter // testfuncstructure: behavioral test of the IgnitionPayloadSystem gate wiring across ConfigureFeatureSet/Gate, not one production function
 func TestIgnitionPayloadSystemFeatureGate(t *testing.T) {
 	testcases := []struct {

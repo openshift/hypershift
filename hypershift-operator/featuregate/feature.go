@@ -103,6 +103,17 @@ const (
 	// alpha: v0.1.79
 	// beta: x.y.z
 	HostedClusterAutoscalerConfiguration featuregate.Feature = "HostedClusterAutoscalerConfiguration"
+
+	// ClusterWideCertRotation gates the PKI state observability API for hosted clusters,
+	// the pki.hypershift.openshift.io copies of the upstream pki.openshift.io kinds.
+	// The gate name matches upstream, where it enables the same API. Nothing consumes
+	// the gate at runtime yet: the CRDs it will gate land with the copies, and once
+	// they do, the TechPreviewNoUpgrade feature set installs them. Later phases make
+	// the control plane operator reconcile the PKI objects only when the gate is
+	// enabled.
+	// owner: @csrwng
+	// alpha: v0.1.84
+	ClusterWideCertRotation featuregate.Feature = "ClusterWideCertRotation"
 )
 
 // Initialize new features here
@@ -122,6 +133,7 @@ var (
 	ignitionPayloadSystemFeature                = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	configurablePKIFeature                      = featuregates.NewFeature(ConfigurablePKI, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	hostedClusterAutoscalerConfigurationFeature = featuregates.NewFeature(HostedClusterAutoscalerConfiguration, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	clusterWideCertRotationFeature              = featuregates.NewFeature(ClusterWideCertRotation, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -139,6 +151,7 @@ func init() {
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
 	allFeatures.AddFeature(configurablePKIFeature)
 	allFeatures.AddFeature(hostedClusterAutoscalerConfigurationFeature)
+	allFeatures.AddFeature(clusterWideCertRotationFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
