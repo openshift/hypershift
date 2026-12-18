@@ -1,6 +1,7 @@
 package cvo
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -32,6 +33,18 @@ import (
 
 	"github.com/blang/semver"
 )
+
+// supportedCVOCurveIDs is the baseline accepted by the Go 1.26 CVO in 5.1 and 5.2.
+// https://github.com/golang/go/blob/go1.26.3/src/crypto/tls/common_string.go#L66-L103
+var supportedCVOCurveIDs = []tls.CurveID{
+	tls.CurveP256,
+	tls.CurveP384,
+	tls.CurveP521,
+	tls.X25519,
+	tls.X25519MLKEM768,
+	tls.SecP256r1MLKEM768,
+	tls.SecP384r1MLKEM1024,
+}
 
 func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Deployment) error {
 	enableMetricsAccess := cvo.isManagementClusterMetricsAccessEnabled(cpContext)
@@ -112,9 +125,24 @@ func (cvo *clusterVersionOperator) adaptDeployment(cpContext component.WorkloadC
 		})
 	})
 
-	tlsArgs, err := config.TLSArgs(cpContext.HCP.Spec.Configuration.GetTLSSecurityProfile())
+	profile := cpContext.HCP.Spec.Configuration.GetTLSSecurityProfile()
+	tlsArgs, err := config.TLSArgs(profile)
 	if err != nil {
 		return err
+	}
+
+	if config.VersionSupportsTLSGroups(releaseVersion) {
+		enabled, err := config.TLSGroupsFeatureGateEnabled(cpContext, cpContext.Client, cpContext.HCP.Namespace)
+		if err != nil {
+			return fmt.Errorf("failed to check TLS groups feature gate: %w", err)
+		}
+		if enabled {
+			curveArgs, err := config.TLSCurveArgs(cpContext, profile, supportedCVOCurveIDs)
+			if err != nil {
+				return err
+			}
+			tlsArgs = append(tlsArgs, curveArgs...)
+		}
 	}
 
 	podspec.UpdateContainer(ComponentName, deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
