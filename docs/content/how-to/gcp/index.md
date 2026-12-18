@@ -30,6 +30,7 @@ GCP hosted clusters use a **two-project model** that mirrors the production arch
 - [GCP Workload Identity Webhook](workload-identity-webhook.md) — Understand pod mutation for WIF credentials
 - [Configure Image Registry](configure-image-registry.md) — Verify, configure, or troubleshoot the GCS-backed image registry
 - [E2E GKE CI Job](e2e-gke-ci-job.md) — CI job for validating GCP platform changes
+- [Troubleshoot Cluster Deletion](troubleshooting-cluster-deletion.md) — Recover a cluster stuck on the PSC cleanup finalizers
 
 ## Prerequisites
 
