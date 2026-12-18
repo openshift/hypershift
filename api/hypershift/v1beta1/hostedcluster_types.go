@@ -573,6 +573,8 @@ type Capabilities struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.operatorConfiguration) || !has(self.operatorConfiguration.clusterNetworkOperator) || !has(self.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork) || !self.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork || self.networking.networkType == 'Other'",message="disableMultiNetwork can only be set to true when networkType is 'Other'"
 // +kubebuilder:validation:XValidation:rule="self.networking.networkType == 'OVNKubernetes' || !has(self.operatorConfiguration) || !has(self.operatorConfiguration.clusterNetworkOperator) || !has(self.operatorConfiguration.clusterNetworkOperator.ovnKubernetesConfig)", message="ovnKubernetesConfig is forbidden when networkType is not OVNKubernetes"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.secretEncryption) || has(self.secretEncryption)",message="secretEncryption cannot be removed once configured"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.pki) || has(self.pki)",message="pki cannot be removed once set"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.pki) || ((has(self.pki.managementType) ? self.pki.managementType : 'Managed') == (has(oldSelf.pki.managementType) ? oldSelf.pki.managementType : 'Managed'))",message="managementType is immutable"
 // +kubebuilder:validation:XValidation:rule="self.?operatorConfiguration.?csiDriverOperator.?aws.?initialKMSKeyARN.hasValue() == oldSelf.?operatorConfiguration.?csiDriverOperator.?aws.?initialKMSKeyARN.hasValue()",message="initialKMSKeyARN can only be set when the HostedCluster is created and cannot be added or removed afterwards"
 // +kubebuilder:validation:XValidation:rule="!self.?operatorConfiguration.?csiDriverOperator.?aws.hasValue() || self.platform.type == 'AWS'",message="csiDriverOperator.aws can only be set when platform.type is AWS"
 // +kubebuilder:validation:XValidation:rule="!self.?operatorConfiguration.?csiDriverOperator.?aws.?initialKMSKeyARN.hasValue() || !has(self.platform.aws) || self.operatorConfiguration.csiDriverOperator.aws.initialKMSKeyARN.split(':').size() < 4 || self.operatorConfiguration.csiDriverOperator.aws.initialKMSKeyARN.split(':')[3] == self.platform.aws.region",message="initialKMSKeyARN must be in the same region as the cluster (platform.aws.region)"
@@ -820,6 +822,30 @@ type HostedClusterSpec struct {
 	//
 	// +optional
 	SecretEncryption *SecretEncryptionSpec `json:"secretEncryption,omitempty"`
+
+	// pki specifies the PKI policy for the hosted control plane: the certificates
+	// the control plane operator generates and rotates (such as root-ca and the API
+	// server and etcd signers). It is set by the service provider and reconciled by
+	// the control plane operator on the management cluster. The named entries of
+	// managed.configuration use the hypershift.openshift.io/ prefix.
+	//
+	// managementType determines who reconciles the control plane PKI: Managed (the
+	// default) has HyperShift generate and rotate all control plane certificates;
+	// Unmanaged disables HyperShift's PKI reconciliation and certificate material
+	// must be supplied externally. managementType is immutable. The
+	// managed.configuration policy may be changed after creation; the control plane
+	// operator re-issues affected certificates at the next rotation.
+	//
+	// When pki is omitted, HyperShift generates certificates with its built-in
+	// defaults, matching the behavior of clusters that do not set it.
+	//
+	// This is distinct from spec.configuration.pki: that field seeds the PKI object
+	// inside the hosted cluster for the guest's own operators, is owned by the
+	// hosted cluster administrator after seeding, and uses the openshift.io/
+	// prefix. The two planes hold independent policies.
+	//
+	// +optional
+	PKI PKIManagementSpec `json:"pki,omitzero"`
 
 	// fips indicates whether this cluster's nodes will be running in FIPS mode.
 	// If set to true, the control plane's ignition server will be configured to

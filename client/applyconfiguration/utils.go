@@ -379,6 +379,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &hypershiftv1beta1.ManagedEtcdStorageSpecApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("ManagedIdentity"):
 		return &hypershiftv1beta1.ManagedIdentityApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("ManagedPKISpec"):
+		return &hypershiftv1beta1.ManagedPKISpecApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("MetricsForwardingSpec"):
 		return &hypershiftv1beta1.MetricsForwardingSpecApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("MonitoringSpec"):
@@ -437,6 +439,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &hypershiftv1beta1.PayloadReferenceApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("PersistentVolumeEtcdStorageSpec"):
 		return &hypershiftv1beta1.PersistentVolumeEtcdStorageSpecApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("PKIManagementSpec"):
+		return &hypershiftv1beta1.PKIManagementSpecApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("PlacementOptions"):
 		return &hypershiftv1beta1.PlacementOptionsApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("PlatformSpec"):
