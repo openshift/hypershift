@@ -143,10 +143,10 @@ func allCRDsForFeatureSet(featureSet string) []*apiextensionsv1.CustomResourceDe
 			if strings.Contains(path, "payload-manifests") || strings.Contains(path, "tests/") {
 				return false
 			}
-			if strings.Contains(path, "zz_generated.crd-manifests") {
-				if annotationFS, ok := crd.Annotations["release.openshift.io/feature-set"]; ok {
-					return annotationFS == featureSet
-				}
+			// CRDs annotated with a feature set are included only when it
+			// matches, wherever in the assets they are generated.
+			if annotationFS, ok := crd.Annotations["release.openshift.io/feature-set"]; ok {
+				return annotationFS == featureSet
 			}
 			return true
 		},

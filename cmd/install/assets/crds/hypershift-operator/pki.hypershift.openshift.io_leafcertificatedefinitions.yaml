@@ -1,0 +1,197 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.17.0
+    release.openshift.io/feature-set: TechPreviewNoUpgrade
+  name: leafcertificatedefinitions.pki.hypershift.openshift.io
+spec:
+  group: pki.hypershift.openshift.io
+  names:
+    kind: LeafCertificateDefinition
+    listKind: LeafCertificateDefinitionList
+    plural: leafcertificatedefinitions
+    singular: leafcertificatedefinition
+  scope: Namespaced
+  versions:
+  - name: v1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          LeafCertificateDefinition defines a leaf certificate, the secret for it to be written to,
+          and the SigningCertificateDefinition that is expected to issue (sign) it.
+
+          Compatibility level 1: Stable within a major release for a minimum of 12 months or 3 minor releases (whichever is longer).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec is the required desired configuration of the leaf certification
+              definition
+            properties:
+              secret:
+                description: |-
+                  secret identifies the canonical backing Secret holding this leaf certificate.
+                  This field is required.
+                properties:
+                  name:
+                    description: |-
+                      name is the metadata.name of the Secret holding the
+                      certificate in its "tls.crt" key.
+                      Must be between 1 and 253 characters and a lowercase RFC 1123
+                      subdomain: alphanumeric characters, '-' or '.', starting and ending
+                      with an alphanumeric character.
+                      This field is required.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: name must be a lowercase RFC 1123 subdomain
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                  namespace:
+                    description: |-
+                      namespace is the metadata.namespace of the upstream Secret.
+                      When set, must be between 1 and 63 characters and a lowercase RFC 1123
+                      label: lowercase alphanumeric characters or '-', starting with an
+                      alphabetic character and ending with an alphanumeric character.
+                      This field is required.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: namespace must be a lowercase RFC 1123 label
+                      rule: self.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')
+                required:
+                - name
+                - namespace
+                type: object
+              signingCertificateDefinition:
+                description: |-
+                  signingCertificateDefinition references the canonical SigningCertificateDefinition that
+                  issues the desired leaf certificate.
+                  This field is required.
+                properties:
+                  name:
+                    description: |-
+                      name is the metadata.name of the upstream SigningCertificateDefinition.
+                      Must be between 1 and 253 characters and a lowercase RFC 1123
+                      subdomain: alphanumeric characters, '-' or '.', starting and ending
+                      with an alphanumeric character.
+                      This field is required.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: name must be a lowercase RFC 1123 subdomain
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                required:
+                - name
+                type: object
+            required:
+            - secret
+            - signingCertificateDefinition
+            type: object
+          status:
+            description: |-
+              status is the observed state of the leaf certificate definition.
+              It is optional and, when omitted, no state has been observed yet.
+            minProperties: 0
+            properties:
+              conditions:
+                description: |-
+                  conditions describe the current state of the leaf certificate definition.
+                  It is optional and, when omitted, no conditions have been reported.
+                  Each condition type may appear at most once.
+                  When specified, must set at least 1 condition and must not exceed 8 conditions.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                maxItems: 8
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              nextLeafCertificateOrdinal:
+                description: |-
+                  nextLeafCertificateOrdinal is the ordinal to use for the next leaf certificate.
+                  It is optional and defaults to zero when omitted.
+                  When specified, must be at least 1.
+                format: int64
+                minimum: 1
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

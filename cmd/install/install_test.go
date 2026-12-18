@@ -567,6 +567,39 @@ func TestCRDIncludeFilter(t *testing.T) {
 			expect: true,
 		},
 		{
+			name: "When a CRD outside the generated manifests is annotated TechPreviewNoUpgrade and TechPreviewNoUpgrade is true, it should be included",
+			opts: Options{TechPreviewNoUpgrade: true},
+			path: "hypershift-operator/pki.hypershift.openshift.io_cabundles.yaml",
+			crd: &apiextensionsv1.CustomResourceDefinition{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"release.openshift.io/feature-set": "TechPreviewNoUpgrade",
+					},
+				},
+			},
+			expect: true,
+		},
+		{
+			name: "When a CRD outside the generated manifests is annotated TechPreviewNoUpgrade and TechPreviewNoUpgrade is false, it should be excluded",
+			opts: Options{TechPreviewNoUpgrade: false},
+			path: "hypershift-operator/pki.hypershift.openshift.io_cabundles.yaml",
+			crd: &apiextensionsv1.CustomResourceDefinition{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"release.openshift.io/feature-set": "TechPreviewNoUpgrade",
+					},
+				},
+			},
+			expect: false,
+		},
+		{
+			name:   "When a CRD outside the generated manifests is annotated Default and TechPreviewNoUpgrade is true, it should be excluded",
+			opts:   Options{TechPreviewNoUpgrade: true},
+			path:   "hypershift-operator/pki.hypershift.openshift.io_cabundles.yaml",
+			crd:    defaultCRD(),
+			expect: false,
+		},
+		{
 			name:   "When path is under cluster-api/ and CRD is not an existing IPAM CRD, it should be included",
 			path:   "cluster-api/clusters.cluster.x-k8s.io.yaml",
 			crd:    &apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "clusters.cluster.x-k8s.io"}},

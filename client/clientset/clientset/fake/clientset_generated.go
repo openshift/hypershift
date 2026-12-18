@@ -28,6 +28,8 @@ import (
 	fakehypershiftv1beta1 "github.com/openshift/hypershift/client/clientset/clientset/typed/hypershift/v1beta1/fake"
 	karpenterv1 "github.com/openshift/hypershift/client/clientset/clientset/typed/karpenter/v1"
 	fakekarpenterv1 "github.com/openshift/hypershift/client/clientset/clientset/typed/karpenter/v1/fake"
+	pkiv1 "github.com/openshift/hypershift/client/clientset/clientset/typed/pki/v1"
+	fakepkiv1 "github.com/openshift/hypershift/client/clientset/clientset/typed/pki/v1/fake"
 	schedulingv1alpha1 "github.com/openshift/hypershift/client/clientset/clientset/typed/scheduling/v1alpha1"
 	fakeschedulingv1alpha1 "github.com/openshift/hypershift/client/clientset/clientset/typed/scheduling/v1alpha1/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -150,6 +152,11 @@ func (c *Clientset) HypershiftV1beta1() hypershiftv1beta1.HypershiftV1beta1Inter
 // KarpenterV1 retrieves the KarpenterV1Client
 func (c *Clientset) KarpenterV1() karpenterv1.KarpenterV1Interface {
 	return &fakekarpenterv1.FakeKarpenterV1{Fake: &c.Fake}
+}
+
+// PkiV1 retrieves the PkiV1Client
+func (c *Clientset) PkiV1() pkiv1.PkiV1Interface {
+	return &fakepkiv1.FakePkiV1{Fake: &c.Fake}
 }
 
 // SchedulingV1alpha1 retrieves the SchedulingV1alpha1Client

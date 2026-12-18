@@ -999,6 +999,9 @@ var ipamCRDNames = set.New(
 //   - EnableAuditLogPersistence: include auditlogpersistence CRDs
 //   - ExternalDNSProvider: include external-dns CRDs only when provider uses --source=crd (currently google only)
 //   - existingIPAMCRDs: skip IPAM CRDs already present in the cluster to avoid conflicts
+//
+// CRDs annotated with a feature set are included only when the installed
+// feature set matches, wherever in the assets they are generated.
 func crdIncludeFilter(opts Options, existingIPAMCRDs set.Set[string]) func(string, *apiextensionsv1.CustomResourceDefinition) bool {
 	return func(path string, crd *apiextensionsv1.CustomResourceDefinition) bool {
 		if strings.Contains(path, "payload-manifests") || strings.Contains(path, "tests/") {
@@ -1014,17 +1017,17 @@ func crdIncludeFilter(opts Options, existingIPAMCRDs set.Set[string]) func(strin
 			if strings.Contains(path, "azureprivatelinkservices") {
 				return isAzurePlatformEnabled(opts.PlatformsToInstall)
 			}
-			if opts.TechPreviewNoUpgrade {
-				if featureSet, ok := crd.Annotations["release.openshift.io/feature-set"]; ok {
-					if featureSet != "TechPreviewNoUpgrade" {
-						return false
-					}
+		}
+		if opts.TechPreviewNoUpgrade {
+			if featureSet, ok := crd.Annotations["release.openshift.io/feature-set"]; ok {
+				if featureSet != "TechPreviewNoUpgrade" {
+					return false
 				}
-			} else {
-				if featureSet, ok := crd.Annotations["release.openshift.io/feature-set"]; ok {
-					if featureSet != "Default" {
-						return false
-					}
+			}
+		} else {
+			if featureSet, ok := crd.Annotations["release.openshift.io/feature-set"]; ok {
+				if featureSet != "Default" {
+					return false
 				}
 			}
 		}

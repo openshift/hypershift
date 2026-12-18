@@ -22,6 +22,7 @@ import (
 	certificatesv1alpha1 "github.com/openshift/hypershift/api/certificates/v1alpha1"
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	karpenterv1 "github.com/openshift/hypershift/api/karpenter/v1"
+	pkiv1 "github.com/openshift/hypershift/api/openshift/pki/v1"
 	schedulingv1alpha1 "github.com/openshift/hypershift/api/scheduling/v1alpha1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
@@ -38,6 +39,7 @@ var localSchemeBuilder = runtime.SchemeBuilder{
 	certificatesv1alpha1.AddToScheme,
 	hypershiftv1beta1.AddToScheme,
 	karpenterv1.AddToScheme,
+	pkiv1.AddToScheme,
 	schedulingv1alpha1.AddToScheme,
 }
 

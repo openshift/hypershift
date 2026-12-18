@@ -405,6 +405,7 @@ hypershift-api: workspace-sync $(CONTROLLER_GEN) $(CODE_GEN)
 	$(CONTROLLER_GEN) $(CRD_OPTIONS) paths="./api/scheduling/..." output:crd:artifacts:config=cmd/install/assets/crds/hypershift-operator
 	$(CONTROLLER_GEN) $(CRD_OPTIONS) paths="./api/certificates/..." output:crd:artifacts:config=cmd/install/assets/crds/hypershift-operator
 	$(CONTROLLER_GEN) $(CRD_OPTIONS) paths="./api/auditlogpersistence/..." output:crd:artifacts:config=cmd/install/assets/crds/hypershift-operator
+	$(CONTROLLER_GEN) $(CRD_OPTIONS) paths="./api/openshift/pki/..." output:crd:artifacts:config=cmd/install/assets/crds/hypershift-operator
 
 # CRD targets stage output in a temp dir and only swap it into place on
 # success, so a failed generation cannot leave shipped manifests deleted.

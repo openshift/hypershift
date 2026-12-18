@@ -24,6 +24,7 @@ import (
 	certificatesv1alpha1 "github.com/openshift/hypershift/api/certificates/v1alpha1"
 	v1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	v1 "github.com/openshift/hypershift/api/karpenter/v1"
+	pkiv1 "github.com/openshift/hypershift/api/openshift/pki/v1"
 	schedulingv1alpha1 "github.com/openshift/hypershift/api/scheduling/v1alpha1"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	cache "k8s.io/client-go/tools/cache"
@@ -86,6 +87,20 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		// Group=karpenter.hypershift.openshift.io, Version=v1
 	case v1.SchemeGroupVersion.WithResource("openshiftec2nodeclasses"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Karpenter().V1().OpenshiftEC2NodeClasses().Informer()}, nil
+
+		// Group=pki.hypershift.openshift.io, Version=v1
+	case pkiv1.SchemeGroupVersion.WithResource("cabundles"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Pki().V1().CABundles().Informer()}, nil
+	case pkiv1.SchemeGroupVersion.WithResource("cabundledefinitions"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Pki().V1().CABundleDefinitions().Informer()}, nil
+	case pkiv1.SchemeGroupVersion.WithResource("leafcertificates"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Pki().V1().LeafCertificates().Informer()}, nil
+	case pkiv1.SchemeGroupVersion.WithResource("leafcertificatedefinitions"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Pki().V1().LeafCertificateDefinitions().Informer()}, nil
+	case pkiv1.SchemeGroupVersion.WithResource("signingcertificates"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Pki().V1().SigningCertificates().Informer()}, nil
+	case pkiv1.SchemeGroupVersion.WithResource("signingcertificatedefinitions"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Pki().V1().SigningCertificateDefinitions().Informer()}, nil
 
 		// Group=scheduling.hypershift.openshift.io, Version=v1alpha1
 	case schedulingv1alpha1.SchemeGroupVersion.WithResource("clustersizingconfigurations"):
