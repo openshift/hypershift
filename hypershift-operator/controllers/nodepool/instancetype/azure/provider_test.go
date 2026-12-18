@@ -358,7 +358,7 @@ func TestGetInstanceTypeInfo(t *testing.T) {
 			g := NewGomegaWithT(t)
 			mock := &mockResourceSKUsAPI{skus: tt.skus, err: tt.apiErr}
 			provider := NewProvider(mock, "eastus")
-			result, err := provider.GetInstanceTypeInfo(context.Background(), tt.instanceType)
+			result, err := provider.GetInstanceTypeInfo(context.Background(), tt.instanceType, "")
 
 			if tt.expectedError != "" {
 				g.Expect(err).To(HaveOccurred())
@@ -381,7 +381,7 @@ func TestVMSizeNotFoundError(t *testing.T) {
 		},
 	}
 	provider := NewProvider(mock, "eastus")
-	_, err := provider.GetInstanceTypeInfo(context.Background(), "Standard_Nonexistent")
+	_, err := provider.GetInstanceTypeInfo(context.Background(), "Standard_Nonexistent", "")
 	g.Expect(err).To(HaveOccurred())
 
 	var vmNotFound *VMSizeNotFoundError
@@ -406,12 +406,12 @@ func TestCacheTTLRefresh(t *testing.T) {
 	provider.cacheTTL = 1 * time.Millisecond
 
 	// First call loads the cache
-	result, err := provider.GetInstanceTypeInfo(context.Background(), "Standard_D4s_v5")
+	result, err := provider.GetInstanceTypeInfo(context.Background(), "Standard_D4s_v5", "")
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(result.VCPU).To(Equal(int32(4)))
 
 	// New SKU not yet visible
-	_, err = provider.GetInstanceTypeInfo(context.Background(), "Standard_E8s_v3")
+	_, err = provider.GetInstanceTypeInfo(context.Background(), "Standard_E8s_v3", "")
 	g.Expect(err).To(HaveOccurred())
 
 	// Add a new SKU to the mock and wait for TTL to expire
@@ -421,7 +421,7 @@ func TestCacheTTLRefresh(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 
 	// After TTL expiry, the new SKU should be picked up
-	result, err = provider.GetInstanceTypeInfo(context.Background(), "Standard_E8s_v3")
+	result, err = provider.GetInstanceTypeInfo(context.Background(), "Standard_E8s_v3", "")
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(result.VCPU).To(Equal(int32(8)))
 }
