@@ -18,10 +18,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
 const maxExpansionDepth = 64
+
+// maxExpansionWork limits the work for expanding a value, or all values
+// during Load, so that a small input which references other keys many
+// times cannot use unbounded CPU and memory. Every substitution costs the
+// length of the resulting string plus expansionCost.
+const maxExpansionWork = 64 << 20
+
+// expansionCost is the fixed cost of a single substitution.
+const expansionCost = 64
 
 // ErrorHandlerFunc defines the type of function which handles failures
 // of the MustXXX() functions. An error handler function must exit
@@ -306,6 +316,40 @@ func (p *Properties) getFloat64(key string) (value float64, err error) {
 
 // ----------------------------------------------------------------------------
 
+// GetFloat32 parses the expanded value as a float32 if the key exists.
+// If key does not exist or the value cannot be parsed the default
+// value is returned.
+func (p *Properties) GetFloat32(key string, def float32) float32 {
+	v, err := p.getFloat32(key)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+// MustGetFloat32 parses the expanded value as a float32 if the key exists.
+// If key does not exist or the value cannot be parsed the function panics.
+func (p *Properties) MustGetFloat32(key string) float32 {
+	v, err := p.getFloat32(key)
+	if err != nil {
+		ErrorHandler(err)
+	}
+	return v
+}
+
+func (p *Properties) getFloat32(key string) (value float32, err error) {
+	if v, ok := p.Get(key); ok {
+		n, err := strconv.ParseFloat(v, 32)
+		if err != nil {
+			return 0, err
+		}
+		return float32(n), nil
+	}
+	return 0, invalidKeyError(key)
+}
+
+// ----------------------------------------------------------------------------
+
 // GetInt parses the expanded value as an int if the key exists.
 // If key does not exist or the value cannot be parsed the default
 // value is returned. If the value does not fit into an int the
@@ -360,6 +404,40 @@ func (p *Properties) getInt64(key string) (value int64, err error) {
 			return 0, err
 		}
 		return value, nil
+	}
+	return 0, invalidKeyError(key)
+}
+
+// ----------------------------------------------------------------------------
+
+// GetInt32 parses the expanded value as an int32 if the key exists.
+// If key does not exist or the value cannot be parsed the default
+// value is returned.
+func (p *Properties) GetInt32(key string, def int32) int32 {
+	v, err := p.getInt32(key)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+// MustGetInt32 parses the expanded value as an int if the key exists.
+// If key does not exist or the value cannot be parsed the function panics.
+func (p *Properties) MustGetInt32(key string) int32 {
+	v, err := p.getInt32(key)
+	if err != nil {
+		ErrorHandler(err)
+	}
+	return v
+}
+
+func (p *Properties) getInt32(key string) (value int32, err error) {
+	if v, ok := p.Get(key); ok {
+		n, err := strconv.ParseInt(v, 10, 32)
+		if err != nil {
+			return 0, err
+		}
+		return int32(n), nil
 	}
 	return 0, invalidKeyError(key)
 }
@@ -426,6 +504,40 @@ func (p *Properties) getUint64(key string) (value uint64, err error) {
 
 // ----------------------------------------------------------------------------
 
+// GetUint32 parses the expanded value as an uint32 if the key exists.
+// If key does not exist or the value cannot be parsed the default
+// value is returned.
+func (p *Properties) GetUint32(key string, def uint32) uint32 {
+	v, err := p.getUint32(key)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+// MustGetUint32 parses the expanded value as an int if the key exists.
+// If key does not exist or the value cannot be parsed the function panics.
+func (p *Properties) MustGetUint32(key string) uint32 {
+	v, err := p.getUint32(key)
+	if err != nil {
+		ErrorHandler(err)
+	}
+	return v
+}
+
+func (p *Properties) getUint32(key string) (value uint32, err error) {
+	if v, ok := p.Get(key); ok {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil {
+			return 0, err
+		}
+		return uint32(n), nil
+	}
+	return 0, invalidKeyError(key)
+}
+
+// ----------------------------------------------------------------------------
+
 // GetString returns the expanded value for the given key if exists or
 // the default value otherwise.
 func (p *Properties) GetString(key, def string) string {
@@ -461,7 +573,7 @@ func (p *Properties) Filter(pattern string) (*Properties, error) {
 // FilterRegexp returns a new properties object which contains all properties
 // for which the key matches the regular expression.
 func (p *Properties) FilterRegexp(re *regexp.Regexp) *Properties {
-	pp := NewProperties()
+	pp := p.newFiltered()
 	for _, k := range p.k {
 		if re.MatchString(k) {
 			// TODO(fs): we are ignoring the error which flags a circular reference.
@@ -475,7 +587,7 @@ func (p *Properties) FilterRegexp(re *regexp.Regexp) *Properties {
 // FilterPrefix returns a new properties object with a subset of all keys
 // with the given prefix.
 func (p *Properties) FilterPrefix(prefix string) *Properties {
-	pp := NewProperties()
+	pp := p.newFiltered()
 	for _, k := range p.k {
 		if strings.HasPrefix(k, prefix) {
 			// TODO(fs): we are ignoring the error which flags a circular reference.
@@ -489,7 +601,7 @@ func (p *Properties) FilterPrefix(prefix string) *Properties {
 // FilterStripPrefix returns a new properties object with a subset of all keys
 // with the given prefix and the prefix removed from the keys.
 func (p *Properties) FilterStripPrefix(prefix string) *Properties {
-	pp := NewProperties()
+	pp := p.newFiltered()
 	n := len(prefix)
 	for _, k := range p.k {
 		if len(k) > len(prefix) && strings.HasPrefix(k, prefix) {
@@ -650,7 +762,10 @@ func (p *Properties) WriteComment(w io.Writer, prefix string, enc Encoding) (n i
 		if p.WriteSeparator != "" {
 			sep = p.WriteSeparator
 		}
-		x, err = fmt.Fprintf(w, "%s%s%s\n", encode(key, " :", enc), sep, encode(value, "", enc))
+		// A key that starts with a comment marker is written back as
+		// a comment, so the marker is escaped like the other
+		// characters that are special in a key.
+		x, err = fmt.Fprintf(w, "%s%s%s\n", encode(key, " :=#!", enc), sep, encode(value, "", enc))
 		if err != nil {
 			return
 		}
@@ -670,16 +785,26 @@ func (p *Properties) Map() map[string]string {
 
 // FilterFunc returns a copy of the properties which includes the values which passed all filters.
 func (p *Properties) FilterFunc(filters ...func(k, v string) bool) *Properties {
-	pp := NewProperties()
+	pp := p.newFiltered()
 outer:
 	for k, v := range p.m {
 		for _, f := range filters {
 			if !f(k, v) {
 				continue outer
 			}
-			pp.Set(k, v)
 		}
+		pp.Set(k, v)
 	}
+	return pp
+}
+
+// newFiltered returns an empty properties object for the result of a
+// filter function with the same expansion settings as p.
+func (p *Properties) newFiltered() *Properties {
+	pp := NewProperties()
+	pp.Prefix = p.Prefix
+	pp.Postfix = p.Postfix
+	pp.DisableExpansion = p.DisableExpansion
 	return pp
 }
 
@@ -718,8 +843,9 @@ func (p *Properties) Merge(other *Properties) {
 // check expands all values and returns an error if a circular reference or
 // a malformed expression was found.
 func (p *Properties) check() error {
+	work := maxExpansionWork
 	for key, value := range p.m {
-		if _, err := p.expand(key, value); err != nil {
+		if _, err := p.expandWork(key, value, &work); err != nil {
 			return err
 		}
 	}
@@ -727,18 +853,26 @@ func (p *Properties) check() error {
 }
 
 func (p *Properties) expand(key, input string) (string, error) {
+	work := maxExpansionWork
+	return p.expandWork(key, input, &work)
+}
+
+// expandWork expands input and subtracts the work from the given budget.
+func (p *Properties) expandWork(key, input string, work *int) (string, error) {
 	// no pre/postfix -> nothing to expand
 	if p.Prefix == "" && p.Postfix == "" {
 		return input, nil
 	}
 
-	return expand(input, []string{key}, p.Prefix, p.Postfix, p.m)
+	return expand(input, []string{key}, p.Prefix, p.Postfix, p.m, work)
 }
 
 // expand recursively expands expressions of '(prefix)key(postfix)' to their corresponding values.
 // The function keeps track of the keys that were already expanded and stops if it
 // detects a circular reference or a malformed expression of the form '(prefix)key'.
-func expand(s string, keys []string, prefix, postfix string, values map[string]string) (string, error) {
+// The work budget is shared by all recursive calls and the function stops
+// with an error when it is exhausted.
+func expand(s string, keys []string, prefix, postfix string, values map[string]string, work *int) (string, error) {
 	if len(keys) > maxExpansionDepth {
 		return "", fmt.Errorf("expansion too deep")
 	}
@@ -764,10 +898,11 @@ func expand(s string, keys []string, prefix, postfix string, values map[string]s
 			if key == k {
 				var b bytes.Buffer
 				b.WriteString("circular reference in:\n")
+				// only list the keys since the values may contain secrets
 				for _, k1 := range keys {
-					fmt.Fprintf(&b, "%s=%s\n", k1, values[k1])
+					fmt.Fprintf(&b, "%s\n", k1)
 				}
-				return "", fmt.Errorf(b.String())
+				return "", fmt.Errorf("%s", b.String())
 			}
 		}
 
@@ -775,9 +910,13 @@ func expand(s string, keys []string, prefix, postfix string, values map[string]s
 		if !ok {
 			val = os.Getenv(key)
 		}
-		new_val, err := expand(val, append(keys, key), prefix, postfix, values)
+		new_val, err := expand(val, append(keys, key), prefix, postfix, values, work)
 		if err != nil {
 			return "", err
+		}
+		*work -= len(s) - (end + 1 - start) + len(new_val) + expansionCost
+		if *work < 0 {
+			return "", fmt.Errorf("expansion too large")
 		}
 		s = s[:start] + new_val + s[end+1:]
 	}
@@ -799,8 +938,13 @@ func encodeUtf8(s string, special string) string {
 	v := ""
 	for pos := 0; pos < len(s); {
 		r, w := utf8.DecodeRuneInString(s[pos:])
+		switch {
+		case pos == 0 && unicode.IsSpace(r): // escape leading whitespace
+			v += escape(r, " ")
+		default:
+			v += escape(r, special) // escape special chars only
+		}
 		pos += w
-		v += escape(r, special)
 	}
 	return v
 }
@@ -811,6 +955,8 @@ func encodeIso(s string, special string) string {
 	var v string
 	for pos := 0; pos < len(s); {
 		switch r, w = utf8.DecodeRuneInString(s[pos:]); {
+		case pos == 0 && unicode.IsSpace(r): // escape leading whitespace
+			v += escape(r, " ")
 		case r < 1<<8: // single byte rune -> escape special chars only
 			v += escape(r, special)
 		case r < 1<<16: // two byte rune -> unicode literal
