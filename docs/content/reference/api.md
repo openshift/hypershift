@@ -899,6 +899,36 @@ control plane.</p>
 </tr>
 <tr>
 <td>
+<code>pki,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">
+PKIManagementSpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>pki specifies the PKI policy for the hosted control plane: the certificates
+the control plane operator generates and rotates (such as root-ca and the API
+server and etcd signers). It is set by the service provider and reconciled by
+the control plane operator on the management cluster. The named entries of
+managed.configuration use the hypershift.openshift.io/ prefix.</p>
+<p>managementType determines who reconciles the control plane PKI: Managed (the
+default) has HyperShift generate and rotate all control plane certificates;
+Unmanaged disables HyperShift&rsquo;s PKI reconciliation and certificate material
+must be supplied externally. managementType is immutable. The
+managed.configuration policy may be changed after creation; the control plane
+operator re-issues affected certificates at the next rotation.</p>
+<p>When pki is omitted, HyperShift generates certificates with its built-in
+defaults, matching the behavior of clusters that do not set it.</p>
+<p>This is distinct from spec.configuration.pki: that field seeds the PKI object
+inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
+hosted cluster administrator after seeding, and uses the openshift.io/
+prefix. The two planes hold independent policies.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>fips</code></br>
 <em>
 bool
@@ -11090,6 +11120,36 @@ control plane.</p>
 </tr>
 <tr>
 <td>
+<code>pki,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">
+PKIManagementSpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>pki specifies the PKI policy for the hosted control plane: the certificates
+the control plane operator generates and rotates (such as root-ca and the API
+server and etcd signers). It is set by the service provider and reconciled by
+the control plane operator on the management cluster. The named entries of
+managed.configuration use the hypershift.openshift.io/ prefix.</p>
+<p>managementType determines who reconciles the control plane PKI: Managed (the
+default) has HyperShift generate and rotate all control plane certificates;
+Unmanaged disables HyperShift&rsquo;s PKI reconciliation and certificate material
+must be supplied externally. managementType is immutable. The
+managed.configuration policy may be changed after creation; the control plane
+operator re-issues affected certificates at the next rotation.</p>
+<p>When pki is omitted, HyperShift generates certificates with its built-in
+defaults, matching the behavior of clusters that do not set it.</p>
+<p>This is distinct from spec.configuration.pki: that field seeds the PKI object
+inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
+hosted cluster administrator after seeding, and uses the openshift.io/
+prefix. The two planes hold independent policies.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>fips</code></br>
 <em>
 bool
@@ -11904,6 +11964,36 @@ SecretEncryptionSpec
 <em>(Optional)</em>
 <p>secretEncryption contains metadata about the kubernetes secret encryption strategy being used for the
 cluster when applicable.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>pki,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">
+PKIManagementSpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>pki specifies the PKI policy for the hosted control plane: the certificates
+the control plane operator generates and rotates (such as root-ca and the API
+server and etcd signers). It is set by the service provider and reconciled by
+the control plane operator on the management cluster. The named entries of
+managed.configuration use the hypershift.openshift.io/ prefix.</p>
+<p>managementType determines who reconciles the control plane PKI: Managed (the
+default) has HyperShift generate and rotate all control plane certificates;
+Unmanaged disables HyperShift&rsquo;s PKI reconciliation and certificate material
+must be supplied externally. managementType is immutable. The
+managed.configuration policy may be changed after creation; the control plane
+operator re-issues affected certificates at the next rotation.</p>
+<p>When pki is omitted, HyperShift generates certificates with its built-in
+defaults, matching the behavior of clusters that do not set it.</p>
+<p>This is distinct from spec.configuration.pki: that field seeds the PKI object
+inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
+hosted cluster administrator after seeding, and uses the openshift.io/
+prefix. The two planes hold independent policies.</p>
 </td>
 </tr>
 <tr>
@@ -15574,6 +15664,44 @@ credentialsSecretName must also be unique within the Azure Key Vault. See more d
 </tr>
 </tbody>
 </table>
+###ManagedPKISpec { #hypershift.openshift.io/v1beta1.ManagedPKISpec }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">PKIManagementSpec</a>)
+</p>
+<p>
+<p>ManagedPKISpec holds the control plane PKI policy HyperShift applies when it
+manages the control plane PKI.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>configuration</code></br>
+<em>
+github.com/openshift/hypershift/api/openshift/config/v1alpha1.PKISpec
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>configuration is the PKI policy the control plane operator applies when
+generating control plane certificates. Named entries for
+HyperShift-generated certificates use the hypershift.openshift.io/ prefix
+(for example hypershift.openshift.io/root-ca). The guest copy of the policy
+(spec.configuration.pki) uses the openshift.io/ prefix; each side ignores
+names it does not own.</p>
+<p>This field may be changed after creation: the control plane operator
+re-issues affected certificates at the next rotation.</p>
+</td>
+</tr>
+</tbody>
+</table>
 ###MarketType { #hypershift.openshift.io/v1beta1.MarketType }
 <p>
 (<em>Appears on:</em>
@@ -17988,6 +18116,108 @@ Settings are grouped by platform.</p>
 <td></td>
 </tr><tr><td><p>&#34;openshift-samples&#34;</p></td>
 <td></td>
+</tr></tbody>
+</table>
+###PKIManagementSpec { #hypershift.openshift.io/v1beta1.PKIManagementSpec }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.HostedClusterSpec">HostedClusterSpec</a>, 
+<a href="#hypershift.openshift.io/v1beta1.HostedControlPlaneSpec">HostedControlPlaneSpec</a>)
+</p>
+<p>
+<p>PKIManagementSpec governs the PKI of the hosted control plane (the certificates
+generated by the control plane operator, such as root-ca, the API server signers
+and the etcd signers). It is set by the service provider and reconciled by the
+control plane operator on the management cluster. It is unrelated to
+spec.configuration.pki, which seeds the PKI object inside the hosted cluster for
+the guest&rsquo;s own operators; the two planes hold independent policies and owners.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>managementType</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementType">
+PKIManagementType
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>managementType determines who reconciles the control plane PKI.</p>
+<p>Managed (the default): HyperShift generates and rotates all control plane
+certificates. Unmanaged: HyperShift&rsquo;s PKI reconciliation is disabled entirely
+and certificate material must be supplied externally, matching the
+hypershift.openshift.io/disable-pki-reconciliation annotation on the
+HostedCluster.</p>
+<p>Switching modes after creation is not supported: changing it silently could
+clobber externally supplied certificate material or strand components
+mid-rotation. This field is immutable. It may be set once on a cluster that
+never set spec.pki, so existing clusters can adopt it.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>managed,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ManagedPKISpec">
+ManagedPKISpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>managed holds the PKI policy HyperShift applies when it manages the control
+plane PKI. When omitted, HyperShift&rsquo;s built-in defaults apply.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>unmanaged</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UnmanagedPKISpec">
+UnmanagedPKISpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>unmanaged is an empty marker; certificate material must be supplied
+externally.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###PKIManagementType { #hypershift.openshift.io/v1beta1.PKIManagementType }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">PKIManagementSpec</a>)
+</p>
+<p>
+<p>PKIManagementType determines who reconciles the PKI of the hosted control plane.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Managed&#34;</p></td>
+<td><p>ManagedPKI means HyperShift generates and rotates all control plane
+certificates.</p>
+</td>
+</tr><tr><td><p>&#34;Unmanaged&#34;</p></td>
+<td><p>UnmanagedPKI means HyperShift&rsquo;s PKI reconciliation is disabled entirely and
+certificate material must be supplied externally.</p>
+</td>
 </tr></tbody>
 </table>
 ###PayloadArchType { #hypershift.openshift.io/v1beta1.PayloadArchType }
@@ -20917,6 +21147,15 @@ or reordered.</p>
 </tr>
 </tbody>
 </table>
+###UnmanagedPKISpec { #hypershift.openshift.io/v1beta1.UnmanagedPKISpec }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">PKIManagementSpec</a>)
+</p>
+<p>
+<p>UnmanagedPKISpec is an empty marker; certificate material must be supplied
+externally.</p>
+</p>
 ###UpgradeStrategy { #hypershift.openshift.io/v1beta1.UpgradeStrategy }
 <p>
 (<em>Appears on:</em>
