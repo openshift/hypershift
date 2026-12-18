@@ -53,6 +53,9 @@
                     },
                     {
                         "name": "HostedClusterAutoscalerConfiguration"
+                    },
+                    {
+                        "name": "ClusterWideCertRotation"
                     }
                 ],
                 "enabled": [
