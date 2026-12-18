@@ -2,10 +2,13 @@ package fromhub
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +17,9 @@ import (
 	awsinfra "github.com/openshift/hypershift/cmd/infra/aws"
 	awsutil "github.com/openshift/hypershift/cmd/infra/aws/util"
 	"github.com/openshift/hypershift/cmd/log"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -88,7 +94,11 @@ func runDeleteKubevirt(ctx context.Context, hubOpts *Options, name string, timeo
 	if hubOpts.HostingCluster == "" {
 		return fmt.Errorf("--hosting-cluster is required")
 	}
-	hc, err := deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, timeout, hypershiftv1beta1.KubevirtPlatform, out)
+	hc, err := getHostedClusterFromProxy(ctx, hubOpts, name)
+	if err != nil {
+		return err
+	}
+	hc, err = deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, hc, timeout, hypershiftv1beta1.KubevirtPlatform, out)
 	if err != nil {
 		return err
 	}
@@ -113,7 +123,12 @@ func newDeleteAWSCommand(hubOpts *Options) *cobra.Command {
 		Long: `Delete the HostedCluster through the HCP proxy, wait until only the CLI
 finalizer remains, destroy AWS infrastructure, then remove the CLI finalizer
 through the proxy. AWS parameters (infra-id, region, base-domain) are read
-from the live HostedCluster; they can be overridden with explicit flags.`,
+from the live HostedCluster; they can be overridden with explicit flags.
+Explicit AWS credentials (--sts-creds and --role-arn) are required: the AWS
+SDK default credential chain is not used, so teardown cannot run against an
+unrelated ambient profile. Before anything is deleted, the CLI resolves the
+credentials, verifies the AWS account they act as, and requires an
+infrastructure ID (from --infra-id or the HostedCluster spec.infraID).`,
 		SilenceUsage: true,
 		Args:         cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -150,15 +165,43 @@ func runDeleteAWS(ctx context.Context, cmd *cobra.Command, hubOpts *Options, des
 	if cmd.Flags().Changed("infra-id") && strings.TrimSpace(destroyOpts.InfraID) == "" {
 		return fmt.Errorf("--infra-id cannot be empty when set; omit the flag to use the HostedCluster spec.infraID")
 	}
-	hc, err := deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, destroyOpts.ClusterGracePeriod, hypershiftv1beta1.AWSPlatform, cmd.OutOrStdout())
+
+	// Preflight: resolve everything AWS teardown needs before any
+	// hosting-cluster mutation. Once deletion starts, the HyperShift operator
+	// takes the deletion path before it reaches infraID defaulting, so a
+	// teardown that cannot run must abort here or the HostedCluster is left
+	// terminating with nobody left to clean up its infrastructure.
+	hc, err := getHostedClusterFromProxy(ctx, hubOpts, name)
 	if err != nil {
+		return err
+	}
+	if hc == nil {
+		return fmt.Errorf("HostedCluster %q was not found on hosting cluster %q", name, hubOpts.HostingCluster)
+	}
+	if err := requireHostedClusterPlatform(hc, hypershiftv1beta1.AWSPlatform); err != nil {
 		return err
 	}
 	applyHostedClusterInfra(cmd, destroyOpts, hc)
 	if strings.TrimSpace(destroyOpts.InfraID) == "" {
-		return fmt.Errorf("infrastructure ID is required for AWS teardown (set --infra-id or ensure the HostedCluster has spec.infraID)")
+		return fmt.Errorf("infrastructure ID is required for AWS teardown: HostedCluster %q has no spec.infraID and --infra-id is not set; nothing was deleted", name)
 	}
+	identity, err := resolveDeleteAWSAccountFn(ctx, destroyOpts.AWSPlatform.Credentials, destroyOpts.AWSPlatform.Region)
+	if err != nil {
+		return err
+	}
+	if err := verifyDeleteAWSAccount(identity.Account, hc); err != nil {
+		return err
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "AWS teardown will run in account %s as %s (region %s)\n",
+		identity.Account, identity.Arn, destroyOpts.AWSPlatform.Region)
 
+	// The prefetched hc pins the object the mutations below may touch: the
+	// platform, infraID, and account checks above ran against it, and the UID
+	// guards inside reject a HostedCluster replaced in the meantime.
+	hc, err = deleteHostedClusterForInfrastructureCleanup(ctx, hubOpts, name, hc, destroyOpts.ClusterGracePeriod, hypershiftv1beta1.AWSPlatform, cmd.OutOrStdout())
+	if err != nil {
+		return err
+	}
 	if err := destroyAWSInfraFn(ctx, destroyOpts); err != nil {
 		return err
 	}
@@ -169,12 +212,13 @@ func runDeleteAWS(ctx context.Context, cmd *cobra.Command, hubOpts *Options, des
 	return nil
 }
 
+// validateDeleteAWSCredentials requires explicit STS credentials for AWS
+// teardown. The AWS SDK default credential chain is deliberately not allowed:
+// it can pick up an unrelated ambient profile, and teardown against the wrong
+// account can report success while the real infrastructure remains.
 func validateDeleteAWSCredentials(creds awsutil.AWSCredentialsOptions) error {
-	if err := creds.Validate(); err != nil {
+	if err := creds.ValidateProduct(); err != nil {
 		return err
-	}
-	if creds.STSCredentialsFile == "" {
-		return nil
 	}
 	if _, err := os.Stat(creds.STSCredentialsFile); err != nil {
 		return fmt.Errorf("read sts-creds file %q: %w", creds.STSCredentialsFile, err)
@@ -185,16 +229,86 @@ func validateDeleteAWSCredentials(creds awsutil.AWSCredentialsOptions) error {
 	return nil
 }
 
+// awsCallerIdentity is the AWS identity teardown will act as.
+type awsCallerIdentity struct {
+	Account string
+	Arn     string
+}
+
+// resolveDeleteAWSAccountFn resolves the AWS account the delete credentials
+// act as, before anything is deleted. Tests replace it.
+var resolveDeleteAWSAccountFn = resolveDeleteAWSAccount
+
+func resolveDeleteAWSAccount(ctx context.Context, creds awsutil.AWSCredentialsOptions, region string) (awsCallerIdentity, error) {
+	cfg, err := creds.GetSession(ctx, "hcp-from-hub-delete-aws", nil, region)
+	if err != nil {
+		return awsCallerIdentity{}, fmt.Errorf("load AWS credentials: %w", err)
+	}
+	identity, err := sts.NewFromConfig(*cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return awsCallerIdentity{}, fmt.Errorf("verify AWS credentials: %w", err)
+	}
+	return awsCallerIdentity{
+		Account: aws.ToString(identity.Account),
+		Arn:     aws.ToString(identity.Arn),
+	}, nil
+}
+
+// roleARNAccountRe extracts the account ID from an IAM role ARN such as
+// arn:aws:iam::123456789012:role/my-role (any partition).
+var roleARNAccountRe = regexp.MustCompile(`arn:[A-Za-z0-9-]*:iam::([0-9]{12}):`)
+
+// hostedClusterAWSAccounts returns the AWS accounts referenced by the
+// HostedCluster's platform role ARNs (spec.platform.aws.rolesRef), if any.
+func hostedClusterAWSAccounts(hc *hypershiftv1beta1.HostedCluster) []string {
+	if hc == nil || hc.Spec.Platform.AWS == nil {
+		return nil
+	}
+	raw, err := json.Marshal(hc.Spec.Platform.AWS.RolesRef)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var accounts []string
+	for _, match := range roleARNAccountRe.FindAllStringSubmatch(string(raw), -1) {
+		if _, ok := seen[match[1]]; !ok {
+			seen[match[1]] = struct{}{}
+			accounts = append(accounts, match[1])
+		}
+	}
+	sort.Strings(accounts)
+	return accounts
+}
+
+// verifyDeleteAWSAccount refuses teardown when the credentials act as an
+// account the HostedCluster does not reference, so a wrong or unrelated
+// profile cannot delete someone else's (or no one's) infrastructure. When the
+// HostedCluster has no role ARNs to compare against, the account has already
+// been printed and verification is skipped.
+func verifyDeleteAWSAccount(account string, hc *hypershiftv1beta1.HostedCluster) error {
+	accounts := hostedClusterAWSAccounts(hc)
+	if len(accounts) == 0 {
+		return nil
+	}
+	for _, want := range accounts {
+		if want == account {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"the AWS credentials act as account %q, but HostedCluster %q references roles in account(s) %s; refusing to tear down infrastructure in the wrong account. Check --sts-creds and --role-arn",
+		account, hc.Name, strings.Join(accounts, ", "))
+}
+
 // deleteHostedClusterForInfrastructureCleanup follows the hcp delete aws
 // hosting-cluster sequence through the proxy: add the CLI finalizer, start
-// deletion, and wait until that finalizer is the only one left.
-func deleteHostedClusterForInfrastructureCleanup(ctx context.Context, opts *Options, name string, timeout time.Duration, wantPlatform hypershiftv1beta1.PlatformType, out io.Writer) (*hypershiftv1beta1.HostedCluster, error) {
+// deletion, and wait until that finalizer is the only one left. hc is the
+// HostedCluster the caller prefetched (and validated teardown prerequisites
+// against); every UID check pins that object, so a HostedCluster replaced
+// between the caller's read and the mutations is never torn down.
+func deleteHostedClusterForInfrastructureCleanup(ctx context.Context, opts *Options, name string, hc *hypershiftv1beta1.HostedCluster, timeout time.Duration, wantPlatform hypershiftv1beta1.PlatformType, out io.Writer) (*hypershiftv1beta1.HostedCluster, error) {
 	if opts.HostingCluster == "" {
 		return nil, fmt.Errorf("--hosting-cluster is required")
-	}
-	hc, err := getHostedClusterFromProxy(ctx, opts, name)
-	if err != nil {
-		return nil, err
 	}
 	if hc == nil {
 		return nil, fmt.Errorf("HostedCluster %q was not found on hosting cluster %q", name, opts.HostingCluster)
@@ -220,7 +334,7 @@ func deleteHostedClusterForInfrastructureCleanup(ctx context.Context, opts *Opti
 	if err := waitForCLIFinalizerOnly(ctx, opts, name, timeout, out); err != nil {
 		return nil, err
 	}
-	hc, err = getHostedClusterFromProxy(ctx, opts, name)
+	hc, err := getHostedClusterFromProxy(ctx, opts, name)
 	if err != nil {
 		return nil, err
 	}

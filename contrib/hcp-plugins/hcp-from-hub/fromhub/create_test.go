@@ -785,7 +785,7 @@ func TestPostToProxy(t *testing.T) {
 		require.Contains(t, err.Error(), "409")
 	})
 
-	t.Run("When the proxy is unreachable, it should include recovery guidance", func(t *testing.T) {
+	t.Run("When the proxy is unreachable, it should report that the outcome could not be determined", func(t *testing.T) {
 		cmd := &cobra.Command{}
 		cmd.SetContext(context.Background())
 		err := postToProxy(cmd, &Options{
@@ -797,8 +797,131 @@ func TestPostToProxy(t *testing.T) {
 			Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
 		}})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "infra-abc")
-		require.Contains(t, err.Error(), "destroy")
+		require.Contains(t, err.Error(), "could not be determined")
+		require.NotContains(t, err.Error(), "destroy")
+	})
+
+	t.Run("When the POST fails but the HostedCluster was created, it should not recommend destroying infrastructure", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				// The POST reaches the proxy but the response is lost.
+				writeHostedClusterJSON(w, &hypershiftv1beta1.HostedCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+					Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
+				})
+				panic(http.ErrAbortHandler)
+			default:
+				writeHostedClusterJSON(w, &hypershiftv1beta1.HostedCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+					Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
+				})
+			}
+		}))
+		defer server.Close()
+		cmd := &cobra.Command{}
+		cmd.SetContext(context.Background())
+		err := postToProxy(cmd, &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, CreateRequest{HostedCluster: &hypershiftv1beta1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+			Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
+		}})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "already exists")
+		require.Contains(t, err.Error(), "hcp from-hub delete")
+		require.NotContains(t, err.Error(), "destroy it")
+	})
+
+	t.Run("When the POST fails and the HostedCluster was not created, it should say it is safe to retry", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodPost:
+				panic(http.ErrAbortHandler)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+		cmd := &cobra.Command{}
+		cmd.SetContext(context.Background())
+		err := postToProxy(cmd, &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, CreateRequest{HostedCluster: &hypershiftv1beta1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+			Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
+		}})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "safe to retry")
+	})
+
+	t.Run("When the proxy reports a partial creation with warnings, it should fail and name the missing pools", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetContext(context.Background())
+		cmd.SetOut(&out)
+		cmd.SetErr(&errOut)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostedCluster": map[string]any{"metadata": map[string]any{"name": "example", "namespace": "clusters"}},
+				"nodePools": []map[string]any{{
+					"apiVersion": "hypershift.openshift.io/v1beta1",
+					"kind":       "NodePool",
+					"metadata":   map[string]any{"name": "example-workers", "namespace": "clusters"},
+				}},
+				"warnings": []string{`NodePool "example-extra" creation failed: quota exceeded`},
+			})
+		}))
+		defer server.Close()
+		err := postToProxy(cmd, &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, CreateRequest{
+			HostedCluster: &hypershiftv1beta1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"}},
+			NodePools: []*hypershiftv1beta1.NodePool{
+				{ObjectMeta: metav1.ObjectMeta{Name: "example-workers", Namespace: "clusters"}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "example-extra", Namespace: "clusters"}},
+			},
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "example-extra")
+		require.Contains(t, err.Error(), "not created")
+		require.Contains(t, errOut.String(), "quota exceeded")
+	})
+
+	t.Run("When the proxy creates all requested NodePools without warnings, it should succeed", func(t *testing.T) {
+		var out bytes.Buffer
+		cmd := &cobra.Command{}
+		cmd.SetContext(context.Background())
+		cmd.SetOut(&out)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"hostedCluster": map[string]any{"metadata": map[string]any{"name": "example", "namespace": "clusters"}},
+				"nodePools": []map[string]any{{
+					"apiVersion": "hypershift.openshift.io/v1beta1",
+					"kind":       "NodePool",
+					"metadata":   map[string]any{"name": "example-workers", "namespace": "clusters"},
+				}},
+			})
+		}))
+		defer server.Close()
+		err := postToProxy(cmd, &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, CreateRequest{
+			HostedCluster: &hypershiftv1beta1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"}},
+			NodePools: []*hypershiftv1beta1.NodePool{
+				{ObjectMeta: metav1.ObjectMeta{Name: "example-workers", Namespace: "clusters"}},
+			},
+		})
+		require.NoError(t, err)
+		require.Contains(t, out.String(), "created on local-cluster")
 	})
 }
 
@@ -893,20 +1016,86 @@ kind: NodePool
 	})
 }
 
-func TestCreatePOSTRecoverySuffix(t *testing.T) {
-	t.Run("When the request includes an infra ID, it should mention destroy guidance", func(t *testing.T) {
-		suffix := createPOSTRecoverySuffix(CreateRequest{
-			HostedCluster: &hypershiftv1beta1.HostedCluster{
-				Spec: hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
-			},
-		})
-		require.Contains(t, suffix, "infra-abc")
-		require.Contains(t, suffix, "destroy")
+func TestCreateRecoverySuffix(t *testing.T) {
+	req := CreateRequest{HostedCluster: &hypershiftv1beta1.HostedCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+		Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
+	}}
+
+	t.Run("When the request has no HostedCluster, it should return no suffix", func(t *testing.T) {
+		require.Empty(t, createRecoverySuffix(context.Background(), &Options{}, CreateRequest{}))
 	})
 
-	t.Run("When the request has no infra ID, it should advise confirming creation", func(t *testing.T) {
-		suffix := createPOSTRecoverySuffix(CreateRequest{HostedCluster: &hypershiftv1beta1.HostedCluster{}})
-		require.Contains(t, suffix, "confirm")
+	t.Run("When the HostedCluster is not found, it should say it is safe to retry", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer server.Close()
+		suffix := createRecoverySuffix(context.Background(), &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, req)
+		require.Contains(t, suffix, "not found")
+		require.Contains(t, suffix, "safe to retry")
+	})
+
+	t.Run("When the HostedCluster exists with a different infra ID, it should say not to re-run create", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeHostedClusterJSON(w, &hypershiftv1beta1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+				Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-other"},
+			})
+		}))
+		defer server.Close()
+		suffix := createRecoverySuffix(context.Background(), &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, req)
+		require.Contains(t, suffix, "infra-other")
+		require.Contains(t, suffix, "do not re-run create")
+	})
+
+	t.Run("When the HostedCluster exists with the same infra ID, it should point at delete instead of destroy", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeHostedClusterJSON(w, &hypershiftv1beta1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+				Spec:       hypershiftv1beta1.HostedClusterSpec{InfraID: "infra-abc"},
+			})
+		}))
+		defer server.Close()
+		suffix := createRecoverySuffix(context.Background(), &Options{
+			testProxyURL:   server.URL,
+			HostingCluster: "local-cluster",
+			Namespace:      "clusters",
+		}, req)
+		require.Contains(t, suffix, "already exists")
+		require.Contains(t, suffix, "hcp from-hub delete")
+		require.NotContains(t, suffix, "destroy it")
+	})
+}
+
+func TestMissingNodePoolNames(t *testing.T) {
+	req := CreateRequest{NodePools: []*hypershiftv1beta1.NodePool{
+		{ObjectMeta: metav1.ObjectMeta{Name: "a"}},
+		nil,
+		{ObjectMeta: metav1.ObjectMeta{Name: "b"}},
+	}}
+
+	t.Run("When every requested pool was created, it should return no names", func(t *testing.T) {
+		created := []hypershiftv1beta1.NodePool{
+			{ObjectMeta: metav1.ObjectMeta{Name: "a"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "b"}},
+		}
+		require.Empty(t, missingNodePoolNames(req, created))
+	})
+
+	t.Run("When a requested pool is missing, it should return its name", func(t *testing.T) {
+		created := []hypershiftv1beta1.NodePool{
+			{ObjectMeta: metav1.ObjectMeta{Name: "a"}},
+		}
+		require.Equal(t, []string{"b"}, missingNodePoolNames(req, created))
 	})
 }
 

@@ -871,6 +871,15 @@ func testRunEditPut5xxFailsFast(t *testing.T) {
 	require.Equal(t, 1, getAttempts)
 	require.Contains(t, err.Error(), "502")
 	require.Contains(t, err.Error(), "re-run `hcp from-hub edit")
+	// The edited YAML must survive as a draft, same as the 409 path.
+	require.Contains(t, err.Error(), "unsaved draft written to")
+	draftPath := strings.SplitN(err.Error(), "unsaved draft written to ", 2)[1]
+	draft, readErr := os.ReadFile(draftPath)
+	require.NoError(t, readErr)
+	require.Contains(t, string(draft), "kind: HostedCluster")
+	t.Cleanup(func() {
+		_ = os.Remove(draftPath)
+	})
 }
 
 func testRunEditCloseAfterPUTRejection(t *testing.T) {

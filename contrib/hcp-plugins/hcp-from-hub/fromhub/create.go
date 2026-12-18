@@ -497,7 +497,9 @@ func postToProxy(cmd *cobra.Command, opts *Options, req CreateRequest) error {
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("POST to proxy: %w%s", err, createPOSTRecoverySuffix(req))
+		// The request outcome is unknown: a timeout can mean the proxy
+		// created the HostedCluster but the response was lost.
+		return fmt.Errorf("POST to proxy: %w%s", err, createRecoverySuffix(cmd.Context(), opts, req))
 	}
 	defer resp.Body.Close()
 
@@ -507,22 +509,105 @@ func postToProxy(cmd *cobra.Command, opts *Options, req CreateRequest) error {
 		if readErr != nil {
 			msg = fmt.Sprintf("%s (read response body: %v)", msg, readErr)
 		}
-		msg += createPOSTRecoverySuffix(req)
-		return fmt.Errorf("%s", msg)
+		return fmt.Errorf("%s%s", msg, createRecoverySuffix(cmd.Context(), opts, req))
+	}
+
+	raw, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		return fmt.Errorf("read create response: %w", readErr)
+	}
+	// 201 reports partial creation as warnings plus the NodePools that were
+	// actually created; fail the command so automation does not proceed with
+	// a cluster that has no worker nodes.
+	created, checkable := decodeCreateResponse(raw)
+	missing := missingNodePoolNames(req, created.NodePools)
+	if checkable && (len(created.Warnings) > 0 || len(missing) > 0) {
+		for _, warning := range created.Warnings {
+			fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warning)
+		}
+		if len(missing) == 0 {
+			missing = []string{"<unknown>"}
+		}
+		return fmt.Errorf(
+			"HostedCluster %q was created on %s, but NodePools %s were not created, so the cluster has no nodes from these pools. Re-running create will not fix this (the HostedCluster already exists); delete the cluster (`hcp from-hub delete`) and create again",
+			req.HostedCluster.Name, opts.HostingCluster, strings.Join(missing, ", "))
 	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "HostedCluster %q created on %s\n", req.HostedCluster.Name, opts.HostingCluster)
 	return nil
 }
 
-func createPOSTRecoverySuffix(req CreateRequest) string {
+// createResponse is the part of the proxy's 201 create response the CLI acts
+// on: the NodePools that were created and any warnings about pools that were
+// not.
+type createResponse struct {
+	NodePools []hypershiftv1beta1.NodePool `json:"nodePools,omitempty"`
+	Warnings  []string                     `json:"warnings,omitempty"`
+}
+
+// decodeCreateResponse decodes the proxy's 201 create response. checkable
+// reports whether the response carried a ResourceBundle the CLI can verify
+// NodePool creation against; responses with neither a nodePools nor a
+// warnings field (for example from older proxies) are not checkable.
+func decodeCreateResponse(raw []byte) (created createResponse, checkable bool) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return createResponse{}, false
+	}
+	_, hasWarnings := probe["warnings"]
+	_, hasNodePools := probe["nodePools"]
+	if !hasWarnings && !hasNodePools {
+		return createResponse{}, false
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		return createResponse{}, false
+	}
+	return created, true
+}
+
+// missingNodePoolNames returns the requested NodePool names that are absent
+// from the created pools in the proxy response.
+func missingNodePoolNames(req CreateRequest, created []hypershiftv1beta1.NodePool) []string {
+	createdNames := make(map[string]struct{}, len(created))
+	for i := range created {
+		createdNames[created[i].Name] = struct{}{}
+	}
+	var missing []string
+	for _, np := range req.NodePools {
+		if np == nil {
+			continue
+		}
+		if _, ok := createdNames[np.Name]; !ok {
+			missing = append(missing, np.Name)
+		}
+	}
+	return missing
+}
+
+// createRecoverySuffix checks the hosting cluster for the HostedCluster after
+// an ambiguous create outcome (a transport error, or a status the CLI does not
+// treat as success) and returns guidance based on what it finds. It never
+// recommends destroying infrastructure: when the outcome cannot be determined,
+// that advice could target infrastructure a live cluster is using.
+func createRecoverySuffix(ctx context.Context, opts *Options, req CreateRequest) string {
 	if req.HostedCluster == nil {
 		return ""
 	}
-	if infraID := strings.TrimSpace(req.HostedCluster.Spec.InfraID); infraID != "" {
-		return fmt.Sprintf("; if AWS infrastructure was provisioned for infra-id %q, destroy it before retrying", infraID)
+	name := strings.TrimSpace(req.HostedCluster.Name)
+	if name == "" {
+		return ""
 	}
-	return "; confirm on the hosting cluster whether the HostedCluster was created before retrying"
+	hc, err := getHostedClusterFromProxy(ctx, opts, name)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("; the outcome could not be determined: %v. Check whether HostedCluster %q exists on hosting cluster %q before retrying", err, name, opts.HostingCluster)
+	case hc == nil:
+		return fmt.Sprintf("; HostedCluster %q was not found on hosting cluster %q, so nothing was created and it is safe to retry", name, opts.HostingCluster)
+	case strings.TrimSpace(hc.Spec.InfraID) != "" && strings.TrimSpace(req.HostedCluster.Spec.InfraID) != "" && strings.TrimSpace(hc.Spec.InfraID) != strings.TrimSpace(req.HostedCluster.Spec.InfraID):
+		return fmt.Sprintf("; a HostedCluster named %q already exists on hosting cluster %q with infra-id %q (this request would have used %q); do not re-run create", name, opts.HostingCluster, hc.Spec.InfraID, req.HostedCluster.Spec.InfraID)
+	default:
+		return fmt.Sprintf("; HostedCluster %q exists on hosting cluster %q, so the create did reach the hosting cluster and re-running create will fail with 'already exists'. Use `hcp from-hub delete` to remove the cluster if that is what you want", name, opts.HostingCluster)
+	}
 }
 
 // stampFromHubLabels adds hcp.ocm.io/created-by and hcp.ocm.io/hostedcluster

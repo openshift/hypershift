@@ -134,10 +134,15 @@ func runEdit(cmd *cobra.Command, opts *Options, name string, versionCheck bool) 
 			if errors.As(err, &proxyErr) {
 				code := proxyErr.StatusCode()
 				if code >= http.StatusInternalServerError || code == http.StatusForbidden {
-					return fmt.Errorf(
+					// A 5xx can be a spoke PUT failure the CLI cannot fix by
+					// editing (including conflicts surfaced as 502), so the
+					// command exits; the edited YAML is preserved as a draft
+					// exactly like the 409 path so the user does not lose
+					// their changes.
+					return conflictWithDraft(name, edited, fmt.Errorf(
 						"proxy rejected the update (HTTP %d): %s; re-run `hcp from-hub edit %s` to fetch the latest resource versions before retrying",
 						code, strings.TrimSpace(proxyErr.detail), name,
-					)
+					))
 				}
 				refreshed, getErr := getResourceBundleFromProxy(cmd.Context(), opts, name)
 				if getErr != nil {

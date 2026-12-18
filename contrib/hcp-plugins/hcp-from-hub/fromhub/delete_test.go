@@ -181,11 +181,31 @@ func restoreDeleteAWSHooks(t *testing.T) {
 	t.Helper()
 	origDestroy := destroyAWSInfraFn
 	origPoll := finalizerPollInterval
+	origResolveAccount := resolveDeleteAWSAccountFn
 	t.Cleanup(func() {
 		destroyAWSInfraFn = origDestroy
 		finalizerPollInterval = origPoll
+		resolveDeleteAWSAccountFn = origResolveAccount
 	})
 	finalizerPollInterval = 5 * time.Millisecond
+	resolveDeleteAWSAccountFn = func(context.Context, awsutil.AWSCredentialsOptions, string) (awsCallerIdentity, error) {
+		return awsCallerIdentity{
+			Account: "123456789012",
+			Arn:     "arn:aws:sts::123456789012:assumed-role/example/session",
+		}, nil
+	}
+}
+
+// testDeleteAWSCredentials returns explicit STS credentials that pass
+// validateDeleteAWSCredentials (the network side is stubbed separately).
+func testDeleteAWSCredentials(t *testing.T) awsutil.AWSCredentialsOptions {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sts.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"Credentials":{"AccessKeyId":"A","SecretAccessKey":"B","SessionToken":"C","Expiration":"2099-01-01T00:00:00Z"}}`), 0o600))
+	return awsutil.AWSCredentialsOptions{
+		RoleArn:            "arn:aws:iam::123456789012:role/example",
+		STSCredentialsFile: path,
+	}
 }
 
 func newAWSDeleteTestHC() *hypershiftv1beta1.HostedCluster {
@@ -238,6 +258,9 @@ func TestRunDeleteAWS(t *testing.T) {
 	t.Run("When the HostedCluster UID changes during wait, it should abort infrastructure teardown", testRunDeleteAWSUIDChanged)
 	t.Run("When hosting-cluster is omitted, it should return an error", testRunDeleteAWSRequiresHosting)
 	t.Run("When --infra-id is set to an empty value, it should return an error before contacting the proxy", testRunDeleteAWSEmptyInfraID)
+	t.Run("When the HostedCluster has no infraID, it should abort before any hosting-cluster mutation", testRunDeleteAWSMissingInfraID)
+	t.Run("When the AWS account does not match the HostedCluster roles, it should abort before any hosting-cluster mutation", testRunDeleteAWSAccountMismatch)
+	t.Run("When no explicit AWS credentials are given, it should return an error before contacting the proxy", testRunDeleteAWSNoCredentials)
 }
 
 func testRunDeleteAWSEmptyInfraID(t *testing.T) {
@@ -250,6 +273,10 @@ func testRunDeleteAWSEmptyInfraID(t *testing.T) {
 	}, &core.DestroyOptions{
 		Name: "example",
 		Log:  logr.Discard(),
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
 	}, "example")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "--infra-id cannot be empty")
@@ -262,6 +289,102 @@ func testRunDeleteAWSRequiresHosting(t *testing.T) {
 	}, "example")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "--hosting-cluster")
+}
+
+func testRunDeleteAWSMissingInfraID(t *testing.T) {
+	var mu sync.Mutex
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		methods = append(methods, r.Method)
+		mu.Unlock()
+		hc := newAWSDeleteTestHC()
+		hc.Spec.InfraID = ""
+		writeHostedClusterJSON(w, hc)
+	}))
+	defer server.Close()
+
+	awsCalled := false
+	destroyAWSInfraFn = func(ctx context.Context, o *core.DestroyOptions) error {
+		awsCalled = true
+		return nil
+	}
+	err := runDeleteAWS(context.Background(), newAWSDeleteTestCommand(), &Options{
+		testProxyURL:   server.URL,
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, &core.DestroyOptions{
+		Name:               "example",
+		ClusterGracePeriod: time.Second,
+		Log:                logr.Discard(),
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
+	}, "example")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "spec.infraID")
+	require.Contains(t, err.Error(), "nothing was deleted")
+	require.False(t, awsCalled)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{http.MethodGet}, methods)
+}
+
+func testRunDeleteAWSAccountMismatch(t *testing.T) {
+	var mu sync.Mutex
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		methods = append(methods, r.Method)
+		mu.Unlock()
+		hc := newAWSDeleteTestHC()
+		hc.Spec.Platform.AWS.RolesRef = hypershiftv1beta1.AWSRolesRef{
+			IngressARN: "arn:aws:iam::999999999999:role/example-ingress",
+		}
+		writeHostedClusterJSON(w, hc)
+	}))
+	defer server.Close()
+
+	awsCalled := false
+	destroyAWSInfraFn = func(ctx context.Context, o *core.DestroyOptions) error {
+		awsCalled = true
+		return nil
+	}
+	err := runDeleteAWS(context.Background(), newAWSDeleteTestCommand(), &Options{
+		testProxyURL:   server.URL,
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, &core.DestroyOptions{
+		Name:               "example",
+		ClusterGracePeriod: time.Second,
+		Log:                logr.Discard(),
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
+	}, "example")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "999999999999")
+	require.Contains(t, err.Error(), "wrong account")
+	require.False(t, awsCalled)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{http.MethodGet}, methods)
+}
+
+func testRunDeleteAWSNoCredentials(t *testing.T) {
+	err := runDeleteAWS(context.Background(), newAWSDeleteTestCommand(), &Options{
+		testProxyURL:   "http://127.0.0.1:1",
+		HostingCluster: "local-cluster",
+		Namespace:      "clusters",
+	}, &core.DestroyOptions{
+		Name: "example",
+		Log:  logr.Discard(),
+	}, "example")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "sts-creds")
+	require.Contains(t, err.Error(), "role-arn")
 }
 
 func testRunDeleteAWSHappyPath(t *testing.T) {
@@ -328,7 +451,10 @@ func testRunDeleteAWSHappyPath(t *testing.T) {
 		Namespace:          "clusters",
 		ClusterGracePeriod: time.Second,
 		Log:                logr.Discard(),
-		AWSPlatform:        core.AWSPlatformDestroyOptions{Region: "us-east-1"},
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
 	}, "example")
 	require.NoError(t, err)
 	require.True(t, awsCalled)
@@ -389,7 +515,10 @@ func testRunDeleteAWSGoneAfterDestroy(t *testing.T) {
 		Name:               "example",
 		ClusterGracePeriod: time.Second,
 		Log:                logr.Discard(),
-		AWSPlatform:        core.AWSPlatformDestroyOptions{Region: "us-east-1"},
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
 	}, "example")
 	require.NoError(t, err)
 }
@@ -433,6 +562,10 @@ func testRunDeleteAWSFinalizerRemovalFails(t *testing.T) {
 		Name:               "example",
 		ClusterGracePeriod: time.Second,
 		Log:                logr.Discard(),
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
 	}, "example")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "finalizer removal failed")
@@ -475,7 +608,10 @@ func testRunDeleteAWSDestroyFails(t *testing.T) {
 		Name:               "example",
 		ClusterGracePeriod: time.Second,
 		Log:                logr.Discard(),
-		AWSPlatform:        core.AWSPlatformDestroyOptions{Region: "us-east-1"},
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
 	}, "example")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "access denied")
@@ -529,7 +665,10 @@ func testRunDeleteAWSAlreadyTerminating(t *testing.T) {
 		Name:               "example",
 		ClusterGracePeriod: time.Second,
 		Log:                logr.Discard(),
-		AWSPlatform:        core.AWSPlatformDestroyOptions{Region: "us-east-1"},
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
 	}, "example")
 	require.NoError(t, err)
 	mu.Lock()
@@ -562,7 +701,10 @@ func testRunDeleteAWSKubevirtRejected(t *testing.T) {
 		Name:               "example",
 		ClusterGracePeriod: time.Second,
 		Log:                logr.Discard(),
-		AWSPlatform:        core.AWSPlatformDestroyOptions{Region: "us-east-1"},
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
 	}, "example")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "KubeVirt")
@@ -606,7 +748,10 @@ func testRunDeleteAWSUIDChanged(t *testing.T) {
 		Name:               "example",
 		ClusterGracePeriod: time.Second,
 		Log:                logr.Discard(),
-		AWSPlatform:        core.AWSPlatformDestroyOptions{Region: "us-east-1"},
+		AWSPlatform: core.AWSPlatformDestroyOptions{
+			Region:      "us-east-1",
+			Credentials: testDeleteAWSCredentials(t),
+		},
 	}, "example")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "UID")
@@ -821,6 +966,21 @@ func TestAddCLIFinalizer(t *testing.T) {
 }
 
 func TestValidateDeleteAWSCredentials(t *testing.T) {
+	t.Run("When no explicit credentials are provided, it should return an error", func(t *testing.T) {
+		err := validateDeleteAWSCredentials(awsutil.AWSCredentialsOptions{})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "sts-creds")
+		require.Contains(t, err.Error(), "role-arn")
+	})
+
+	t.Run("When only role-arn is provided without sts-creds, it should return an error", func(t *testing.T) {
+		err := validateDeleteAWSCredentials(awsutil.AWSCredentialsOptions{
+			RoleArn: "arn:aws:iam::123456789012:role/example",
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "sts-creds")
+	})
+
 	t.Run("When the sts-creds file is missing, it should return an error", func(t *testing.T) {
 		err := validateDeleteAWSCredentials(awsutil.AWSCredentialsOptions{
 			RoleArn:            "arn:aws:iam::123456789012:role/example",
@@ -851,6 +1011,61 @@ func TestValidateDeleteAWSCredentials(t *testing.T) {
 	})
 }
 
+func TestHostedClusterAWSAccounts(t *testing.T) {
+	t.Run("When the HostedCluster has roles in several accounts, it should return the unique accounts", func(t *testing.T) {
+		hc := &hypershiftv1beta1.HostedCluster{}
+		hc.Spec.Platform.AWS = &hypershiftv1beta1.AWSPlatformSpec{
+			RolesRef: hypershiftv1beta1.AWSRolesRef{
+				IngressARN:              "arn:aws:iam::123456789012:role/ingress",
+				ControlPlaneOperatorARN: "arn:aws-us-gov:iam::123456789012:role/cpo",
+				NetworkARN:              "arn:aws:iam::999999999999:role/network",
+			},
+		}
+		require.Equal(t, []string{"123456789012", "999999999999"}, hostedClusterAWSAccounts(hc))
+	})
+
+	t.Run("When the HostedCluster has no AWS platform or roles, it should return no accounts", func(t *testing.T) {
+		require.Empty(t, hostedClusterAWSAccounts(nil))
+		require.Empty(t, hostedClusterAWSAccounts(&hypershiftv1beta1.HostedCluster{}))
+		hc := &hypershiftv1beta1.HostedCluster{}
+		hc.Spec.Platform.AWS = &hypershiftv1beta1.AWSPlatformSpec{}
+		require.Empty(t, hostedClusterAWSAccounts(hc))
+	})
+
+	t.Run("When the roles are not full ARNs, it should return no accounts", func(t *testing.T) {
+		hc := &hypershiftv1beta1.HostedCluster{}
+		hc.Spec.Platform.AWS = &hypershiftv1beta1.AWSPlatformSpec{
+			RolesRef: hypershiftv1beta1.AWSRolesRef{IngressARN: "ingress-role"},
+		}
+		require.Empty(t, hostedClusterAWSAccounts(hc))
+	})
+}
+
+func TestVerifyDeleteAWSAccount(t *testing.T) {
+	hc := &hypershiftv1beta1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Name: "example"}}
+	hc.Spec.Platform.AWS = &hypershiftv1beta1.AWSPlatformSpec{
+		RolesRef: hypershiftv1beta1.AWSRolesRef{
+			IngressARN: "arn:aws:iam::123456789012:role/ingress",
+		},
+	}
+
+	t.Run("When the account matches a role account, it should return nil", func(t *testing.T) {
+		require.NoError(t, verifyDeleteAWSAccount("123456789012", hc))
+	})
+
+	t.Run("When the account differs, it should return an error naming both accounts", func(t *testing.T) {
+		err := verifyDeleteAWSAccount("111122223333", hc)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "111122223333")
+		require.Contains(t, err.Error(), "123456789012")
+		require.Contains(t, err.Error(), "wrong account")
+	})
+
+	t.Run("When the HostedCluster has no roles to compare, it should return nil", func(t *testing.T) {
+		require.NoError(t, verifyDeleteAWSAccount("111122223333", &hypershiftv1beta1.HostedCluster{}))
+	})
+}
+
 func TestDeleteHostedClusterForInfrastructureCleanup(t *testing.T) {
 	t.Run("When the HostedCluster platform does not match, it should return an error", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -859,11 +1074,14 @@ func TestDeleteHostedClusterForInfrastructureCleanup(t *testing.T) {
 			writeHostedClusterJSON(w, hc)
 		}))
 		defer server.Close()
-		_, err := deleteHostedClusterForInfrastructureCleanup(context.Background(), &Options{
+		opts := &Options{
 			testProxyURL:   server.URL,
 			HostingCluster: "local-cluster",
 			Namespace:      "clusters",
-		}, "example", time.Second, hypershiftv1beta1.AWSPlatform, io.Discard)
+		}
+		hc, err := getHostedClusterFromProxy(context.Background(), opts, "example")
+		require.NoError(t, err)
+		_, err = deleteHostedClusterForInfrastructureCleanup(context.Background(), opts, "example", hc, time.Second, hypershiftv1beta1.AWSPlatform, io.Discard)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "delete kubevirt")
 	})
