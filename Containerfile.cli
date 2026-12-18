@@ -3,7 +3,36 @@ ARG COMMIT_HASH
 
 WORKDIR /hypershift
 
-COPY --chown=default . .
+COPY --chown=default go.mod go.sum Makefile ./
+COPY --chown=default vendor/ vendor/
+COPY --chown=default product-cli/ product-cli/
+COPY --chown=default cmd/cluster/agent/ cmd/cluster/agent/
+COPY --chown=default cmd/cluster/aws/ cmd/cluster/aws/
+COPY --chown=default cmd/cluster/azure/ cmd/cluster/azure/
+COPY --chown=default cmd/cluster/core/ cmd/cluster/core/
+COPY --chown=default cmd/cluster/kubevirt/ cmd/cluster/kubevirt/
+COPY --chown=default cmd/cluster/none/ cmd/cluster/none/
+COPY --chown=default cmd/cluster/openstack/ cmd/cluster/openstack/
+COPY --chown=default cmd/infra/aws/ cmd/infra/aws/
+COPY --chown=default cmd/infra/azure/ cmd/infra/azure/
+COPY --chown=default cmd/kubeconfig/ cmd/kubeconfig/
+COPY --chown=default cmd/log/ cmd/log/
+COPY --chown=default cmd/nodepool/agent/ cmd/nodepool/agent/
+COPY --chown=default cmd/nodepool/aws/ cmd/nodepool/aws/
+COPY --chown=default cmd/nodepool/azure/ cmd/nodepool/azure/
+COPY --chown=default cmd/nodepool/core/ cmd/nodepool/core/
+COPY --chown=default cmd/nodepool/kubevirt/ cmd/nodepool/kubevirt/
+COPY --chown=default cmd/nodepool/openstack/ cmd/nodepool/openstack/
+COPY --chown=default cmd/oadp/ cmd/oadp/
+COPY --chown=default cmd/util/ cmd/util/
+COPY --chown=default cmd/version/ cmd/version/
+COPY --chown=default pkg/featuregates/ pkg/featuregates/
+COPY --chown=default pkg/manifests/ pkg/manifests/
+COPY --chown=default support/ support/
+COPY --chown=default control-plane-operator/controllers/hostedcontrolplane/cloud/openstack/ control-plane-operator/controllers/hostedcontrolplane/cloud/openstack/
+COPY --chown=default control-plane-operator/controllers/hostedcontrolplane/manifests/ control-plane-operator/controllers/hostedcontrolplane/manifests/
+COPY --chown=default hypershift-operator/controlplaneoperator-overrides/ hypershift-operator/controlplaneoperator-overrides/
+COPY --chown=default hypershift-operator/featuregate/ hypershift-operator/featuregate/
 
 RUN make product-cli-release && \
     # Create tar.gz files for Linux architectures \
