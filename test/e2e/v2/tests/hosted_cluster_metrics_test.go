@@ -146,13 +146,22 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 					expectMetricHasLabel(g, metrics, hcmetrics.InvalidAwsCredsMetricName, "name", hcName)
 				}
 
-				if azureutil.IsAroHCPByHC(hostedCluster) {
-					family, ok := metrics[hcmetrics.HostedClusterManagedAzureInfoMetricName]
-					g.Expect(ok).To(BeTrue(), "metric %s should exist on managed Azure",
-						hcmetrics.HostedClusterManagedAzureInfoMetricName)
-					g.Expect(family.Metric).NotTo(BeEmpty(),
-						"metric %s should have at least one time series",
-						hcmetrics.HostedClusterManagedAzureInfoMetricName)
+				if hostedCluster.Spec.Platform.Type == hyperv1.AzurePlatform {
+					if azureutil.IsAroHCPByHC(hostedCluster) {
+						family, ok := metrics[hcmetrics.HostedClusterManagedAzureInfoMetricName]
+						g.Expect(ok).To(BeTrue(), "metric %s should exist on managed Azure",
+							hcmetrics.HostedClusterManagedAzureInfoMetricName)
+						g.Expect(family.Metric).NotTo(BeEmpty(),
+							"metric %s should have at least one time series",
+							hcmetrics.HostedClusterManagedAzureInfoMetricName)
+					} else {
+						family, ok := metrics[hcmetrics.HostedClusterAzureInfoMetricName]
+						g.Expect(ok).To(BeTrue(), "metric %s should exist on self-managed Azure",
+							hcmetrics.HostedClusterAzureInfoMetricName)
+						g.Expect(family.Metric).NotTo(BeEmpty(),
+							"metric %s should have at least one time series",
+							hcmetrics.HostedClusterAzureInfoMetricName)
+					}
 				}
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
 		})
