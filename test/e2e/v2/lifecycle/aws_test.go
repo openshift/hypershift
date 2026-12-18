@@ -230,6 +230,29 @@ func TestAWSPlatformConfigTestMatrix(t *testing.T) {
 			t.Fatalf("got %+v, want %+v", lanes[0], want)
 		}
 	})
+
+	t.Run("When the default AWS plan is built, it should run nodepool-aws-efa as a separate sequential step on the public variant", func(t *testing.T) {
+		cfg := NewAWSPlatformConfig(AWSPlatformOptions{}, t.TempDir())
+		matrix := cfg.TestMatrix()
+		var publicLane *SequentialGroup
+		for i := range matrix.Sequential {
+			if matrix.Sequential[i].Name == "public" {
+				publicLane = &matrix.Sequential[i]
+				break
+			}
+		}
+		if publicLane == nil {
+			t.Fatalf("missing public sequential lane in %+v", matrix.Sequential)
+		}
+		wantStep := TestGroup{
+			Name:        "public-nodepool-aws-efa",
+			Variant:     "public",
+			LabelFilter: "nodepool-aws-efa",
+		}
+		if len(publicLane.Steps) < 2 || publicLane.Steps[len(publicLane.Steps)-1] != wantStep {
+			t.Fatalf("expected public lane to end with %+v, got %+v", wantStep, publicLane.Steps)
+		}
+	})
 }
 
 // testCLIImage is a digest-pinned openshift/cli image reference used in lookup and setup tests.

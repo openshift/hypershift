@@ -181,7 +181,7 @@ func init() {
 	)
 	RegisterEnvVarWithDefault(
 		"AWS_GUEST_INFRA_CREDENTIALS_FILE",
-		"Path to the AWS guest infrastructure credentials file. Defaults to ~/.aws/credentials.",
+		"Path to the AWS guest infrastructure credentials file. Defaults to ~/.aws/credentials. For AWS EFA, an explicit file selects its [default] profile; otherwise the AWS SDK credential chain is used. Use a refreshable provider (credential_process or web identity), or static credentials valid through the entire test and teardown.",
 		false,
 		filepath.Join(os.Getenv("HOME"), ".aws", "credentials"),
 	)
@@ -276,5 +276,19 @@ func init() {
 		"E2E_METALLB_IP_POOL",
 		"Management cluster MetalLB pool expected to allocate the KAS LoadBalancer address. Defaults to deterministic-kas-ip.",
 		false,
+	)
+
+	// AWS EFA NodePool test environment variables
+	RegisterEnvVarWithDefault(
+		"E2E_AWS_EFA_INSTANCE_TYPE",
+		"EFA-capable AWS EC2 instance type for the AWS EFA NodePool e2e test.",
+		false,
+		"c5n.9xlarge",
+	)
+	RegisterEnvVarWithDefault(
+		"E2E_AWS_EFA_TEST_IMAGE",
+		"Container image with libfabric/fabtests (or dnf) for cross-node EFA SRD verification.",
+		false,
+		"quay.io/fedora/fedora:45",
 	)
 }

@@ -72,6 +72,9 @@
                     },
                     {
                         "name": "HostedClusterAutoscalerConfiguration"
+                    },
+                    {
+                        "name": "AWSEFA"
                     }
                 ],
                 "version": ""

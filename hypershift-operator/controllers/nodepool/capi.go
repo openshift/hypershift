@@ -57,6 +57,7 @@ type CAPI struct {
 	*Token
 	capiClusterName       string
 	scaleFromZeroPlatform hyperv1.PlatformType
+	awsNICCheck           awsNetworkInterfaceTypeCheck
 	upsert.ApplyProvider
 }
 
@@ -92,8 +93,12 @@ func (c *CAPI) Reconcile(ctx context.Context) error {
 	log := ctrl.LoggerFrom(ctx)
 
 	nodePool := c.nodePool
-	if err := c.cleanupMachineTemplates(ctx, log, nodePool, c.controlplaneNamespace); err != nil {
-		return err
+	// A cached MachineSet list can lag a parent reference change. In the guarded
+	// AWS path, never prune a competing template before checking the parent.
+	if c.awsNICCheck.guard == nil && c.awsNICCheck.lookupErr == nil {
+		if err := c.cleanupMachineTemplates(ctx, log, nodePool, c.controlplaneNamespace, ""); err != nil {
+			return err
+		}
 	}
 
 	if c.nodePool.Spec.Platform.Type == hyperv1.AWSPlatform {
@@ -137,35 +142,8 @@ func (c *CAPI) Reconcile(ctx context.Context) error {
 		})
 	}
 
-	if nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeInPlace {
-		ms := c.machineSet()
-		if result, err := c.reconcileWorkload(ctx, ms, func() error {
-			return c.reconcileMachineSet(
-				ctx,
-				ms,
-				template)
-		}); err != nil {
-			return fmt.Errorf("failed to reconcile MachineSet %q: %w",
-				client.ObjectKeyFromObject(ms).String(), err)
-		} else {
-			log.Info("Reconciled MachineSet", "result", result)
-		}
-	}
-
-	if nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeReplace {
-		md := c.machineDeployment()
-		if result, err := c.reconcileWorkload(ctx, md, func() error {
-			return c.reconcileMachineDeployment(
-				ctx,
-				log,
-				md,
-				template)
-		}); err != nil {
-			return fmt.Errorf("failed to reconcile MachineDeployment %q: %w",
-				client.ObjectKeyFromObject(md).String(), err)
-		} else {
-			log.Info("Reconciled MachineDeployment", "result", result)
-		}
+	if err := c.reconcileMachineTemplateParent(ctx, log, template); err != nil {
+		return err
 	}
 
 	mhc := c.machineHealthCheck()
@@ -248,6 +226,44 @@ func (c *CAPI) Reconcile(ctx context.Context) error {
 	return nil
 }
 
+func (c *CAPI) reconcileMachineTemplateParent(ctx context.Context, log logr.Logger, template client.Object) error {
+	if c.nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeInPlace {
+		ms := c.machineSet()
+		if result, err := c.reconcileWorkload(ctx, ms, func() error {
+			return c.reconcileMachineSet(
+				ctx,
+				ms,
+				template)
+		}); err != nil {
+			return fmt.Errorf("failed to reconcile MachineSet %q: %w",
+				client.ObjectKeyFromObject(ms).String(), err)
+		} else {
+			log.Info("Reconciled MachineSet", "result", result)
+		}
+	}
+
+	if c.nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeReplace {
+		md := c.machineDeployment()
+		if result, err := c.reconcileWorkload(ctx, md, func() error {
+			return c.reconcileMachineDeployment(
+				ctx,
+				log,
+				md,
+				template)
+		}); err != nil {
+			return fmt.Errorf("failed to reconcile MachineDeployment %q: %w",
+				client.ObjectKeyFromObject(md).String(), err)
+		} else {
+			log.Info("Reconciled MachineDeployment", "result", result)
+		}
+	}
+
+	if c.awsNICCheck.guard != nil {
+		return c.cleanupMachineTemplates(ctx, log, c.nodePool, c.controlplaneNamespace, template.GetName())
+	}
+	return nil
+}
+
 // reconcileWorkload keeps NodePool rollout tracking consistent with the workload
 // write. The mutation can advance or clear rollout annotations and status, and
 // the main reconciler patches the NodePool even when CAPI reconciliation fails.
@@ -255,14 +271,74 @@ func (c *CAPI) Reconcile(ctx context.Context) error {
 // target as an active or completed rollout.
 func (c *CAPI) reconcileWorkload(ctx context.Context, workload client.Object, mutate controllerutil.MutateFn) (controllerutil.OperationResult, error) {
 	originalNodePool := c.nodePool.DeepCopy()
-	result, err := controllerutil.CreateOrPatch(ctx, c.Client, workload, mutate)
+	var result controllerutil.OperationResult
+	var err error
+	if guard := c.awsNICCheck.guard; guard != nil {
+		result, err = c.reconcileGuardedAWSWorkload(ctx, guard, workload, mutate)
+	} else {
+		result, err = controllerutil.CreateOrPatch(ctx, c.Client, workload, mutate)
+	}
 	if err != nil {
 		*c.nodePool = *originalNodePool
 	}
 	return result, err
 }
 
-func (c *CAPI) cleanupMachineTemplates(ctx context.Context, log logr.Logger, nodePool *hyperv1.NodePool, controlPlaneNamespace string) error {
+// Reconcile from a fresh copy so unrelated concurrent fields are preserved. A change
+// to the parent identity or reference invalidates the template used to render this pass.
+func (c *CAPI) reconcileGuardedAWSWorkload(ctx context.Context, guard *awsTemplateWriteGuard, workload client.Object, mutate controllerutil.MutateFn) (controllerutil.OperationResult, error) {
+	key := client.ObjectKeyFromObject(workload)
+	current, err := readAWSTemplateParent(ctx, guard.reader, key, workload)
+	if err != nil {
+		return controllerutil.OperationResultNone, err
+	}
+	if current != guard.parent {
+		return controllerutil.OperationResultNone, fmt.Errorf("AWS machine template parent %s changed since the network interface check", key)
+	}
+	before := workload.DeepCopyObject().(client.Object)
+	if err := mutate(); err != nil {
+		return controllerutil.OperationResultNone, err
+	}
+	if current.exists && equality.Semantic.DeepEqual(before, workload) {
+		return controllerutil.OperationResultNone, nil
+	}
+	// An authoritative NotFound permits repairing a dangling reference, but a
+	// template restored in the meantime may carry an interface value to preserve.
+	if guard.template == nil && current.ref.Name != "" {
+		restored, err := guard.readReferencedTemplate(ctx, key.Namespace)
+		if err != nil {
+			return controllerutil.OperationResultNone, err
+		}
+		if restored != nil {
+			return controllerutil.OperationResultNone, fmt.Errorf("referenced AWSMachineTemplate %s appeared since the network interface check", restored.Name)
+		}
+	}
+	if guard.target != nil {
+		// This is a last look, not a cross-object transaction: the HC can still
+		// change after this GET. Do not repeat the release or provider lookups.
+		hc := &hyperv1.HostedCluster{}
+		if err := guard.reader.Get(ctx, client.ObjectKeyFromObject(c.hostedCluster), hc); err != nil {
+			return controllerutil.OperationResultNone, fmt.Errorf("rechecking desired control plane release: %w", err)
+		}
+		if controlPlaneTarget(hc) != *guard.target {
+			return controllerutil.OperationResultNone, fmt.Errorf("HostedCluster %s target changed since the network interface check", client.ObjectKeyFromObject(hc))
+		}
+	}
+	// Create cannot overwrite a parent that appeared after NotFound. A patch
+	// must match the resourceVersion of the exact parent checked above.
+	if !current.exists {
+		if err := c.Create(ctx, workload); err != nil {
+			return controllerutil.OperationResultNone, err
+		}
+		return controllerutil.OperationResultCreated, nil
+	}
+	if err := c.Patch(ctx, workload, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return controllerutil.OperationResultNone, err
+	}
+	return controllerutil.OperationResultUpdated, nil
+}
+
+func (c *CAPI) cleanupMachineTemplates(ctx context.Context, log logr.Logger, nodePool *hyperv1.NodePool, controlPlaneNamespace, activeTemplate string) error {
 	// list machineSets
 	machineSets := &capiv1.MachineSetList{}
 	if err := c.Client.List(ctx, machineSets, client.InNamespace(controlPlaneNamespace)); err != nil {
@@ -304,6 +380,9 @@ func (c *CAPI) cleanupMachineTemplates(ctx context.Context, log logr.Logger, nod
 
 	// delete old machine templates not currently referenced by any machineSet.
 	for _, mt := range machineTemplates.Items {
+		if mt.GetName() == activeTemplate {
+			continue
+		}
 		// skip if MachineTempalte doesn't belong to the nodePool.
 		if mt.GetAnnotations()[nodePoolAnnotation] != nodePoolKey {
 			continue

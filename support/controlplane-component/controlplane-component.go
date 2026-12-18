@@ -56,6 +56,8 @@ type ControlPlaneContext struct {
 	upsert.ApplyProvider
 	// Client knows how to perform CRUD operations on Kubernetes objects in the HCP namespace.
 	Client client.Client
+	// RolloutReader, if supplied, reads workload readiness directly from the API server.
+	RolloutReader client.Reader
 	// HCP is the HostedControlPlane object
 	HCP *hyperv1.HostedControlPlane
 	// ReleaseImageProvider contains the version and component images related to control-plane release image.
@@ -223,11 +225,15 @@ func (c *controlPlaneWorkload[T]) Reconcile(cpContext ControlPlaneContext) error
 	if err != nil {
 		return fmt.Errorf("failed checking for dependencies availability: %w", err)
 	}
+	var appliedRevision *workloadRevision
 	var reconcilationError error
 	if len(unmetPreconditions) == 0 && len(unavailableDependencies) == 0 {
 		// reconcile only when all preconditions are satisfied and all dependencies are available,
 		// and don't return error immediately so it can be included in the status condition first.
-		reconcilationError = c.update(cpContext)
+		reconcilationError = c.reconcileManifests(cpContext)
+		if reconcilationError == nil {
+			appliedRevision, reconcilationError = c.reconcileWorkload(cpContext)
+		}
 	}
 
 	component := &hyperv1.ControlPlaneComponent{
@@ -246,7 +252,7 @@ func (c *controlPlaneWorkload[T]) Reconcile(cpContext ControlPlaneContext) error
 			}
 			component.Annotations[k8sutil.HostedClusterAnnotation] = hcRef
 		}
-		return c.reconcileComponentStatus(cpContext, component, unmetPreconditions, unavailableDependencies, reconcilationError)
+		return c.reconcileComponentStatus(cpContext, component, appliedRevision, unmetPreconditions, unavailableDependencies, reconcilationError)
 	}); err != nil {
 		return err
 	}
@@ -309,8 +315,7 @@ func (c *controlPlaneWorkload[T]) delete(cpContext ControlPlaneContext) error {
 	return err
 }
 
-// update reconciles component workload and related manifests
-func (c *controlPlaneWorkload[T]) update(cpContext ControlPlaneContext) error {
+func (c *controlPlaneWorkload[T]) reconcileManifests(cpContext ControlPlaneContext) error {
 	hcp := cpContext.HCP
 	ownerRef := config.OwnerRefFrom(hcp)
 	// reconcile resources such as ConfigMaps and Secrets first, as the deployment might depend on them.
@@ -369,13 +374,13 @@ func (c *controlPlaneWorkload[T]) update(cpContext ControlPlaneContext) error {
 		}
 	}
 
-	return c.reconcileWorkload(cpContext)
+	return nil
 }
 
-func (c *controlPlaneWorkload[T]) reconcileWorkload(cpContext ControlPlaneContext) error {
+func (c *controlPlaneWorkload[T]) reconcileWorkload(cpContext ControlPlaneContext) (*workloadRevision, error) {
 	workloadObj, err := c.workloadProvider.LoadManifestTemplated(c.AssetDirName(), c.templateData)
 	if err != nil {
-		return fmt.Errorf("failed loading workload manifest: %w", err)
+		return nil, fmt.Errorf("failed loading workload manifest: %w", err)
 	}
 	// make sure that the Deployment/Statefulset name matches the component name.
 	workloadObj.SetName(c.Name())
@@ -384,7 +389,7 @@ func (c *controlPlaneWorkload[T]) reconcileWorkload(cpContext ControlPlaneContex
 	oldWorkloadObj := c.workloadProvider.NewObject()
 	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(workloadObj), oldWorkloadObj); err != nil {
 		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to get old workload object: %w", err)
+			return nil, fmt.Errorf("failed to get old workload object: %w", err)
 		}
 	}
 
@@ -395,7 +400,7 @@ func (c *controlPlaneWorkload[T]) reconcileWorkload(cpContext ControlPlaneContex
 
 	if c.adapt != nil {
 		if err := c.adapt(cpContext.workloadContext(), workloadObj); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -407,11 +412,27 @@ func (c *controlPlaneWorkload[T]) reconcileWorkload(cpContext ControlPlaneContex
 	}
 
 	if err := c.setDefaultOptions(cpContext, workloadObj, existingResources); err != nil {
-		return err
+		return nil, err
 	}
 
-	if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, workloadObj); err != nil {
-		return err
+	result, err := cpContext.ApplyManifest(cpContext, cpContext.Client, workloadObj)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	// Only the provider's version is used to gate NodePool fields. Leave other
+	// workloads alone (e.g. a Job being deleted for replacement also returns None).
+	if c.name != capiProviderComponentName {
+		return nil, nil
+	}
+	// On create/update, the client populates workloadObj from the API response.
+	if result == controllerutil.OperationResultNone {
+		// On a Deployment no-op ApplyManifest copies only the matched resourceVersion.
+		// Use the UID/generation from our earlier read only if it was the same snapshot.
+		rv := workloadObj.GetResourceVersion()
+		if rv == "" || rv != oldWorkloadObj.GetResourceVersion() {
+			return &workloadRevision{resourceVersion: rv}, nil
+		}
+		workloadObj = oldWorkloadObj
+	}
+	return &workloadRevision{uid: workloadObj.GetUID(), generation: workloadObj.GetGeneration(), resourceVersion: workloadObj.GetResourceVersion()}, nil
 }

@@ -365,6 +365,7 @@ nodepools.hypershift.openshift.io:
   Capability: ""
   Category: ""
   FeatureGates:
+  - AWSEFA
   - GCPPlatform
   - OSStreams
   - OpenStack

@@ -31,6 +31,13 @@ func (testPlatformOptions) Type() hyperv1.PlatformType {
 	return hyperv1.NonePlatform
 }
 
+// strictTestPlatformOptions is a testPlatformOptions that requests strict field validation.
+type strictTestPlatformOptions struct{ testPlatformOptions }
+
+func (strictTestPlatformOptions) CreateOptions() []client.CreateOption {
+	return []client.CreateOption{client.FieldValidation(metav1.FieldValidationStrict)}
+}
+
 func TestValidateHostedClusterPayloadSupportsNodePoolCPUArch(t *testing.T) {
 	for _, testCase := range []struct {
 		name                     string
@@ -294,29 +301,60 @@ func TestValidMinorVersionCompatibility(t *testing.T) {
 }
 
 func TestCreateNodePool(t *testing.T) {
-	g := NewWithT(t)
-	hostedCluster := &hyperv1.HostedCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-cluster",
-			Namespace: "clusters",
+	testCases := []struct {
+		name                    string
+		platformOpts            PlatformOptions
+		expectedFieldValidation string
+	}{
+		{
+			name:                    "When the platform does not provide create options, it should create the NodePool without field validation",
+			platformOpts:            testPlatformOptions{},
+			expectedFieldValidation: "",
 		},
-		Spec: hyperv1.HostedClusterSpec{
-			Platform: hyperv1.PlatformSpec{Type: hyperv1.NonePlatform},
+		{
+			name:                    "When the platform requests strict field validation, it should pass it to the create request",
+			platformOpts:            strictTestPlatformOptions{},
+			expectedFieldValidation: metav1.FieldValidationStrict,
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hostedCluster).Build()
-	opts := &CreateNodePoolOptions{
-		Name:        "test-nodepool",
-		Namespace:   hostedCluster.Namespace,
-		ClusterName: hostedCluster.Name,
-		Replicas:    1,
-		Arch:        hyperv1.ArchitectureAMD64,
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			hostedCluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-cluster",
+					Namespace: "clusters",
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.NonePlatform},
+				},
+			}
+			var gotFieldValidation string
+			c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hostedCluster).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						createOpts := &client.CreateOptions{}
+						createOpts.ApplyOptions(opts)
+						gotFieldValidation = createOpts.FieldValidation
+						return cl.Create(ctx, obj, opts...)
+					},
+				}).
+				Build()
+			opts := &CreateNodePoolOptions{
+				Name:        "test-nodepool",
+				Namespace:   hostedCluster.Namespace,
+				ClusterName: hostedCluster.Name,
+				Replicas:    1,
+				Arch:        hyperv1.ArchitectureAMD64,
+			}
+
+			g.Expect(opts.CreateNodePool(t.Context(), tc.platformOpts, c)).To(Succeed())
+
+			nodePool := &hyperv1.NodePool{}
+			g.Expect(c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: opts.Name}, nodePool)).To(Succeed())
+			g.Expect(nodePool.Spec.ClusterName).To(Equal(opts.ClusterName))
+			g.Expect(gotFieldValidation).To(Equal(tc.expectedFieldValidation))
+		})
 	}
-
-	err := opts.CreateNodePool(t.Context(), testPlatformOptions{}, c)
-	g.Expect(err).NotTo(HaveOccurred())
-
-	nodePool := &hyperv1.NodePool{}
-	g.Expect(c.Get(t.Context(), client.ObjectKey{Namespace: opts.Namespace, Name: opts.Name}, nodePool)).To(Succeed())
-	g.Expect(nodePool.Spec.ClusterName).To(Equal(opts.ClusterName))
 }
