@@ -51,7 +51,11 @@ func (r *MachineApproverController) SetupWithManager(mgr ctrl.Manager) error {
 	r.client = mgr.GetClient()
 	r.getEC2Client = getEC2Client
 
-	c, err := controller.New("karpenter_machine_approver", mgr, controller.Options{Reconciler: r})
+	c, err := controller.New("karpenter_machine_approver", mgr, controller.Options{
+		Reconciler: r,
+		// A slow call to EC2 or the approval API should not block the entire CSR queue.
+		MaxConcurrentReconciles: 5,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to construct karpenter_machine_approver controller: %w", err)
 	}
