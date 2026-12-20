@@ -1556,7 +1556,10 @@ while true; do
   sleep 60
 done`, endpoint, manifests.KASConnectionCheckerConfigMapName, manifests.KASConnectionCheckerNamespace)
 
-	var replicas int32 = 3
+	var replicas int32 = 1
+	if hcp.Spec.InfrastructureAvailabilityPolicy == hyperv1.HighlyAvailable {
+		replicas = 3
+	}
 	deployment := manifests.KASConnectionCheckerDeployment()
 	if _, err := r.CreateOrUpdate(ctx, r.client, deployment, func() error {
 		deployment.Spec.Replicas = &replicas

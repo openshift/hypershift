@@ -3670,10 +3670,13 @@ func verifyKASCheckerSecurityContext(t *testing.T, dep *appsv1.Deployment, conta
 	}
 }
 
-func verifyKASCheckerReplicas(t *testing.T, dep *appsv1.Deployment) {
+func verifyKASCheckerReplicas(t *testing.T, dep *appsv1.Deployment, expected int32) {
 	t.Helper()
-	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 3 {
-		t.Error("Replicas should be set to 3")
+	if dep.Spec.Replicas == nil {
+		t.Fatalf("Expected %d replicas, got nil", expected)
+	}
+	if *dep.Spec.Replicas != expected {
+		t.Errorf("Expected %d replicas, got %d", expected, *dep.Spec.Replicas)
 	}
 }
 
@@ -3704,7 +3707,7 @@ func TestReconcileKASConnectionChecker(t *testing.T) {
 			wantErr:            false,
 			validate: func(t *testing.T, c client.Client) {
 				dep := getKASCheckerDeployment(t, c)
-				verifyKASCheckerReplicas(t, dep)
+				verifyKASCheckerReplicas(t, dep, 1)
 				verifyKASCheckerLabelsAndSelectors(t, dep)
 				container := verifyKASCheckerContainerBasics(t, dep, testCLIImage)
 				verifyKASCheckerScript(t, container)
@@ -3793,7 +3796,7 @@ func TestReconcileKASConnectionChecker(t *testing.T) {
 				if container.ReadinessProbe != nil {
 					t.Error("ReadinessProbe should not be set")
 				}
-				verifyKASCheckerReplicas(t, dep)
+				verifyKASCheckerReplicas(t, dep, 1)
 				if dep.Spec.Template.Spec.ServiceAccountName != manifests.KASConnectionCheckerName {
 					t.Errorf("Expected ServiceAccountName %s, got %s", manifests.KASConnectionCheckerName, dep.Spec.Template.Spec.ServiceAccountName)
 				}
@@ -3801,6 +3804,98 @@ func TestReconcileKASConnectionChecker(t *testing.T) {
 				verifyKASCheckerAnnotations(t, dep)
 				verifyKASCheckerSecurityContext(t, dep, container)
 				verifyKASCheckerTopologySpread(t, dep)
+			},
+		},
+		{
+			name: "When InfrastructureAvailabilityPolicy is SingleReplica, it should set replicas to 1",
+			hcp: func() *hyperv1.HostedControlPlane {
+				hcp := fakeHCP()
+				hcp.Spec.InfrastructureAvailabilityPolicy = hyperv1.SingleReplica
+				return hcp
+			}(),
+			existingDeployment: nil,
+			wantErr:            false,
+			validate: func(t *testing.T, c client.Client) {
+				dep := getKASCheckerDeployment(t, c)
+				verifyKASCheckerReplicas(t, dep, 1)
+			},
+		},
+		{
+			name: "When InfrastructureAvailabilityPolicy is HighlyAvailable, it should set replicas to 3",
+			hcp: func() *hyperv1.HostedControlPlane {
+				hcp := fakeHCP()
+				hcp.Spec.InfrastructureAvailabilityPolicy = hyperv1.HighlyAvailable
+				return hcp
+			}(),
+			existingDeployment: nil,
+			wantErr:            false,
+			validate: func(t *testing.T, c client.Client) {
+				dep := getKASCheckerDeployment(t, c)
+				verifyKASCheckerReplicas(t, dep, 3)
+			},
+		},
+		{
+			name: "When Deployment exists with 3 replicas and policy is unset, it should scale to 1",
+			hcp:  fakeHCP(),
+			existingDeployment: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      manifests.KASConnectionCheckerName,
+					Namespace: manifests.KASConnectionCheckerNamespace,
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To[int32](3),
+					Selector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{
+							"app": manifests.KASConnectionCheckerName,
+						},
+					},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{
+								"app": manifests.KASConnectionCheckerName,
+							},
+						},
+					},
+				},
+			},
+			wantErr: false,
+			validate: func(t *testing.T, c client.Client) {
+				dep := getKASCheckerDeployment(t, c)
+				verifyKASCheckerReplicas(t, dep, 1)
+			},
+		},
+		{
+			name: "When Deployment exists with 1 replica and InfrastructureAvailabilityPolicy is HighlyAvailable, it should scale to 3",
+			hcp: func() *hyperv1.HostedControlPlane {
+				hcp := fakeHCP()
+				hcp.Spec.InfrastructureAvailabilityPolicy = hyperv1.HighlyAvailable
+				return hcp
+			}(),
+			existingDeployment: &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      manifests.KASConnectionCheckerName,
+					Namespace: manifests.KASConnectionCheckerNamespace,
+				},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To[int32](1),
+					Selector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{
+							"app": manifests.KASConnectionCheckerName,
+						},
+					},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{
+								"app": manifests.KASConnectionCheckerName,
+							},
+						},
+					},
+				},
+			},
+			wantErr: false,
+			validate: func(t *testing.T, c client.Client) {
+				dep := getKASCheckerDeployment(t, c)
+				verifyKASCheckerReplicas(t, dep, 3)
 			},
 		},
 	}
