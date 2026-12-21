@@ -148,12 +148,10 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 
 				if hostedCluster.Spec.Platform.Type == hyperv1.AzurePlatform {
 					if azureutil.IsAroHCPByHC(hostedCluster) {
-						family, ok := metrics[hcmetrics.HostedClusterManagedAzureInfoMetricName]
-						g.Expect(ok).To(BeTrue(), "metric %s should exist on managed Azure",
-							hcmetrics.HostedClusterManagedAzureInfoMetricName)
-						g.Expect(family.Metric).NotTo(BeEmpty(),
-							"metric %s should have at least one time series",
-							hcmetrics.HostedClusterManagedAzureInfoMetricName)
+						expectMetricHasLabels(g, metrics, hcmetrics.HostedClusterManagedAzureInfoMetricName, map[string]string{
+							"namespace": hostedCluster.Namespace,
+							"name":      hostedCluster.Name,
+						})
 					}
 				}
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
@@ -171,33 +169,31 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 			clientset, err := kubernetes.NewForConfig(tc.MgmtRESTConfig)
 			Expect(err).NotTo(HaveOccurred(), "should be able to create kubernetes clientset")
 
-			Eventually(func(g Gomega) {
-				currentPods := &corev1.PodList{}
-				g.Expect(tc.MgmtClient.List(tc.Context, currentPods,
-					crclient.InNamespace("hypershift"),
-					crclient.MatchingLabels{"app": "operator"},
-				)).To(Succeed(), "should be able to list pods in the hypershift namespace")
-				g.Expect(currentPods.Items).NotTo(BeEmpty(), "hypershift-operator pod should exist")
+			currentPods := &corev1.PodList{}
+			Expect(tc.MgmtClient.List(tc.Context, currentPods,
+				crclient.InNamespace("hypershift"),
+				crclient.MatchingLabels{"app": "operator"},
+			)).To(Succeed(), "should be able to list pods in the hypershift namespace")
+			Expect(currentPods.Items).NotTo(BeEmpty(), "hypershift-operator pod should exist")
 
-				var runningPodName string
-				for _, p := range currentPods.Items {
-					if p.Status.Phase == corev1.PodRunning {
-						runningPodName = p.Name
-						break
-					}
+			var runningPodName string
+			for _, p := range currentPods.Items {
+				if p.Status.Phase == corev1.PodRunning {
+					runningPodName = p.Name
+					break
 				}
-				g.Expect(runningPodName).NotTo(BeEmpty(), "a running hypershift-operator pod should exist")
+			}
+			Expect(runningPodName).NotTo(BeEmpty(), "a running hypershift-operator pod should exist")
 
-				scrapeCtx, cancel := context.WithTimeout(tc.Context, 30*time.Second)
-				defer cancel()
-				metrics, err := v2util.GetMetricsFromPod(scrapeCtx, clientset, tc.MgmtRESTConfig, "hypershift", runningPodName, "operator", 9000)
-				g.Expect(err).NotTo(HaveOccurred(), "should be able to fetch metrics from hypershift-operator pod")
+			scrapeCtx, cancel := context.WithTimeout(tc.Context, 30*time.Second)
+			defer cancel()
+			metrics, err := v2util.GetMetricsFromPod(scrapeCtx, clientset, tc.MgmtRESTConfig, "hypershift", runningPodName, "operator", 9000)
+			Expect(err).NotTo(HaveOccurred(), "should be able to fetch metrics from hypershift-operator pod")
 
-				expectMetricHasLabels(g, metrics, hcmetrics.HostedClusterAzureInfoMetricName, map[string]string{
-					"namespace": hostedCluster.Namespace,
-					"name":      hostedCluster.Name,
-				})
-			}, 5*time.Minute, 10*time.Second).Should(Succeed())
+			expectMetricHasLabels(Default, metrics, hcmetrics.HostedClusterAzureInfoMetricName, map[string]string{
+				"namespace": hostedCluster.Namespace,
+				"name":      hostedCluster.Name,
+			})
 		})
 	})
 
