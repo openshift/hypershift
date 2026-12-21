@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 668cff5b8f88501e801a1637273e6e40243e1afd3898cf622c1c87267f1ae88a
+    hypershift.openshift.io/desired-state-hash: 4cc23a83ffa9917ff8fb81ab799c5c587c3e37a57ed7a064eca4bd8f58317440
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: openshift-controller-manager
@@ -119,7 +119,7 @@ spec:
             path: /healthz
             port: 8443
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -146,6 +146,45 @@ spec:
           name: serving-cert
         - mountPath: /tmp
           name: tmp-dir
+      initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for openshift-controller-manager pre-pulled: openshift-controller-manager'';
+          exit 0'
+        image: openshift-controller-manager
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-openshift-controller-manager
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
+      - command:
+        - /usr/bin/control-plane-operator
+        - availability-prober
+        - --target
+        - https://kube-apiserver:6443/readyz
+        - --kubeconfig=/var/kubeconfig/kubeconfig
+        - --required-api=image.openshift.io,v1,ImageStream
+        - --required-api=build.openshift.io,v1,Build
+        image: availability-prober
+        imagePullPolicy: IfNotPresent
+        name: availability-prober
+        resources: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          runAsNonRoot: true
+        terminationMessagePolicy: FallbackToLogsOnError
+        volumeMounts:
+        - mountPath: /var/kubeconfig
+          name: kubeconfig
       priorityClassName: hypershift-control-plane
       tolerations:
       - effect: NoSchedule

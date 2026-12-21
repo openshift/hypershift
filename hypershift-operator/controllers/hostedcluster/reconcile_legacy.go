@@ -1108,6 +1108,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	// The error from GetControlPlaneOperatorImageLabels above already returns early, so by this
 	// point the image lookup has unconditionally succeeded.
 	enableGMPMonitoring := r.effectiveGMPMonitoring(log, hcluster.Spec.Platform.Type, controlPlaneOperatorImageLabels, true)
+	tokenMinterOfflineBootstrapEnabled := tokenMinterSupportsOfflineBootstrap(controlPlaneOperatorImageLabels)
 	_, controlPlaneOperatorAppliesManagementKASNetworkPolicyLabel := controlPlaneOperatorImageLabels[controlPlaneOperatorAppliesManagementKASNetworkPolicyLabel]
 	_, controlPlanePKIOperatorSignsCSRs := controlPlaneOperatorImageLabels[controlPlanePKIOperatorSignsCSRsLabel]
 	_, useRestrictedPSA := controlPlaneOperatorImageLabels[useRestrictedPodSecurityLabel]
@@ -1771,17 +1772,18 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 
 	metricsSet := r.effectiveMetricsSet(hcluster.Spec.Monitoring)
 	cpContext := controlplanecomponent.ControlPlaneContext{
-		Context:                   ctx,
-		Client:                    r.Client,
-		ApplyProvider:             upsert.NewApplyProvider(r.EnableCIDebugOutput),
-		HCP:                       hcp,
-		SetDefaultSecurityContext: r.SetDefaultSecurityContext,
-		DefaultSecurityContextUID: securityContextUID,
-		EnableCIDebugOutput:       r.EnableCIDebugOutput,
-		MetricsSet:                metricsSet,
-		EnableGMPMonitoring:       enableGMPMonitoring,
-		ReleaseImageProvider:      imageProvider,
-		OmitOwnerReference:        true,
+		Context:                            ctx,
+		Client:                             r.Client,
+		ApplyProvider:                      upsert.NewApplyProvider(r.EnableCIDebugOutput),
+		HCP:                                hcp,
+		SetDefaultSecurityContext:          r.SetDefaultSecurityContext,
+		DefaultSecurityContextUID:          securityContextUID,
+		EnableCIDebugOutput:                r.EnableCIDebugOutput,
+		MetricsSet:                         metricsSet,
+		EnableGMPMonitoring:                enableGMPMonitoring,
+		TokenMinterOfflineBootstrapEnabled: tokenMinterOfflineBootstrapEnabled,
+		ReleaseImageProvider:               imageProvider,
+		OmitOwnerReference:                 true,
 	}
 
 	// Reconcile the control plane operator
@@ -1791,8 +1793,13 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	}
 
 	// Reconcile the CAPI manager components
-	err = r.reconcileCAPIManager(cpContext, createOrUpdate, hcluster, releaseImageVersion)
-	if err != nil {
+	if wait, err := r.waitForCAPIBootstrapPKI(ctx, hcp); err != nil {
+		return ctrl.Result{}, err
+	} else if wait {
+		if retry := 2 * time.Second; requeueAfter == nil || retry < *requeueAfter {
+			requeueAfter = &retry
+		}
+	} else if err := r.reconcileCAPIManager(cpContext, createOrUpdate, hcluster, releaseImageVersion); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile capi manager: %w", err)
 	}
 

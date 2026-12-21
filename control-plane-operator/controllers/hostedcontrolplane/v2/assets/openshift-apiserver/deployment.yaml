@@ -54,13 +54,13 @@ spec:
           name: https
           protocol: TCP
         readinessProbe:
-          failureThreshold: 10
+          failureThreshold: 50
           httpGet:
             path: readyz?exclude=etcd&exclude=etcd-readiness
             port: 8443
             scheme: HTTPS
           initialDelaySeconds: 0
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 1
         startupProbe:
@@ -69,10 +69,10 @@ spec:
             port: 8443
             scheme: HTTPS
           initialDelaySeconds: 0
-          periodSeconds: 5
+          periodSeconds: 2
           timeoutSeconds: 10
           successThreshold: 1
-          failureThreshold: 30
+          failureThreshold: 75
         # Minimum request for scheduling. No limits set; container can burst.
         # CPO preserves live requests on reconcile — this only applies at creation.
         # See docs/content/how-to/cluster-sizing-guidance.md for tuning options.

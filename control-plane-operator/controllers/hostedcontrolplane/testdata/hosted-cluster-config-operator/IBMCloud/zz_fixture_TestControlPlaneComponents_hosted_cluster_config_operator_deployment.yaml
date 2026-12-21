@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: e30d681220c5e039a6d3093f7ac80b28a826f60e51a4695b7583928dceeef095
+    hypershift.openshift.io/desired-state-hash: 42120f7709a3dfc907ba06060bff195b6fb6bd3071c3809e26225fac9cf592c7
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: hosted-cluster-config-operator
@@ -117,12 +117,12 @@ spec:
           name: metrics
           protocol: TCP
         readinessProbe:
-          failureThreshold: 3
+          failureThreshold: 15
           httpGet:
             path: /readyz
             port: 6060
             scheme: HTTP
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -145,6 +145,16 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for hosted-cluster-config-operator pre-pulled: hosted-cluster-config-operator'';
+          exit 0'
+        image: hosted-cluster-config-operator
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-hosted-cluster-config-operator
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
       - command:
         - /usr/bin/control-plane-operator
         - availability-prober

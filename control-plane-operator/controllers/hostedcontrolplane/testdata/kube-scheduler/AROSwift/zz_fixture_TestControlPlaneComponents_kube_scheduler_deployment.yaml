@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: fb6bd403f232d2f66303035fdac023089e562ad82b92bfed864bada809e7a169
+    hypershift.openshift.io/desired-state-hash: 338880ce2a65590a0ac4100e4ea284806bc2755637c25f6c035323385165249a
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: kube-scheduler
@@ -212,7 +212,7 @@ spec:
             path: /readyz
             port: 10259
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 3
           successThreshold: 1
           timeoutSeconds: 10
         resources:
@@ -232,6 +232,15 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for kube-scheduler pre-pulled: hyperkube''; exit 0'
+        image: hyperkube
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-kube-scheduler
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
       - command:
         - /usr/bin/control-plane-operator
         - availability-prober

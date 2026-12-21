@@ -53,27 +53,27 @@ spec:
           name: client
           protocol: TCP
         # startupProbe gates liveness/readiness until KAS has finished starting.
-        # Budget = failureThreshold(36) x periodSeconds(10) = 360s, covering the previous
+        # Budget = failureThreshold(180) x periodSeconds(2) = 360s, covering the previous
         # livenessProbe initialDelaySeconds(300s) plus headroom for slow starts at scale.
         startupProbe:
-          failureThreshold: 36
+          failureThreshold: 180
           httpGet:
             path: readyz
             port: client
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           timeoutSeconds: 10
         # readinessProbe ejects a healthy-but-slow KAS from Service endpoints without
-        # killing it. Budget = failureThreshold(6) x periodSeconds(10) = ~60s of sustained
+        # killing it. Budget = failureThreshold(30) x periodSeconds(2) = ~60s of sustained
         # slow /readyz, tuned to avoid flapping healthy pods under load while still ejecting
         # far faster than the previous 180s.
         readinessProbe:
-          failureThreshold: 6
+          failureThreshold: 30
           httpGet:
             path: readyz
             port: client
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 10
         # Minimum request for scheduling. No limits set; container can burst.
@@ -198,12 +198,12 @@ spec:
           timeoutSeconds: 30
         name: konnectivity-server
         readinessProbe:
-          failureThreshold: 3
+          failureThreshold: 15
           httpGet:
             path: healthz
             port: 2041
             scheme: HTTP
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 5
         resources:
@@ -344,8 +344,9 @@ spec:
       - args:
         - -c
         - |
-          #!/bin/sh
-          while ! nslookup etcd-client.$(POD_NAMESPACE).svc; do sleep 1; done
+          #!/bin/bash
+          etcd_host="etcd-client.$(POD_NAMESPACE).svc"
+          until nslookup "${etcd_host}" >/dev/null 2>&1 && timeout 2 bash -c "exec 3<>/dev/tcp/${etcd_host}/2379" 2>/dev/null; do sleep 1; done
         command:
         - /bin/bash
         env:

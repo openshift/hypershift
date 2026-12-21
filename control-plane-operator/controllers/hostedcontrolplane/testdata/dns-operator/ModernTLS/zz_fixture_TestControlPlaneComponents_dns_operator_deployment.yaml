@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 962caa698fa70e3b5695e6879f67917b5b019f04b9de746d05586f5d42de46a1
+    hypershift.openshift.io/desired-state-hash: da71c65631fb17d95d5aec491997531f11e16c19292e757f99f91540ee7e5ef2
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: dns-operator
@@ -95,6 +95,16 @@ spec:
         - mountPath: /tmp
           name: tmp-dir
       initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - 'echo ''Image for dns-operator pre-pulled: cluster-dns-operator''; exit
+          0'
+        image: cluster-dns-operator
+        imagePullPolicy: IfNotPresent
+        name: pre-pull-image-dns-operator
+        resources: {}
+        terminationMessagePolicy: FallbackToLogsOnError
       - command:
         - /usr/bin/control-plane-operator
         - availability-prober

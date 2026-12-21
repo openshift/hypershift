@@ -90,6 +90,28 @@ func TestResolveVariantsWithRequiredEnv(t *testing.T) {
 	}
 }
 
+func TestTestResultsRoundTrip(t *testing.T) {
+	t.Run("When test results are written, it should deserialize identically", func(t *testing.T) {
+		want := &TestResults{
+			Variants: map[string]bool{
+				"public":          true,
+				"public-rollouts": false,
+			},
+		}
+		dir := t.TempDir()
+		if err := WriteTestResults(dir, want); err != nil {
+			t.Fatalf("WriteTestResults: %v", err)
+		}
+		got, err := ReadTestResults(dir)
+		if err != nil {
+			t.Fatalf("ReadTestResults: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %+v, want %+v", got, want)
+		}
+	})
+}
+
 func TestResolveVariants(t *testing.T) {
 	manifest := &ClusterManifest{
 		Clusters: []ClusterEntry{

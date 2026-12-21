@@ -12,6 +12,7 @@ import (
 
 	capiutil "sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/blang/semver"
 )
@@ -108,8 +109,12 @@ func (ga *genericAdapter) reconcile(cpContext ControlPlaneContext, obj client.Ob
 			return err
 		}
 	}
-	if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, obj); err != nil {
+	op, err := cpContext.ApplyManifest(cpContext, cpContext.Client, obj)
+	if err != nil {
 		return err
+	}
+	if op != controllerutil.OperationResultNone {
+		cpContext.recordReconciledResource(obj)
 	}
 
 	return nil

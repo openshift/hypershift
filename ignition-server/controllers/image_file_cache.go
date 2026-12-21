@@ -26,10 +26,14 @@ func NewImageFileCache(workDir string) (*imageFileCache, error) {
 	}
 
 	return &imageFileCache{
-		cacheMap:  make(map[cacheKey]cacheValue),
-		cacheDir:  cacheDir,
-		regClient: registryclient.ExtractImageFile,
-		mutex:     sync.RWMutex{},
+		cacheMap:       make(map[cacheKey]cacheValue),
+		absentFiles:    make(map[cacheKey]struct{}),
+		dirCacheMap:    make(map[dirCacheKey]string),
+		refLocks:       make(map[string]*sync.Mutex),
+		cacheDir:       cacheDir,
+		regClient:      registryclient.ExtractImageFile,
+		multiRegClient: registryclient.ExtractImageFilesMulti,
+		mutex:          sync.RWMutex{},
 	}, nil
 }
 
@@ -37,23 +41,47 @@ func NewImageFileCache(workDir string) (*imageFileCache, error) {
 // All files returned by the function are cached as files in a sub-directory of "cacheDir".
 // The cached files never expire, but can be automatically re-downloaded if they become corrupted.
 type imageFileCache struct {
-	cacheMap  map[cacheKey]cacheValue
-	cacheDir  string
-	regClient regClient // wrapped registryclient function
-	mutex     sync.RWMutex
+	cacheMap       map[cacheKey]cacheValue
+	absentFiles    map[cacheKey]struct{}
+	dirCacheMap    map[dirCacheKey]string
+	refLocks       map[string]*sync.Mutex
+	cacheDir       string
+	regClient      regClient      // wrapped registryclient single-file function
+	multiRegClient multiRegClient // wrapped registryclient multi-target function
+	mutex          sync.RWMutex
 }
 
 type checksum []byte
 type regClient func(ctx context.Context, imageRef string, pullSecret []byte, file string, out io.Writer) error
+type multiRegClient func(ctx context.Context, imageRef string, pullSecret []byte, exactFiles map[string]io.Writer, dirPattern string, outputDir string) (map[string]bool, error)
 
 type cacheKey struct {
 	imageRef  string
 	imageFile string
 }
 
+type dirCacheKey struct {
+	imageRef   string
+	dirPattern string
+}
+
 type cacheValue struct {
 	fileName string
 	fileSha  checksum
+}
+
+func (c *imageFileCache) getRefLock(imageRef string) *sync.Mutex {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.refLocks == nil {
+		c.refLocks = make(map[string]*sync.Mutex)
+	}
+	l, ok := c.refLocks[imageRef]
+	if !ok {
+		l = &sync.Mutex{}
+		c.refLocks[imageRef] = l
+	}
+	return l
 }
 
 func (c *imageFileCache) extractImageFile(ctx context.Context, imageRef string, pullSecret []byte, imageFile string, out io.Writer) error {
@@ -68,12 +96,17 @@ func (c *imageFileCache) extractImageFile(ctx context.Context, imageRef string, 
 		return returnCacheFile(file.fileName, out)
 	}
 
-	// Image file does not seem to be in the cache, begin critical section to add it...
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
+	// Serialize downloads for the same imageRef while allowing different images
+	// to download concurrently.
+	refLock := c.getRefLock(imageRef)
+	refLock.Lock()
+	defer refLock.Unlock()
 
-	// Another thread could have added the file to cache while we were waiting for exclusive lock, check again...
-	if file, ok := c.cacheMap[key]; ok && cacheFileIsValid(file) {
+	// Another thread could have added the file to cache while we were waiting for refLock, check again...
+	c.mutex.RLock()
+	file, ok = c.cacheMap[key]
+	c.mutex.RUnlock()
+	if ok && cacheFileIsValid(file) {
 		log.Info("retrieved cached file", "imageRef", imageRef, "file", imageFile)
 		return returnCacheFile(file.fileName, out)
 	}
@@ -89,10 +122,185 @@ func (c *imageFileCache) extractImageFile(ctx context.Context, imageRef string, 
 		return err
 	}
 
+	c.mutex.Lock()
 	c.cacheMap[key] = cacheValue{newFileName, newFileSha}
+	c.mutex.Unlock()
 	log.Info("downloaded and cached file", "imageRef", imageRef, "file", imageFile)
 
 	return returnCacheFile(newFileName, out)
+}
+
+func (c *imageFileCache) lookupUncached(imageRef string, candidateFiles []string, dirPattern string) (missingFiles []string, cachedDir string) {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+
+	for _, f := range candidateFiles {
+		key := cacheKey{imageRef: imageRef, imageFile: f}
+		if c.absentFiles != nil {
+			if _, absent := c.absentFiles[key]; absent {
+				continue
+			}
+		}
+		val, ok := c.cacheMap[key]
+		if !ok || !cacheFileIsValid(val) {
+			missingFiles = append(missingFiles, f)
+		}
+	}
+	if dirPattern != "" && c.dirCacheMap != nil {
+		if d, ok := c.dirCacheMap[dirCacheKey{imageRef: imageRef, dirPattern: dirPattern}]; ok {
+			if info, err := os.Stat(d); err == nil && info.IsDir() {
+				cachedDir = d
+			}
+		}
+	}
+	return missingFiles, cachedDir
+}
+
+func (c *imageFileCache) commitExtractedFiles(imageRef string, tmpFiles map[string]*os.File, found map[string]bool) error {
+	for imgFile, f := range tmpFiles {
+		name := f.Name()
+		closeErr := f.Close()
+		if !found[imgFile] {
+			_ = os.Remove(name)
+			c.mutex.Lock()
+			if c.absentFiles == nil {
+				c.absentFiles = make(map[cacheKey]struct{})
+			}
+			c.absentFiles[cacheKey{imageRef: imageRef, imageFile: imgFile}] = struct{}{}
+			c.mutex.Unlock()
+			continue
+		}
+		if closeErr != nil {
+			_ = os.Remove(name)
+			return fmt.Errorf("failed to close cache file: %w", closeErr)
+		}
+		sha, err := calcFileChecksum(name)
+		if err != nil {
+			_ = os.Remove(name)
+			return err
+		}
+		c.mutex.Lock()
+		c.cacheMap[cacheKey{imageRef: imageRef, imageFile: imgFile}] = cacheValue{name, sha}
+		c.mutex.Unlock()
+		log.Info("downloaded and cached file", "imageRef", imageRef, "file", imgFile)
+	}
+	return nil
+}
+
+// extractImageFilesAndDir prefetches any uncached candidate files into the
+// file cache and extracts files matching dirPattern into outputDir in a single
+// pass through imageRef's OCI layers. Missing candidate files (such as optional
+// RHEL version-suffixed binaries) are silently ignored and not cached.
+func (c *imageFileCache) extractImageFilesAndDir(ctx context.Context, imageRef string, pullSecret []byte, candidateFiles []string, dirPattern string, outputDir string) error {
+	refLock := c.getRefLock(imageRef)
+	refLock.Lock()
+	defer refLock.Unlock()
+
+	missingFiles, cachedDir := c.lookupUncached(imageRef, candidateFiles, dirPattern)
+	needDir := dirPattern != "" && cachedDir == ""
+	if len(missingFiles) > 0 || needDir {
+		multiClient := c.multiRegClient
+		if multiClient == nil {
+			multiClient = registryclient.ExtractImageFilesMulti
+		}
+
+		tmpFiles := make(map[string]*os.File, len(missingFiles))
+		exactWriters := make(map[string]io.Writer, len(missingFiles))
+		cleanupTmpFiles := func() {
+			for _, f := range tmpFiles {
+				_ = f.Close()
+				_ = os.Remove(f.Name())
+			}
+		}
+
+		for _, imgFile := range missingFiles {
+			f, err := os.CreateTemp(c.cacheDir, filepath.Base(imgFile)+"-*")
+			if err != nil {
+				cleanupTmpFiles()
+				return fmt.Errorf("failed to create cache file: %w", err)
+			}
+			tmpFiles[imgFile] = f
+			exactWriters[imgFile] = f
+		}
+
+		var tmpDir string
+		activePattern := ""
+		if needDir {
+			var err error
+			tmpDir, err = os.MkdirTemp(c.cacheDir, "dir-*")
+			if err != nil {
+				cleanupTmpFiles()
+				return fmt.Errorf("failed to create cache dir: %w", err)
+			}
+			activePattern = dirPattern
+		}
+
+		found, err := multiClient(ctx, imageRef, pullSecret, exactWriters, activePattern, tmpDir)
+		if err != nil {
+			cleanupTmpFiles()
+			if tmpDir != "" {
+				_ = os.RemoveAll(tmpDir)
+			}
+			genericErrStr := shaRegex.ReplaceAllString(err.Error(), "")
+			return fmt.Errorf("failed to extract image files: %w", errors.New(genericErrStr))
+		}
+
+		if err := c.commitExtractedFiles(imageRef, tmpFiles, found); err != nil {
+			return err
+		}
+
+		if needDir {
+			c.mutex.Lock()
+			if c.dirCacheMap == nil {
+				c.dirCacheMap = make(map[dirCacheKey]string)
+			}
+			c.dirCacheMap[dirCacheKey{imageRef: imageRef, dirPattern: dirPattern}] = tmpDir
+			c.mutex.Unlock()
+			cachedDir = tmpDir
+			log.Info("downloaded and cached directory", "imageRef", imageRef, "pattern", dirPattern)
+		}
+	}
+
+	if dirPattern != "" && outputDir != "" && cachedDir != "" {
+		return copyDirContents(cachedDir, outputDir)
+	}
+	return nil
+}
+
+func copyDirContents(srcDir, dstDir string) error {
+	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dstDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0755)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			return err
+		}
+		src, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		dst, err := os.Create(target)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(dst, src); err != nil {
+			_ = dst.Close()
+			return err
+		}
+		return dst.Close()
+	})
 }
 
 func cacheFileIsValid(file cacheValue) bool {

@@ -405,3 +405,16 @@ func TestWorkloadContext(t *testing.T) {
 		})
 	}
 }
+
+func TestReconciledSecret(t *testing.T) {
+	t.Parallel()
+	g := NewGomegaWithT(t)
+	cp := ControlPlaneContext{reconciledSecrets: make(map[string]*corev1.Secret)}
+	g.Expect(cp.workloadContext().ReconciledSecret("missing")).To(BeNil())
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "tls"}, Data: map[string][]byte{"key": []byte("original")}}
+	cp.recordReconciledResource(secret)
+	got := cp.workloadContext().ReconciledSecret(secret.Name)
+	g.Expect(got).To(Equal(secret))
+	got.Data["key"][0] = 'X'
+	g.Expect(secret.Data["key"]).To(Equal([]byte("original")))
+}

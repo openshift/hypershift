@@ -16,7 +16,7 @@ defaults
 resolvers nodedns
   parse-resolv-conf
   hold valid    10s
-  hold nx       5m
+  hold nx       5s
   hold timeout  1h
   hold refused  1h
   hold other    1h
@@ -36,5 +36,5 @@ backend remote_apiserver
   log global
   option httpchk GET /version
   option log-health-checks
-  default-server inter 10s fall 3 rise 3
+  default-server inter 2s fall 15 rise 1
   server controlplane 10.0.0.100:6443 resolvers nodedns init-addr last,libc,none send-proxy-v2 set-proxy-v2-tlv-fmt(0x20) %[str("")]

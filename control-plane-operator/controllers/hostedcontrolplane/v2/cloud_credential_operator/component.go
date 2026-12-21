@@ -37,7 +37,8 @@ func NewComponent() component.ControlPlaneComponent {
 	return component.NewDeploymentComponent(ComponentName, &cloudCredentialOperator{}).
 		WithAdaptFunction(adaptDeployment).
 		WithPredicate(isAWSPlatform).
-		WithDependencies(oapiv2.ComponentName).
+		WithUpgradeOnlyDependencies(oapiv2.ComponentName).
+		WithPrePullContainerImages(ComponentName).
 		InjectServiceAccountKubeConfig(component.ServiceAccountKubeConfigOpts{
 			Name:      "cloud-credential-operator",
 			Namespace: "openshift-cloud-credential-operator",

@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 755d09df98930b2c783dd7b12d2cc48717961af931493464ef1f5cd4a41a2cf5
+    hypershift.openshift.io/desired-state-hash: adbddff57df14e8575575a178301553bd52c3d7c46a9ac8fed803da27b7d34f8
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: etcd
@@ -188,12 +188,12 @@ spec:
           readOnlyRootFilesystem: true
           runAsNonRoot: true
         startupProbe:
-          failureThreshold: 18
+          failureThreshold: 90
           httpGet:
             path: readyz
             port: 9980
             scheme: HTTPS
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 10
         terminationMessagePolicy: FallbackToLogsOnError

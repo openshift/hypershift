@@ -8,11 +8,14 @@ import (
 	coreerrors "errors"
 	"fmt"
 	"io"
+	"net"
 	"sort"
+	"strconv"
 	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	cpomanifests "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	haproxy "github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/apiserver-haproxy"
 	kvnetwork "github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/kubevirt"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/backwardcompat"
@@ -34,7 +37,6 @@ import (
 	serializer "k8s.io/apimachinery/pkg/runtime/serializer/json"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/yaml"
-	"k8s.io/client-go/tools/clientcmd"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -623,14 +625,16 @@ func endpointConfigString(ctx context.Context, c client.Client, hcluster *hyperv
 // resolvedAPIServerEndpoint returns the resolved API server address that
 // HAProxy will use. For shared-ingress public clusters, this is the shared
 // ingress worker API endpoint, which overrides the kubeconfig URL. For other
-// public clusters, it is the kubeconfig server URL. Returns empty for private
-// clusters.
+// public clusters, it is the kubeconfig server URL when Status.KubeConfig is
+// set, falling back to Status.ControlPlaneEndpoint so worker provisioning can
+// begin before KAS finishes creating the admin-kubeconfig Secret. Returns empty
+// for private clusters.
 //
 // Unavailable endpoint data returns an error, mirroring the HAProxy payload
 // generation (apiserver-haproxy/haproxy.go): data still being provisioned
-// (kubeconfig status) yields a "waiting on" error, and lookup or parse
-// failures are returned as-is. The rollout hash must never be computed from
-// partially-unavailable endpoint data.
+// (control plane endpoint / kubeconfig status) yields a "waiting on" error,
+// and lookup or parse failures are returned as-is. The rollout hash must never
+// be computed from partially-unavailable endpoint data.
 func resolvedAPIServerEndpoint(ctx context.Context, c client.Client, hcluster *hyperv1.HostedCluster, sharedIngressWorkerAPIEndpoint hyperv1.APIEndpoint) (string, error) {
 	if netutil.IsPrivateHC(hcluster) {
 		return "", nil
@@ -643,20 +647,26 @@ func resolvedAPIServerEndpoint(ctx context.Context, c client.Client, hcluster *h
 		return fmt.Sprintf("%s:%d", sharedIngressWorkerAPIEndpoint.Host, sharedIngressWorkerAPIEndpoint.Port), nil
 	}
 
-	if hcluster.Status.KubeConfig == nil {
-		return "", fmt.Errorf("waiting on hcluster.Status.KubeConfig to be set")
+	if hcluster.Status.KubeConfig != nil {
+		return haproxy.ReadKubeConfigServerHost(ctx, c, hcluster)
 	}
-	var kubeconfig corev1.Secret
-	if err := c.Get(ctx, client.ObjectKey{Namespace: hcluster.Namespace, Name: hcluster.Status.KubeConfig.Name}, &kubeconfig); err != nil {
-		return "", fmt.Errorf("failed to get kubeconfig: %w", err)
+
+	if hcluster.Status.ControlPlaneEndpoint.Host != "" && hcluster.Status.ControlPlaneEndpoint.Port != 0 {
+		host := strings.Trim(hcluster.Status.ControlPlaneEndpoint.Host, "[]")
+		return "https://" + net.JoinHostPort(host, strconv.Itoa(int(hcluster.Status.ControlPlaneEndpoint.Port))), nil
 	}
-	kubeconfigBytes, found := kubeconfig.Data["kubeconfig"]
-	if !found {
-		return "", fmt.Errorf("kubeconfig secret %s/%s has no 'kubeconfig' key", kubeconfig.Namespace, kubeconfig.Name)
+
+	return "", fmt.Errorf("waiting on hcluster.Status.ControlPlaneEndpoint or hcluster.Status.KubeConfig to be set")
+}
+
+// hasAPIServerEndpoint reports whether enough HostedCluster status is populated
+// to resolve the API server endpoint for HAProxy and RolloutHash computation.
+func hasAPIServerEndpoint(hcluster *hyperv1.HostedCluster) bool {
+	if netutil.IsPrivateHC(hcluster) || netutil.UseSharedIngressHC(hcluster) {
+		return true
 	}
-	restConfig, err := clientcmd.RESTConfigFromKubeConfig(kubeconfigBytes)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse kubeconfig from secret %s/%s: %w", kubeconfig.Namespace, kubeconfig.Name, err)
+	if hcluster.Status.KubeConfig != nil {
+		return true
 	}
-	return restConfig.Host, nil
+	return hcluster.Status.ControlPlaneEndpoint.Host != "" && hcluster.Status.ControlPlaneEndpoint.Port != 0
 }
