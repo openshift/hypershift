@@ -44,7 +44,7 @@ import (
 	configoperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/configoperator"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/controlplaneoperator"
 	kubevirtcsiv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/csi/kubevirt"
-	cvov2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/cvo"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/cvowithchecker"
 	dnsoperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/dnsoperator"
 	endpointresolverv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/endpoint_resolver"
 	etcdv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/etcd"
@@ -260,7 +260,7 @@ func (r *HostedControlPlaneReconciler) SetupWithManager(mgr ctrl.Manager, create
 
 	r.ec2Client, r.awsSession = GetEC2Client(context.Background())
 
-	r.registerComponents(hcp)
+	r.registerComponents(hcp, mgr.GetAPIReader())
 
 	uidInput := os.Getenv(controlplaneoperator.DefaultSecurityContextUIDEnvVar)
 	if uidInput == "" {
@@ -278,7 +278,7 @@ func (r *HostedControlPlaneReconciler) SetupWithManager(mgr ctrl.Manager, create
 	return nil
 }
 
-func (r *HostedControlPlaneReconciler) registerComponents(hcp *hyperv1.HostedControlPlane) {
+func (r *HostedControlPlaneReconciler) registerComponents(hcp *hyperv1.HostedControlPlane, apiReader client.Reader) {
 	r.components = append(r.components,
 		pkioperatorv2.NewComponent(r.CertRotationScale),
 		etcdv2.NewComponent(),
@@ -300,7 +300,7 @@ func (r *HostedControlPlaneReconciler) registerComponents(hcp *hyperv1.HostedCon
 		oauthapiv2.NewComponent(),
 		extoidcv2.NewComponent(),
 		autoscalerv2.NewComponent(),
-		cvov2.NewComponent(r.EnableCVOManagementClusterMetricsAccess),
+		cvowithchecker.NewComponent(r.EnableCVOManagementClusterMetricsAccess, apiReader),
 		ocmv2.NewComponent(),
 		oauthv2.NewComponent(),
 		routecmv2.NewComponent(),
