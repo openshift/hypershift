@@ -4,7 +4,6 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/pem"
 	"fmt"
 	"strings"
 	"time"
@@ -138,20 +137,12 @@ func parseCA(ca KeyPair) (*rsa.PrivateKey, *x509.Certificate, error) {
 
 func parsePrivateKey(keyPEM []byte) (*rsa.PrivateKey, error) {
 	key, err := certs.PemToPrivateKey(keyPEM)
-	if err == nil {
-		return key, nil
-	}
-	block, _ := pem.Decode(keyPEM)
-	if block == nil || block.Type != "PRIVATE KEY" {
-		return nil, err
-	}
-	parsedKey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
-		return nil, fmt.Errorf("parse PKCS#8 private key: %w", err)
+		return nil, fmt.Errorf("parse private key: %w", err)
 	}
-	rsaKey, ok := parsedKey.(*rsa.PrivateKey)
+	rsaKey, ok := key.(*rsa.PrivateKey)
 	if !ok {
-		return nil, fmt.Errorf("PKCS#8 private key has type %T, expected RSA", parsedKey)
+		return nil, fmt.Errorf("private key has type %T, expected RSA", key)
 	}
 	return rsaKey, nil
 }

@@ -426,12 +426,12 @@ func TestParsePrivateKey(t *testing.T) {
 		{
 			name:            "When the PKCS#8 data is malformed, it should return an error",
 			keyPEM:          pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte("malformed PKCS#8")}),
-			wantErrContains: "parse PKCS#8 private key",
+			wantErrContains: "parse private key",
 		},
 		{
 			name:            "When the key is not PEM encoded, it should return an error",
 			keyPEM:          []byte("not a PEM private key"),
-			wantErrContains: "PEM block",
+			wantErrContains: "parse private key",
 		},
 	}
 	for _, test := range tests {
