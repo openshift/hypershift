@@ -78,6 +78,9 @@
                     },
                     {
                         "name": "HostedClusterAutoscalerConfiguration"
+                    },
+                    {
+                        "name": "AzureOutboundType"
                     }
                 ],
                 "version": ""

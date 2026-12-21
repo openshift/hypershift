@@ -1709,6 +1709,71 @@ func TestVerifyDeterministicLBIPPersisted(t *testing.T) {
 	}
 }
 
+func TestVerifyAzureOutboundTypePersisted(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := hyperv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add hyperv1 to scheme: %v", err)
+	}
+
+	hc := func(azure *hyperv1.AzurePlatformSpec) *hyperv1.HostedCluster {
+		return &hyperv1.HostedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-hc", Namespace: "clusters-test"},
+			Spec: hyperv1.HostedClusterSpec{
+				Platform: hyperv1.PlatformSpec{Type: hyperv1.AzurePlatform, Azure: azure},
+			},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		requested   *hyperv1.HostedCluster
+		stored      *hyperv1.HostedCluster
+		expectedErr string
+	}{
+		{
+			name:      "When the API server persisted outboundType, it should pass",
+			requested: hc(&hyperv1.AzurePlatformSpec{OutboundType: hyperv1.AzureOutboundTypeUserDefinedRouting}),
+			stored:    hc(&hyperv1.AzurePlatformSpec{OutboundType: hyperv1.AzureOutboundTypeUserDefinedRouting}),
+		},
+		{
+			name:        "When a Default CRD pruned outboundType, it should fail",
+			requested:   hc(&hyperv1.AzurePlatformSpec{OutboundType: hyperv1.AzureOutboundTypeUserDefinedRouting}),
+			stored:      hc(&hyperv1.AzurePlatformSpec{}),
+			expectedErr: "did not persist spec.platform.azure.outboundType=UserDefinedRouting",
+		},
+		{
+			name:        "When the stored HostedCluster has no Azure platform, it should fail",
+			requested:   hc(&hyperv1.AzurePlatformSpec{OutboundType: hyperv1.AzureOutboundTypeUserDefinedRouting}),
+			stored:      hc(nil),
+			expectedErr: "did not persist spec.platform.azure.outboundType=UserDefinedRouting",
+		},
+		{
+			name:      "When outboundType was not requested, it should not read the HostedCluster",
+			requested: hc(&hyperv1.AzurePlatformSpec{}),
+			stored:    hc(&hyperv1.AzurePlatformSpec{}),
+		},
+		{
+			name:      "When the platform is not Azure, it should not read the HostedCluster",
+			requested: hc(nil),
+			stored:    hc(nil),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.stored).Build()
+			err := verifyAzureOutboundTypePersisted(context.Background(), client, tc.requested)
+			if tc.expectedErr == "" {
+				g.Expect(err).NotTo(HaveOccurred())
+				return
+			}
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(err.Error()).To(ContainSubstring(tc.expectedErr))
+		})
+	}
+}
+
 func TestApplyNetworkConfig(t *testing.T) {
 	tests := []struct {
 		name           string
