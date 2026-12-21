@@ -154,15 +154,52 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 						g.Expect(family.Metric).NotTo(BeEmpty(),
 							"metric %s should have at least one time series",
 							hcmetrics.HostedClusterManagedAzureInfoMetricName)
-					} else {
-						family, ok := metrics[hcmetrics.HostedClusterAzureInfoMetricName]
-						g.Expect(ok).To(BeTrue(), "metric %s should exist on self-managed Azure",
-							hcmetrics.HostedClusterAzureInfoMetricName)
-						g.Expect(family.Metric).NotTo(BeEmpty(),
-							"metric %s should have at least one time series",
-							hcmetrics.HostedClusterAzureInfoMetricName)
 					}
 				}
+			}, 5*time.Minute, 10*time.Second).Should(Succeed())
+		})
+
+		It("should expose self-managed Azure info metric", Label(internal.InformingLabel), func() {
+			tc := getTestCtx()
+			hostedCluster, err := tc.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred())
+
+			if hostedCluster.Spec.Platform.Type != hyperv1.AzurePlatform || azureutil.IsAroHCPByHC(hostedCluster) {
+				Skip("not self-managed Azure")
+			}
+
+			mgmtRestConfig, err := e2eutil.GetConfig()
+			Expect(err).NotTo(HaveOccurred(), "should be able to load management cluster REST config")
+
+			clientset, err := kubernetes.NewForConfig(mgmtRestConfig)
+			Expect(err).NotTo(HaveOccurred(), "should be able to create kubernetes clientset")
+
+			Eventually(func(g Gomega) {
+				currentPods := &corev1.PodList{}
+				g.Expect(tc.MgmtClient.List(tc.Context, currentPods,
+					crclient.InNamespace("hypershift"),
+					crclient.MatchingLabels{"app": "operator"},
+				)).To(Succeed(), "should be able to list pods in the hypershift namespace")
+				g.Expect(currentPods.Items).NotTo(BeEmpty(), "hypershift-operator pod should exist")
+
+				var runningPodName string
+				for _, p := range currentPods.Items {
+					if p.Status.Phase == corev1.PodRunning {
+						runningPodName = p.Name
+						break
+					}
+				}
+				g.Expect(runningPodName).NotTo(BeEmpty(), "a running hypershift-operator pod should exist")
+
+				metrics, err := v2util.GetMetricsFromPod(tc.Context, clientset, mgmtRestConfig, "hypershift", runningPodName, "operator", 9000)
+				g.Expect(err).NotTo(HaveOccurred(), "should be able to fetch metrics from hypershift-operator pod")
+
+				family, ok := metrics[hcmetrics.HostedClusterAzureInfoMetricName]
+				g.Expect(ok).To(BeTrue(), "metric %s should exist on self-managed Azure",
+					hcmetrics.HostedClusterAzureInfoMetricName)
+				g.Expect(family.Metric).NotTo(BeEmpty(),
+					"metric %s should have at least one time series",
+					hcmetrics.HostedClusterAzureInfoMetricName)
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
 		})
 	})
