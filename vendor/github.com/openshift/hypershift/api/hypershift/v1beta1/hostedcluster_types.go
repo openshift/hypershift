@@ -821,6 +821,37 @@ type HostedClusterSpec struct {
 	// +optional
 	SecretEncryption *SecretEncryptionSpec `json:"secretEncryption,omitempty"`
 
+	// pki specifies the PKI policy for the hosted control plane: the certificates
+	// the control plane operator generates and rotates (such as root-ca and the API
+	// server and etcd signers). It is set by the service provider and will be
+	// reconciled by the control plane operator on the management cluster. The
+	// named entries of managed.configuration use the hypershift.openshift.io/
+	// prefix.
+	//
+	// managementType determines who will reconcile the control plane PKI:
+	// Managed (the default) has HyperShift generate and rotate all control plane
+	// certificates; Unmanaged disables HyperShift's PKI reconciliation and
+	// certificate material must be supplied externally. managementType is
+	// immutable. Once the control plane operator consumes spec.pki, changing
+	// managed.configuration will re-issue affected certificates at the next
+	// rotation.
+	//
+	// Requires the ConfigurablePKI feature gate. When pki is omitted, HyperShift
+	// generates certificates with its built-in defaults, matching the behavior
+	// of clusters that do not set it.
+	//
+	// This is distinct from spec.configuration.pki: that field seeds the PKI object
+	// inside the hosted cluster for the guest's own operators, is owned by the
+	// hosted cluster administrator after seeding, and uses the openshift.io/
+	// prefix. The two planes hold independent policies.
+	//
+	// Nothing reads this field yet: no controller consumes it, so setting
+	// spec.pki has no effect. It establishes the API surface only.
+	//
+	// +optional
+	// +openshift:enable:FeatureGate=ConfigurablePKI
+	PKI *PKIManagementSpec `json:"pki,omitempty"`
+
 	// fips indicates whether this cluster's nodes will be running in FIPS mode.
 	// If set to true, the control plane's ignition server will be configured to
 	// expect that nodes joining the cluster will be FIPS-enabled.
