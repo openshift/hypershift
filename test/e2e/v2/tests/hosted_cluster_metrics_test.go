@@ -162,7 +162,7 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 		It("should expose self-managed Azure info metric", Label(internal.InformingLabel), func() {
 			tc := getTestCtx()
 			hostedCluster, err := tc.GetHostedCluster()
-			Expect(err).NotTo(HaveOccurred())
+			Expect(err).NotTo(HaveOccurred(), "should be able to get the HostedCluster")
 
 			if hostedCluster.Spec.Platform.Type != hyperv1.AzurePlatform || azureutil.IsAroHCPByHC(hostedCluster) {
 				Skip("not self-managed Azure")
@@ -188,15 +188,15 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 				}
 				g.Expect(runningPodName).NotTo(BeEmpty(), "a running hypershift-operator pod should exist")
 
-				metrics, err := v2util.GetMetricsFromPod(tc.Context, clientset, tc.MgmtRESTConfig, "hypershift", runningPodName, "operator", 9000)
+				scrapeCtx, cancel := context.WithTimeout(tc.Context, 30*time.Second)
+				defer cancel()
+				metrics, err := v2util.GetMetricsFromPod(scrapeCtx, clientset, tc.MgmtRESTConfig, "hypershift", runningPodName, "operator", 9000)
 				g.Expect(err).NotTo(HaveOccurred(), "should be able to fetch metrics from hypershift-operator pod")
 
-				family, ok := metrics[hcmetrics.HostedClusterAzureInfoMetricName]
-				g.Expect(ok).To(BeTrue(), "metric %s should exist on self-managed Azure",
-					hcmetrics.HostedClusterAzureInfoMetricName)
-				g.Expect(family.Metric).NotTo(BeEmpty(),
-					"metric %s should have at least one time series",
-					hcmetrics.HostedClusterAzureInfoMetricName)
+				expectMetricHasLabels(g, metrics, hcmetrics.HostedClusterAzureInfoMetricName, map[string]string{
+					"namespace": hostedCluster.Namespace,
+					"name":      hostedCluster.Name,
+				})
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
 		})
 	})
