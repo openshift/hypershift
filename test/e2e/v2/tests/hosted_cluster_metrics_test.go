@@ -168,10 +168,7 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 				Skip("not self-managed Azure")
 			}
 
-			mgmtRestConfig, err := e2eutil.GetConfig()
-			Expect(err).NotTo(HaveOccurred(), "should be able to load management cluster REST config")
-
-			clientset, err := kubernetes.NewForConfig(mgmtRestConfig)
+			clientset, err := kubernetes.NewForConfig(tc.MgmtRESTConfig)
 			Expect(err).NotTo(HaveOccurred(), "should be able to create kubernetes clientset")
 
 			Eventually(func(g Gomega) {
@@ -191,7 +188,7 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 				}
 				g.Expect(runningPodName).NotTo(BeEmpty(), "a running hypershift-operator pod should exist")
 
-				metrics, err := v2util.GetMetricsFromPod(tc.Context, clientset, mgmtRestConfig, "hypershift", runningPodName, "operator", 9000)
+				metrics, err := v2util.GetMetricsFromPod(tc.Context, clientset, tc.MgmtRESTConfig, "hypershift", runningPodName, "operator", 9000)
 				g.Expect(err).NotTo(HaveOccurred(), "should be able to fetch metrics from hypershift-operator pod")
 
 				family, ok := metrics[hcmetrics.HostedClusterAzureInfoMetricName]
