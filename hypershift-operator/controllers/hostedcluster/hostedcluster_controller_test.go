@@ -7717,8 +7717,7 @@ func TestServiceAccountSigningKeyBytes(t *testing.T) {
 			expectedPublicKeyType:  "PUBLIC KEY",
 		},
 		{
-			name:         "When the private key is a PKCS#8 Ed25519 key, it should return an error",
-			secretExists: true,
+			name:         "When the private key is a PKCS#8 Ed25519 key, it should return an error",			secretExists: true,
 			secretData: func() map[string][]byte {
 				_, key, err := ed25519.GenerateKey(rand.Reader)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -7728,7 +7727,7 @@ func TestServiceAccountSigningKeyBytes(t *testing.T) {
 					hyperv1.ServiceAccountSigningKeySecretKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}),
 				}
 			}(),
-			expectedError: "unsupported service account signing key type ed25519.PrivateKey",
+			expectedError: "unsupported private key type ed25519.PrivateKey",
 		},
 		{
 			name:         "When the private key is ECDSA P-224, it should return an error",
