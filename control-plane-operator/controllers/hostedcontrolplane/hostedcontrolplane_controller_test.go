@@ -3828,6 +3828,295 @@ func TestEtcdStatefulSetCondition(t *testing.T) {
 			},
 			messageContains: []string{"data-etcd-0", `"<default>"`, "more than 10m0s"},
 		},
+		{
+			name: "When PVC is lost past grace period without events, it should report waiting for quorum and not EtcdPVCPending",
+			sts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "etcd",
+					Namespace: testNamespace,
+				},
+				Spec: appsv1.StatefulSetSpec{
+					Replicas: ptr.To[int32](3),
+				},
+				Status: appsv1.StatefulSetStatus{
+					ReadyReplicas: 0,
+				},
+			},
+			pvcs: []corev1.PersistentVolumeClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "data-etcd-0",
+						Namespace:         testNamespace,
+						Labels:            map[string]string{"app": "etcd"},
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute)),
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: ptr.To("premiumv2-csi"),
+					},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Phase: corev1.ClaimLost,
+					},
+				},
+			},
+			expectedCondition: metav1.Condition{
+				Type:    string(hyperv1.EtcdAvailable),
+				Status:  metav1.ConditionFalse,
+				Reason:  hyperv1.EtcdWaitingForQuorumReason,
+				Message: "Waiting for etcd to reach quorum",
+			},
+		},
+		{
+			name: "When PVC is lost past grace period with events, it should report its Lost phase with event details and not EtcdPVCPending",
+			sts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "etcd",
+					Namespace: testNamespace,
+				},
+				Spec: appsv1.StatefulSetSpec{
+					Replicas: ptr.To[int32](3),
+				},
+				Status: appsv1.StatefulSetStatus{
+					ReadyReplicas: 0,
+				},
+			},
+			pvcs: []corev1.PersistentVolumeClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "data-etcd-0",
+						Namespace:         testNamespace,
+						Labels:            map[string]string{"app": "etcd"},
+						UID:               "pvc-uid-lost",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute)),
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: ptr.To("premiumv2-csi"),
+					},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Phase: corev1.ClaimLost,
+					},
+				},
+			},
+			events: []corev1.Event{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "data-etcd-0.lost",
+						Namespace: testNamespace,
+					},
+					InvolvedObject: corev1.ObjectReference{
+						UID: "pvc-uid-lost",
+					},
+					Type:    "Warning",
+					Reason:  "ClaimLost",
+					Message: "bound PV is missing",
+				},
+			},
+			expectedCondition: metav1.Condition{
+				Type:    string(hyperv1.EtcdAvailable),
+				Status:  metav1.ConditionFalse,
+				Reason:  hyperv1.EtcdWaitingForQuorumReason,
+				Message: `Etcd PVC data-etcd-0 has phase "Lost" (StorageClass "premiumv2-csi"): bound PV is missing`,
+			},
+		},
+		{
+			name: "When a PVC within grace period has events and another PVC is pending past grace period, it should report EtcdPVCPending for the overdue PVC",
+			sts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "etcd",
+					Namespace: testNamespace,
+				},
+				Spec: appsv1.StatefulSetSpec{
+					Replicas: ptr.To[int32](3),
+				},
+				Status: appsv1.StatefulSetStatus{
+					ReadyReplicas: 0,
+				},
+			},
+			pvcs: []corev1.PersistentVolumeClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "data-etcd-0",
+						Namespace:         testNamespace,
+						Labels:            map[string]string{"app": "etcd"},
+						UID:               "pvc-uid-young",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Minute)),
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: ptr.To("premiumv2-csi"),
+					},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Phase: corev1.ClaimPending,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "data-etcd-1",
+						Namespace:         testNamespace,
+						Labels:            map[string]string{"app": "etcd"},
+						UID:               "pvc-uid-overdue",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute)),
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: ptr.To("premiumv2-csi"),
+					},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Phase: corev1.ClaimPending,
+					},
+				},
+			},
+			events: []corev1.Event{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "data-etcd-0.young",
+						Namespace: testNamespace,
+					},
+					InvolvedObject: corev1.ObjectReference{
+						UID: "pvc-uid-young",
+					},
+					Type:    "Warning",
+					Reason:  "ProvisioningFailed",
+					Message: "failed to provision volume",
+				},
+			},
+			expectedCondition: metav1.Condition{
+				Type:    string(hyperv1.EtcdAvailable),
+				Status:  metav1.ConditionFalse,
+				Reason:  hyperv1.EtcdPVCPendingReason,
+				Message: `Etcd PVC data-etcd-1 has been pending for more than 10m0s (StorageClass "premiumv2-csi")`,
+			},
+		},
+		{
+			name: "When a lost PVC has events and another PVC is pending past grace period, it should report EtcdPVCPending for the pending PVC",
+			sts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "etcd",
+					Namespace: testNamespace,
+				},
+				Spec: appsv1.StatefulSetSpec{
+					Replicas: ptr.To[int32](3),
+				},
+				Status: appsv1.StatefulSetStatus{
+					ReadyReplicas: 0,
+				},
+			},
+			pvcs: []corev1.PersistentVolumeClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "data-etcd-0",
+						Namespace:         testNamespace,
+						Labels:            map[string]string{"app": "etcd"},
+						UID:               "pvc-uid-lost",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-30 * time.Minute)),
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: ptr.To("premiumv2-csi"),
+					},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Phase: corev1.ClaimLost,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "data-etcd-1",
+						Namespace:         testNamespace,
+						Labels:            map[string]string{"app": "etcd"},
+						UID:               "pvc-uid-overdue",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute)),
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: ptr.To("premiumv2-csi"),
+					},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Phase: corev1.ClaimPending,
+					},
+				},
+			},
+			events: []corev1.Event{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "data-etcd-0.lost",
+						Namespace: testNamespace,
+					},
+					InvolvedObject: corev1.ObjectReference{
+						UID: "pvc-uid-lost",
+					},
+					Type:    "Warning",
+					Reason:  "ClaimLost",
+					Message: "bound PV is missing",
+				},
+			},
+			expectedCondition: metav1.Condition{
+				Type:    string(hyperv1.EtcdAvailable),
+				Status:  metav1.ConditionFalse,
+				Reason:  hyperv1.EtcdPVCPendingReason,
+				Message: `Etcd PVC data-etcd-1 has been pending for more than 10m0s (StorageClass "premiumv2-csi")`,
+			},
+		},
+		{
+			name: "When a PVC within grace period has events and another PVC is bound, it should report waiting for quorum with event details",
+			sts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "etcd",
+					Namespace: testNamespace,
+				},
+				Spec: appsv1.StatefulSetSpec{
+					Replicas: ptr.To[int32](3),
+				},
+				Status: appsv1.StatefulSetStatus{
+					ReadyReplicas: 0,
+				},
+			},
+			pvcs: []corev1.PersistentVolumeClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "data-etcd-0",
+						Namespace:         testNamespace,
+						Labels:            map[string]string{"app": "etcd"},
+						UID:               "pvc-uid-young",
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Minute)),
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: ptr.To("premiumv2-csi"),
+					},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Phase: corev1.ClaimPending,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "data-etcd-1",
+						Namespace:         testNamespace,
+						Labels:            map[string]string{"app": "etcd"},
+						CreationTimestamp: metav1.NewTime(time.Now().Add(-20 * time.Minute)),
+					},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: ptr.To("premiumv2-csi"),
+					},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Phase: corev1.ClaimBound,
+					},
+				},
+			},
+			events: []corev1.Event{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "data-etcd-0.young",
+						Namespace: testNamespace,
+					},
+					InvolvedObject: corev1.ObjectReference{
+						UID: "pvc-uid-young",
+					},
+					Type:    "Warning",
+					Reason:  "ProvisioningFailed",
+					Message: "failed to provision volume",
+				},
+			},
+			expectedCondition: metav1.Condition{
+				Type:    string(hyperv1.EtcdAvailable),
+				Status:  metav1.ConditionFalse,
+				Reason:  hyperv1.EtcdWaitingForQuorumReason,
+				Message: `Etcd PVC data-etcd-0 pending (StorageClass "premiumv2-csi"): failed to provision volume`,
+			},
+		},
 	}
 
 	for _, tc := range testCases {

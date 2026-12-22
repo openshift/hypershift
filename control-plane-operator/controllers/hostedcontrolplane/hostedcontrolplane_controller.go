@@ -2973,6 +2973,9 @@ func (r *HostedControlPlaneReconciler) etcdStatefulSetCondition(ctx context.Cont
 	}
 
 	var message string
+	// fallbackMessage holds event details for the first unbound PVC that is not
+	// overdue. It is used only if no overdue pending PVC is found.
+	var fallbackMessage string
 	reason := hyperv1.EtcdWaitingForQuorumReason
 
 	pvcList := &corev1.PersistentVolumeClaimList{}
@@ -2996,8 +2999,10 @@ func (r *HostedControlPlaneReconciler) etcdStatefulSetCondition(ctx context.Cont
 				return nil, err
 			}
 
-			pendingDuration := time.Since(pvc.CreationTimestamp.Time)
-			if pendingDuration > etcdPVCBindingGracePeriod {
+			// Only claims that have never bound (Pending) get the age-based
+			// diagnosis. Other unbound phases, such as Lost, are not pending.
+			isPending := pvc.Status.Phase == corev1.ClaimPending
+			if isPending && time.Since(pvc.CreationTimestamp.Time) > etcdPVCBindingGracePeriod {
 				reason = hyperv1.EtcdPVCPendingReason
 				message = fmt.Sprintf("Etcd PVC %s has been pending for more than %s (StorageClass %q)",
 					pvc.Name, etcdPVCBindingGracePeriod, storageClassName)
@@ -3005,14 +3010,22 @@ func (r *HostedControlPlaneReconciler) etcdStatefulSetCondition(ctx context.Cont
 					message += ": " + strings.Join(eventMessages, "; ")
 				}
 				break
-			} else if len(eventMessages) > 0 {
-				message = fmt.Sprintf("Etcd PVC %s pending (StorageClass %q): %s",
-					pvc.Name, storageClassName, strings.Join(eventMessages, "; "))
-				break
+			}
+			if len(eventMessages) > 0 && fallbackMessage == "" {
+				if isPending {
+					fallbackMessage = fmt.Sprintf("Etcd PVC %s pending (StorageClass %q): %s",
+						pvc.Name, storageClassName, strings.Join(eventMessages, "; "))
+				} else {
+					fallbackMessage = fmt.Sprintf("Etcd PVC %s has phase %q (StorageClass %q): %s",
+						pvc.Name, pvc.Status.Phase, storageClassName, strings.Join(eventMessages, "; "))
+				}
 			}
 		}
 	}
 
+	if len(message) == 0 {
+		message = fallbackMessage
+	}
 	if len(message) == 0 {
 		message = "Waiting for etcd to reach quorum"
 	}
