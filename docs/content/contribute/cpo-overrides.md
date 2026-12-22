@@ -263,6 +263,27 @@ To run override tests:
    - All tests will use the configured override test releases
    - `TestCreateCluster` will automatically verify the CPO override image is correctly applied
 
+#### Override Tests in the v2 Suite
+
+Lanes built on the v2 suite (`test/e2e/v2`) honor `TEST_CPO_OVERRIDE=1` the
+same way. The CI step must declare the variable for it to reach the
+`create-guests` and `run-tests` binaries.
+
+- If the platform's `testing` block does not set `runTests: true`,
+  `create-guests` writes an empty cluster manifest without creating hosted
+  clusters, and `run-tests` exits successfully without running tests.
+- Otherwise `create-guests` creates the hosted clusters from `testing.latest`
+  instead of the CI payload, and uses `testing.previous` (or `testing.latest`
+  when `previous` is unset) as the N-1 release. If `testing.latest` is empty,
+  the CI release images are kept.
+- The `hosted-cluster-cpo` spec (`VerifyCPOOverrideImageTest`) then asserts
+  that the control-plane-operator pod runs the override image for the hosted
+  cluster's platform and release version, and skips when that version has no
+  override.
+
+Point `testing.latest` at a shipped release whose version has an override
+entry, so the spec asserts instead of skipping.
+
 ## Testing With a Payload That Carries a Version Suffix
 
 To validate suffix matching end to end you do not need a real hotfix payload:

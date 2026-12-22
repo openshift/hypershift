@@ -49,18 +49,27 @@ func main() {
 	}
 	os.Setenv("EVENTUALLY_VERBOSE", eventuallyVerbose)
 
-	if v := os.Getenv("RELEASE_IMAGE_LATEST"); v != "" {
-		os.Setenv("E2E_LATEST_RELEASE_IMAGE", v)
+	platform, err := lifecycle.NewPlatformConfig(os.Getenv("HYPERSHIFT_PLATFORM"), sharedDir)
+	if err != nil {
+		log.Fatalf("Failed to initialize platform config: %v", err)
+	}
+
+	// CPO override lanes follow the platform's testing block, like the v1
+	// suite: skip when it does not enable tests, and otherwise expose the
+	// latest release create-guests used for the guests.
+	cpoOverride := lifecycle.ResolveCPOOverrideTest(platform.Name())
+	if cpoOverride.Skip() {
+		log.Printf("%s=1 but the %s testing block does not enable override tests; skipping all tests",
+			lifecycle.CPOOverrideTestEnvVar, platform.Name())
+		return
+	}
+	if latest, _ := cpoOverride.ReleaseImages(os.Getenv("RELEASE_IMAGE_LATEST"), ""); latest != "" {
+		os.Setenv("E2E_LATEST_RELEASE_IMAGE", latest)
 	}
 
 	manifest, err := lifecycle.ReadManifest(sharedDir)
 	if err != nil {
 		log.Fatalf("Failed to read cluster manifest: %v", err)
-	}
-
-	platform, err := lifecycle.NewPlatformConfig(os.Getenv("HYPERSHIFT_PLATFORM"), sharedDir)
-	if err != nil {
-		log.Fatalf("Failed to initialize platform config: %v", err)
 	}
 
 	// Let the platform set up any env vars it needs for tests.

@@ -70,3 +70,27 @@ func TestBuildCreateArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestRunCPOOverrideSkip(t *testing.T) {
+	t.Parallel()
+
+	sharedDir := t.TempDir()
+	cfg := envConfig{
+		sharedDir:   sharedDir,
+		platform:    lifecycle.NewAzurePlatformConfig(""),
+		cpoOverride: lifecycle.CPOOverrideTest{Enabled: true},
+	}
+
+	t.Run("When the platform's testing block does not enable override tests, it should write an empty manifest without creating guests", func(t *testing.T) {
+		if err := run(t.Context(), cfg); err != nil {
+			t.Fatalf("run() returned an error: %v", err)
+		}
+		manifest, err := lifecycle.ReadManifest(sharedDir)
+		if err != nil {
+			t.Fatalf("reading manifest: %v", err)
+		}
+		if len(manifest.Clusters) != 0 {
+			t.Errorf("manifest has %d clusters, want none", len(manifest.Clusters))
+		}
+	})
+}
