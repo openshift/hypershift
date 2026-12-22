@@ -4,6 +4,16 @@
 # The openshift/api version the api module vendors is the source of every copy.
 vendorDir: api/vendor
 
+# Packages of copies that serve an API group of their own get a generated
+# register.go, from the kinds their copies mark +kubebuilder:object:root=true.
+packages:
+  # The six pki.openshift.io/v1 kinds, served namespaced: one set of objects
+  # per control plane namespace, written and watched by that namespace's
+  # control plane operator.
+  - dir: api/openshift/pki/v1
+    group: pki.hypershift.openshift.io
+    version: v1
+
 # Each upstream package is copied into a package of its own under api/openshift,
 # at the path it has in openshift/api. A copied type keeps its upstream name
 # there and cannot clash with a HyperShift type.
@@ -17,3 +27,100 @@ copies:
     roots:
       - PKISpec
     patch: hack/ocp-api-gen/patches/config/v1alpha1/pki_types.go.patch
+
+  # The six kinds of github.com/openshift/api/pki/v1, one output per kind.
+  # Upstream serves them cluster-scoped in pki.openshift.io, describing the
+  # PKI of the cluster serving them: for a hosted control plane that is the
+  # management cluster, not the hosted cluster the objects are about. The
+  # copies therefore serve pki.hypershift.openshift.io namespaced, one set of
+  # objects per control plane namespace. Because the copies serialize like
+  # upstream, converting between the two is a change of apiVersion and
+  # metadata.namespace only.
+  #
+  # The marker transforms make the copies namespaced and drop the markers of
+  # the upstream payload: HyperShift review replaces the api-approved marker
+  # and no payload manifest pattern applies. The upstream
+  # +openshift:enable:FeatureGate=ClusterWideCertRotation marker is kept as
+  # upstream names it: the openshift codegen pipeline reads it together with
+  # the featuregate manifests, which list the gate in
+  # TechPreviewNoUpgrade only, and generates the CRDs as feature-gated
+  # variants that install only for that feature set, the way hcpetcdbackups
+  # is gated on HCPEtcdBackup. No patch is needed: the fields and their
+  # validation are upstream as is.
+  - output: api/openshift/pki/v1/signingcertificate_types.go
+    package: v1
+    source: github.com/openshift/api/pki/v1
+    roots: [SigningCertificate, SigningCertificateList]
+    markers:
+      replace:
+        - { from: "scope=Cluster", to: "scope=Namespaced" }
+      remove:
+        - "+genclient:nonNamespaced"
+        - "+openshift:api-approved"
+        - "+openshift:file-pattern"
+        - "+openshift:compatibility-gen"
+
+  - output: api/openshift/pki/v1/signingcertificatedefinition_types.go
+    package: v1
+    source: github.com/openshift/api/pki/v1
+    roots: [SigningCertificateDefinition, SigningCertificateDefinitionList]
+    markers:
+      replace:
+        - { from: "scope=Cluster", to: "scope=Namespaced" }
+      remove:
+        - "+genclient:nonNamespaced"
+        - "+openshift:api-approved"
+        - "+openshift:file-pattern"
+        - "+openshift:compatibility-gen"
+
+  - output: api/openshift/pki/v1/leafcertificate_types.go
+    package: v1
+    source: github.com/openshift/api/pki/v1
+    roots: [LeafCertificate, LeafCertificateList]
+    markers:
+      replace:
+        - { from: "scope=Cluster", to: "scope=Namespaced" }
+      remove:
+        - "+genclient:nonNamespaced"
+        - "+openshift:api-approved"
+        - "+openshift:file-pattern"
+        - "+openshift:compatibility-gen"
+
+  - output: api/openshift/pki/v1/leafcertificatedefinition_types.go
+    package: v1
+    source: github.com/openshift/api/pki/v1
+    roots: [LeafCertificateDefinition, LeafCertificateDefinitionList]
+    markers:
+      replace:
+        - { from: "scope=Cluster", to: "scope=Namespaced" }
+      remove:
+        - "+genclient:nonNamespaced"
+        - "+openshift:api-approved"
+        - "+openshift:file-pattern"
+        - "+openshift:compatibility-gen"
+
+  - output: api/openshift/pki/v1/cabundle_types.go
+    package: v1
+    source: github.com/openshift/api/pki/v1
+    roots: [CABundle, CABundleList]
+    markers:
+      replace:
+        - { from: "scope=Cluster", to: "scope=Namespaced" }
+      remove:
+        - "+genclient:nonNamespaced"
+        - "+openshift:api-approved"
+        - "+openshift:file-pattern"
+        - "+openshift:compatibility-gen"
+
+  - output: api/openshift/pki/v1/cabundledefinition_types.go
+    package: v1
+    source: github.com/openshift/api/pki/v1
+    roots: [CABundleDefinition, CABundleDefinitionList]
+    markers:
+      replace:
+        - { from: "scope=Cluster", to: "scope=Namespaced" }
+      remove:
+        - "+genclient:nonNamespaced"
+        - "+openshift:api-approved"
+        - "+openshift:file-pattern"
+        - "+openshift:compatibility-gen"
