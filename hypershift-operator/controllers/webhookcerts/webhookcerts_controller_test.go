@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -216,6 +217,17 @@ func expectWebhookConfigsCABundle(t *testing.T, cl client.Client, caBundle []byt
 	g.Expect(cl.Get(t.Context(), client.ObjectKey{Name: webhookConfigName}, vwc)).To(Succeed())
 	g.Expect(vwc.Webhooks).To(HaveLen(1))
 	g.Expect(vwc.Webhooks[0].ClientConfig.CABundle).To(Equal(caBundle))
+}
+
+// withoutBootstrapBackoffDelay removes the delay between the conflict retries of EnsureCRDConversionWebhookCABundles
+// for the rest of the test, so the tests can exercise the exported entrypoint without waiting. Steps keeps its production
+// value. A zero delay never reaches Cap, so TestCRDConversionCABundleBootstrapBackoff checks the attempts under the
+// production delays. The package-level override is safe because no test in this package runs in parallel.
+func withoutBootstrapBackoffDelay(t *testing.T) {
+	t.Helper()
+	original := crdConversionCABundleBootstrapBackoff
+	crdConversionCABundleBootstrapBackoff.Duration = 0
+	t.Cleanup(func() { crdConversionCABundleBootstrapBackoff = original })
 }
 
 func TestReconcile(t *testing.T) {
@@ -710,16 +722,18 @@ func TestReconcile(t *testing.T) {
 		expectRetargetedCRDUntouched(t, cl, crd.Name, foreignCA)
 	})
 
-	t.Run("When a CRD patch fails with a non-conflict error, it should return the error without updating the webhook configurations", func(t *testing.T) {
+	t.Run("When a CRD patch fails with a non-conflict error, it should still update the webhook configuration caBundles and return the CRD error", func(t *testing.T) {
 		g := NewWithT(t)
 
 		_, foreignCA := testCABundles(t)
 		crd := newConversionCRD("machinesets", "hypershift", "operator", foreignCA, map[string]string{injectCABundleAnnotation: "true"})
 		mwc, vwc := newStaleWebhookConfigs()
 		forbidden := apierrors.NewForbidden(apiextensionsv1.Resource("customresourcedefinitions"), crd.Name, errors.New("patch denied"))
+		crdPatches := 0
 		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(crd, mwc, vwc).WithInterceptorFuncs(interceptor.Funcs{
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 				if _, ok := obj.(*apiextensionsv1.CustomResourceDefinition); ok {
+					crdPatches++
 					return forbidden
 				}
 				return c.Patch(ctx, obj, patch, opts...)
@@ -730,7 +744,80 @@ func TestReconcile(t *testing.T) {
 		_, err := r.Reconcile(t.Context(), caRequest())
 		g.Expect(errors.Is(err, forbidden)).To(BeTrue(), "expected the CRD patch error, got: %v", err)
 		g.Expect(apierrors.IsForbidden(err)).To(BeTrue())
-		expectWebhookConfigsCABundle(t, cl, []byte("stale"))
+		g.Expect(err.Error()).ToNot(ContainSubstring("webhook config"))
+		g.Expect(crdPatches).To(Equal(1))
+
+		caSecret := &corev1.Secret{}
+		g.Expect(cl.Get(t.Context(), client.ObjectKey{Name: CASecretName, Namespace: "hypershift"}, caSecret)).To(Succeed())
+		expectWebhookConfigsCABundle(t, cl, caSecret.Data[certs.CASignerCertMapKey])
+		unchanged := getCRD(t, cl, crd.Name)
+		g.Expect(unchanged.Annotations).To(HaveKeyWithValue(injectCABundleAnnotation, "true"))
+		g.Expect(unchanged.Spec.Conversion.Webhook.ClientConfig.CABundle).To(Equal(foreignCA))
+	})
+
+	t.Run("When a CRD patch fails with a non-conflict error and the webhook configuration update conflicts, it should return both errors with the CRD error first", func(t *testing.T) {
+		g := NewWithT(t)
+
+		_, foreignCA := testCABundles(t)
+		crd := newConversionCRD("machinesets", "hypershift", "operator", foreignCA, map[string]string{injectCABundleAnnotation: "true"})
+		mwc, vwc := newStaleWebhookConfigs()
+		forbidden := apierrors.NewForbidden(apiextensionsv1.Resource("customresourcedefinitions"), crd.Name, errors.New("patch denied"))
+		conflict := apierrors.NewConflict(admissionregistrationv1.Resource("mutatingwebhookconfigurations"), webhookConfigName, errors.New("the object has been modified"))
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(crd, mwc, vwc).WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, ok := obj.(*apiextensionsv1.CustomResourceDefinition); ok {
+					return forbidden
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*admissionregistrationv1.MutatingWebhookConfiguration); ok {
+					return conflict
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+		r := newReconciler(cl)
+
+		_, err := r.Reconcile(t.Context(), caRequest())
+		g.Expect(errors.Is(err, forbidden)).To(BeTrue(), "expected the CRD patch error to be preserved, got: %v", err)
+		g.Expect(errors.Is(err, conflict)).To(BeTrue(), "expected the webhook configuration conflict to be preserved, got: %v", err)
+		crdIndex := strings.Index(err.Error(), "failed to patch CRD caBundle")
+		webhookIndex := strings.Index(err.Error(), "failed to patch webhook config caBundle")
+		g.Expect(crdIndex).To(BeNumerically(">=", 0))
+		g.Expect(webhookIndex).To(BeNumerically(">", crdIndex))
+		// Kubernetes error classification follows the first API status in the joined error, which is the CRD error.
+		g.Expect(apierrors.IsForbidden(err)).To(BeTrue())
+		g.Expect(apierrors.IsConflict(err)).To(BeFalse())
+	})
+
+	t.Run("When the CRDs are patched and the webhook configuration update fails, it should return the webhook configuration error", func(t *testing.T) {
+		g := NewWithT(t)
+
+		_, foreignCA := testCABundles(t)
+		crd := newConversionCRD("machinesets", "hypershift", "operator", foreignCA, map[string]string{injectCABundleAnnotation: "true"})
+		mwc, vwc := newStaleWebhookConfigs()
+		updateErr := apierrors.NewForbidden(admissionregistrationv1.Resource("mutatingwebhookconfigurations"), webhookConfigName, errors.New("update denied"))
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(crd, mwc, vwc).WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*admissionregistrationv1.MutatingWebhookConfiguration); ok {
+					return updateErr
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+		r := newReconciler(cl)
+
+		_, err := r.Reconcile(t.Context(), caRequest())
+		g.Expect(errors.Is(err, updateErr)).To(BeTrue(), "expected the webhook configuration error, got: %v", err)
+		g.Expect(err.Error()).To(ContainSubstring("failed to patch webhook config caBundle"))
+		g.Expect(err.Error()).ToNot(ContainSubstring("failed to patch CRD caBundle"))
+
+		caSecret := &corev1.Secret{}
+		g.Expect(cl.Get(t.Context(), client.ObjectKey{Name: CASecretName, Namespace: "hypershift"}, caSecret)).To(Succeed())
+		repaired := getCRD(t, cl, crd.Name)
+		g.Expect(repaired.Annotations).ToNot(HaveKey(injectCABundleAnnotation))
+		g.Expect(repaired.Spec.Conversion.Webhook.ClientConfig.CABundle).To(Equal(caSecret.Data[certs.CASignerCertMapKey]))
 	})
 
 	t.Run("When a CRD patch conflicts and the webhook configuration update fails, it should return both errors", func(t *testing.T) {
@@ -761,6 +848,26 @@ func TestReconcile(t *testing.T) {
 		g.Expect(errors.Is(err, conflict)).To(BeTrue(), "expected the CRD conflict to be preserved, got: %v", err)
 		g.Expect(errors.Is(err, updateErr)).To(BeTrue(), "expected the webhook configuration error to be preserved, got: %v", err)
 		g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+		g.Expect(apierrors.IsForbidden(err)).To(BeFalse())
+	})
+}
+
+func TestWebhookCertReconciler_PatchWebhookConfigsCABundle(t *testing.T) {
+	t.Run("When the caBundle is empty, it should return an error without updating the webhook configurations", func(t *testing.T) {
+		g := NewWithT(t)
+
+		mwc, vwc := newStaleWebhookConfigs()
+		updates := 0
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(mwc, vwc).WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updates++
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+
+		g.Expect(newReconciler(cl).patchWebhookConfigsCABundle(t.Context(), nil)).To(MatchError(ContainSubstring("empty caBundle")))
+		g.Expect(updates).To(Equal(0))
+		expectWebhookConfigsCABundle(t, cl, []byte("stale"))
 	})
 }
 
@@ -1403,7 +1510,7 @@ func TestWebhookCertReconciler_OperatorConversionCRDPredicate(t *testing.T) {
 		obj      client.Object
 		expected bool
 	}{
-		{name: "When a CRD conversion webhook targets the operator service, it should select it",
+		{name: "When a CRD conversion webhook targets the operator service, it should select its create and generic events",
 			obj: newConversionCRD("clusters", "hypershift", "operator", nil, map[string]string{injectCABundleAnnotation: "true"}), expected: true},
 		{name: "When a CRD conversion webhook targets a service in another namespace, it should not select it",
 			obj: newConversionCRD("clusters", "capi-system", "operator", nil, nil)},
@@ -1419,7 +1526,8 @@ func TestWebhookCertReconciler_OperatorConversionCRDPredicate(t *testing.T) {
 
 			p := r.operatorConversionCRDPredicate()
 			g.Expect(p.Create(event.CreateEvent{Object: tc.obj})).To(Equal(tc.expected))
-			g.Expect(p.Delete(event.DeleteEvent{Object: tc.obj})).To(Equal(tc.expected))
+			// A reconcile cannot act on a CRD that no longer exists, so delete events are never selected.
+			g.Expect(p.Delete(event.DeleteEvent{Object: tc.obj})).To(BeFalse())
 			g.Expect(p.Generic(event.GenericEvent{Object: tc.obj})).To(Equal(tc.expected))
 		})
 	}
@@ -1671,6 +1779,8 @@ func TestEnsureLegacyServiceCAMigration(t *testing.T) {
 }
 
 func TestEnsureCRDConversionWebhookCABundles(t *testing.T) {
+	withoutBootstrapBackoffDelay(t)
+
 	t.Run("When CA secret exists with valid data it should patch CRD caBundles", func(t *testing.T) {
 		g := NewWithT(t)
 
@@ -1968,7 +2078,7 @@ func TestEnsureCRDConversionWebhookCABundles(t *testing.T) {
 		g.Expect(updated.Spec.Conversion.Webhook.ClientConfig.CABundle).To(Equal(webhookCA))
 	})
 
-	t.Run("When patching keeps conflicting, it should return the conflict after bounded retries", func(t *testing.T) {
+	t.Run("When patching keeps conflicting, it should return the last conflict after the bounded retries", func(t *testing.T) {
 		g := NewWithT(t)
 
 		webhookCA, foreignCA := testCABundles(t)
@@ -1977,17 +2087,116 @@ func TestEnsureCRDConversionWebhookCABundles(t *testing.T) {
 			Data:       map[string][]byte{certs.CASignerCertMapKey: webhookCA},
 		}
 		crd := newConversionCRD("clusters", "hypershift", "operator", foreignCA, map[string]string{injectCABundleAnnotation: "true"})
-		patchCalls := 0
+		var conflicts []error
 		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(caSecret, crd).WithInterceptorFuncs(interceptor.Funcs{
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-				patchCalls++
-				return apierrors.NewConflict(apiextensionsv1.Resource("customresourcedefinitions"), obj.GetName(), errors.New("the object has been modified"))
+				conflict := apierrors.NewConflict(apiextensionsv1.Resource("customresourcedefinitions"), obj.GetName(), fmt.Errorf("the object has been modified (attempt %d)", len(conflicts)+1))
+				conflicts = append(conflicts, conflict)
+				return conflict
 			},
 		}).Build()
 
 		err := EnsureCRDConversionWebhookCABundles(t.Context(), cl, "hypershift", "operator")
 		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict, got: %v", err)
-		g.Expect(patchCalls).To(Equal(retry.DefaultBackoff.Steps))
+		g.Expect(conflicts).To(HaveLen(crdConversionCABundleBootstrapBackoff.Steps))
+		g.Expect(errors.Is(err, conflicts[len(conflicts)-1])).To(BeTrue(), "expected the last conflict, got: %v", err)
+		unchanged := getCRD(t, cl, crd.Name)
+		g.Expect(unchanged.Annotations).To(HaveKeyWithValue(injectCABundleAnnotation, "true"))
+		g.Expect(unchanged.Spec.Conversion.Webhook.ClientConfig.CABundle).To(Equal(foreignCA))
+	})
+
+	t.Run("When another writer changes the CRD before each of the first five patches, it should keep retrying with fresh reads and repair the CRD", func(t *testing.T) {
+		g := NewWithT(t)
+
+		webhookCA, foreignCA := testCABundles(t)
+		caSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: CASecretName, Namespace: "hypershift"},
+			Data:       map[string][]byte{certs.CASignerCertMapKey: webhookCA},
+		}
+		crd := newConversionCRD("clusters", "hypershift", "operator", foreignCA, map[string]string{injectCABundleAnnotation: "true"})
+		const competingWrites = 5
+		patchCalls, conflicts := 0, 0
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(caSecret, crd).WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				patchCalls++
+				if patchCalls <= competingWrites {
+					// Another writer updates the CRD after it was listed, so the resourceVersion precondition fails.
+					latest := &apiextensionsv1.CustomResourceDefinition{}
+					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
+						return err
+					}
+					latest.Labels = map[string]string{"example.com/competing-write": fmt.Sprint(patchCalls)}
+					if err := c.Update(ctx, latest); err != nil {
+						return err
+					}
+				}
+				err := c.Patch(ctx, obj, patch, opts...)
+				if apierrors.IsConflict(err) {
+					conflicts++
+				}
+				return err
+			},
+		}).Build()
+
+		g.Expect(EnsureCRDConversionWebhookCABundles(t.Context(), cl, "hypershift", "operator")).To(Succeed())
+		g.Expect(conflicts).To(Equal(competingWrites))
+		g.Expect(patchCalls).To(Equal(competingWrites + 1))
+		repaired := getCRD(t, cl, crd.Name)
+		g.Expect(repaired.Annotations).ToNot(HaveKey(injectCABundleAnnotation))
+		g.Expect(repaired.Spec.Conversion.Webhook.ClientConfig.CABundle).To(Equal(webhookCA))
+		g.Expect(repaired.Labels).To(HaveKeyWithValue("example.com/competing-write", fmt.Sprint(competingWrites)))
+	})
+
+	t.Run("When the context is canceled while patching conflicts, it should stop retrying and return the context error", func(t *testing.T) {
+		g := NewWithT(t)
+
+		webhookCA, foreignCA := testCABundles(t)
+		caSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: CASecretName, Namespace: "hypershift"},
+			Data:       map[string][]byte{certs.CASignerCertMapKey: webhookCA},
+		}
+		crd := newConversionCRD("clusters", "hypershift", "operator", foreignCA, map[string]string{injectCABundleAnnotation: "true"})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const cancelAtAttempt = 3
+		patchCalls := 0
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(caSecret, crd).WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				patchCalls++
+				if patchCalls == cancelAtAttempt {
+					cancel()
+				}
+				return apierrors.NewConflict(apiextensionsv1.Resource("customresourcedefinitions"), obj.GetName(), errors.New("the object has been modified"))
+			},
+		}).Build()
+
+		err := EnsureCRDConversionWebhookCABundles(ctx, cl, "hypershift", "operator")
+		g.Expect(errors.Is(err, context.Canceled)).To(BeTrue(), "expected the context error, got: %v", err)
+		g.Expect(apierrors.IsConflict(err)).To(BeFalse())
+		g.Expect(patchCalls).To(Equal(cancelAtAttempt))
+	})
+
+	t.Run("When patching fails with a non-conflict error, it should return the error without retrying", func(t *testing.T) {
+		g := NewWithT(t)
+
+		webhookCA, foreignCA := testCABundles(t)
+		caSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: CASecretName, Namespace: "hypershift"},
+			Data:       map[string][]byte{certs.CASignerCertMapKey: webhookCA},
+		}
+		crd := newConversionCRD("clusters", "hypershift", "operator", foreignCA, map[string]string{injectCABundleAnnotation: "true"})
+		forbidden := apierrors.NewForbidden(apiextensionsv1.Resource("customresourcedefinitions"), crd.Name, errors.New("patch denied"))
+		patchCalls := 0
+		cl := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(caSecret, crd).WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				patchCalls++
+				return forbidden
+			},
+		}).Build()
+
+		err := EnsureCRDConversionWebhookCABundles(t.Context(), cl, "hypershift", "operator")
+		g.Expect(errors.Is(err, forbidden)).To(BeTrue(), "expected the patch error, got: %v", err)
+		g.Expect(patchCalls).To(Equal(1))
 	})
 
 	t.Run("When the CA is rotated and the CRD updated after it was listed, it should retry with the current CA and not overwrite the newer caBundle", func(t *testing.T) {
@@ -2105,5 +2314,28 @@ func TestEnsureCRDConversionWebhookCABundles(t *testing.T) {
 		unchanged := getCRD(t, cl, crd.Name)
 		g.Expect(unchanged.Annotations).To(HaveKeyWithValue(injectCABundleAnnotation, "true"))
 		g.Expect(unchanged.Spec.Conversion.Webhook.ClientConfig.CABundle).To(Equal(foreignCA))
+	})
+}
+
+func TestCRDConversionCABundleBootstrapBackoff(t *testing.T) {
+	t.Run("When the bootstrap retries conflicts, it should allow more attempts than the default backoff within a bounded wait", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// Step through a copy of the production backoff the way wait.ExponentialBackoffWithContext does:
+		// one attempt per step and a delay between attempts. A Cap reached by the delays would set the
+		// remaining steps to zero and reduce the attempts.
+		b := crdConversionCABundleBootstrapBackoff
+		attempts, totalWait := 0, time.Duration(0)
+		for b.Steps > 0 {
+			attempts++
+			if b.Steps == 1 {
+				break
+			}
+			totalWait += b.Step()
+		}
+		g.Expect(attempts).To(Equal(crdConversionCABundleBootstrapBackoff.Steps))
+		g.Expect(attempts).To(BeNumerically(">", retry.DefaultBackoff.Steps))
+		g.Expect(totalWait).To(BeNumerically(">=", 10*time.Second))
+		g.Expect(totalWait).To(BeNumerically("<=", 20*time.Second))
 	})
 }
