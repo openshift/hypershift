@@ -146,13 +146,18 @@ func ValidateMetricsTest(getTestCtx internal.TestContextGetter) {
 					expectMetricHasLabel(g, metrics, hcmetrics.InvalidAwsCredsMetricName, "name", hcName)
 				}
 
-				if azureutil.IsAroHCPByHC(hostedCluster) {
-					family, ok := metrics[hcmetrics.HostedClusterManagedAzureInfoMetricName]
-					g.Expect(ok).To(BeTrue(), "metric %s should exist on managed Azure",
-						hcmetrics.HostedClusterManagedAzureInfoMetricName)
-					g.Expect(family.Metric).NotTo(BeEmpty(),
-						"metric %s should have at least one time series",
-						hcmetrics.HostedClusterManagedAzureInfoMetricName)
+				if hostedCluster.Spec.Platform.Type == hyperv1.AzurePlatform {
+					if azureutil.IsAroHCPByHC(hostedCluster) {
+						expectMetricHasLabels(g, metrics, hcmetrics.HostedClusterManagedAzureInfoMetricName, map[string]string{
+							"namespace": hostedCluster.Namespace,
+							"name":      hostedCluster.Name,
+						})
+					} else {
+						expectMetricHasLabels(g, metrics, hcmetrics.HostedClusterAzureInfoMetricName, map[string]string{
+							"namespace": hostedCluster.Namespace,
+							"name":      hostedCluster.Name,
+						})
+					}
 				}
 			}, 5*time.Minute, 10*time.Second).Should(Succeed())
 		})
