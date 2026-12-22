@@ -2,10 +2,11 @@ package mirrorregistry
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -383,11 +384,8 @@ func TestParseCA(t *testing.T) {
 			if certificate.Subject.CommonName != "test-mirror-registry-ca" {
 				t.Errorf("parseCA() certificate common name = %q, want %q", certificate.Subject.CommonName, "test-mirror-registry-ca")
 			}
-			publicKey, ok := certificate.PublicKey.(*rsa.PublicKey)
-			if !ok {
-				t.Fatalf("parseCA() certificate public key has type %T, want *rsa.PublicKey", certificate.PublicKey)
-			}
-			if key.N.Cmp(publicKey.N) != 0 {
+			equalPub, ok := key.Public().(interface{ Equal(crypto.PublicKey) bool })
+			if !ok || !equalPub.Equal(certificate.PublicKey) {
 				t.Errorf("parseCA() private key does not match the certificate public key")
 			}
 		})
@@ -405,6 +403,14 @@ func TestParsePrivateKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal ECDSA test key: %v", err)
 	}
+	_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate Ed25519 test key: %v", err)
+	}
+	ed25519DER, err := x509.MarshalPKCS8PrivateKey(ed25519Key)
+	if err != nil {
+		t.Fatalf("marshal Ed25519 test key: %v", err)
+	}
 	tests := []struct {
 		name            string
 		keyPEM          []byte
@@ -419,9 +425,13 @@ func TestParsePrivateKey(t *testing.T) {
 			keyPEM: pkcs8CA.KeyPEM,
 		},
 		{
-			name:            "When the key is PKCS#8 ECDSA, it should return an error",
-			keyPEM:          pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ecdsaDER}),
-			wantErrContains: "expected RSA",
+			name:   "When the key is PKCS#8 ECDSA, it should parse successfully",
+			keyPEM: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ecdsaDER}),
+		},
+		{
+			name:            "When the key is unsupported Ed25519 PKCS#8, it should return an error",
+			keyPEM:          pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: ed25519DER}),
+			wantErrContains: "unsupported private key type",
 		},
 		{
 			name:            "When the PKCS#8 data is malformed, it should return an error",
@@ -450,7 +460,7 @@ func TestParsePrivateKey(t *testing.T) {
 				t.Fatalf("parsePrivateKey() error = %v", err)
 			}
 			if key == nil {
-				t.Fatal("parsePrivateKey() key = nil, want an RSA key")
+				t.Fatal("parsePrivateKey() key = nil, want a non-nil private key")
 			}
 		})
 	}
@@ -477,7 +487,11 @@ func newTestCertificate(t *testing.T, validity time.Duration, isCA bool) KeyPair
 	if err != nil {
 		t.Fatalf("generate test certificate: %v", err)
 	}
-	return KeyPair{CertPEM: certs.CertToPem(certificate), KeyPEM: certs.PrivateKeyToPem(key)}
+	keyPEM, err := certs.PrivateKeyToPem(key)
+	if err != nil {
+		t.Fatalf("encode test certificate key: %v", err)
+	}
+	return KeyPair{CertPEM: certs.CertToPem(certificate), KeyPEM: keyPEM}
 }
 
 func pkcs8EncodedCA(t *testing.T, ca KeyPair) *KeyPair {
