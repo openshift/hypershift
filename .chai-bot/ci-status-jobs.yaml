@@ -193,27 +193,13 @@ categories:
       - periodic-ci-openshift-hypershift-release-5.1-periodics-mce-e2e-x86-power-heterogeneous-conformance
 
   - name: "OpenStack (v1)"
-    description: "OpenStack hosted control planes — OCP 5.1 + 5.0 + 4.23 — v1"
+    description: "OpenStack hosted control planes — OCP 5.1 — v1"
     platform: "OpenStack"
     ocp_versions:
       - "5.1"
-      - "5.0"
-      - "4.23"
     test_framework: "v1"
     slack_handle: "@team-hcp-openstack"
     jobs:
-      - periodic-ci-openshift-hypershift-release-4.23-periodics-e2e-openstack-aws
-      - periodic-ci-openshift-hypershift-release-4.23-periodics-e2e-openstack-aws-conformance
-      - periodic-ci-openshift-hypershift-release-4.23-periodics-e2e-openstack-aws-csi-cinder
-      - periodic-ci-openshift-hypershift-release-4.23-periodics-e2e-openstack-aws-csi-manila
-      - periodic-ci-openshift-hypershift-release-4.23-periodics-e2e-openstack-aws-nfv
-      - periodic-ci-openshift-hypershift-release-4.23-periodics-e2e-openstack-nested-conformance
-      - periodic-ci-openshift-hypershift-release-5.0-periodics-e2e-openstack-aws
-      - periodic-ci-openshift-hypershift-release-5.0-periodics-e2e-openstack-aws-conformance
-      - periodic-ci-openshift-hypershift-release-5.0-periodics-e2e-openstack-aws-csi-cinder
-      - periodic-ci-openshift-hypershift-release-5.0-periodics-e2e-openstack-aws-csi-manila
-      - periodic-ci-openshift-hypershift-release-5.0-periodics-e2e-openstack-aws-nfv
-      - periodic-ci-openshift-hypershift-release-5.0-periodics-e2e-openstack-nested-conformance
       - periodic-ci-openshift-hypershift-release-5.1-periodics-e2e-openstack-aws
       - periodic-ci-openshift-hypershift-release-5.1-periodics-e2e-openstack-aws-conformance
       - periodic-ci-openshift-hypershift-release-5.1-periodics-e2e-openstack-aws-csi-cinder
