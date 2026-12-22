@@ -9,9 +9,18 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"sigs.k8s.io/yaml"
+
+	"github.com/google/go-cmp/cmp"
 )
 
-func TestAdaptConfigMapConsistentOrdering(t *testing.T) {
+func TestAdaptConfigMap(t *testing.T) {
+	t.Run("When manual mappings are populated, it should order them consistently", testAdaptConfigMapConsistentOrdering)
+	t.Run("When manual mappings are empty, it should generate valid YAML with empty lists", testAdaptConfigMapEmptyMappings)
+}
+
+func testAdaptConfigMapConsistentOrdering(t *testing.T) {
 	// Test that configmap content is consistent across multiple calls with the same input
 	// This addresses OCPBUGS-61245 where driver-config content was flapping due to random map iteration
 
@@ -102,8 +111,7 @@ func TestAdaptConfigMapConsistentOrdering(t *testing.T) {
 	}
 }
 
-func TestAdaptConfigMapEmptyMappings(t *testing.T) {
-	// Test with no mappings to ensure it doesn't break
+func testAdaptConfigMapEmptyMappings(t *testing.T) {
 	hcp := &hyperv1.HostedControlPlane{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-hcp",
@@ -140,8 +148,16 @@ func TestAdaptConfigMapEmptyMappings(t *testing.T) {
 	}
 
 	config := cm.Data["infraStorageClassEnforcement"]
-	expected := "allowAll: false\nallowList: []\nstorageSnapshotMapping: \n[]\n"
-	if config != expected {
-		t.Errorf("Expected empty config:\n%s\nGot:\n%s", expected, config)
+	var got map[string]any
+	if err := yaml.Unmarshal([]byte(config), &got); err != nil {
+		t.Fatalf("cannot parse driver-config infraStorageClassEnforcement: %v\n%s", err, config)
+	}
+	want := map[string]any{
+		"allowAll":               false,
+		"allowList":              []any{},
+		"storageSnapshotMapping": []any{},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("unexpected storage class enforcement (-want +got):\n%s", diff)
 	}
 }
