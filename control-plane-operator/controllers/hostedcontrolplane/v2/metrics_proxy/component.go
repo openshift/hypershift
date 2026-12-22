@@ -1,7 +1,6 @@
 package metricsproxy
 
 import (
-	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	endpointresolverv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/endpoint_resolver"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 )
@@ -53,13 +52,13 @@ func NewComponent(defaultIngressDomain string) component.ControlPlaneComponent {
 		WithManifestAdapter(
 			"ca-cert.yaml",
 			component.WithAdaptFunction(adaptCACertSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		WithManifestAdapter(
 			"serving-cert.yaml",
 			component.WithAdaptFunction(adaptServingCertSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		WithDependencies(endpointresolverv2.ComponentName).

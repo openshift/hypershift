@@ -66,7 +66,7 @@ func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) compon
 		WithManifestAdapter(
 			"metrics-tls-secret.yaml",
 			component.WithAdaptFunction(adaptMetricsTLSSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		WithManifestAdapter(

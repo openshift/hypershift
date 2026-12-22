@@ -1,7 +1,6 @@
 package extoidc
 
 import (
-	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
@@ -38,13 +37,13 @@ func NewComponent() component.ControlPlaneComponent {
 		WithManifestAdapter(
 			"ca-cert.yaml",
 			component.WithAdaptFunction(adaptCACertSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		WithManifestAdapter(
 			"serving-cert.yaml",
 			component.WithAdaptFunction(adaptServingCertSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		WithManifestAdapter(
