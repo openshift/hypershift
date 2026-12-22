@@ -25,8 +25,11 @@ const (
 // spec.configuration.pki, which seeds the PKI object inside the hosted cluster for
 // the guest's own operators; the two planes hold independent policies and owners.
 //
-// Nothing reads this field yet: no controller consumes it, so setting spec.pki has
-// no effect. It establishes the API surface only.
+// managementType is honored by the hypershift-operator and the control plane
+// operator: setting managementType to Unmanaged disables HyperShift's PKI
+// reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+// annotation (either one is sufficient to disable it). The managed configuration
+// is accepted by the API but is not yet consumed by any controller.
 //
 // +union
 // +kubebuilder:validation:MinProperties=0
