@@ -2,13 +2,29 @@
 
 ## Symptom
 
-The HostedCluster's `EtcdAvailable` condition is `False` with reason `EtcdPVCPending` and a message referencing the StorageClass and zone-aware provisioning:
+The HostedCluster's `EtcdAvailable` condition is `False` with reason `EtcdPVCPending`. The message names the PVC and its StorageClass. For example, when the PVC has no Warning events, the message is:
 
 ```
-etcd PVC data-etcd-0 has been pending for 10m (StorageClass "premiumv2-csi"):
-If the StorageClass requires zone-aware provisioning, ensure management cluster
-nodes are deployed into availability zones with valid topology labels
+Etcd PVC data-etcd-0 has been pending for more than 10m0s (StorageClass "premiumv2-csi")
 ```
+
+If the PVC has Warning events, their messages are appended after a colon.
+
+The `EtcdPVCPending` reason means only that an etcd PVC has stayed `Pending` for longer than the grace period. On its own, it does not prove a zone topology mismatch. Confirm the cause with the diagnosis steps below before you apply the resolution on this page.
+
+## Diagnosis
+
+Run these checks against the management cluster.
+
+1. Inspect the events for the pending PVC. Check whether the provisioning failures refer to availability zones or topology:
+
+    ```sh
+    kubectl describe pvc <pvc-name> -n <hosted-control-plane-namespace>
+    ```
+
+2. Inspect the zone topology labels on the management cluster nodes, as shown in [Resolution](#resolution). Bare numeric zone values (for example, `0`) or an empty `topology.disk.csi.azure.com/zone` label match the cause described below.
+
+If the events or node labels point to a different problem, such as a missing StorageClass, quota limits, or permissions, this page does not apply.
 
 ## Cause
 
