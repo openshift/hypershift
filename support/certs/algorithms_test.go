@@ -35,6 +35,22 @@ func assertRSAKeyBits(wantBits int) func(t *testing.T, key crypto.Signer) {
 	}
 }
 
+// testCACertificate returns a self-signed CA certificate for key, for tests
+// that need a realistic CERTIFICATE PEM block.
+func testCACertificate(t *testing.T, key crypto.Signer) *x509.Certificate {
+	t.Helper()
+	crt, err := certs.SelfSignedCertificate(&certs.CertCfg{
+		Subject:   pkix.Name{CommonName: "test-ca", OrganizationalUnit: []string{"test"}},
+		KeyUsages: x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		Validity:  certs.ValidityOneDay,
+		IsCA:      true,
+	}, key)
+	if err != nil {
+		t.Fatalf("failed to create test CA certificate: %v", err)
+	}
+	return crt
+}
+
 func assertECDSACurve(wantCurve elliptic.Curve) func(t *testing.T, key crypto.Signer) {
 	return func(t *testing.T, key crypto.Signer) {
 		t.Helper()
@@ -359,12 +375,35 @@ func TestPemToPrivateKey(t *testing.T) {
 			},
 		},
 		{
+			name: "When PEM contains a certificate block before the private key, it should parse the key",
+			pemData: append(
+				pem.EncodeToMemory(&pem.Block{
+					Type:  "CERTIFICATE",
+					Bytes: testCACertificate(t, rsaKey).Raw,
+				}),
+				pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})...,
+			),
+			wantEqual: func(k crypto.Signer) bool {
+				return rsaKey.Equal(k)
+			},
+		},
+		{
+			name: "When PEM contains a malformed key block before a valid key, it should parse the valid key",
+			pemData: append(
+				pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: []byte("malformed-der")}),
+				pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})...,
+			),
+			wantEqual: func(k crypto.Signer) bool {
+				return rsaKey.Equal(k)
+			},
+		},
+		{
 			name:    "When PEM contains unsupported Ed25519 PKCS#8 private key, it should return an error",
 			pemData: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: edPKCS8DER}),
 			wantErr: true,
 		},
 		{
-			name:    "When PEM has unsupported block type, it should return an error",
+			name:    "When PEM contains only unrelated blocks, it should return an error",
 			pemData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("dummy")}),
 			wantErr: true,
 		},
@@ -485,6 +524,10 @@ func TestPemToPublicKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode RSA public key: %v", err)
 	}
+	rsaPKCS8DER, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+	if err != nil {
+		t.Fatalf("marshal RSA PKCS#8 private key: %v", err)
+	}
 	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate ECDSA key: %v", err)
@@ -509,6 +552,24 @@ func TestPemToPublicKeys(t *testing.T) {
 			name:     "When PEM contains RSA and ECDSA public keys, it should return both keys",
 			pemData:  append(append([]byte{}, rsaPubPEM...), ecPubPEM...),
 			wantKeys: 2,
+		},
+		{
+			name: "When PEM contains only a certificate, it should return the certificate's public key",
+			pemData: pem.EncodeToMemory(&pem.Block{
+				Type:  "CERTIFICATE",
+				Bytes: testCACertificate(t, rsaKey).Raw,
+			}),
+			wantKeys: 1,
+		},
+		{
+			name:     "When PEM contains a private key, it should return its public key",
+			pemData:  pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}),
+			wantKeys: 1,
+		},
+		{
+			name:     "When PEM contains a PKCS#8 private key, it should return its public key",
+			pemData:  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rsaPKCS8DER}),
+			wantKeys: 1,
 		},
 		{
 			name: "When PEM contains non-key blocks, it should tolerate them and return the keys",
@@ -768,7 +829,7 @@ func TestReconcileSelfSignedCA(t *testing.T) {
 		}
 	})
 
-	t.Run("When CA secret has key but is missing cert, it should regenerate the CA", func(t *testing.T) {
+	t.Run("When CA secret has an unusable key but is missing the cert, it should regenerate the CA", func(t *testing.T) {
 		t.Parallel()
 
 		ca := &corev1.Secret{
@@ -785,6 +846,42 @@ func TestReconcileSelfSignedCA(t *testing.T) {
 		assertPEMBlockType(t, ca.Data[certs.CASignerKeyMapKey], "RSA PRIVATE KEY")
 	})
 
+	t.Run("When CA secret has a valid key but is missing the cert, it should re-issue the cert from the existing key", func(t *testing.T) {
+		t.Parallel()
+
+		assertCARecoveryPreservesChain(t, "recover-ca", nil, nil, false)
+	})
+
+	t.Run("When CA secret has a valid key and a corrupt cert, it should re-issue the cert from the existing key", func(t *testing.T) {
+		t.Parallel()
+
+		assertCARecoveryPreservesChain(t, "corrupt-cert-ca", nil, nil, true)
+	})
+
+	t.Run("When CA secret has a valid key that does not match the configured algorithm, it should preserve the key", func(t *testing.T) {
+		t.Parallel()
+
+		ecdsaConfig := func(o *certs.CAOpts) {
+			o.KeyConfig = certs.KeyConfig{Algorithm: certs.KeyAlgorithmECDSA, ECDSACurve: certs.ECDSACurveP256}
+		}
+		assertCARecoveryPreservesChain(t, "config-ca", nil, []func(*certs.CAOpts){ecdsaConfig}, false)
+	})
+
+	t.Run("When an ECDSA CA key survives recovery under a zero config, it should re-issue a cert without keyEncipherment", func(t *testing.T) {
+		t.Parallel()
+
+		ecdsaConfig := func(o *certs.CAOpts) {
+			o.KeyConfig = certs.KeyConfig{Algorithm: certs.KeyAlgorithmECDSA, ECDSACurve: certs.ECDSACurveP256}
+		}
+		newCert := assertCARecoveryPreservesChain(t, "ec-ca", []func(*certs.CAOpts){ecdsaConfig}, nil, false)
+		if newCert.KeyUsage&x509.KeyUsageKeyEncipherment != 0 {
+			t.Error("re-issued ECDSA CA cert carries keyEncipherment, which RFC 8813 prohibits for EC keys")
+		}
+		if newCert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			t.Error("re-issued CA cert is missing keyCertSign")
+		}
+	})
+
 	t.Run("When ReconcileSelfSignedCA receives invalid KeyConfig, it should fail without mutating the secret", func(t *testing.T) {
 		t.Parallel()
 
@@ -799,6 +896,70 @@ func TestReconcileSelfSignedCA(t *testing.T) {
 			t.Errorf("ReconcileSelfSignedCA() mutated secret data on error: %v", ca.Data)
 		}
 	})
+}
+
+// assertCARecoveryPreservesChain reconciles a CA secret with initialOpts,
+// signs a leaf with it, simulates loss of the CA certificate (deleted, or
+// replaced with garbage when corruptCert is true), reconciles again with
+// recoveryOpts, and asserts that the CA key was preserved and the leaf still
+// verifies against the recovered CA certificate. It returns the recovered
+// certificate for additional assertions.
+func assertCARecoveryPreservesChain(
+	t *testing.T,
+	cn string,
+	initialOpts, recoveryOpts []func(*certs.CAOpts),
+	corruptCert bool,
+) *x509.Certificate {
+	t.Helper()
+
+	ca := &corev1.Secret{}
+	if err := certs.ReconcileSelfSignedCA(ca, cn, "openshift", initialOpts...); err != nil {
+		t.Fatalf("initial ReconcileSelfSignedCA() error = %v", err)
+	}
+	origKey := append([]byte(nil), ca.Data[certs.CASignerKeyMapKey]...)
+	origCert, err := certs.PemToCertificate(ca.Data[certs.CASignerCertMapKey])
+	if err != nil {
+		t.Fatalf("PemToCertificate() error = %v", err)
+	}
+	origKeySigner, err := certs.PemToPrivateKey(origKey)
+	if err != nil {
+		t.Fatalf("PemToPrivateKey() error = %v", err)
+	}
+	_, leafCert, err := certs.GenerateSignedCertificate(origKeySigner, origCert, &certs.CertCfg{
+		Subject:      pkix.Name{CommonName: "leaf", OrganizationalUnit: []string{"test"}},
+		KeyUsages:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		Validity:     certs.ValidityOneDay,
+		DNSNames:     []string{"leaf.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("GenerateSignedCertificate() error = %v", err)
+	}
+
+	if corruptCert {
+		ca.Data[certs.CASignerCertMapKey] = []byte("corrupt-cert-data")
+	} else {
+		delete(ca.Data, certs.CASignerCertMapKey)
+	}
+	if err := certs.ReconcileSelfSignedCA(ca, cn, "openshift", recoveryOpts...); err != nil {
+		t.Fatalf("recovery ReconcileSelfSignedCA() error = %v", err)
+	}
+	if !bytes.Equal(ca.Data[certs.CASignerKeyMapKey], origKey) {
+		t.Error("ReconcileSelfSignedCA rotated the CA key during recovery")
+	}
+	newCert, err := certs.PemToCertificate(ca.Data[certs.CASignerCertMapKey])
+	if err != nil {
+		t.Fatalf("PemToCertificate(new CA) error = %v", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(newCert)
+	if _, err := leafCert.Verify(x509.VerifyOptions{
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		t.Errorf("leaf signed by the original CA does not verify against the recovered CA: %v", err)
+	}
+	return newCert
 }
 
 func assertMixedAlgorithmReconciliation(

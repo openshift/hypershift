@@ -132,27 +132,14 @@ func keyUsagesForKeyConfig(kc KeyConfig, isCA bool) x509.KeyUsage {
 	return usage
 }
 
-// PrivateKey generates an RSA Private key and returns the value.
-func PrivateKey() (*rsa.PrivateKey, error) {
-	rsaKey, err := rsa.GenerateKey(Reader(), keySize)
-	if err != nil {
-		return nil, fmt.Errorf("error generating RSA private key: %w", err)
-	}
-
-	return rsaKey, nil
-}
-
 // GeneratePrivateKey generates a private key according to cfg.
 // A zero KeyConfig defaults to RSA-2048.
 func GeneratePrivateKey(cfg KeyConfig) (crypto.Signer, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	if cfg.IsZero() {
-		return PrivateKey()
-	}
-	switch cfg.Algorithm {
-	case KeyAlgorithmRSA:
+	switch {
+	case cfg.IsZero(), cfg.Algorithm == KeyAlgorithmRSA:
 		bits := cfg.RSABits
 		if bits == 0 {
 			bits = keySize
@@ -162,7 +149,7 @@ func GeneratePrivateKey(cfg KeyConfig) (crypto.Signer, error) {
 			return nil, fmt.Errorf("error generating RSA private key: %w", err)
 		}
 		return rsaKey, nil
-	case KeyAlgorithmECDSA:
+	case cfg.Algorithm == KeyAlgorithmECDSA:
 		curve, err := ecdsaCurve(cfg.ECDSACurve)
 		if err != nil {
 			return nil, err
@@ -172,7 +159,7 @@ func GeneratePrivateKey(cfg KeyConfig) (crypto.Signer, error) {
 			return nil, fmt.Errorf("error generating ECDSA private key: %w", err)
 		}
 		return ecdsaKey, nil
-	case KeyAlgorithmMLDSA:
+	case cfg.Algorithm == KeyAlgorithmMLDSA:
 		params, err := mldsaParameters(cfg.MLDSAParameterSet)
 		if err != nil {
 			return nil, err
@@ -246,15 +233,22 @@ func PrivateKeyToPem(key crypto.Signer) ([]byte, error) {
 		if err := k.Validate(); err != nil {
 			return nil, fmt.Errorf("invalid RSA private key: %w", err)
 		}
+		der := x509.MarshalPKCS1PrivateKey(k)
+		// Clear the DER copy of the key material once the PEM output has been
+		// encoded; do not rely on the garbage collector.
+		defer clear(der)
 		return pem.EncodeToMemory(&pem.Block{
 			Type:  "RSA PRIVATE KEY",
-			Bytes: x509.MarshalPKCS1PrivateKey(k),
+			Bytes: der,
 		}), nil
 	case *ecdsa.PrivateKey, *mldsa.PrivateKey:
 		keyInBytes, err := x509.MarshalPKCS8PrivateKey(k)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal %T private key: %w", k, err)
 		}
+		// Clear the DER copy of the key material once the PEM output has been
+		// encoded; do not rely on the garbage collector.
+		defer clear(keyInBytes)
 		return pem.EncodeToMemory(&pem.Block{
 			Type:  "PRIVATE KEY",
 			Bytes: keyInBytes,
@@ -300,52 +294,73 @@ func PublicKeyToPem(key crypto.PublicKey) ([]byte, error) {
 // PemToPrivateKey parses a PEM-encoded RSA, ECDSA, or ML-DSA private key.
 // Supports PKCS#8 ("PRIVATE KEY", including Go 1.27 seed-only ML-DSA),
 // legacy PKCS#1 RSA ("RSA PRIVATE KEY"), and legacy SEC1 EC ("EC PRIVATE KEY").
+// Unrelated PEM blocks, such as the EC PARAMETERS preamble emitted by
+// `openssl ecparam -genkey` or leading certificate bundles, are skipped, and
+// scanning continues past blocks that fail to parse, like client-go's
+// keyutil.ParsePrivateKeyPEM does.
 func PemToPrivateKey(data []byte) (crypto.Signer, error) {
-	// Skip EC PARAMETERS preamble blocks emitted by e.g. `openssl ecparam
-	// -genkey` ahead of SEC1 EC private keys.
-	var block *pem.Block
-	for block == nil || block.Type == "EC PARAMETERS" {
-		block, data = pem.Decode(data)
+	var lastErr error
+	for {
+		block, rest := pem.Decode(data)
 		if block == nil {
-			return nil, errors.New("could not find a PEM block in the private key")
+			break
 		}
-	}
-	switch block.Type {
-	case "RSA PRIVATE KEY":
-		return x509.ParsePKCS1PrivateKey(block.Bytes)
-	case "EC PRIVATE KEY":
-		return x509.ParseECPrivateKey(block.Bytes)
-	case "PRIVATE KEY":
-		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			// Preserve backward compatibility with legacy secrets that store PKCS#1 RSA DER under "PRIVATE KEY".
-			if rsaKey, pkcs1Err := x509.ParsePKCS1PrivateKey(block.Bytes); pkcs1Err == nil {
-				if validateErr := rsaKey.Validate(); validateErr == nil {
-					return rsaKey, nil
+		data = rest
+		// pem.Decode allocates the DER buffer separately from the input.
+		// The parsed key does not reference it, so zero it on return instead
+		// of relying on the garbage collector.
+		defer clear(block.Bytes)
+		switch block.Type {
+		case "RSA PRIVATE KEY":
+			key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+			if err == nil {
+				return key, nil
+			}
+			lastErr = err
+		case "EC PRIVATE KEY":
+			key, err := x509.ParseECPrivateKey(block.Bytes)
+			if err == nil {
+				return key, nil
+			}
+			lastErr = err
+		case "PRIVATE KEY":
+			parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+			if err != nil {
+				// Preserve backward compatibility with legacy secrets that store PKCS#1 RSA DER under "PRIVATE KEY".
+				if rsaKey, pkcs1Err := x509.ParsePKCS1PrivateKey(block.Bytes); pkcs1Err == nil {
+					if validateErr := rsaKey.Validate(); validateErr == nil {
+						return rsaKey, nil
+					}
+				}
+				lastErr = err
+			} else {
+				switch k := parsed.(type) {
+				case *rsa.PrivateKey:
+					return k, nil
+				case *ecdsa.PrivateKey:
+					return k, nil
+				case *mldsa.PrivateKey:
+					return k, nil
+				default:
+					return nil, fmt.Errorf("unsupported private key type %T", parsed)
 				}
 			}
-			return nil, fmt.Errorf("failed to parse PKCS#8 private key: %w", err)
-		}
-		switch k := parsed.(type) {
-		case *rsa.PrivateKey:
-			return k, nil
-		case *ecdsa.PrivateKey:
-			return k, nil
-		case *mldsa.PrivateKey:
-			return k, nil
 		default:
-			return nil, fmt.Errorf("unsupported private key type %T", parsed)
+			// Not a private key block; keep scanning.
 		}
-	default:
-		return nil, fmt.Errorf("unsupported private key PEM type %q", block.Type)
 	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("could not find a supported private key in the PEM data: %w", lastErr)
+	}
+	return nil, errors.New("could not find a supported private key in the PEM data")
 }
 
-// PemToPublicKeys parses PKIX-encoded RSA or ECDSA public keys from a PEM
-// file. It mirrors the leniency of client-go's keyutil.ParsePublicKeysPEM,
-// which kube-apiserver uses to load service account verification keys:
-// non-key PEM blocks are tolerated and the input must contain at least one
-// valid key.
+// PemToPublicKeys parses RSA or ECDSA public keys from a PEM file. It
+// mirrors the leniency of client-go's keyutil.ParsePublicKeysPEM, which
+// kube-apiserver uses to load service account verification keys: PKIX public
+// keys, certificates, PKCS#1 RSA private keys, SEC1 EC private keys and
+// PKCS#8 RSA or ECDSA private keys are accepted, other PEM blocks are
+// tolerated, and the input must contain at least one valid key.
 func PemToPublicKeys(data []byte) ([]crypto.PublicKey, error) {
 	var keys []crypto.PublicKey
 	for {
@@ -354,8 +369,30 @@ func PemToPublicKeys(data []byte) ([]crypto.PublicKey, error) {
 			break
 		}
 		data = rest
-		pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-		if err != nil {
+		// pem.Decode allocates the DER buffer separately from the input; the
+		// private-key fallbacks below decode private key material into it, so
+		// zero it on return instead of relying on the garbage collector.
+		defer clear(block.Bytes)
+		var pub crypto.PublicKey
+		if parsed, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+			pub = parsed
+		} else if cert, certErr := x509.ParseCertificate(block.Bytes); certErr == nil {
+			pub = cert.PublicKey
+		} else if rsaKey, rsaErr := x509.ParsePKCS1PrivateKey(block.Bytes); rsaErr == nil {
+			pub = &rsaKey.PublicKey
+		} else if ecKey, ecErr := x509.ParseECPrivateKey(block.Bytes); ecErr == nil {
+			pub = &ecKey.PublicKey
+		} else if pkcs8Key, pkcs8Err := x509.ParsePKCS8PrivateKey(block.Bytes); pkcs8Err == nil {
+			switch k := pkcs8Key.(type) {
+			case *rsa.PrivateKey:
+				pub = &k.PublicKey
+			case *ecdsa.PrivateKey:
+				pub = &k.PublicKey
+			default:
+				// Unsupported key type; keep scanning.
+				continue
+			}
+		} else {
 			// Tolerate non-key PEM blocks, like keyutil does.
 			continue
 		}

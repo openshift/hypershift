@@ -78,6 +78,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/client-go/util/keyutil"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/clock"
 	clocktesting "k8s.io/utils/clock/testing"
@@ -7770,6 +7771,22 @@ func TestServiceAccountSigningKeyBytes(t *testing.T) {
 			}(),
 			expectedError: "does not contain any valid RSA or ECDSA public keys",
 		},
+		{
+			name:         "When the private key is PKCS#1 DER under a PRIVATE KEY header, it should normalize it for kube-apiserver",
+			secretExists: true,
+			secretData: func() map[string][]byte {
+				key, err := rsa.GenerateKey(rand.Reader, 2048)
+				g.Expect(err).NotTo(HaveOccurred())
+				return map[string][]byte{
+					hyperv1.ServiceAccountSigningKeySecretKey: pem.EncodeToMemory(&pem.Block{
+						Type:  "PRIVATE KEY",
+						Bytes: x509.MarshalPKCS1PrivateKey(key),
+					}),
+				}
+			}(),
+			expectedPublicKeyCount: 1,
+			expectedPublicKeyType:  "RSA PUBLIC KEY",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -7829,6 +7846,11 @@ func TestServiceAccountSigningKeyBytes(t *testing.T) {
 				// Validate the private key can be parsed
 				_, err := certs.PemToPrivateKey(privateBytes)
 				g.Expect(err).NotTo(HaveOccurred(), "private key should be a valid private key")
+
+				// The private key written to service-account.key must be parseable by
+				// kube-apiserver, which loads it with client-go's keyutil.
+				_, keyutilErr := keyutil.ParsePrivateKeyPEM(privateBytes)
+				g.Expect(keyutilErr).NotTo(HaveOccurred(), "private key should be parseable by keyutil")
 
 				// The primary public key header must stay "RSA PUBLIC KEY" for RSA keys so that
 				// older HyperShift Operators can still publish the OIDC JWKS document.

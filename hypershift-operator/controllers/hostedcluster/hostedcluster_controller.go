@@ -6341,6 +6341,18 @@ func (r *HostedClusterReconciler) serviceAccountSigningKeyBytes(ctx context.Cont
 	if err := certs.ValidateServiceAccountSigningKey(signer); err != nil {
 		return nil, nil, fmt.Errorf("invalid service account signing key in secret %s: %w", signingKeySecret.Name, err)
 	}
+	// Re-encode the validated signer so service-account.key is always in a
+	// format kube-apiserver parses: its keyutil.ParsePrivateKeyPEM accepts
+	// only PKCS#8 under "PRIVATE KEY", not the legacy PKCS#1 RSA DER that
+	// certs.PemToPrivateKey tolerates under that header for backward
+	// compatibility. The re-encoding is byte-identical when the input is
+	// exactly the key's canonical encoding (PKCS#1 RSA, PKCS#8 ECDSA); an RSA
+	// key in PKCS#8 is re-encoded as PKCS#1 (same key material, one-time byte
+	// change of the control-plane secret).
+	normalizedPrivateKeyPEMBytes, err := certs.PrivateKeyToPem(signer)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot encode private key from secret %s: %w", signingKeySecret.Name, err)
+	}
 	publicKeyPEMBytes, err := certs.PublicKeyToPem(signer.Public())
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot serialize public key from private key %s: %w", signingKeySecret.Name, err)
@@ -6360,7 +6372,7 @@ func (r *HostedClusterReconciler) serviceAccountSigningKeyBytes(ctx context.Cont
 		combinedPublicKeys = append(combinedPublicKeys, oldPublicKeyPEMBytes...)
 	}
 
-	return privateKeyPEMBytes, combinedPublicKeys, nil
+	return normalizedPrivateKeyPEMBytes, combinedPublicKeys, nil
 }
 
 func (r *HostedClusterReconciler) reconcileKubevirtPlatformDefaultSettings(ctx context.Context, hc *hyperv1.HostedCluster, createOrUpdate upsert.CreateOrUpdateFN, logger logr.Logger) error {

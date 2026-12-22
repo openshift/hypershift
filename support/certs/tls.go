@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -431,15 +432,24 @@ func (s *CAOpts) withOpts(opts ...func(*CAOpts)) *CAOpts {
 	return s
 }
 
-// ReconcileSelfSignedCA reconciles a CA secret. It is a oneshot function that will never regenerate the CA unless
-// the cert or key entry is missing from the secret.
+// ReconcileSelfSignedCA reconciles a CA secret. It is a oneshot function that
+// will never regenerate the CA unless the cert or key entry is missing or the
+// cert fails to parse. When the signing key survives, the CA certificate is
+// re-issued from the existing key instead of rotating it, so existing leaf
+// certificates keep verifying against the recovered CA.
 func ReconcileSelfSignedCA(secret *corev1.Secret, cn, ou string, o ...func(*CAOpts)) error {
 	opts := (&CAOpts{}).withDefaults().withOpts(o...)
 	if err := opts.KeyConfig.validate(); err != nil {
 		return fmt.Errorf("invalid key configuration for CA (cn=%s,ou=%s): %w", cn, ou, err)
 	}
-	if validCA(secret, opts) {
-		return nil
+	certPEM := secret.Data[opts.CASignerCertMapKey]
+	keyPEM := secret.Data[opts.CASignerKeyMapKey]
+	if len(certPEM) > 0 && len(keyPEM) > 0 {
+		if _, err := PemToCertificate(certPEM); err == nil {
+			return nil
+		}
+		// The certificate is present but corrupt; recover below, preferring
+		// the existing signing key.
 	}
 	cfg := &CertCfg{
 		Subject:   pkix.Name{CommonName: cn, OrganizationalUnit: []string{ou}},
@@ -447,6 +457,41 @@ func ReconcileSelfSignedCA(secret *corev1.Secret, cn, ou string, o ...func(*CAOp
 		Validity:  ValidityTenYears,
 		IsCA:      true,
 		KeyConfig: opts.KeyConfig,
+	}
+	// If the signing key survived, re-issue the CA certificate from it instead
+	// of rotating the key: the subject key ID is derived from the public key,
+	// so leaves issued by the recovered CA keep their chain of trust. The key
+	// is preserved even when it does not match the configured algorithm — a
+	// healthy CA is never rotated on a config mismatch either; deliberate CA
+	// rotation is an explicit operator action (deleting the CA secret).
+	if len(keyPEM) > 0 {
+		if key, err := PemToPrivateKey(keyPEM); err == nil {
+			// Derive the key usages from the surviving key, not from the
+			// requested config: keyEncipherment is only valid for RSA keys
+			// (RFC 8813) and the surviving key may use a different algorithm.
+			reissueCfg := &CertCfg{
+				Subject:   cfg.Subject,
+				KeyUsages: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+				Validity:  cfg.Validity,
+				IsCA:      true,
+			}
+			if _, isRSA := key.(*rsa.PrivateKey); isRSA {
+				reissueCfg.KeyUsages |= x509.KeyUsageKeyEncipherment
+			}
+			crt, err := SelfSignedCertificate(reissueCfg, key)
+			if err != nil {
+				return fmt.Errorf("failed to re-issue CA certificate from existing key (cn=%s,ou=%s): %w", cn, ou, err)
+			}
+			if secret.Data == nil {
+				secret.Data = map[string][]byte{}
+			}
+			secret.Data[opts.CASignerCertMapKey] = CertToPem(crt)
+			secret.Data[TLSSignerCertMapKey] = secret.Data[opts.CASignerCertMapKey]
+			secret.Data[opts.CASignerKeyMapKey] = keyPEM
+			secret.Data[TLSSignerKeyMapKey] = keyPEM
+			return nil
+		}
+		// The stored key is unusable; generate a new CA below.
 	}
 	key, crt, err := GenerateSelfSignedCertificate(cfg)
 	if err != nil {
