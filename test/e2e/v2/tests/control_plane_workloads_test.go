@@ -1149,6 +1149,65 @@ func CustomTolerationsTest(getTestCtx internal.TestContextGetter) {
 	})
 }
 
+// RegistryOverridesWorkloadsTest registers per-workload checks that the pods of
+// every control plane workload run no image from a source overridden with the
+// HyperShift operator --registry-overrides. They skip unless the job configured
+// overrides in E2E_REGISTRY_OVERRIDES. They are registered under their own
+// Describe, outside the control plane workloads one, so only plans that select
+// registry-overrides run them; the other registry overrides checks are in
+// registry_overrides_test.go.
+func RegistryOverridesWorkloadsTest(getTestCtx internal.TestContextGetter) {
+	var (
+		expected map[string]string
+		hoImage  string
+	)
+
+	BeforeEach(func() {
+		testCtx := getTestCtx()
+		_, err := testCtx.GetHostedCluster()
+		Expect(err).NotTo(HaveOccurred())
+		var configured bool
+		expected, configured, err = registryOverridesInput(internal.GetEnvVarValue(registryOverridesInputEnv))
+		Expect(err).NotTo(HaveOccurred(), "registry overrides input")
+		if !configured {
+			Skip(registryOverridesInputEnv + " is unset or empty: the job configured no registry overrides")
+		}
+		// The HO image doesn't change during the run: read it once.
+		if hoImage == "" {
+			key := crclient.ObjectKey{Namespace: registryOverridesHONamespace, Name: registryOverridesHOName}
+			deployment := &appsv1.Deployment{}
+			Expect(testCtx.MgmtClient.Get(testCtx.Context, key, deployment)).To(Succeed(), "read HyperShift operator Deployment %s", key)
+			_, _, hoImage, err = registryOverridesOperatorState(deployment)
+			Expect(err).NotTo(HaveOccurred(), "HyperShift operator Deployment %s", key)
+		}
+	})
+
+	for _, workload := range workloads {
+		Context(workload.Name, func() {
+			It("should not run pods from an overridden source", func() {
+				testCtx := getTestCtx()
+				hostedCluster, err := testCtx.GetHostedCluster()
+				Expect(err).NotTo(HaveOccurred())
+				if internal.ShouldSkipWorkloadForPlatform(workload, hostedCluster) {
+					Skip(fmt.Sprintf("workload %s is platform-specific and doesn't match cluster platform", workload.Name))
+				}
+				testCtx.SkipIfWorkloadUnsupportedForVersion(workload)
+
+				pods := slices.DeleteFunc(getWorkloadPods(testCtx, workload), func(pod corev1.Pod) bool {
+					return pod.DeletionTimestamp != nil
+				})
+				if len(pods) == 0 {
+					Skip(fmt.Sprintf("no non-terminating pods found for workload %s", workload.Name))
+				}
+
+				done, reason, err := registryOverridesCheckPodImages(pods, expected, hoImage)
+				Expect(err).NotTo(HaveOccurred(), "check pods of workload %s", workload.Name)
+				Expect(done).To(BeTrue(), reason)
+			})
+		})
+	}
+}
+
 // RegisterControlPlaneWorkloadsTests registers all control plane workloads tests
 func DesiredStateHashAnnotationTest(getTestCtx internal.TestContextGetter) {
 	Context("Desired state hash annotation", func() {
@@ -1269,4 +1328,17 @@ var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:ControlPlaneWorkload
 	})
 
 	RegisterControlPlaneWorkloadsTests(func() *internal.TestContext { return testCtx })
+})
+
+var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:RegistryOverrides] Registry Overrides Control Plane Workloads", Label("registry-overrides", internal.InformingLabel), func() {
+	var (
+		testCtx *internal.TestContext
+	)
+
+	BeforeEach(func() {
+		testCtx = internal.GetTestContext()
+		Expect(testCtx).NotTo(BeNil(), "test context should be set up in BeforeSuite")
+	})
+
+	RegistryOverridesWorkloadsTest(func() *internal.TestContext { return testCtx })
 })
