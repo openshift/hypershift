@@ -31,6 +31,11 @@ const (
 	// AuditWebhookKubeconfigKey is the key name in the AuditWebhook secret that stores audit webhook kubeconfig
 	AuditWebhookKubeconfigKey          = "webhook-kubeconfig"
 	DisablePKIReconciliationAnnotation = "hypershift.openshift.io/disable-pki-reconciliation"
+	// PKIManagementTypeRecordAnnotation is an annotation the hypershift-operator writes on the HostedCluster
+	// the first time it observes spec.pki, recording the spec's managementType. It is never removed or
+	// overwritten by the operator. It keeps the adopted mode durable across feature gate toggles and API
+	// pruning of spec.pki, so an Unmanaged cluster cannot silently become Managed.
+	PKIManagementTypeRecordAnnotation = "hypershift.openshift.io/pki-management-type"
 	// SkipReleaseImageValidation skips any release validation that the HO version might dictate for any HC and skip min supported version check for NodePools.
 	SkipReleaseImageValidation                = "hypershift.openshift.io/skip-release-image-validation"
 	IdentityProviderOverridesAnnotationPrefix = "idpoverrides.hypershift.openshift.io/"
@@ -845,8 +850,11 @@ type HostedClusterSpec struct {
 	// hosted cluster administrator after seeding, and uses the openshift.io/
 	// prefix. The two planes hold independent policies.
 	//
-	// Nothing reads this field yet: no controller consumes it, so setting
-	// spec.pki has no effect. It establishes the API surface only.
+	// managementType is honored by the hypershift-operator and the control plane
+	// operator: setting managementType to Unmanaged disables HyperShift's PKI
+	// reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+	// annotation (either one is sufficient to disable it). managed.configuration
+	// is accepted by the API but is not yet consumed by any controller.
 	//
 	// +optional
 	// +openshift:enable:FeatureGate=ConfigurablePKI
