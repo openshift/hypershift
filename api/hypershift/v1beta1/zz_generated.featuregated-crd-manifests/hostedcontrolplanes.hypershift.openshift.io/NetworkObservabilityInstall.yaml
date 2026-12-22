@@ -3639,6 +3639,30 @@ spec:
                         required:
                         - name
                         type: object
+                      defaultIngressControllerPolicy:
+                        default: Deployed
+                        description: |-
+                          defaultIngressControllerPolicy controls whether HyperShift deploys the
+                          default catch-all IngressController in the hosted cluster.
+
+                          When Deployed (the default), HyperShift creates and reconciles the default
+                          catch-all IngressController. When None, HyperShift does not create a
+                          default IngressController; the Ingress capability must still be enabled
+                          for the guest ingress operator to run, and customers can create their own
+                          IngressControllers. None does not delete an existing default
+                          IngressController.
+
+                          The field is a creation-time decision for the platform that creates the
+                          HostedCluster: once the policy is Deployed (or unset), it cannot be
+                          changed to None anymore, because the existing default IngressController
+                          may already accept customer routes and its reconciliation (including the
+                          default certificate) must continue. It may only change from None to
+                          Deployed, which deploys the default IngressController if it does not
+                          exist yet.
+                        enum:
+                        - Deployed
+                        - None
+                        type: string
                       endpointPublishingStrategy:
                         description: |-
                           endpointPublishingStrategy is used to publish the default ingress controller endpoints.
@@ -7062,6 +7086,11 @@ spec:
                 || self.networking.networkType == ''Other'''
             - message: secretEncryption cannot be removed once configured
               rule: '!has(oldSelf.secretEncryption) || has(self.secretEncryption)'
+            - message: defaultIngressControllerPolicy cannot change to None once Deployed;
+                it may only change from None to Deployed
+              rule: self.?operatorConfiguration.?ingressOperator.?defaultIngressControllerPolicy.orValue('Deployed')
+                != 'None' || oldSelf.?operatorConfiguration.?ingressOperator.?defaultIngressControllerPolicy.orValue('Deployed')
+                == 'None'
           status:
             description: status is the status of the HostedControlPlane.
             properties:
