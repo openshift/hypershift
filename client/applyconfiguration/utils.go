@@ -22,12 +22,14 @@ import (
 	certificatesv1alpha1 "github.com/openshift/hypershift/api/certificates/v1alpha1"
 	v1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	v1 "github.com/openshift/hypershift/api/karpenter/v1"
+	pkiv1 "github.com/openshift/hypershift/api/openshift/pki/v1"
 	schedulingv1alpha1 "github.com/openshift/hypershift/api/scheduling/v1alpha1"
 	auditlogpersistencev1alpha1 "github.com/openshift/hypershift/client/applyconfiguration/auditlogpersistence/v1alpha1"
 	applyconfigurationcertificatesv1alpha1 "github.com/openshift/hypershift/client/applyconfiguration/certificates/v1alpha1"
 	hypershiftv1beta1 "github.com/openshift/hypershift/client/applyconfiguration/hypershift/v1beta1"
 	internal "github.com/openshift/hypershift/client/applyconfiguration/internal"
 	karpenterv1 "github.com/openshift/hypershift/client/applyconfiguration/karpenter/v1"
+	applyconfigurationpkiv1 "github.com/openshift/hypershift/client/applyconfiguration/pki/v1"
 	applyconfigurationschedulingv1alpha1 "github.com/openshift/hypershift/client/applyconfiguration/scheduling/v1alpha1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
@@ -545,6 +547,66 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &karpenterv1.SubnetApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("SubnetSelectorTerm"):
 		return &karpenterv1.SubnetSelectorTermApplyConfiguration{}
+
+		// Group=pki.hypershift.openshift.io, Version=v1
+	case pkiv1.SchemeGroupVersion.WithKind("CABundle"):
+		return &applyconfigurationpkiv1.CABundleApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleCertificateSource"):
+		return &applyconfigurationpkiv1.CABundleCertificateSourceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleCertificateThumbprint"):
+		return &applyconfigurationpkiv1.CABundleCertificateThumbprintApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleDefinition"):
+		return &applyconfigurationpkiv1.CABundleDefinitionApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleDefinitionReference"):
+		return &applyconfigurationpkiv1.CABundleDefinitionReferenceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleDefinitionSource"):
+		return &applyconfigurationpkiv1.CABundleDefinitionSourceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleDefinitionSpec"):
+		return &applyconfigurationpkiv1.CABundleDefinitionSpecApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleDefinitionStatus"):
+		return &applyconfigurationpkiv1.CABundleDefinitionStatusApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleReference"):
+		return &applyconfigurationpkiv1.CABundleReferenceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleSpec"):
+		return &applyconfigurationpkiv1.CABundleSpecApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("CABundleStatus"):
+		return &applyconfigurationpkiv1.CABundleStatusApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("ConfigMapReference"):
+		return &applyconfigurationpkiv1.ConfigMapReferenceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("IssuerThumbprint"):
+		return &applyconfigurationpkiv1.IssuerThumbprintApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("LeafCertificate"):
+		return &applyconfigurationpkiv1.LeafCertificateApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("LeafCertificateDefinition"):
+		return &applyconfigurationpkiv1.LeafCertificateDefinitionApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("LeafCertificateDefinitionReference"):
+		return &applyconfigurationpkiv1.LeafCertificateDefinitionReferenceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("LeafCertificateDefinitionSpec"):
+		return &applyconfigurationpkiv1.LeafCertificateDefinitionSpecApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("LeafCertificateDefinitionStatus"):
+		return &applyconfigurationpkiv1.LeafCertificateDefinitionStatusApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("LeafCertificateSpec"):
+		return &applyconfigurationpkiv1.LeafCertificateSpecApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("LeafCertificateStatus"):
+		return &applyconfigurationpkiv1.LeafCertificateStatusApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SecretReference"):
+		return &applyconfigurationpkiv1.SecretReferenceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SigningCertificate"):
+		return &applyconfigurationpkiv1.SigningCertificateApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SigningCertificateDefinition"):
+		return &applyconfigurationpkiv1.SigningCertificateDefinitionApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SigningCertificateDefinitionReference"):
+		return &applyconfigurationpkiv1.SigningCertificateDefinitionReferenceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SigningCertificateDefinitionSpec"):
+		return &applyconfigurationpkiv1.SigningCertificateDefinitionSpecApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SigningCertificateDefinitionStatus"):
+		return &applyconfigurationpkiv1.SigningCertificateDefinitionStatusApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SigningCertificateReference"):
+		return &applyconfigurationpkiv1.SigningCertificateReferenceApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SigningCertificateSpec"):
+		return &applyconfigurationpkiv1.SigningCertificateSpecApplyConfiguration{}
+	case pkiv1.SchemeGroupVersion.WithKind("SigningCertificateStatus"):
+		return &applyconfigurationpkiv1.SigningCertificateStatusApplyConfiguration{}
 
 		// Group=scheduling.hypershift.openshift.io, Version=v1alpha1
 	case schedulingv1alpha1.SchemeGroupVersion.WithKind("ClusterSizingConfiguration"):

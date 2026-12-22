@@ -25,6 +25,7 @@ import (
 	certificatesv1alpha1 "github.com/openshift/hypershift/client/clientset/clientset/typed/certificates/v1alpha1"
 	hypershiftv1beta1 "github.com/openshift/hypershift/client/clientset/clientset/typed/hypershift/v1beta1"
 	karpenterv1 "github.com/openshift/hypershift/client/clientset/clientset/typed/karpenter/v1"
+	pkiv1 "github.com/openshift/hypershift/client/clientset/clientset/typed/pki/v1"
 	schedulingv1alpha1 "github.com/openshift/hypershift/client/clientset/clientset/typed/scheduling/v1alpha1"
 	discovery "k8s.io/client-go/discovery"
 	rest "k8s.io/client-go/rest"
@@ -37,6 +38,7 @@ type Interface interface {
 	CertificatesV1alpha1() certificatesv1alpha1.CertificatesV1alpha1Interface
 	HypershiftV1beta1() hypershiftv1beta1.HypershiftV1beta1Interface
 	KarpenterV1() karpenterv1.KarpenterV1Interface
+	PkiV1() pkiv1.PkiV1Interface
 	SchedulingV1alpha1() schedulingv1alpha1.SchedulingV1alpha1Interface
 }
 
@@ -47,6 +49,7 @@ type Clientset struct {
 	certificatesV1alpha1        *certificatesv1alpha1.CertificatesV1alpha1Client
 	hypershiftV1beta1           *hypershiftv1beta1.HypershiftV1beta1Client
 	karpenterV1                 *karpenterv1.KarpenterV1Client
+	pkiV1                       *pkiv1.PkiV1Client
 	schedulingV1alpha1          *schedulingv1alpha1.SchedulingV1alpha1Client
 }
 
@@ -68,6 +71,11 @@ func (c *Clientset) HypershiftV1beta1() hypershiftv1beta1.HypershiftV1beta1Inter
 // KarpenterV1 retrieves the KarpenterV1Client
 func (c *Clientset) KarpenterV1() karpenterv1.KarpenterV1Interface {
 	return c.karpenterV1
+}
+
+// PkiV1 retrieves the PkiV1Client
+func (c *Clientset) PkiV1() pkiv1.PkiV1Interface {
+	return c.pkiV1
 }
 
 // SchedulingV1alpha1 retrieves the SchedulingV1alpha1Client
@@ -135,6 +143,10 @@ func NewForConfigAndClient(c *rest.Config, httpClient *http.Client) (*Clientset,
 	if err != nil {
 		return nil, err
 	}
+	cs.pkiV1, err = pkiv1.NewForConfigAndClient(&configShallowCopy, httpClient)
+	if err != nil {
+		return nil, err
+	}
 	cs.schedulingV1alpha1, err = schedulingv1alpha1.NewForConfigAndClient(&configShallowCopy, httpClient)
 	if err != nil {
 		return nil, err
@@ -164,6 +176,7 @@ func New(c rest.Interface) *Clientset {
 	cs.certificatesV1alpha1 = certificatesv1alpha1.New(c)
 	cs.hypershiftV1beta1 = hypershiftv1beta1.New(c)
 	cs.karpenterV1 = karpenterv1.New(c)
+	cs.pkiV1 = pkiv1.New(c)
 	cs.schedulingV1alpha1 = schedulingv1alpha1.New(c)
 
 	cs.DiscoveryClient = discovery.NewDiscoveryClient(c)

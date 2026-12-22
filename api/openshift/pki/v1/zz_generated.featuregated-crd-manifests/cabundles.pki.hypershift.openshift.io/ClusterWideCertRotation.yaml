@@ -1,0 +1,322 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    feature-gate.release.openshift.io/ClusterWideCertRotation: "true"
+  name: cabundles.pki.hypershift.openshift.io
+spec:
+  group: pki.hypershift.openshift.io
+  names:
+    kind: CABundle
+    listKind: CABundleList
+    plural: cabundles
+    singular: cabundle
+  scope: Namespaced
+  versions:
+  - name: v1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          CABundle represents a snapshot of signing certificate references resolved from a CABundleDefinition.
+          Its references identify concrete SigningCertificate objects, including those resolved transitively
+          through other CABundleDefinitions. It can also include user-defined CA certificates from ConfigMaps.
+
+          Compatibility level 1: Stable within a major release for a minimum of 12 months or 3 minor releases (whichever is longer).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              spec is the required observed configuration of the certificate authority bundle.
+              spec is immutable.
+            properties:
+              caBundleDefinition:
+                description: |-
+                  caBundleDefinition is the required reference to the CABundleDefinition
+                  that defines this ca bundle in the cluster.
+                properties:
+                  name:
+                    description: |-
+                      name is the metadata.name of the nested CABundleDefinition.
+                      Must be between 1 and 253 characters and a lowercase RFC 1123
+                      subdomain: alphanumeric characters, '-' or '.', starting and ending
+                      with an alphanumeric character.
+                      This field is required.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: name must be a lowercase RFC 1123 subdomain
+                      rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                required:
+                - name
+                type: object
+              certificateThumbprints:
+                description: |-
+                  certificateThumbprints is the set of thumbprints and, optionally,
+                  their source that are present within this CA bundle.
+                  When set, must have at least 1 entry and must not exceed 64 entries.
+                  certificateThumbprints is optional.
+                  When omitted, there are not certificates in the bundle.
+                items:
+                  properties:
+                    source:
+                      description: |-
+                        source is a reference to the canonical source of this certificate.
+                        source is optional.
+                        When omitted, we don't have a reference for where this thumbprint
+                        originated from.
+                      properties:
+                        caBundle:
+                          description: |-
+                            caBundle references a nested, aggregated CABundle whose contents are
+                            coalesced into this bundle.
+                            Required when type is "CABundle", and forbidden otherwise.
+                          properties:
+                            name:
+                              description: |-
+                                name is the metadata.name of the nested CABundle.
+                                Must be between 1 and 253 characters and a lowercase RFC 1123
+                                subdomain: alphanumeric characters, '-' or '.', starting and ending
+                                with an alphanumeric character.
+                                This field is required.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                              x-kubernetes-validations:
+                              - message: name must be a lowercase RFC 1123 subdomain
+                                rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                          required:
+                          - name
+                          type: object
+                        configMap:
+                          description: |-
+                            configMap references a raw ConfigMap holding unmanaged, user-supplied
+                            CA material that is coalesced into this bundle.
+                            Required when type is "ConfigMap", and forbidden otherwise.
+                          properties:
+                            name:
+                              description: |-
+                                name is the metadata.name of the upstream ConfigMap holding the
+                                user-supplied CA material (for example user-ca-bundle).
+                                Must be between 1 and 253 characters and a lowercase RFC 1123
+                                subdomain: alphanumeric characters, '-' or '.', starting and ending
+                                with an alphanumeric character.
+                                This field is required.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                              x-kubernetes-validations:
+                              - message: name must be a lowercase RFC 1123 subdomain
+                                rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                            namespace:
+                              description: |-
+                                namespace is the metadata.namespace of the upstream ConfigMap.
+                                When set, must be between 1 and 63 characters and a lowercase RFC 1123
+                                label: lowercase alphanumeric characters or '-', starting with an
+                                alphabetic character and ending with an alphanumeric character.
+                                This field is required.
+                              maxLength: 63
+                              minLength: 1
+                              type: string
+                              x-kubernetes-validations:
+                              - message: namespace must be a lowercase RFC 1123 label
+                                rule: self.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')
+                          required:
+                          - name
+                          - namespace
+                          type: object
+                        signingCertificate:
+                          description: |-
+                            signingCertificate references the upstream SigningCertificate whose
+                            live certificate is coalesced into this bundle.
+                            Required when type is "SigningCertificate", and forbidden otherwise.
+                          properties:
+                            name:
+                              description: |-
+                                name is the metadata.name of the upstream SigningCertificate.
+                                Must be between 1 and 253 characters and a lowercase RFC 1123
+                                subdomain: alphanumeric characters, '-' or '.', starting and ending
+                                with an alphanumeric character.
+                                This field is required.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                              x-kubernetes-validations:
+                              - message: name must be a lowercase RFC 1123 subdomain
+                                rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+                          required:
+                          - name
+                          type: object
+                        type:
+                          description: |-
+                            type selects which upstream source kind this entry declares, and with
+                            it which member of this union must carry the reference.
+                            Valid values are "SigningCertificate", "CABundle" and "ConfigMap".
+                            When set to "SigningCertificate", the snapshot of the
+                            SigningCertificate named by the signingCertificate member is included
+                            into the bundle.
+                            When set to "CABundle", the contents of the nested CABundle named by
+                            the caBundle member are coalesced into the bundle, enabling aggregator
+                            chains.
+                            When set to "ConfigMap", the unmanaged, user-supplied CA material in
+                            the raw ConfigMap named by the configMap member (for example
+                            user-ca-bundle) is coalesced into the bundle.
+                            This field is required.
+                          enum:
+                          - SigningCertificate
+                          - CABundle
+                          - ConfigMap
+                          type: string
+                      required:
+                      - type
+                      type: object
+                      x-kubernetes-validations:
+                      - message: signingCertificate is required when type is SigningCertificate,
+                          and forbidden otherwise
+                        rule: 'has(self.type) && self.type == ''SigningCertificate''
+                          ? has(self.signingCertificate) : !has(self.signingCertificate)'
+                      - message: caBundle is required when type is CABundle, and forbidden
+                          otherwise
+                        rule: 'has(self.type) && self.type == ''CABundle'' ? has(self.caBundle)
+                          : !has(self.caBundle)'
+                      - message: configMap is required when type is ConfigMap, and
+                          forbidden otherwise
+                        rule: 'has(self.type) && self.type == ''ConfigMap'' ? has(self.configMap)
+                          : !has(self.configMap)'
+                    thumbprint:
+                      description: |-
+                        thumbprint is the lowercase hexadecimal SHA-256 digest of the DER-encoded certificate.
+                        Must be exactly 64 characters drawn from 0-9 and a-f.
+                        thumbprint is required.
+                      maxLength: 64
+                      minLength: 64
+                      type: string
+                      x-kubernetes-validations:
+                      - message: 'must be a lowercase hexadecimal SHA-256 digest:
+                          exactly 64 characters drawn from 0-9 and a-f'
+                        rule: self.matches('^[0-9a-f]{64}$')
+                  required:
+                  - thumbprint
+                  type: object
+                maxItems: 64
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: atomic
+              thumbprint:
+                description: |-
+                  thumbprint is the canonical lowercase hexadecimal SHA-256 digest of
+                  the bundle: the individual lowercase hexadecimal SHA-256 DER
+                  certificate thumbprints are deduplicated, sorted lexicographically,
+                  joined with "\n", and hashed again. This makes the digest insensitive
+                  to certificate order and duplicates within the bundle.
+                  Must be exactly 64 characters drawn from 0-9 and a-f.
+                  When omitted, the CABundle has no thumbprint (i.e no contents).
+                maxLength: 64
+                minLength: 64
+                type: string
+                x-kubernetes-validations:
+                - message: 'must be a lowercase hexadecimal SHA-256 digest: exactly
+                    64 characters drawn from 0-9 and a-f'
+                  rule: self.matches('^[0-9a-f]{64}$')
+            required:
+            - caBundleDefinition
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+          status:
+            description: |-
+              status is the observed state of the certificate authority bundle.
+              It is optional and, when omitted, no state has been observed yet.
+            minProperties: 0
+            properties:
+              conditions:
+                description: |-
+                  conditions describe the current state of the certificate authority bundle.
+                  It is optional and, when omitted, no conditions have been reported.
+                  Each condition type may appear at most once.
+                  When specified, must set at least 1 condition and must not exceed 8 conditions.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                maxItems: 8
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
