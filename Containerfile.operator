@@ -1,4 +1,4 @@
-FROM registry.access.redhat.com/ubi9/go-toolset:1.27 AS builder
+FROM registry.access.redhat.com/ubi9/go-toolset:1.27@sha256:e4d929b06a0eb3388e3cd3ffa031f405e3c42426e1b04d3641dae07b89abd195 AS builder
 ARG COMMIT_HASH
 ARG RELEASE_IMAGE_REFERENCE=quay.io/redhat-user-workloads/crt-redhat-acm-tenant/hypershift-operator/hypershift-operator-main
 # Seconds since the Unix epoch. Deliberately not named SOURCE_DATE_EPOCH, which
@@ -30,7 +30,7 @@ RUN COMMIT="${COMMIT_HASH:-$(git rev-parse HEAD)}" \
          release-manifests/image-references.template.yaml \
          > /tmp/release-manifests/image-references
 
-FROM registry.redhat.io/ubi9/ubi-minimal-pqc:latest
+FROM registry.redhat.io/ubi9/ubi-minimal-pqc:latest@sha256:2194774637ee0b10c63bfaa9810e3b069edf9db6cf9030229e2ba999fec23c4c
 COPY --from=builder /hypershift/bin/hypershift \
   /hypershift/bin/hypershift-operator \
   /hypershift/bin/karpenter-operator \

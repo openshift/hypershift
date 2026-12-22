@@ -1,4 +1,4 @@
-FROM registry.access.redhat.com/ubi10/ubi:10.0-1753787353
+FROM registry.access.redhat.com/ubi10/ubi:10.0-1753787353@sha256:ceba546c5876f319e9dfa9beb4dd5ada6f33bd0f017bbaa4cb3974d626442a08
 
 RUN dnf install -y haproxy-3.0.5-7.el10_3.1 socat-1.7.4.4-9.el10 \
   && dnf clean all
