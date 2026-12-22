@@ -7717,7 +7717,7 @@ func TestServiceAccountSigningKeyBytes(t *testing.T) {
 			expectedPublicKeyType:  "PUBLIC KEY",
 		},
 		{
-			name:         "When the private key is a PKCS#8 Ed25519 key, it should return an error",			secretExists: true,
+			name: "When the private key is a PKCS#8 Ed25519 key, it should return an error", secretExists: true,
 			secretData: func() map[string][]byte {
 				_, key, err := ed25519.GenerateKey(rand.Reader)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -7742,6 +7742,33 @@ func TestServiceAccountSigningKeyBytes(t *testing.T) {
 				}
 			}(),
 			expectedError: "unsupported ECDSA curve P-224",
+		},
+		{
+			name:         "When the private key is a 1024-bit RSA key, it should return an error",
+			secretExists: true,
+			secretData: func() map[string][]byte {
+				key, err := rsa.GenerateKey(rand.Reader, 1024)
+				g.Expect(err).NotTo(HaveOccurred())
+				return map[string][]byte{
+					hyperv1.ServiceAccountSigningKeySecretKey: pem.EncodeToMemory(&pem.Block{
+						Type:  "RSA PRIVATE KEY",
+						Bytes: x509.MarshalPKCS1PrivateKey(key),
+					}),
+				}
+			}(),
+			expectedError: "unsupported RSA key size 1024 bits",
+		},
+		{
+			name:         "When the old public key cannot be parsed, it should return an error",
+			secretExists: true,
+			secretData: func() map[string][]byte {
+				privateKeyPEM, _ := generateTestKeyPair()
+				return map[string][]byte{
+					hyperv1.ServiceAccountSigningKeySecretKey:   privateKeyPEM,
+					hyperv1.ServiceAccountOldPublicKeySecretKey: []byte("not a pem public key"),
+				}
+			}(),
+			expectedError: "does not contain any valid RSA or ECDSA public keys",
 		},
 	}
 

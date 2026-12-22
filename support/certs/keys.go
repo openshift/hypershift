@@ -341,6 +341,67 @@ func PemToPrivateKey(data []byte) (crypto.Signer, error) {
 	}
 }
 
+// PemToPublicKeys parses PKIX-encoded RSA or ECDSA public keys from a PEM
+// file. It mirrors the leniency of client-go's keyutil.ParsePublicKeysPEM,
+// which kube-apiserver uses to load service account verification keys:
+// non-key PEM blocks are tolerated and the input must contain at least one
+// valid key.
+func PemToPublicKeys(data []byte) ([]crypto.PublicKey, error) {
+	var keys []crypto.PublicKey
+	for {
+		block, rest := pem.Decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+		pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			// Tolerate non-key PEM blocks, like keyutil does.
+			continue
+		}
+		switch pub.(type) {
+		case *rsa.PublicKey, *ecdsa.PublicKey:
+			keys = append(keys, pub)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("data does not contain any valid RSA or ECDSA public keys")
+	}
+	return keys, nil
+}
+
+// ValidateServiceAccountSigningKey returns an error unless key can be used as
+// a kube-apiserver service account signing key: RSA keys of at least 2048
+// bits and ECDSA keys on P-256, P-384 or P-521. The supported key types and
+// curves must stay in sync with the JWS algorithms support/oidc derives from
+// the key type (RS256, ES256, ES384, ES512) and with what kube-apiserver can
+// sign service account tokens with.
+func ValidateServiceAccountSigningKey(key crypto.Signer) error {
+	if isNilSigner(key) {
+		return errors.New("service account signing key is nil")
+	}
+	switch k := key.(type) {
+	case *rsa.PrivateKey:
+		bits := 0
+		if k.N != nil {
+			bits = k.N.BitLen()
+		}
+		if bits < keySize {
+			return fmt.Errorf("unsupported RSA key size %d bits for service account signing key: must be at least %d bits", bits, keySize)
+		}
+		return nil
+	case *ecdsa.PrivateKey:
+		switch k.Curve {
+		case elliptic.P256(), elliptic.P384(), elliptic.P521():
+			return nil
+		default:
+			return fmt.Errorf("unsupported ECDSA curve %s for service account signing key: supported curves are P-256, P-384 and P-521", k.Curve.Params().Name)
+		}
+	default:
+		return fmt.Errorf("unsupported service account signing key type %T: only RSA and ECDSA keys are supported", key)
+	}
+}
+
 func publicKeysEqual(a, b crypto.PublicKey) bool {
 	if a == nil || b == nil {
 		return false

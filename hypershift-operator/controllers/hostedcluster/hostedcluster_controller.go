@@ -15,10 +15,7 @@ package hostedcluster
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -6337,19 +6334,12 @@ func (r *HostedClusterReconciler) serviceAccountSigningKeyBytes(ctx context.Cont
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot decode private key in secret %s: %w", signingKeySecret.Name, err)
 	}
-	// kube-apiserver can only sign service account tokens with RSA or ECDSA P-256/P-384/P-521
-	// keys, and the OIDC documents can only advertise those algorithms. Reject anything else
+	// kube-apiserver can only sign service account tokens with RSA keys of at
+	// least 2048 bits and ECDSA keys on P-256/P-384/P-521, and the OIDC
+	// documents can only advertise those algorithms. Reject anything else
 	// here so an unusable key never reaches the control plane.
-	switch key := signer.(type) {
-	case *rsa.PrivateKey:
-	case *ecdsa.PrivateKey:
-		switch key.Curve {
-		case elliptic.P256(), elliptic.P384(), elliptic.P521():
-		default:
-			return nil, nil, fmt.Errorf("unsupported ECDSA curve %s for service account signing key in secret %s: supported curves are P-256, P-384 and P-521", key.Curve.Params().Name, signingKeySecret.Name)
-		}
-	default:
-		return nil, nil, fmt.Errorf("unsupported service account signing key type %T in secret %s: only RSA and ECDSA keys are supported", signer, signingKeySecret.Name)
+	if err := certs.ValidateServiceAccountSigningKey(signer); err != nil {
+		return nil, nil, fmt.Errorf("invalid service account signing key in secret %s: %w", signingKeySecret.Name, err)
 	}
 	publicKeyPEMBytes, err := certs.PublicKeyToPem(signer.Public())
 	if err != nil {
@@ -6361,6 +6351,12 @@ func (r *HostedClusterReconciler) serviceAccountSigningKeyBytes(ctx context.Cont
 	// which enables key rotation by allowing tokens signed with the old key to still validate.
 	combinedPublicKeys := publicKeyPEMBytes
 	if oldPublicKeyPEMBytes, hasOldPublicKey := signingKeySecret.Data[hyperv1.ServiceAccountOldPublicKeySecretKey]; hasOldPublicKey {
+		// Fail fast on an old public key kube-apiserver cannot parse, so a
+		// rotation mistake surfaces in the HostedCluster conditions instead
+		// of silently skipping verification of tokens signed with the old key.
+		if _, err := certs.PemToPublicKeys(oldPublicKeyPEMBytes); err != nil {
+			return nil, nil, fmt.Errorf("invalid %s in secret %s: %w", hyperv1.ServiceAccountOldPublicKeySecretKey, signingKeySecret.Name, err)
+		}
 		combinedPublicKeys = append(combinedPublicKeys, oldPublicKeyPEMBytes...)
 	}
 

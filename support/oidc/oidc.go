@@ -28,6 +28,11 @@ type KeyResponse struct {
 
 type OIDCDocumentGeneratorFunc func(params OIDCGeneratorParams) (io.ReadSeeker, error)
 
+// algorithmFromPublicKey maps a public key to the JWS algorithm kube-apiserver
+// uses to sign service account tokens with the matching private key: RSA ->
+// RS256, ECDSA P-256/P-384/P-521 -> ES256/ES384/ES512. The supported key
+// types and curves must stay in sync with
+// certs.ValidateServiceAccountSigningKey.
 func algorithmFromPublicKey(pub crypto.PublicKey) (jose.SignatureAlgorithm, error) {
 	switch pk := pub.(type) {
 	case *rsa.PublicKey:
@@ -48,29 +53,28 @@ func algorithmFromPublicKey(pub crypto.PublicKey) (jose.SignatureAlgorithm, erro
 	}
 }
 
-func parsePublicKeyAndAlgorithm(pemBytes []byte) (crypto.PublicKey, jose.SignatureAlgorithm, error) {
+func parsePublicKeyAndAlgorithm(pemBytes []byte) (*pem.Block, crypto.PublicKey, jose.SignatureAlgorithm, error) {
 	block, _ := pem.Decode(pemBytes)
 	if block == nil {
-		return nil, "", fmt.Errorf("failed to decode PEM block containing public key")
+		return nil, nil, "", fmt.Errorf("failed to decode PEM block containing public key")
 	}
 	pubKey, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to parse public key: %w", err)
+		return nil, nil, "", fmt.Errorf("failed to parse public key: %w", err)
 	}
 	alg, err := algorithmFromPublicKey(pubKey)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	return pubKey, alg, nil
+	return block, pubKey, alg, nil
 }
 
 func GenerateJWKSDocument(params OIDCGeneratorParams) (io.ReadSeeker, error) {
-	pubKey, alg, err := parsePublicKeyAndAlgorithm(params.PubKey)
+	block, pubKey, alg, err := parsePublicKeyAndAlgorithm(params.PubKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to determine signing algorithm: %w", err)
 	}
 
-	block, _ := pem.Decode(params.PubKey)
 	hasher := crypto.SHA256.New()
 	hasher.Write(block.Bytes)
 	hash := hasher.Sum(nil)
@@ -112,7 +116,7 @@ const (
 func GenerateConfigurationDocument(params OIDCGeneratorParams) (io.ReadSeeker, error) {
 	alg := "RS256"
 	if len(params.PubKey) > 0 {
-		_, detectedAlg, err := parsePublicKeyAndAlgorithm(params.PubKey)
+		_, _, detectedAlg, err := parsePublicKeyAndAlgorithm(params.PubKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to determine signing algorithm: %w", err)
 		}

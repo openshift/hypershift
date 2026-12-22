@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"strings"
 	"testing"
 	"time"
 
@@ -390,6 +391,164 @@ func TestPemToPrivateKey(t *testing.T) {
 			}
 			if !tc.wantEqual(parsed) {
 				t.Errorf("PemToPrivateKey() returned unexpected key %T", parsed)
+			}
+		})
+	}
+}
+
+func TestValidateServiceAccountSigningKey(t *testing.T) {
+	t.Parallel()
+
+	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA-2048 key: %v", err)
+	}
+	rsa1024, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate RSA-1024 key: %v", err)
+	}
+	ecP256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ECDSA P-256 key: %v", err)
+	}
+	ecP224, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ECDSA P-224 key: %v", err)
+	}
+	_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate Ed25519 key: %v", err)
+	}
+
+	testCases := []struct {
+		name        string
+		key         crypto.Signer
+		wantErrSub  string
+		wantNoError bool
+	}{
+		{
+			name:        "When the key is an RSA-2048 key, it should be accepted",
+			key:         rsa2048,
+			wantNoError: true,
+		},
+		{
+			name:       "When the key is a 1024-bit RSA key, it should be rejected",
+			key:        rsa1024,
+			wantErrSub: "unsupported RSA key size 1024 bits",
+		},
+		{
+			name:        "When the key is an ECDSA P-256 key, it should be accepted",
+			key:         ecP256,
+			wantNoError: true,
+		},
+		{
+			name:       "When the key is an ECDSA P-224 key, it should be rejected",
+			key:        ecP224,
+			wantErrSub: "unsupported ECDSA curve P-224",
+		},
+		{
+			name:       "When the key is an Ed25519 key, it should be rejected",
+			key:        ed25519Key,
+			wantErrSub: "unsupported service account signing key type ed25519.PrivateKey",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := certs.ValidateServiceAccountSigningKey(tc.key)
+			if tc.wantNoError {
+				if err != nil {
+					t.Fatalf("ValidateServiceAccountSigningKey() unexpected error = %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("ValidateServiceAccountSigningKey() expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Errorf("ValidateServiceAccountSigningKey() error = %q, want it to contain %q", err.Error(), tc.wantErrSub)
+			}
+		})
+	}
+}
+
+func TestPemToPublicKeys(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	rsaPubPEM, err := certs.PublicKeyToPem(&rsaKey.PublicKey)
+	if err != nil {
+		t.Fatalf("encode RSA public key: %v", err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ECDSA key: %v", err)
+	}
+	ecPubPEM, err := certs.PublicKeyToPem(&ecKey.PublicKey)
+	if err != nil {
+		t.Fatalf("encode ECDSA public key: %v", err)
+	}
+
+	testCases := []struct {
+		name     string
+		pemData  []byte
+		wantKeys int
+		wantErr  bool
+	}{
+		{
+			name:     "When PEM contains an RSA public key, it should return one key",
+			pemData:  rsaPubPEM,
+			wantKeys: 1,
+		},
+		{
+			name:     "When PEM contains RSA and ECDSA public keys, it should return both keys",
+			pemData:  append(append([]byte{}, rsaPubPEM...), ecPubPEM...),
+			wantKeys: 2,
+		},
+		{
+			name: "When PEM contains non-key blocks, it should tolerate them and return the keys",
+			pemData: append(
+				pem.EncodeToMemory(&pem.Block{
+					Type:  "EC PARAMETERS",
+					Bytes: []byte{0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07},
+				}),
+				rsaPubPEM...,
+			),
+			wantKeys: 1,
+		},
+		{
+			name:    "When PEM contains no parseable public key, it should return an error",
+			pemData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not-a-certificate")}),
+			wantErr: true,
+		},
+		{
+			name:    "When input is not valid PEM, it should return an error",
+			pemData: []byte("not a pem"),
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			keys, err := certs.PemToPublicKeys(tc.pemData)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("PemToPublicKeys() expected error, got %d keys", len(keys))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PemToPublicKeys() unexpected error = %v", err)
+			}
+			if len(keys) != tc.wantKeys {
+				t.Errorf("PemToPublicKeys() returned %d keys, want %d", len(keys), tc.wantKeys)
 			}
 		})
 	}
