@@ -15,7 +15,10 @@ package hostedcluster
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -6334,7 +6337,21 @@ func (r *HostedClusterReconciler) serviceAccountSigningKeyBytes(ctx context.Cont
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot decode private key in secret %s: %w", signingKeySecret.Name, err)
 	}
-	publicKeyPEMBytes, err := certs.PublicKeyToPem(&privateKey.PublicKey)
+	// kube-apiserver can only sign service account tokens with RSA or ECDSA P-256/P-384/P-521
+	// keys, and the OIDC documents can only advertise those algorithms. Reject anything else
+	// here so an unusable key never reaches the control plane.
+	switch key := privateKey.(type) {
+	case *rsa.PrivateKey:
+	case *ecdsa.PrivateKey:
+		switch key.Curve {
+		case elliptic.P256(), elliptic.P384(), elliptic.P521():
+		default:
+			return nil, nil, fmt.Errorf("unsupported ECDSA curve %s for service account signing key in secret %s: supported curves are P-256, P-384 and P-521", key.Curve.Params().Name, signingKeySecret.Name)
+		}
+	default:
+		return nil, nil, fmt.Errorf("unsupported service account signing key type %T in secret %s: only RSA and ECDSA keys are supported", privateKey, signingKeySecret.Name)
+	}
+	publicKeyPEMBytes, err := certs.PublicKeyToPem(privateKey.Public())
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot serialize public key from private key %s: %w", signingKeySecret.Name, err)
 	}

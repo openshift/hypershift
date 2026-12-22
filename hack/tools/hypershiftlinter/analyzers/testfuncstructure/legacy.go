@@ -864,7 +864,6 @@ var legacyExceptions = sets.Set[string]{
 	"support/capabilities/management_cluster_capabilities_test.go|TestDetectManagementCapabilities":                                                 {},
 	"support/capabilities/management_cluster_capabilities_test.go|TestDetectNativeSidecarCapability":                                                {},
 	"support/catalogs/images_test.go|TestImageExistsFnGuestCluster":                                                                                 {},
-	"support/certs/tls_test.go|TestCertChainingAttributesPresent":                                                                                   {},
 	"support/certs/tls_test.go|TestReconcileSignedCertIdempotentWithDualStackIPs":                                                                   {},
 	"support/certs/tls_test.go|TestReconcileSignedCertWithCustomCAKeys":                                                                             {},
 	"support/certs/tls_test.go|TestValidateKeyPairConsidersAllFields":                                                                               {},
