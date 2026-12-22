@@ -28,8 +28,6 @@ import (
 	e2eutil "github.com/openshift/hypershift/test/e2e/util"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
 
-	corev1 "k8s.io/api/core/v1"
-
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -73,25 +71,7 @@ func ensureNodeCountMatchesNodePoolReplicas(
 			continue
 		}
 
-		nodeList := &corev1.NodeList{}
-		Expect(hostedClusterClient.List(ctx, nodeList, crclient.MatchingLabels{
-			hyperv1.NodePoolLabel: nodePool.Name,
-		})).To(Succeed(), "failed to list Nodes for NodePool %s/%s", nodePool.Namespace, nodePool.Name)
-
-		Expect(nodeList.Items).To(HaveLen(int(*nodePool.Spec.Replicas)),
-			"expected %d Nodes for NodePool %s/%s, got %d",
-			*nodePool.Spec.Replicas, nodePool.Namespace, nodePool.Name, len(nodeList.Items))
-
-		for _, node := range nodeList.Items {
-			ready := false
-			for _, condition := range node.Status.Conditions {
-				if condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue {
-					ready = true
-					break
-				}
-			}
-			Expect(ready).To(BeTrue(), "Node %s for NodePool %s/%s is not Ready", node.Name, nodePool.Namespace, nodePool.Name)
-		}
+		expectReadyNodesForPool(Default, ctx, hostedClusterClient, &nodePool, *nodePool.Spec.Replicas)
 	}
 	Expect(foundNodePool).To(BeTrue(), "expected at least one NodePool for HostedCluster %s/%s", hostedCluster.Namespace, hostedCluster.Name)
 }

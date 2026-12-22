@@ -131,6 +131,8 @@ func bindCoreOptions(opts *RawCreateOptions, flags *pflag.FlagSet) {
 	flags.StringVar(&opts.ExternalDNSDomain, "external-dns-domain", opts.ExternalDNSDomain, "Sets hostname to opinionated values in the specified domain for services with publishing type LoadBalancer or Route.")
 	flags.StringVar(&opts.NetworkType, "network-type", opts.NetworkType, "Enum specifying the cluster SDN provider. Supports either Calico, OVNKubernetes, OpenShiftSDN or Other.")
 	flags.StringVar(&opts.ReleaseImage, "release-image", opts.ReleaseImage, "The OCP release image for the cluster")
+	flags.StringVar(&opts.ControlPlaneReleaseImage, "control-plane-release-image", opts.ControlPlaneReleaseImage, "Use this OpenShift release for the hosted control plane at creation (defaults to --release-image)")
+	_ = flags.MarkHidden("control-plane-release-image")
 	flags.StringVar(&opts.PullSecretFile, "pull-secret", opts.PullSecretFile, "File path to a pull secret.")
 	flags.StringVar(&opts.ControlPlaneAvailabilityPolicy, "control-plane-availability-policy", opts.ControlPlaneAvailabilityPolicy, "Availability policy for hosted cluster components. Supported options: SingleReplica, HighlyAvailable")
 	flags.BoolVar(&opts.Render, "render", opts.Render, "Render output as YAML to stdout instead of applying. Note: secrets are not rendered by default, additionally use the --render-sensitive flag to render secrets")
@@ -215,6 +217,7 @@ type RawCreateOptions struct {
 	NodeVolumeDetachTimeout          time.Duration
 	PullSecretFile                   string
 	ReleaseImage                     string
+	ControlPlaneReleaseImage         string
 	ReleaseStream                    string
 	Render                           bool
 	RenderInto                       string
@@ -389,6 +392,9 @@ func prototypeResources(ctx context.Context, opts *CreateOptions) (*resources, e
 		},
 	}
 
+	if opts.ControlPlaneReleaseImage != "" {
+		prototype.Cluster.Spec.ControlPlaneRelease = &hyperv1.Release{Image: opts.ControlPlaneReleaseImage}
+	}
 	applyClusterCapabilities(prototype.Cluster, opts)
 	if err := applyEtcdConfig(prototype.Cluster, opts); err != nil {
 		return nil, err
