@@ -183,6 +183,36 @@ This page does not provide a generic procedure to change the placement of an exi
 
 For an existing hosted cluster, use the read-only checks in [Step 4](#step-4-verify-the-placement) and [If etcd does not become ready](#if-etcd-does-not-become-ready) to record the current state. Then stop and follow the documented [Etcd Recovery](../../disaster-recovery/etcd-recovery.md) and [Disaster Recovery](../../disaster-recovery/index.md) guidance, or the migration and recovery procedure documented for your deployment, rather than improvising one.
 
+If the hosted cluster is new and its first etcd claim is still `Pending`, see [New hosted cluster with no ready etcd member](#new-hosted-cluster-with-no-ready-etcd-member) instead.
+
+### New hosted cluster with no ready etcd member
+
+A new hosted cluster whose first etcd claim has never bound has never had a ready etcd member, and it has no etcd data or snapshot to restore. Restoring is not the next step, because the documented procedures do not apply to this state and do not address initial provisioning:
+
+- [Single Node Recovery](../../disaster-recovery/etcd-recovery.md#single-node-recovery) and automatic recovery replace one failed member of an etcd cluster whose other members are healthy, so that quorum is kept.
+- [Recovery from Quorum Loss](../../disaster-recovery/etcd-recovery.md#recovery-from-quorum-loss) restores a snapshot into an existing highly available hosted cluster. It requires accessible volumes for all three members.
+- The restore procedures in [Disaster Recovery](../../disaster-recovery/index.md) start from a backup that was taken earlier.
+- None of these procedures provisions the first volume, or changes the placement and topology constraints that determine where it is provisioned.
+
+The warnings in [Resolution](#resolution) still apply: do not improvise an in-place placement change or migration. Instead, escalate with evidence from the read-only checks on this page:
+
+1. Collect the following:
+    - The output of `kubectl describe pvc` for the pending claim and `kubectl describe pod` for its etcd pod, including their events.
+    - The etcd StorageClass, from `kubectl get storageclass <storage-class-name> -o yaml`.
+    - The node zone labels from [Step 1](#step-1-add-a-zonal-node-pool), and the etcd pod placement and node labels from [Step 4](#step-4-verify-the-placement).
+    - The `EtcdAvailable` condition message of the HostedCluster:
+
+        ```sh
+        kubectl get hostedcluster <hosted-cluster-name> -n <hosted-cluster-namespace> \
+          -o jsonpath='{.status.conditions[?(@.type=="EtcdAvailable")].message}{"\n"}'
+        ```
+
+    - The versions involved: the management cluster Kubernetes version (`kubectl version`), the HyperShift Operator image, in the default `hypershift` namespace (`kubectl get deployment operator -n hypershift -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'`), and the hosted cluster release image (`spec.release.image`).
+2. Before you share the evidence publicly, redact credentials, tokens, kubeconfigs, pull secrets, certificates, and sensitive identifiers such as Azure subscription and tenant IDs, resource IDs, resource group names, host names, and IP addresses.
+3. Decide where to escalate:
+    - Consider an Azure support request only if the collected evidence points to AKS or the Azure Disk CSI driver, and the issue is covered by your Azure support plan and the AKS support policies. A bare or empty zone label alone does not show an AKS or driver fault: as described in [Cause](#cause), it is expected on nodes that are not deployed into availability zones. The [AKS repository README](https://github.com/Azure/AKS#readme) describes the official Azure support channels and links the AKS support policies. Describe only the AKS or Azure Disk behavior.
+    - Running upstream HyperShift on AKS does not by itself qualify for product support. As described in [Versioning Support](../../../reference/versioning-support.md#production-use-cases), production support requires a downstream product that bundles a supported build of the HyperShift Operator. If you installed HyperShift through such a product, follow that product's support terms.
+
 ## Notes
 
 - `AzureNodePoolPlatform.availabilityZone` is optional because some Azure regions do not support availability zones. Non-zonal configurations are valid, but they are incompatible with zone-aware StorageClasses.
