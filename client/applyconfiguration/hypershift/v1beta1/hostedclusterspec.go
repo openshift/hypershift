@@ -52,6 +52,7 @@ type HostedClusterSpecApplyConfiguration struct {
 	ImageContentSources              []ImageContentSourceApplyConfiguration               `json:"imageContentSources,omitempty"`
 	AdditionalTrustBundle            *corev1.LocalObjectReference                         `json:"additionalTrustBundle,omitempty"`
 	SecretEncryption                 *SecretEncryptionSpecApplyConfiguration              `json:"secretEncryption,omitempty"`
+	PKI                              *PKIManagementSpecApplyConfiguration                 `json:"pki,omitempty"`
 	FIPS                             *bool                                                `json:"fips,omitempty"`
 	PausedUntil                      *string                                              `json:"pausedUntil,omitempty"`
 	OLMCatalogPlacement              *hypershiftv1beta1.OLMCatalogPlacement               `json:"olmCatalogPlacement,omitempty"`
@@ -283,6 +284,14 @@ func (b *HostedClusterSpecApplyConfiguration) WithAdditionalTrustBundle(value co
 // If called multiple times, the SecretEncryption field is set to the value of the last call.
 func (b *HostedClusterSpecApplyConfiguration) WithSecretEncryption(value *SecretEncryptionSpecApplyConfiguration) *HostedClusterSpecApplyConfiguration {
 	b.SecretEncryption = value
+	return b
+}
+
+// WithPKI sets the PKI field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PKI field is set to the value of the last call.
+func (b *HostedClusterSpecApplyConfiguration) WithPKI(value *PKIManagementSpecApplyConfiguration) *HostedClusterSpecApplyConfiguration {
+	b.PKI = value
 	return b
 }
 
