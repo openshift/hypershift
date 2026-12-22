@@ -150,6 +150,15 @@ func (s *Server) HandleIgnition(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// HandleHealthz is the liveness/readiness probe endpoint. It returns 200 once the server process is
+// up and serving; the deployment's probes target it on the serving port.
+func (s *Server) HandleHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write([]byte("ok")); err != nil {
+		log.Printf("failed to write healthz response: %s", err)
+	}
+}
+
 // lookup resolves (owner, rolloutGeneration) with an authoritative API read, so a payload is servable
 // the instant the generator's Put returns, an in-place refresh is served immediately, and a deleted
 // generation is never served.

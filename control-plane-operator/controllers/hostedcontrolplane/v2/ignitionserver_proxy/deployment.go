@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/proxy"
 
@@ -14,6 +15,26 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 )
+
+// adaptDeploymentWithHostedClusterWatch adapts the HyperShift Operator's proxy instance for the
+// re-architected ignition system. It stamps the Deployment with the owning HostedCluster annotation,
+// connecting it to the HO's managed-resource watch: the HO's mapper enqueues the owning HostedCluster
+// from this annotation, so readiness and rollout events re-reconcile the components and keep the
+// ControlPlaneComponent status fresh. The HO stamps the annotation on the HostedControlPlane at
+// creation; a missing annotation is a no-op. The legacy, CPO-reconciled instance keeps plain
+// adaptDeployment: it serves the kube-apiserver, the HO has nothing to watch there, and Deployment
+// metadata carries no pod-template hash, so scoping the stamp leaves the legacy fleet untouched.
+func adaptDeploymentWithHostedClusterWatch(cpContext component.WorkloadContext, deployment *appsv1.Deployment) error {
+	if hc, ok := cpContext.HCP.Annotations[k8sutil.HostedClusterAnnotation]; ok && hc != "" {
+		annotations := deployment.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[k8sutil.HostedClusterAnnotation] = hc
+		deployment.SetAnnotations(annotations)
+	}
+	return adaptDeployment(cpContext, deployment)
+}
 
 func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Deployment) error {
 	podspec.UpdateContainer("haproxy", deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
