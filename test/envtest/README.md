@@ -6,6 +6,12 @@ This directory contains YAML-driven integration tests that validate HyperShift C
 Tests run against multiple Kubernetes and OCP API server versions to catch compatibility issues
 across releases.
 
+The directory also hosts a few Go Ginkgo specs that need a real API server but no cluster, such as
+`webhookcerts_watch_test.go`, which runs the webhookcerts controller in a manager to verify that its
+CRD watch repairs a drifted conversion webhook caBundle. These specs use the API server that
+`BeforeSuite` in `suite_test.go` starts once per `go test` run, so they add no API server start of
+their own and run once for every Kubernetes version the envtest targets run against (see Running).
+
 ## Directory layout
 
 ```
@@ -59,9 +65,13 @@ make test-envtest-kube
 
 # Run against a single version
 make test-envtest-ocp ENVTEST_OCP_K8S_VERSIONS="1.34.1"
-
-# These tests also run as part of `make test`
 ```
+
+All Go files in this directory use the `envtest` build tag, so `make test` (`go test ./...` without the
+tag) does not run them. In CI they run in the GitHub Actions workflows `envtest-kube.yaml` and
+`envtest-ocp.yaml`, with one `make test-envtest-kube` or `make test-envtest-ocp` job per version.
+The jobs run for pull requests that change files matching the path filter in
+`envtest-kube-reusable.yaml` and `envtest-ocp-reusable.yaml`, which includes `test/envtest/`.
 
 ### Parallel execution
 
