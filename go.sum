@@ -583,8 +583,8 @@ github.com/opencontainers/image-spec v1.1.1 h1:y0fUlFfIZhPF1W537XOLg0/fcx6zcHCJw
 github.com/opencontainers/image-spec v1.1.1/go.mod h1:qpqAh3Dmcf36wStyyWU+kCeDgrGnAve2nCC8+7h8Q0M=
 github.com/opencontainers/selinux v1.13.0 h1:Zza88GWezyT7RLql12URvoxsbLfjFx988+LGaWfbL84=
 github.com/opencontainers/selinux v1.13.0/go.mod h1:XxWTed+A/s5NNq4GmYScVy+9jzXhGBVEOAyucdRUY8s=
-github.com/openshift/api v0.0.0-20261209011803-933acd433154 h1:aSor96jjWo83/Mmsx6XI0N9j/qgxktPcLt5AAq412dU=
-github.com/openshift/api v0.0.0-20261209011803-933acd433154/go.mod h1:2oI3aXQFDjjl7l4xA9ZPSkB+l+lyfWLg7P2sWg9yEvM=
+github.com/openshift/api v0.0.0-20261215204011-22fdc63c3a3e h1:KvO1O/2tkiDuU+vKSQcXCUZa/CzeFZxyCN3obEHuzyw=
+github.com/openshift/api v0.0.0-20261215204011-22fdc63c3a3e/go.mod h1:2oI3aXQFDjjl7l4xA9ZPSkB+l+lyfWLg7P2sWg9yEvM=
 github.com/openshift/aws-karpenter-provider-aws v0.0.0-20261112094635-8b75b8bea437 h1:7O/z1p8yAdU2Xx2kCbgYSW1IxDa1GNlrDPV5pOdKIwo=
 github.com/openshift/aws-karpenter-provider-aws v0.0.0-20261112094635-8b75b8bea437/go.mod h1:AbDFSUn2ORmIbK9NhQr3xyB0SnspgcoE9zFldDNcPhw=
 github.com/openshift/client-go v0.0.0-20261117110410-e591d492769c h1:cShcr5vTrCMiB7sTOexItcfFn5w2QO31SKYIjdUIgJk=
