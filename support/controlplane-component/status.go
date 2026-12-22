@@ -7,6 +7,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	assets "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
+	supportpki "github.com/openshift/hypershift/support/pki"
 	"github.com/openshift/hypershift/support/podspec"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -229,8 +230,7 @@ func (c *controlPlaneWorkload[T]) reconcileComponentStatus(cpContext ControlPlan
 	}
 
 	if c.serviceAccountKubeConfigOpts != nil {
-		_, disablePKIReconciliationAnnotation := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]
-		if !disablePKIReconciliationAnnotation {
+		if !supportpki.IsControlPlanePKIUnmanaged(cpContext.HCP.Annotations, cpContext.HCP.Spec.PKI) {
 			component.Status.Resources = append(component.Status.Resources, hyperv1.ComponentResource{
 				Kind:  "Secret",
 				Group: corev1.GroupName,
