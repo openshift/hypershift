@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -28,6 +29,21 @@ const (
 	controlPlaneOperatorComponentName = "control-plane-operator"
 	capiProviderComponentName         = "capi-provider"
 )
+
+// LastVerifiedProviderVersionAnnotation records the version of an applied CAPI provider
+// Deployment observed ready with nonzero replicas. It is on the CPC, not the pod template.
+const LastVerifiedProviderVersionAnnotation = "hypershift.openshift.io/last-verified-provider-version"
+
+// HasVerifiedProviderVersion reports whether the provider writer verified status.version.
+// Older writers retain unknown annotations but replace RolloutComplete without its
+// observedGeneration. Do not revive an old witness after a rollback to such a writer.
+func HasVerifiedProviderVersion(cpc *hyperv1.ControlPlaneComponent) bool {
+	if cpc.Status.Version == "" || cpc.Annotations[LastVerifiedProviderVersionAnnotation] != cpc.Status.Version {
+		return false
+	}
+	rollout := meta.FindStatusCondition(cpc.Status.Conditions, string(hyperv1.ControlPlaneComponentRolloutComplete))
+	return rollout != nil && cpc.Generation > 0 && rollout.ObservedGeneration == cpc.Generation
+}
 
 // isEtcdComponent returns true for the default etcd component and any etcd shard
 // component (e.g. "etcd-events"). It avoids matching unrelated components whose
@@ -187,7 +203,7 @@ func (c *controlPlaneWorkload[T]) checkPreconditions(cpContext ControlPlaneConte
 	return unmet, nil
 }
 
-func (c *controlPlaneWorkload[T]) reconcileComponentStatus(cpContext ControlPlaneContext, component *hyperv1.ControlPlaneComponent, unmetPreconditions []hyperv1.ConditionType, unavailableDependencies []string, reconcilationError error) error {
+func (c *controlPlaneWorkload[T]) reconcileComponentStatus(cpContext ControlPlaneContext, component *hyperv1.ControlPlaneComponent, appliedRevision *workloadRevision, unmetPreconditions []hyperv1.ConditionType, unavailableDependencies []string, reconcilationError error) error {
 	workloadContrext := cpContext.workloadContext()
 	component.Status.Resources = []hyperv1.ComponentResource{}
 	if err := assets.ForEachManifest(c.AssetDirName(), func(manifestName string) error {
@@ -229,10 +245,29 @@ func (c *controlPlaneWorkload[T]) reconcileComponentStatus(cpContext ControlPlan
 		diagReason, diagMessage = podspec.DiagnoseWorkloadPodFailure(cpContext, cpContext.Client, workloadObject)
 	}
 	c.setAvailableCondition(cpContext, &component.Status.Conditions, diagReason, diagMessage)
-	rolloutStatus := c.setRolloutCompleteCondition(cpContext, &component.Status.Conditions, unmetPreconditions, unavailableDependencies, reconcilationError, diagReason, diagMessage)
+	wasVerified := c.name == capiProviderComponentName && HasVerifiedProviderVersion(component)
+	rolloutStatus := c.setRolloutCompleteCondition(cpContext, &component.Status.Conditions, appliedRevision, unmetPreconditions, unavailableDependencies, reconcilationError, diagReason, diagMessage)
 	if rolloutStatus == metav1.ConditionTrue {
 		// set the version only if the rollout is complete
 		component.Status.Version = cpContext.ReleaseImageProvider.Version()
+	}
+
+	if c.name == capiProviderComponentName {
+		switch {
+		case rolloutStatus == metav1.ConditionTrue && appliedRevision != nil && cpContext.RolloutReader != nil:
+			if component.Annotations == nil {
+				component.Annotations = map[string]string{}
+			}
+			component.Annotations[LastVerifiedProviderVersionAnnotation] = component.Status.Version
+		case !wasVerified || rolloutStatus == metav1.ConditionTrue:
+			delete(component.Annotations, LastVerifiedProviderVersionAnnotation)
+		}
+		// Only report the observed CPC generation beside a verified version. An
+		// annotation alone must not vouch for an unverified legacy status.
+		if component.Annotations[LastVerifiedProviderVersionAnnotation] != "" {
+			rollout := meta.FindStatusCondition(component.Status.Conditions, string(hyperv1.ControlPlaneComponentRolloutComplete))
+			rollout.ObservedGeneration = component.Generation
+		}
 	}
 
 	component.Status.ObservedGeneration = cpContext.HCP.Generation
@@ -265,7 +300,21 @@ func (c *controlPlaneWorkload[T]) setAvailableCondition(cpContext ControlPlaneCo
 	})
 }
 
-func (c *controlPlaneWorkload[T]) setRolloutCompleteCondition(cpContext ControlPlaneContext, conditions *[]metav1.Condition, unmetPreconditions []hyperv1.ConditionType, unavailableDependencies []string, reconcilationError error, diagReason, diagMessage string) metav1.ConditionStatus {
+// workloadRevision identifies the object accepted by apply, independently of informer lag.
+type workloadRevision struct {
+	uid             types.UID
+	generation      int64
+	resourceVersion string
+}
+
+func (r workloadRevision) matches(obj client.Object) bool {
+	if r.uid != "" {
+		return obj.GetUID() == r.uid && obj.GetGeneration() == r.generation
+	}
+	return r.resourceVersion != "" && obj.GetResourceVersion() == r.resourceVersion
+}
+
+func (c *controlPlaneWorkload[T]) setRolloutCompleteCondition(cpContext ControlPlaneContext, conditions *[]metav1.Condition, appliedRevision *workloadRevision, unmetPreconditions []hyperv1.ConditionType, unavailableDependencies []string, reconcilationError error, diagReason, diagMessage string) metav1.ConditionStatus {
 	if len(unmetPreconditions) > 0 {
 		preconditionNames := make([]string, 0, len(unmetPreconditions))
 		for _, precondition := range unmetPreconditions {
@@ -300,13 +349,31 @@ func (c *controlPlaneWorkload[T]) setRolloutCompleteCondition(cpContext ControlP
 		return metav1.ConditionFalse
 	}
 
+	// Even a no-op apply can match an obsolete revision in the informer. Compare
+	// the matched/applied revision with live provider status before publishing it.
+	reader := cpContext.RolloutReader
+	if reader == nil {
+		reader = cpContext.Client
+	}
 	workloadObject := c.workloadProvider.NewObject()
-	if err := cpContext.Client.Get(cpContext, client.ObjectKey{Namespace: cpContext.HCP.Namespace, Name: c.name}, workloadObject); err != nil {
+	if err := reader.Get(cpContext, client.ObjectKey{Namespace: cpContext.HCP.Namespace, Name: c.name}, workloadObject); err != nil {
 		meta.SetStatusCondition(conditions, metav1.Condition{
 			Type:    string(hyperv1.ControlPlaneComponentRolloutComplete),
 			Status:  metav1.ConditionFalse,
 			Reason:  string(apierrors.ReasonForError(err)),
 			Message: err.Error(),
+		})
+		return metav1.ConditionFalse
+	}
+
+	// NodePools use the provider's completed version to enable provider-specific fields.
+	// A cached Ready Deployment may still be serving the previous revision.
+	if appliedRevision != nil && !appliedRevision.matches(workloadObject) {
+		meta.SetStatusCondition(conditions, metav1.Condition{
+			Type:    string(hyperv1.ControlPlaneComponentRolloutComplete),
+			Status:  metav1.ConditionFalse,
+			Reason:  "WaitingForRolloutComplete",
+			Message: fmt.Sprintf("Waiting to observe the applied %s Deployment revision", c.name),
 		})
 		return metav1.ConditionFalse
 	}

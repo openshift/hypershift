@@ -23,6 +23,7 @@ import (
 	npconstants "github.com/openshift/hypershift/pkg/nodepool"
 	"github.com/openshift/hypershift/support/awsapi"
 	"github.com/openshift/hypershift/support/capabilities"
+	controlplanecomponent "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/imageregistry"
 	"github.com/openshift/hypershift/support/images"
 	"github.com/openshift/hypershift/support/k8sutil"
@@ -40,6 +41,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -58,6 +60,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -113,6 +116,8 @@ const (
 
 type NodePoolReconciler struct {
 	client.Client
+	// apiReader bypasses informer lag when proving which provider releases can act on a template edit.
+	apiReader       client.Reader
 	recorder        record.EventRecorder
 	ReleaseProvider releaseinfo.Provider
 	upsert.CreateOrUpdateProvider
@@ -147,6 +152,7 @@ var capiRelatedNodePoolManagedResourcesToWatch = []client.Object{
 }
 
 func (r *NodePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&hyperv1.NodePool{}, builder.WithPredicates(reconcilerpolicy.PredicatesForHostedClusterAnnotationScoping(mgr.GetClient()))).
 		// We want to reconcile when the HostedCluster IgnitionEndpoint is available.
@@ -162,6 +168,9 @@ func (r *NodePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.enqueueNodePoolsForCloudConfig), builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
 			return obj.GetName() == "azure-cloud-config" || obj.GetName() == "openstack-cloud-config"
 		}))).
+		// We want to reconcile when the CAPI provider finishes rolling out a new version so fields
+		// gated on a minimum CAPI provider version are applied promptly.
+		Watches(&hyperv1.ControlPlaneComponent{}, handler.EnqueueRequestsFromMapFunc(r.enqueueNodePoolsForCloudConfig), builder.WithPredicates(capiProviderRolloutChangedPredicate(mgr.GetClient()))).
 		WithOptions(controller.Options{
 			RateLimiter:             workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](1*time.Second, 1*time.Minute),
 			MaxConcurrentReconciles: 10,
@@ -354,6 +363,17 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		}
 	}
 
+	// Compute AWS networkInterfaceType control plane version gating once per reconcile so
+	// ValidPlatformConfig and AWSMachineTemplate rendering always see the same result.
+	var awsNICCheck *awsNetworkInterfaceTypeCheck
+	if nodePool.Spec.Platform.Type == hyperv1.AWSPlatform {
+		check := r.resolveAWSNetworkInterfaceTypeCheck(ctx, nodePool, hcluster)
+		awsNICCheck = &check
+		if check.waitingForProvider {
+			recordStallRequeue(time.Minute)
+		}
+	}
+
 	// Loop over all conditions.
 	// Order matter as conditions might choose to short circuit returning ctrl.Result or error.
 	signalConditions := []func(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error){
@@ -381,7 +401,9 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 			recordStallRequeue(requeueAfter)
 			return res, err
 		},
-		r.validPlatformConfigCondition,
+		func(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
+			return r.validPlatformConfigCondition(ctx, nodePool, hcluster, awsNICCheck)
+		},
 		// TODO(alberto): consider moving here:
 		// NodePoolUpdatingPlatformMachineTemplateConditionType,
 		// NodePoolAutorepairEnabledConditionType.
@@ -489,6 +511,12 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		log.Info("Reconciliation paused", "pausedUntil", *nodePool.Spec.PausedUntil)
 		return ctrl.Result{RequeueAfter: duration}, nil
 	}
+	if awsNICCheck != nil {
+		// On a transient version lookup failure, preserve the existing template value and
+		// continue token/CAPI reconciliation instead of aborting the whole loop; the lookup
+		// error is already reported on ValidPlatformConfig and returned at the end to retry.
+		capi.awsNICCheck = *awsNICCheck
+	}
 
 	// 2. - Reconcile towards expected state of the world.
 
@@ -553,6 +581,10 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 			retryAfter = stallRequeueAfter
 		}
 		return ctrl.Result{RequeueAfter: retryAfter}, nil
+	}
+
+	if awsNICCheck != nil && awsNICCheck.lookupErr != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to check minimum HostedCluster version for AWS NodePool fields: %w", awsNICCheck.lookupErr)
 	}
 
 	return ctrl.Result{RequeueAfter: stallRequeueAfter}, nil
@@ -1224,6 +1256,39 @@ func (r *NodePoolReconciler) enqueueNodePoolsForConfig(ctx context.Context, obj 
 	}
 
 	return result
+}
+
+// capiProviderRolloutChangedPredicate matches provider rollouts only for clusters in this operator's scope.
+func capiProviderRolloutChangedPredicate(reader client.Reader) predicate.Predicate {
+	isCAPIProvider := func(obj client.Object) bool {
+		return obj != nil && obj.GetName() == "capi-provider"
+	}
+	rolloutChanged := predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return isCAPIProvider(e.Object)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return isCAPIProvider(e.Object)
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return isCAPIProvider(e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !isCAPIProvider(e.ObjectNew) {
+				return false
+			}
+			oldCPC, okOld := e.ObjectOld.(*hyperv1.ControlPlaneComponent)
+			newCPC, okNew := e.ObjectNew.(*hyperv1.ControlPlaneComponent)
+			if !okOld || !okNew {
+				return false
+			}
+			return oldCPC.Status.Version != newCPC.Status.Version ||
+				controlplanecomponent.HasVerifiedProviderVersion(oldCPC) != controlplanecomponent.HasVerifiedProviderVersion(newCPC) ||
+				meta.IsStatusConditionTrue(oldCPC.Status.Conditions, string(hyperv1.ControlPlaneComponentRolloutComplete)) !=
+					meta.IsStatusConditionTrue(newCPC.Status.Conditions, string(hyperv1.ControlPlaneComponentRolloutComplete))
+		},
+	}
+	return predicate.And(rolloutChanged, reconcilerpolicy.PredicatesForHostedClusterAnnotationScoping(reader))
 }
 
 func (r *NodePoolReconciler) enqueueNodePoolsForCloudConfig(ctx context.Context, obj client.Object) []reconcile.Request {

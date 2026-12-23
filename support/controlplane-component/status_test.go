@@ -24,6 +24,27 @@ const (
 	testVersion = "4.18.0"
 )
 
+func TestWorkloadRevision_Matches(t *testing.T) {
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{UID: "provider", Generation: 2, ResourceVersion: "42"}}
+	for _, tc := range []struct {
+		name     string
+		revision workloadRevision
+		want     bool
+	}{
+		{name: "When status advances for the applied generation, it should match", revision: workloadRevision{uid: "provider", generation: 2, resourceVersion: "41"}, want: true},
+		{name: "When a recreated Deployment has the same generation, it should reject the different UID", revision: workloadRevision{uid: "recreated", generation: 2}},
+		{name: "When a later generation has already rolled out, it should not confirm an earlier apply", revision: workloadRevision{uid: "provider", generation: 1}},
+		{name: "When a no-op matches the observed resourceVersion, it should match", revision: workloadRevision{resourceVersion: "42"}, want: true},
+		{name: "When the observed object differs from the no-op snapshot, it should wait", revision: workloadRevision{resourceVersion: "41"}},
+		{name: "When apply supplies no revision, it should not confirm rollout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(tc.revision.matches(deployment)).To(Equal(tc.want))
+		})
+	}
+}
+
 func TestReconcileComponentStatus(t *testing.T) {
 	g := NewGomegaWithT(t)
 
@@ -351,7 +372,7 @@ func TestReconcileComponentStatus(t *testing.T) {
 			}
 
 			// Run reconcileComponentStatus
-			err := workload.reconcileComponentStatus(cpContext, componentStatus, tc.unmetPreconditions, tc.unavailableDependencies, tc.reconciliationError)
+			err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, tc.unmetPreconditions, tc.unavailableDependencies, tc.reconciliationError)
 			g.Expect(err).NotTo(HaveOccurred())
 
 			// Check conditions
@@ -472,7 +493,7 @@ func TestReconcileComponentStatus(t *testing.T) {
 			},
 		}
 
-		err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, nil, nil)
+		err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, nil, nil, nil)
 		g.Expect(err).NotTo(HaveOccurred())
 
 		rollout := meta.FindStatusCondition(componentStatus.Status.Conditions, string(hyperv1.ControlPlaneComponentRolloutComplete))
@@ -594,7 +615,7 @@ func TestReconcileComponentStatus(t *testing.T) {
 			},
 		}
 
-		err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, nil, nil)
+		err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, nil, nil, nil)
 		g.Expect(err).NotTo(HaveOccurred())
 
 		avail := meta.FindStatusCondition(componentStatus.Status.Conditions, string(hyperv1.ControlPlaneComponentAvailable))

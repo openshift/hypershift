@@ -8,6 +8,8 @@ import (
 	"github.com/openshift/hypershift/cmd/nodepool/core"
 	"github.com/openshift/hypershift/cmd/util"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/spf13/cobra"
@@ -23,6 +25,7 @@ type AWSPlatformCreateOptions struct {
 	RootVolumeIOPS          int64
 	RootVolumeSize          int64
 	RootVolumeEncryptionKey string
+	NetworkInterfaceType    string
 }
 
 type RawAWSPlatformCreateOptions struct {
@@ -68,6 +71,12 @@ func (o *RawAWSPlatformCreateOptions) Validate(_ context.Context, _ *core.Create
 		return nil, fmt.Errorf("root volume size must be at least 8 GB, got %d", o.RootVolumeSize)
 	}
 
+	if o.NetworkInterfaceType != "" &&
+		o.NetworkInterfaceType != string(hyperv1.AWSNetworkInterfaceTypeENA) &&
+		o.NetworkInterfaceType != string(hyperv1.AWSNetworkInterfaceTypeEFA) {
+		return nil, fmt.Errorf("invalid network interface type %q, must be %q or %q", o.NetworkInterfaceType, hyperv1.AWSNetworkInterfaceTypeENA, hyperv1.AWSNetworkInterfaceTypeEFA)
+	}
+
 	return &ValidatedAWSPlatformCreateOptions{
 		validatedAWSPlatformCreateOptions: &validatedAWSPlatformCreateOptions{
 			RawAWSPlatformCreateOptions: o,
@@ -94,6 +103,7 @@ func BindDeveloperOptions(opts *RawAWSPlatformCreateOptions, flags *pflag.FlagSe
 	flags.Int64Var(&opts.RootVolumeIOPS, "root-volume-iops", opts.RootVolumeIOPS, "The iops of the root volume for machines in the NodePool")
 	flags.Int64Var(&opts.RootVolumeSize, "root-volume-size", opts.RootVolumeSize, "The size of the root volume (min: 8) for machines in the NodePool")
 	flags.StringVar(&opts.RootVolumeEncryptionKey, "root-volume-kms-key", opts.RootVolumeEncryptionKey, "The KMS key ID or ARN to use for root volume encryption for machines in the NodePool")
+	flags.StringVar(&opts.NetworkInterfaceType, "network-interface-type", opts.NetworkInterfaceType, "The AWS network interface type for machines in the NodePool (ENA or EFA). Requires the AWSEFA feature gate (TechPreviewNoUpgrade).")
 }
 
 func NewCreateCommand(coreOpts *core.CreateNodePoolOptions, clientProviders ...*util.ClientProvider) *cobra.Command {
@@ -167,6 +177,7 @@ func (o *CompletedAWSPlatformCreateOptions) UpdateNodePool(ctx context.Context, 
 			IOPS:          o.RootVolumeIOPS,
 			EncryptionKey: o.RootVolumeEncryptionKey,
 		},
+		NetworkInterfaceType: hyperv1.AWSNetworkInterfaceType(o.NetworkInterfaceType),
 	}
 	if len(o.SecurityGroupID) > 0 {
 		nodePool.Spec.Platform.AWS.SecurityGroups = []hyperv1.AWSResourceReference{
@@ -178,4 +189,14 @@ func (o *CompletedAWSPlatformCreateOptions) UpdateNodePool(ctx context.Context, 
 
 func (o *CompletedAWSPlatformCreateOptions) Type() hyperv1.PlatformType {
 	return hyperv1.AWSPlatform
+}
+
+// CreateOptions requests strict field validation when --network-interface-type is set. The field
+// exists only in the TechPreviewNoUpgrade NodePool CRD, so without strict validation an API server
+// with the Default CRD would drop it silently and the NodePool would be created without EFA.
+func (o *CompletedAWSPlatformCreateOptions) CreateOptions() []crclient.CreateOption {
+	if o.NetworkInterfaceType == "" {
+		return nil
+	}
+	return []crclient.CreateOption{crclient.FieldValidation(metav1.FieldValidationStrict)}
 }

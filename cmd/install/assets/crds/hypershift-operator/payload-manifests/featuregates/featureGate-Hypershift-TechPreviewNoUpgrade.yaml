@@ -81,6 +81,9 @@
                     },
                     {
                         "name": "ClusterWideCertRotation"
+                    },
+                    {
+                        "name": "AWSEFA"
                     }
                 ],
                 "version": ""
