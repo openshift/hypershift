@@ -186,37 +186,44 @@ func TestAdaptHAProxyConfig(t *testing.T) {
 		expectedMinTLSVer    string
 		expectedCiphers      string
 		expectCiphersPresent bool
+		// expectedCipherSuites is the TLS 1.3 "ciphersuites" value; empty means
+		// ciphersuites must not be set.
+		expectedCipherSuites string
 	}{
 		{
 			name:                 "When TLS profile is nil, it should default to Intermediate with TLSv1.2",
 			expectedMinTLSVer:    "TLSv1.2",
 			expectedCiphers:      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305",
 			expectCiphersPresent: true,
+			expectedCipherSuites: "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
 		},
 		{
-			name: "When using Modern profile, it should set TLS 1.3 with no ciphers",
+			name: "When using Modern profile, it should set TLS 1.3 with only the profile's TLS 1.3 ciphersuites",
 			tlsProfile: &configv1.TLSSecurityProfile{
 				Type: configv1.TLSProfileModernType,
 			},
-			expectedMinTLSVer: "TLSv1.3",
+			expectedMinTLSVer:    "TLSv1.3",
+			expectedCipherSuites: "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
 		},
 		{
-			name: "When using Intermediate profile, it should set TLS 1.2 with intermediate ciphers",
+			name: "When using Intermediate profile, it should set TLS 1.2 with intermediate ciphers and TLS 1.3 ciphersuites",
 			tlsProfile: &configv1.TLSSecurityProfile{
 				Type: configv1.TLSProfileIntermediateType,
 			},
 			expectedMinTLSVer:    "TLSv1.2",
 			expectedCiphers:      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305",
 			expectCiphersPresent: true,
+			expectedCipherSuites: "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
 		},
 		{
-			name: "When using Old profile, it should set TLS 1.0 with old ciphers",
+			name: "When using Old profile, it should set TLS 1.0 with old ciphers and TLS 1.3 ciphersuites",
 			tlsProfile: &configv1.TLSSecurityProfile{
 				Type: configv1.TLSProfileOldType,
 			},
 			expectedMinTLSVer:    "TLSv1.0",
 			expectedCiphers:      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA256:AES128-SHA:AES256-SHA:DES-CBC3-SHA",
 			expectCiphersPresent: true,
+			expectedCipherSuites: "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
 		},
 		{
 			name: "When using Custom profile, it should set custom TLS version and ciphers",
@@ -237,7 +244,7 @@ func TestAdaptHAProxyConfig(t *testing.T) {
 			expectCiphersPresent: true,
 		},
 		{
-			name: "When Custom profile contains TLS 1.3 ciphers, it should filter them out",
+			name: "When Custom profile contains TLS 1.3 ciphers, it should move them to ciphersuites",
 			tlsProfile: &configv1.TLSSecurityProfile{
 				Type: configv1.TLSProfileCustomType,
 				Custom: &configv1.CustomTLSProfile{
@@ -255,9 +262,10 @@ func TestAdaptHAProxyConfig(t *testing.T) {
 			expectedMinTLSVer:    "TLSv1.2",
 			expectedCiphers:      "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384",
 			expectCiphersPresent: true,
+			expectedCipherSuites: "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256",
 		},
 		{
-			name: "When Custom profile contains only TLS 1.3 ciphers, it should result in no cipher config",
+			name: "When Custom profile contains only TLS 1.3 ciphers, it should set only ciphersuites",
 			tlsProfile: &configv1.TLSSecurityProfile{
 				Type: configv1.TLSProfileCustomType,
 				Custom: &configv1.CustomTLSProfile{
@@ -271,7 +279,26 @@ func TestAdaptHAProxyConfig(t *testing.T) {
 					},
 				},
 			},
-			expectedMinTLSVer: "TLSv1.3",
+			expectedMinTLSVer:    "TLSv1.3",
+			expectedCipherSuites: "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
+		},
+		{
+			name: "When Custom profile contains unsupported TLS 1.3 ciphersuites, it should drop them",
+			tlsProfile: &configv1.TLSSecurityProfile{
+				Type: configv1.TLSProfileCustomType,
+				Custom: &configv1.CustomTLSProfile{
+					TLSProfileSpec: configv1.TLSProfileSpec{
+						MinTLSVersion: configv1.VersionTLS13,
+						Ciphers: []string{
+							"TLS_AES_128_CCM_SHA256",
+							"TLS_AES_256_GCM_SHA384",
+							"TLS_UNKNOWN_SUITE",
+						},
+					},
+				},
+			},
+			expectedMinTLSVer:    "TLSv1.3",
+			expectedCipherSuites: "TLS_AES_256_GCM_SHA384",
 		},
 		{
 			name: "When Custom profile contains unknown ciphers, it should filter them out",
@@ -369,6 +396,15 @@ func TestAdaptHAProxyConfig(t *testing.T) {
 				g.Expect(totalCiphersCount).To(Equal(2), "ciphers should only appear exactly twice total")
 			} else {
 				g.Expect(config).ToNot(ContainSubstring("ciphers "))
+			}
+
+			if tc.expectedCipherSuites != "" {
+				cipherSuitesCount := strings.Count(config, "ciphersuites "+tc.expectedCipherSuites+" ")
+				g.Expect(cipherSuitesCount).To(Equal(2), "ciphersuites should appear twice (bind and server)")
+				totalCipherSuitesCount := strings.Count(config, "ciphersuites ")
+				g.Expect(totalCipherSuitesCount).To(Equal(2), "ciphersuites should only appear exactly twice total")
+			} else {
+				g.Expect(config).ToNot(ContainSubstring("ciphersuites "))
 			}
 		})
 	}

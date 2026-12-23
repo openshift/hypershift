@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: fd24d9fbef9b935468b6a0212d45ea7048075f1c767afc4ab6e02b5a866429fd
+    hypershift.openshift.io/desired-state-hash: 3f120a5331a6e36dfe3c55462854e61ef42509b2b25d5291315f3b360023f87b
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: ignition-server-proxy
@@ -30,7 +30,7 @@ spec:
     metadata:
       annotations:
         cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: tmp-dir
-        component.hypershift.openshift.io/config-hash: ea88d9fc
+        component.hypershift.openshift.io/config-hash: 0d4fd708
         hypershift.openshift.io/release-image: quay.io/openshift-release-dev/ocp-release:4.16.10-x86_64
       labels:
         app: ignition-server-proxy
