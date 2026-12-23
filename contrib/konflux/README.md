@@ -160,3 +160,70 @@ For future releases created with the CPO ProjectDevelopmentStreamTemplate, one
 would simply list the desired release:
 
     ❯ oc get release --sort-by=.metadata.creationTimestamp -l "appstudio.openshift.io/application=control-plane-operator-4-20"
+
+## Pull request pipeline provenance
+
+Most pull-request pipelines in `.tekton/` have a paired
+`*-pull-request-from-main.yaml` variant. The pair avoids forcing ordinary PRs to
+rebase whenever the shared build pipeline changes:
+
+- `*-pull-request-from-main.yaml` matches PRs that touch the component's own
+  paths (for example `control-plane-operator/***` and `support/***`) but do
+  **not** change the shared build pipeline
+  (`.tekton/pipelines/common-operator-build.yaml`) or the paired
+  `*-pull-request.yaml` wrapper. Its `pipelineRef` is a git resolver pinned to
+  `revision: main`, so the common pipeline is resolved from `main`.
+- `*-pull-request.yaml` matches PRs that **do** change the shared build pipeline
+  or the paired wrapper. Its CEL checks those two `.tekton/` paths only, not the
+  component's source paths, so a PR that changes only the shared pipeline
+  triggers the variant for every component. It pairs the
+  `pipelinesascode.tekton.dev/pipeline` annotation with a plain
+  `pipelineRef: {name: hypershift-common-operator-build}`: Pipelines as Code
+  fetches the annotated file from the PR head and uses it for the by-name
+  `pipelineRef`, so pipeline changes can be tested before merge. Copying the
+  annotation while keeping a git-resolver `pipelineRef` (the `-from-main` shape)
+  silently resolves from `main`.
+
+The two MCE 5.1 pull-request pipelines,
+`hypershift-cli-mce-51-pull-request.yaml` and
+`hypershift-release-mce-51-pull-request.yaml`, have no `-from-main` pair: their
+`pipelineRef` already resolves an external catalog
+(`stolostron/konflux-build-catalog` at `main`), so there is no in-repo common
+pipeline for a PR to override. The flip side is that a HyperShift PR cannot test
+a change to that pipeline at all; it has to land in the catalog repository
+first. These two also match `release-5.1` in addition to `main`, unlike the
+paired wrappers, which are `main`-only.
+
+The `-from-main` variant pins only the **referenced common pipeline** to
+`main`. The PipelineRun wrapper itself — its
+`appstudio.openshift.io/application` and
+`appstudio.openshift.io/component` labels, CEL expression, and parameters — is
+still read from the PR head. Pipelines as Code's `pipelinerun_provenance` is a
+Repository-level setting; the HyperShift Repository CR
+(`hypershift-manual-merge`) lives on the Konflux cluster rather than in this
+repo and leaves it at the default `source`:
+
+    ❯ oc get repository -n crt-redhat-acm-tenant hypershift-manual-merge \
+        -o jsonpath='{.spec.settings.pipelinerun_provenance}'
+
+Practical consequences:
+
+- Changing a wrapper label (for example, moving a component to a different
+  application) only affects PRs whose heads contain the new wrapper. PRs opened
+  before the change keep the old label: their Konflux runs and Snapshots stay
+  attributed to the previous application, so IntegrationTestScenarios attached
+  to the new application will not run for them. The PipelineRun name, and
+  therefore its GitHub check, is unchanged. Pushing a new commit that includes
+  the updated wrapper (a rebase or merge from `main` counts) re-reads it and
+  moves subsequent runs to the new application.
+- Setting `pipelinerun_provenance: default_branch` on the Repository CR would
+  read the whole `.tekton/` directory from `main`, including the
+  `on-cel-expression` annotations. PRs that change `.tekton/` could no longer
+  test their own pipeline definitions, and a PR adding a new pipeline would not
+  trigger it until the change merged. The paired `-from-main` approach is
+  deliberate.
+
+`make verify-tekton-pipeline-pairs` (part of `make verify-ci`) checks that each
+pair stays identical apart from the pipeline annotation, CEL guards, name, and
+`pipelineRef`. To see which variants a given PR will trigger, see
+[Konflux CI tools](../../docs/content/contribute/konflux-scripts.md).
