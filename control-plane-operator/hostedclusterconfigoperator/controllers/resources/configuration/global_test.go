@@ -53,7 +53,7 @@ func configurationHCP(options ...configurationOption) *hyperv1.HostedControlPlan
 func withGlobalConfiguration(hcp *hyperv1.HostedControlPlane) {
 	if err := json.Unmarshal([]byte(`{
 		"infraID":"tenant-infra","platform":{"type":"None"},
-		"dns":{"baseDomain":"example.com","baseDomainPrefix":"custom","publicZoneID":"public-zone","privateZoneID":"private-zone"},
+		"dns":{"baseDomain":"example.com","baseDomainPrefix":"custom","publicZoneID":"public-zone","privateZoneID":"private-zone","initialPrivateZoneID":"private-zone"},
 		"networking":{"networkType":"OVNKubernetes","clusterNetwork":[{"cidr":"10.132.0.0/14","hostPrefix":24}],"serviceNetwork":[{"cidr":"172.31.0.0/16"}]},
 		"infrastructureAvailabilityPolicy":"HighlyAvailable","kubeAPIServerDNSName":"api.custom.example.com","issuerURL":"https://issuer.example.com",
 		"configuration":{
@@ -76,6 +76,7 @@ func withUpdatedGlobalConfiguration(hcp *hyperv1.HostedControlPlane) {
 	hcp.Spec.DNS.BaseDomainPrefix = ptr.To("updated")
 	hcp.Spec.DNS.PublicZoneID = "updated-public"
 	hcp.Spec.DNS.PrivateZoneID = "updated-private"
+	hcp.Spec.DNS.InitialPrivateZoneID = "updated-private"
 	hcp.Spec.Configuration.Image.ExternalRegistryHostnames = []string{"updated.example.com"}
 	hcp.Spec.Configuration.Ingress.Domain = "updated-apps.example.com"
 	hcp.Spec.Configuration.Proxy.NoProxy = "updated.example.com"
@@ -114,7 +115,7 @@ func assertGlobalConfigOwnership(t *testing.T, guest client.Client, hcp *hyperv1
 	}
 	assert.Expect(dns.Spec.BaseDomain).To(Equal(*hcp.Spec.DNS.BaseDomainPrefix + ".example.com"))
 	assert.Expect(dns.Spec.PublicZone).To(Equal(&configv1.DNSZone{ID: hcp.Spec.DNS.PublicZoneID}))
-	assert.Expect(dns.Spec.PrivateZone).To(Equal(&configv1.DNSZone{ID: hcp.Spec.DNS.PrivateZoneID}))
+	assert.Expect(dns.Spec.PrivateZone).To(Equal(&configv1.DNSZone{ID: hcp.Spec.DNS.InitialPrivateZoneID}))
 	assert.Expect(image.Spec).To(Equal(*hcp.Spec.Configuration.Image))
 	assert.Expect(ingress.Spec).To(Equal(*hcp.Spec.Configuration.Ingress))
 	assert.Expect(network.Spec.ClusterNetwork).To(Equal([]configv1.ClusterNetworkEntry{{CIDR: "10.132.0.0/14", HostPrefix: 24}}))

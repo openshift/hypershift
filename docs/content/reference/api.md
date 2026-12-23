@@ -7972,6 +7972,11 @@ string
 <td>
 <em>(Optional)</em>
 <p>privateZoneID is the Hosted Zone ID where all the DNS records that are only available internally to the cluster exist.
+Deprecated: Use InitialPrivateZoneID instead. When this field is set,
+the reconciler writes the recorded private zone to the guest DNS config on every reconcile
+(preserving legacy behavior). When only InitialPrivateZoneID is set,
+the guest zone is seeded once and not overwritten. Clearing this field
+on existing clusters is a separate migration and out of scope here.
 This field is optional and mainly leveraged in cloud environments where the DNS records for the .baseDomain are created by controllers in this zone.
 Once set, this value is immutable.</p>
 <p>On Azure, this is a full Azure resource ID for a Private DNS Zone in the format:
@@ -7979,6 +7984,23 @@ Once set, this value is immutable.</p>
 The maximum length of 265 is derived from Azure resource naming limits
 (see <a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules):">https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules):</a>
 /subscriptions/ (15) + UUID (36) + /resourceGroups/ (16) + resource group name (90)</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>initialPrivateZoneID</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>initialPrivateZoneID records the private hosted-zone identifier assigned at cluster creation.
+When both this field and the deprecated privateZoneID are set, RecordedPrivateZoneID() returns this field.
+The guest DNS private zone is seeded from this value only when privateZoneID is empty and no guest zone exists yet.
+Once set, this value is immutable.</p>
+<p>On Azure, this is a full Azure resource ID for a Private DNS Zone in the same format and
+with the same maximum length of 265 as privateZoneID.</p>
 </td>
 </tr>
 </tbody>

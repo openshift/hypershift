@@ -84,7 +84,9 @@ func DestroyCluster(ctx context.Context, o *core.DestroyOptions, client crclient
 		o.PowerVSPlatform.Zone = hostedCluster.Spec.Platform.PowerVS.Zone
 		o.PowerVSPlatform.VPCRegion = hostedCluster.Spec.Platform.PowerVS.VPC.Region
 		o.PowerVSPlatform.CISCRN = hostedCluster.Spec.Platform.PowerVS.CISInstanceCRN
-		o.PowerVSPlatform.CISDomainID = hostedCluster.Spec.DNS.PrivateZoneID
+		// Prefer the zone recorded at creation. PrivateZoneID remains the fallback
+		// for clusters that have not yet been defaulted onto initialPrivateZoneID.
+		o.PowerVSPlatform.CISDomainID = hostedCluster.Spec.DNS.RecordedPrivateZoneID()
 	}
 
 	var inputErrors []error

@@ -354,6 +354,172 @@ func TestReconcileDNSConfig(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:           "When InitialPrivateZoneID and PrivateZoneID differ, it should prefer InitialPrivateZoneID",
+			inputDNSConfig: DNSConfig(),
+			inputHCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: v1.ObjectMeta{
+					Name: fakeHCPName,
+				},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					DNS: hyperv1.DNSSpec{
+						BaseDomain:           fakeBaseDomain,
+						PublicZoneID:         fakePublicZoneID,
+						PrivateZoneID:        "deprecated-zone",
+						InitialPrivateZoneID: "initial-zone",
+					},
+				},
+			},
+			expectedDNSConfig: &configv1.DNS{
+				ObjectMeta: v1.ObjectMeta{
+					Name: "cluster",
+				},
+				Spec: configv1.DNSSpec{
+					BaseDomain: fmt.Sprintf("%s.%s", fakeHCPName, fakeBaseDomain),
+					PublicZone: &configv1.DNSZone{
+						ID: fakePublicZoneID,
+					},
+					PrivateZone: &configv1.DNSZone{
+						ID: "initial-zone",
+					},
+				},
+			},
+		},
+		{
+			name: "When only InitialPrivateZoneID is set and the guest zone already differs, it should keep the existing guest zone",
+			inputDNSConfig: func() *configv1.DNS {
+				d := DNSConfig()
+				d.Spec.PrivateZone = &configv1.DNSZone{ID: "existing-different-zone"}
+				return d
+			}(),
+			inputHCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: v1.ObjectMeta{
+					Name: fakeHCPName,
+				},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					DNS: hyperv1.DNSSpec{
+						BaseDomain:           fakeBaseDomain,
+						InitialPrivateZoneID: "original-zone",
+					},
+				},
+			},
+			expectedDNSConfig: &configv1.DNS{
+				ObjectMeta: v1.ObjectMeta{
+					Name: "cluster",
+				},
+				Spec: configv1.DNSSpec{
+					BaseDomain: fmt.Sprintf("%s.%s", fakeHCPName, fakeBaseDomain),
+					PrivateZone: &configv1.DNSZone{
+						ID: "existing-different-zone",
+					},
+				},
+			},
+		},
+		{
+			name:           "When only PrivateZoneID is set, it should fall back to PrivateZoneID",
+			inputDNSConfig: DNSConfig(),
+			inputHCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: v1.ObjectMeta{
+					Name: fakeHCPName,
+				},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					DNS: hyperv1.DNSSpec{
+						BaseDomain:    fakeBaseDomain,
+						PrivateZoneID: fakePrivateZoneID,
+					},
+				},
+			},
+			expectedDNSConfig: &configv1.DNS{
+				ObjectMeta: v1.ObjectMeta{
+					Name: "cluster",
+				},
+				Spec: configv1.DNSSpec{
+					BaseDomain: fmt.Sprintf("%s.%s", fakeHCPName, fakeBaseDomain),
+					PrivateZone: &configv1.DNSZone{
+						ID: fakePrivateZoneID,
+					},
+				},
+			},
+		},
+		{
+			name:           "When GCP platform has only InitialPrivateZoneID, it should preserve that zone",
+			inputDNSConfig: DNSConfig(),
+			inputHCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: v1.ObjectMeta{
+					Name: fakeHCPName,
+				},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					DNS: hyperv1.DNSSpec{
+						BaseDomain:           fakeBaseDomain,
+						InitialPrivateZoneID: "custom-private-zone",
+					},
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.GCPPlatform,
+					},
+				},
+			},
+			expectedDNSConfig: &configv1.DNS{
+				ObjectMeta: v1.ObjectMeta{
+					Name: "cluster",
+				},
+				Spec: configv1.DNSSpec{
+					BaseDomain: fmt.Sprintf("%s.%s", fakeHCPName, fakeBaseDomain),
+					PublicZone: &configv1.DNSZone{
+						ID: "example-com-public",
+					},
+					PrivateZone: &configv1.DNSZone{
+						ID: "custom-private-zone",
+					},
+				},
+			},
+		},
+		{
+			name:           "When managed ingress DNS is active, it should override InitialPrivateZoneID with the ingress zone",
+			inputDNSConfig: DNSConfig(),
+			inputHCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: v1.ObjectMeta{
+					Name: fakeHCPName,
+				},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					DNS: hyperv1.DNSSpec{
+						BaseDomain:           fakeBaseDomain,
+						PublicZoneID:         fakePublicZoneID,
+						PrivateZoneID:        fakePrivateZoneID,
+						InitialPrivateZoneID: "initial-zone",
+					},
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS: &hyperv1.AWSPlatformSpec{
+							ManagedDNS: hyperv1.AWSManagedDNSSpec{IngressDomainPrefix: "in"},
+						},
+					},
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					Platform: &hyperv1.PlatformStatus{
+						AWS: &hyperv1.AWSPlatformStatus{
+							DNSZones: []hyperv1.AWSDNSZoneStatus{
+								{ZoneID: "Z-INGRESS-PUB", ZoneType: hyperv1.PublicIngressZone, Name: "in.cluster.example.com"},
+								{ZoneID: "Z-INGRESS-PRIV", ZoneType: hyperv1.PrivateIngressZone, Name: "in.cluster.example.com"},
+							},
+						},
+					},
+				},
+			},
+			expectedDNSConfig: &configv1.DNS{
+				ObjectMeta: v1.ObjectMeta{
+					Name: "cluster",
+				},
+				Spec: configv1.DNSSpec{
+					BaseDomain: fmt.Sprintf("%s.%s", fakeHCPName, fakeBaseDomain),
+					PublicZone: &configv1.DNSZone{
+						ID: "Z-INGRESS-PUB",
+					},
+					PrivateZone: &configv1.DNSZone{
+						ID: "Z-INGRESS-PRIV",
+					},
+				},
+			},
+		},
 	}
 	for _, tc := range testsCases {
 		t.Run(tc.name, func(t *testing.T) {

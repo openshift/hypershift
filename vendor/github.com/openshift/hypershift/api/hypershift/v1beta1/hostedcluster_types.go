@@ -1300,6 +1300,11 @@ type DNSSpec struct {
 	PublicZoneID string `json:"publicZoneID,omitempty"`
 
 	// privateZoneID is the Hosted Zone ID where all the DNS records that are only available internally to the cluster exist.
+	// Deprecated: Use InitialPrivateZoneID instead. When this field is set,
+	// the reconciler writes the recorded private zone to the guest DNS config on every reconcile
+	// (preserving legacy behavior). When only InitialPrivateZoneID is set,
+	// the guest zone is seeded once and not overwritten. Clearing this field
+	// on existing clusters is a separate migration and out of scope here.
 	// This field is optional and mainly leveraged in cloud environments where the DNS records for the .baseDomain are created by controllers in this zone.
 	// Once set, this value is immutable.
 	//
@@ -1311,11 +1316,26 @@ type DNSSpec struct {
 	//   + /providers/Microsoft.Network/privateDnsZones/ (45) + zone name (63) = 265
 	//
 	// +optional
-	// +kubebuilder:validation:XValidation:rule=`oldSelf == "" || self == oldSelf`, message="privateZoneID is immutable"
+	// +kubebuilder:validation:XValidation:rule=`oldSelf == "" || self == oldSelf`, message="privateZoneID is immutable; use initialPrivateZoneID for new clusters"
 	// +kubebuilder:validation:MaxLength=265
 	// +kubebuilder:validation:MinLength=1
 	// +immutable
 	PrivateZoneID string `json:"privateZoneID,omitempty"`
+
+	// initialPrivateZoneID records the private hosted-zone identifier assigned at cluster creation.
+	// When both this field and the deprecated privateZoneID are set, RecordedPrivateZoneID() returns this field.
+	// The guest DNS private zone is seeded from this value only when privateZoneID is empty and no guest zone exists yet.
+	// Once set, this value is immutable.
+	//
+	// On Azure, this is a full Azure resource ID for a Private DNS Zone in the same format and
+	// with the same maximum length of 265 as privateZoneID.
+	//
+	// +optional
+	// +kubebuilder:validation:XValidation:rule=`oldSelf == "" || self == oldSelf`, message="initialPrivateZoneID is immutable"
+	// +kubebuilder:validation:MaxLength=265
+	// +kubebuilder:validation:MinLength=1
+	// +immutable
+	InitialPrivateZoneID string `json:"initialPrivateZoneID,omitempty"`
 }
 
 // clusterNetworking specifies network configuration for a cluster.
