@@ -35,10 +35,10 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 		t.Setenv("HYPERSHIFT_DETERMINISTIC_LB_SUBNET", "subnet-test")
 		g := NewWithT(t)
 		specs := (&AWSPlatformConfig{}).ClusterSpecs(t.Context(), "release-image", "n1-image")
-		g.Expect(specs).To(HaveLen(13))
+		g.Expect(specs).To(HaveLen(14))
 		for _, spec := range specs {
 			switch spec.Variant {
-			case "public", "public-rollouts", "managed-dns", "upgrade", "autoscaling", "external-oidc", "image-mirroring", "etcd-sharded", "kms-reencryption", "registry-overrides":
+			case "public", "public-rollouts", "managed-dns", "upgrade", "autoscaling", "external-oidc", "image-mirroring", "etcd-sharded", "kms-reencryption", "registry-overrides", "reg-overrides-upgrade":
 				g.Expect(spec.CreateArgs).To(ContainElement("--public-only"), "variant %s", spec.Variant)
 			case "karpenter", "karpenter-upgrade":
 				g.Expect(spec.CreateArgs).NotTo(ContainElement("--public-only"), "variant %s", spec.Variant)
@@ -152,7 +152,7 @@ func TestAWSPlatformConfigClusterSpecs(t *testing.T) {
 		// plans in the two steps and cause a mismatch.
 		wantVariants := []string{
 			"autoscaling", "deterministic-lb", "etcd-sharded", "external-oidc", "image-mirroring", "karpenter",
-			"karpenter-upgrade", "kms-reencryption", "managed-dns", "public", "public-rollouts", "registry-overrides", "upgrade",
+			"karpenter-upgrade", "kms-reencryption", "managed-dns", "public", "public-rollouts", "reg-overrides-upgrade", "registry-overrides", "upgrade",
 		}
 		for _, arn := range []string{"", "arn:aws:kms:us-east-1:123456789012:key/test-key"} {
 			t.Setenv("HYPERSHIFT_ETCD_KMS_KEY_ARN", arn)
@@ -355,8 +355,8 @@ func TestDeterministicLBTestPlan(t *testing.T) {
 }
 
 func TestRegistryOverridesTestPlan(t *testing.T) {
-	t.Run("When the dedicated registry-overrides plan is loaded, it should validate against the AWS variant and trust the job CA", func(t *testing.T) {
-		t.Setenv("E2E_REGISTRY_OVERRIDES", "quay-proxy.ci.openshift.org/openshift/ci=mirror.example.com/openshift/ci")
+	t.Run("When the dedicated registry-overrides plan is loaded, it should validate against the AWS variants and trust the job CA", func(t *testing.T) {
+		t.Setenv("E2E_REGISTRY_OVERRIDES", "quay-proxy.ci.openshift.org/openshift/ci=mirror.example.com/openshift/release")
 		g := NewWithT(t)
 
 		dir := t.TempDir()
@@ -365,19 +365,37 @@ func TestRegistryOverridesTestPlan(t *testing.T) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(plan.Validate(cfg.ClusterSpecs(t.Context(), "current", "previous"))).To(Succeed())
 
+		trust := "--additional-trust-bundle=" + filepath.Join(dir, "mirror-registry-ho-ca.crt")
 		specs := plan.FilterClusterSpecs(cfg.ClusterSpecs(t.Context(), "current", "previous"))
-		g.Expect(specs).To(HaveLen(1))
-		g.Expect(specs[0].Variant).To(Equal("registry-overrides"))
-		g.Expect(specs[0].ReleaseImage).To(BeEmpty())
-		g.Expect(specs[0].CreateArgs).To(ContainElements("--public-only", "--additional-trust-bundle="+filepath.Join(dir, "mirror-registry-ho-ca.crt")))
-		g.Expect(specs[0].CreateArgs).NotTo(ContainElement(HavePrefix("--feature-set")))
-		g.Expect(specs[0].InitialNodePoolReplicas).To(HaveValue(Equal(1)))
+		g.Expect(specs).To(HaveLen(2))
+		byVariant := map[string]ClusterSpec{}
+		for _, spec := range specs {
+			byVariant[spec.Variant] = spec
+			g.Expect(spec.CreateArgs).To(ContainElements("--public-only", trust), "variant %s", spec.Variant)
+			g.Expect(spec.CreateArgs).NotTo(ContainElement(HavePrefix("--feature-set")), "variant %s", spec.Variant)
+			g.Expect(spec.InitialNodePoolReplicas).To(HaveValue(Equal(1)), "variant %s", spec.Variant)
+			// create-guests appends a 10-character suffix to make the infra
+			// ID, which prefixes IAM role names of up to 64 characters such
+			// as <infra-id>-cloud-network-config-controller.
+			g.Expect(len(spec.Variant)+len("-0123456789")+len("-cloud-network-config-controller")).To(BeNumerically("<=", 64), "variant %s", spec.Variant)
+		}
+		g.Expect(byVariant).To(HaveKey("registry-overrides"))
+		g.Expect(byVariant["registry-overrides"].ReleaseImage).To(BeEmpty())
+		g.Expect(byVariant).To(HaveKey("reg-overrides-upgrade"))
+		g.Expect(byVariant["reg-overrides-upgrade"].ReleaseImage).To(Equal("previous"))
 
-		g.Expect(plan.TestMatrix.Sequential).To(HaveLen(1))
+		g.Expect(plan.TestMatrix.Sequential).To(HaveLen(2))
 		g.Expect(plan.TestMatrix.Sequential[0].Steps).To(HaveLen(2))
 		g.Expect(plan.TestMatrix.Sequential[0].Steps[0].Variant).To(Equal("registry-overrides"))
 		g.Expect(plan.TestMatrix.Sequential[0].Steps[0].LabelFilter).To(Equal("registry-overrides"))
-		g.Expect(plan.TestMatrix.Sequential[0].Steps[1].Variant).To(Equal("registry-overrides"))
+		upgrade := plan.TestMatrix.Sequential[1].Steps
+		g.Expect(upgrade).To(HaveLen(3))
+		for _, step := range upgrade {
+			g.Expect(step.Variant).To(Equal("reg-overrides-upgrade"), "step %s", step.Name)
+		}
+		g.Expect(upgrade[0].LabelFilter).To(Equal("registry-overrides"))
+		g.Expect(upgrade[1].LabelFilter).To(Equal("control-plane-upgrade"))
+		g.Expect(upgrade[2].LabelFilter).To(Equal("registry-overrides-upgrade"))
 	})
 	t.Run("When the registry overrides input is missing, it should reject the plan", func(t *testing.T) {
 		t.Setenv("E2E_REGISTRY_OVERRIDES", "")

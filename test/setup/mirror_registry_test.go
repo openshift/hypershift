@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,10 +18,14 @@ const (
 )
 
 func TestMirrorRegistryOptions_Validate(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("working directory: %v", err)
+	}
 	valid := func() MirrorRegistryOptions {
 		return MirrorRegistryOptions{
 			CACertFile: "ca.crt", CAKeyFile: "ca.key", PullSecretFile: "ps.json",
-			ReleaseImage: "quay.io/x/release@sha256:1", StorageSize: "40Gi",
+			ReleaseImages: []string{"quay.io/x/release@sha256:1"}, StorageSize: "40Gi",
 			OverridesFile: "overrides", EnvFile: "env", Namespace: "test-mirror-registry-ho", Timeout: time.Hour,
 		}
 	}
@@ -30,10 +36,20 @@ func TestMirrorRegistryOptions_Validate(t *testing.T) {
 	}{
 		{name: "When every required option is set, it should accept them", change: func(*MirrorRegistryOptions) {}},
 		{name: "When the CA key is missing, it should reject the options", change: func(o *MirrorRegistryOptions) { o.CAKeyFile = "" }, reason: "--ca-cert-file and --ca-key-file"},
-		{name: "When no release is given, it should reject the options", change: func(o *MirrorRegistryOptions) { o.ReleaseImage = "" }, reason: "--release-image is required"},
+		{name: "When no release is given, it should reject the options", change: func(o *MirrorRegistryOptions) { o.ReleaseImages = nil }, reason: "--release-image is required"},
+		{name: "When two releases are given without a shared repository, it should reject the options", change: func(o *MirrorRegistryOptions) {
+			o.ReleaseImages = append(o.ReleaseImages, "quay.io/x/release@sha256:2")
+		}, reason: "--release-mirror-repository is required"},
+		{name: "When two releases are given with a shared repository, it should accept them", change: func(o *MirrorRegistryOptions) {
+			o.ReleaseImages = append(o.ReleaseImages, "quay.io/x/release@sha256:2")
+			o.ReleaseMirrorRepository = "openshift/release"
+		}},
 		{name: "When the namespace is empty, it should reject the options", change: func(o *MirrorRegistryOptions) { o.Namespace = "" }, reason: "--namespace is required"},
 		{name: "When the timeout is not positive, it should reject the options", change: func(o *MirrorRegistryOptions) { o.Timeout = 0 }, reason: "--timeout must be positive"},
 		{name: "When both output files are the same file, it should reject the options", change: func(o *MirrorRegistryOptions) { o.EnvFile = "./overrides" }, reason: "must be different files"},
+		{name: "When the output files are the same file as a relative and an absolute path, it should reject the options", change: func(o *MirrorRegistryOptions) {
+			o.EnvFile = filepath.Join(wd, "overrides")
+		}, reason: "must be different files"},
 		{name: "When an output file is missing, it should reject the options", change: func(o *MirrorRegistryOptions) { o.EnvFile = "" }, reason: "--overrides-file and --env-file"},
 		{name: "When the storage size is not a quantity, it should reject the options", change: func(o *MirrorRegistryOptions) { o.StorageSize = "lots" }, reason: "--storage-size"},
 	} {
