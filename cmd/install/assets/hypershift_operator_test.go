@@ -733,7 +733,9 @@ func TestExternalDNSDeployment_Build(t *testing.T) {
 			d := baseDeployment()
 			test.modify(&d)
 			deployment := d.Build()
-			test.assertArgs(g, deployment.Spec.Template.Spec.Containers[0].Args)
+			args := deployment.Spec.Template.Spec.Containers[0].Args
+			g.Expect(args).To(ContainElements("--events", "--min-event-sync-interval=5s", "--txt-cache-interval=1h"))
+			test.assertArgs(g, args)
 			if test.assertEnv != nil {
 				test.assertEnv(g, deployment.Spec.Template.Spec.Containers[0].Env)
 			}
