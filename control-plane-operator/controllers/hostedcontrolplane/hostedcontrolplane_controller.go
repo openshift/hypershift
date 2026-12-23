@@ -778,6 +778,10 @@ func (r *HostedControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
+	if err := r.ensureIgnitionPayloadSystemAnnotation(ctx, hostedControlPlane); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	{
 		condition := metav1.Condition{
 			Type:               string(hyperv1.ValidHostedControlPlaneConfiguration),
@@ -2634,6 +2638,34 @@ func (r *HostedControlPlaneReconciler) reconcileManagedTrustedCABundle(ctx conte
 	trustedCABundle.Data = make(map[string]string)
 	trustedCABundle.Data[certs.UserCABundleMapKey] = strings.Join(caBundles, "")
 
+	return nil
+}
+
+// ensureIgnitionPayloadSystemAnnotation reports this CPO's IgnitionPayloadSystem evaluation on the
+// HostedControlPlane: the annotation is present while the evaluation is enabled (this CPO stands its
+// ignition components down and the HyperShift Operator owns the re-architected ones) and absent
+// otherwise. The HyperShift Operator requires it before taking the same-named ignition components
+// over, because the CPO image label only proves the stand-down code is present in the image while
+// this reports the runtime decision: a control plane whose CPO predates the feature-gate enablement
+// never advertises it and keeps its CPO-managed legacy components.
+func (r *HostedControlPlaneReconciler) ensureIgnitionPayloadSystemAnnotation(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
+	_, active := hcp.Annotations[hyperv1.IgnitionPayloadSystemActiveAnnotation]
+	enabled := featuregates.Gate().Enabled(featuregates.IgnitionPayloadSystem)
+	if active == enabled {
+		return nil
+	}
+	original := hcp.DeepCopy()
+	if enabled {
+		if hcp.Annotations == nil {
+			hcp.Annotations = map[string]string{}
+		}
+		hcp.Annotations[hyperv1.IgnitionPayloadSystemActiveAnnotation] = "true"
+	} else {
+		delete(hcp.Annotations, hyperv1.IgnitionPayloadSystemActiveAnnotation)
+	}
+	if err := r.Patch(ctx, hcp, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("failed to report the IgnitionPayloadSystem evaluation on the HostedControlPlane: %w", err)
+	}
 	return nil
 }
 
