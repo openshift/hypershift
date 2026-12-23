@@ -51838,7 +51838,8 @@ connectivity issues between the control plane and the hosted cluster.</p>
 </tr><tr><td><p>&#34;ControlPlaneConnectionAvailable&#34;</p></td>
 <td><p>ControlPlaneConnectionAvailable indicates whether data plane workloads have a successful
 network connection to the control plane components. This condition is computed using
-a 3-replica Deployment that tests the full data path (DNS resolution of kubernetes.default.svc
+a Deployment (3 replicas when InfrastructureAvailabilityPolicy is HighlyAvailable, 1 otherwise)
+that tests the full data path (DNS resolution of kubernetes.default.svc
 -&gt; advertise address on lo -&gt; apiserver proxy -&gt; KAS on HCP) and reports results to a shared
 ConfigMap. The HCCO evaluates the staleness of the lastSucceeded timestamp in the ConfigMap.
 <strong>True</strong> means the data plane can successfully reach the control plane (a recent successful check was recorded).
