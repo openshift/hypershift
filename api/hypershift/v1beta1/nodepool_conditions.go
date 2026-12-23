@@ -150,5 +150,10 @@ const (
 	AWSResourceTagNoConflictReason        = "NoTagConflict"
 	ManagementConfigDriftReason           = "ManagementConfigDrift"
 
+	// IgnitionPayloadNotTrackedReason signals that a condition's signal is deliberately not tracked
+	// on the IgnitionPayload consumer path (the re-architected ignition system): the legacy
+	// rollout-hash machinery it would be derived from is neither computed nor maintained there.
+	IgnitionPayloadNotTrackedReason = "NotTrackedOnIgnitionPayload"
+
 	NodePoolInfrastructureFailureReason = "InfrastructureFailure"
 )
