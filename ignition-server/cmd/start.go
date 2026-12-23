@@ -205,6 +205,7 @@ func setUpPayloadStoreReconciler(ctx context.Context, registryOverrides map[stri
 			WorkDir:               cacheDir,
 			ImageFileCache:        imageFileCache,
 			FeatureGateManifest:   featureGateManifest,
+			FeatureGateYAML:       os.Getenv("FEATURE_GATE_YAML"),
 			ImageMetadataProvider: imageMetaDataProvider,
 		},
 	}).SetupWithManager(ctx, mgr); err != nil {

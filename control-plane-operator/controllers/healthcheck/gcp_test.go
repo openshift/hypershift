@@ -25,44 +25,60 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 		name            string
 		kasCondition    *metav1.Condition
 		gcpSpec         *hyperv1.GCPPlatformSpec
+		regionErr       error
+		useRealChecker  bool
 		expectError     bool
+		expectedOutcome checkOutcome
 		expectedStatus  metav1.ConditionStatus
 		expectedReason  string
 		expectedMessage string
 	}{
 		{
-			name:            "When KAS condition is missing, it should set credentials condition to Unknown",
-			kasCondition:    nil,
+			name:         "When KAS condition is missing and credentials succeed, it should set credentials conditions to True",
+			kasCondition: nil,
+			gcpSpec: &hyperv1.GCPPlatformSpec{
+				Project: "test-project",
+				Region:  "us-central1",
+			},
+			regionErr:       nil,
 			expectError:     false,
-			expectedStatus:  metav1.ConditionUnknown,
-			expectedReason:  hyperv1.StatusUnknownReason,
-			expectedMessage: "Cannot validate GCP credentials while KubeAPIServer is not available",
+			expectedOutcome: checkSucceeded,
+			expectedStatus:  metav1.ConditionTrue,
+			expectedReason:  hyperv1.AsExpectedReason,
+			expectedMessage: hyperv1.AllIsWellMessage,
 		},
 		{
-			name: "When KAS condition is False, it should set credentials condition to Unknown",
+			name: "When KAS condition is False and credentials succeed, it should set credentials conditions to True",
 			kasCondition: &metav1.Condition{
 				Type:   string(hyperv1.KubeAPIServerAvailable),
 				Status: metav1.ConditionFalse,
 			},
+			gcpSpec: &hyperv1.GCPPlatformSpec{
+				Project: "test-project",
+				Region:  "us-central1",
+			},
+			regionErr:       nil,
 			expectError:     false,
-			expectedStatus:  metav1.ConditionUnknown,
-			expectedReason:  hyperv1.StatusUnknownReason,
-			expectedMessage: "Cannot validate GCP credentials while KubeAPIServer is not available",
+			expectedOutcome: checkSucceeded,
+			expectedStatus:  metav1.ConditionTrue,
+			expectedReason:  hyperv1.AsExpectedReason,
+			expectedMessage: hyperv1.AllIsWellMessage,
 		},
 		{
-			name: "When KAS is available but GCP spec is missing, it should set credentials condition to Unknown",
+			name: "When GCP spec is missing, it should set credentials condition to Unknown",
 			kasCondition: &metav1.Condition{
 				Type:   string(hyperv1.KubeAPIServerAvailable),
 				Status: metav1.ConditionTrue,
 			},
 			gcpSpec:         nil,
 			expectError:     true,
+			expectedOutcome: checkFailed,
 			expectedStatus:  metav1.ConditionUnknown,
 			expectedReason:  "MissingGCPConfiguration",
 			expectedMessage: "GCP platform configuration is missing from HostedControlPlane spec",
 		},
 		{
-			name: "When KAS is available with GCP spec but no credentials, it should set credentials condition to Unknown",
+			name: "When GCP spec is set but no credentials file is available, it should set credentials condition to Unknown",
 			kasCondition: &metav1.Condition{
 				Type:   string(hyperv1.KubeAPIServerAvailable),
 				Status: metav1.ConditionTrue,
@@ -71,14 +87,23 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 				Project: "test-project",
 				Region:  "us-central1",
 			},
-			expectError:    false,
-			expectedStatus: metav1.ConditionUnknown,
-			expectedReason: hyperv1.StatusUnknownReason,
+			useRealChecker:  true,
+			expectError:     false,
+			expectedOutcome: checkPending,
+			expectedStatus:  metav1.ConditionUnknown,
+			expectedReason:  hyperv1.StatusUnknownReason,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			if !tc.useRealChecker {
+				injectedErr := tc.regionErr
+				old := gcpRegionChecker
+				gcpRegionChecker = func(_ context.Context, _, _ string) error { return injectedErr }
+				defer func() { gcpRegionChecker = old }()
+			}
+
 			hcp := &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:       "test-hcp",
@@ -107,12 +132,8 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 			if !tc.expectError && err != nil {
 				t.Fatalf("expected no error but got: %v", err)
 			}
-			expectedOutcome := checkPending
-			if tc.expectError {
-				expectedOutcome = checkFailed
-			}
-			if outcome != expectedOutcome {
-				t.Errorf("expected outcome %v, got %v", expectedOutcome, outcome)
+			if outcome != tc.expectedOutcome {
+				t.Errorf("expected outcome %v, got %v", tc.expectedOutcome, outcome)
 			}
 
 			for _, condType := range []string{

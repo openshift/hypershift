@@ -3,6 +3,7 @@ package controlplanecomponent
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/common"
@@ -50,6 +51,18 @@ type ControlPlaneComponent interface {
 }
 
 type ControlPlaneContext struct {
+	// Only writes made by this workload during this update. The informer may
+	// still return old data when we build the pod template.
+	reconciledSecrets    map[string]*corev1.Secret
+	reconciledConfigMaps map[string]*corev1.ConfigMap
+
+	// SharedReconciledSecrets and SharedReconciledConfigMaps optionally carry
+	// Secrets and ConfigMaps written by earlier reconcile waves (e.g. KAS
+	// kubeconfigs) across concurrent component reconciles so downstream
+	// components do not hash stale/NotFound entries from the informer cache.
+	SharedReconciledSecrets    *sync.Map
+	SharedReconciledConfigMaps *sync.Map
+
 	context.Context
 
 	// ApplyProvider knows how to create/update manifest based resources.
@@ -100,6 +113,8 @@ type ControlPlaneContext struct {
 // It is mostly like ControlPlaneContext, but WorkloadContext hides some fields that the component should not know about
 // and has only a Reader client so components can't create resources outside of the framework.
 type WorkloadContext struct {
+	reconciledSecrets map[string]*corev1.Secret
+
 	context.Context
 
 	// reader client, as workloads should not be creating resources.
@@ -120,8 +135,39 @@ type WorkloadContext struct {
 	SkipCertificateSigning bool
 }
 
+// ReconciledSecret returns a copy of a Secret written in this workload update,
+// or nil if the caller should read it from the client.
+func (w WorkloadContext) ReconciledSecret(name string) *corev1.Secret {
+	return w.reconciledSecrets[name].DeepCopy()
+}
+
+func (cp *ControlPlaneContext) applyResource(obj client.Object) error {
+	op, err := cp.ApplyManifest(cp, cp.Client, obj)
+	if err != nil || op == controllerutil.OperationResultNone {
+		return err
+	}
+	switch resource := obj.(type) {
+	case *corev1.Secret:
+		if cp.reconciledSecrets != nil {
+			cp.reconciledSecrets[resource.Name] = resource
+		}
+		if cp.SharedReconciledSecrets != nil {
+			cp.SharedReconciledSecrets.Store(resource.Name, resource.DeepCopy())
+		}
+	case *corev1.ConfigMap:
+		if cp.reconciledConfigMaps != nil {
+			cp.reconciledConfigMaps[resource.Name] = resource
+		}
+		if cp.SharedReconciledConfigMaps != nil {
+			cp.SharedReconciledConfigMaps.Store(resource.Name, resource.DeepCopy())
+		}
+	}
+	return nil
+}
+
 func (cp *ControlPlaneContext) workloadContext() WorkloadContext {
 	return WorkloadContext{
+		reconciledSecrets:         cp.reconciledSecrets,
 		Context:                   cp.Context,
 		Client:                    cp.Client,
 		HCP:                       cp.HCP,
@@ -318,6 +364,8 @@ func (c *controlPlaneWorkload[T]) delete(cpContext ControlPlaneContext) error {
 func (c *controlPlaneWorkload[T]) reconcileManifests(cpContext ControlPlaneContext) error {
 	hcp := cpContext.HCP
 	ownerRef := config.OwnerRefFrom(hcp)
+	cpContext.reconciledSecrets = make(map[string]*corev1.Secret)
+	cpContext.reconciledConfigMaps = make(map[string]*corev1.ConfigMap)
 	// reconcile resources such as ConfigMaps and Secrets first, as the deployment might depend on them.
 	if err := assets.ForEachManifest(c.AssetDirName(), func(manifestName string) error {
 		obj, _, err := c.loadManifest(manifestName)
@@ -345,11 +393,7 @@ func (c *controlPlaneWorkload[T]) reconcileManifests(cpContext ControlPlaneConte
 			return adapter.reconcile(cpContext, obj)
 		}
 
-		if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, obj); err != nil {
-			return err
-		}
-
-		return nil
+		return cpContext.applyResource(obj)
 	}); err != nil {
 		return err
 	}
@@ -368,7 +412,7 @@ func (c *controlPlaneWorkload[T]) reconcileManifests(cpContext ControlPlaneConte
 					return err
 				}
 			}
-			if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, kubeconfigSecret); err != nil {
+			if err := cpContext.applyResource(kubeconfigSecret); err != nil {
 				return err
 			}
 		}

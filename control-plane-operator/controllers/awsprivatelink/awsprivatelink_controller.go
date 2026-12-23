@@ -63,7 +63,7 @@ const (
 	// endpointNotReadyRequeueDelay polls a provisioning VPC endpoint whose
 	// DnsEntries AWS has not populated yet, so records are created promptly once
 	// the endpoint becomes available rather than on the coarse drift requeue.
-	endpointNotReadyRequeueDelay = 30 * time.Second
+	endpointNotReadyRequeueDelay = 5 * time.Second
 )
 
 // PrivateServiceObserver watches a given Service type LB and reconciles
@@ -532,39 +532,51 @@ func (r *AWSEndpointServiceReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// Reconcile the AWSEndpointService
 	oldStatus := awsEndpointService.Status.DeepCopy()
 	result, err := r.reconcileAWSEndpointService(ctx, awsEndpointService, hcp, ec2Client, route53Client)
-	if err != nil {
-		meta.SetStatusCondition(&awsEndpointService.Status.Conditions, metav1.Condition{
+	return r.reconcileEndpointStatus(ctx, log, awsEndpointService, oldStatus, result, err)
+}
+
+func (r *AWSEndpointServiceReconciler) reconcileEndpointStatus(ctx context.Context, log logr.Logger, awsEndpointService *hyperv1.AWSEndpointService, oldStatus *hyperv1.AWSEndpointServiceStatus, result ctrl.Result, err error) (ctrl.Result, error) {
+	var cond metav1.Condition
+	switch {
+	case err != nil:
+		cond = metav1.Condition{
 			Type:    string(hyperv1.AWSEndpointAvailable),
 			Status:  metav1.ConditionFalse,
 			Reason:  hyperv1.AWSErrorReason,
 			Message: err.Error(),
-		})
-		if !equality.Semantic.DeepEqual(*oldStatus, awsEndpointService.Status) {
-			if err := r.Status().Update(ctx, awsEndpointService); err != nil {
-				return ctrl.Result{}, err
-			}
 		}
+	case !result.IsZero():
+		// Endpoint is still provisioning (e.g., AWS has not populated DnsEntries yet,
+		// so Route53 records have not been created). Report AWSEndpointAvailable=False
+		// so downstream consumers (such as NodePool ignition DNS gating) wait until
+		// PrivateLink DNS records actually exist before launching workers.
+		cond = metav1.Condition{
+			Type:    string(hyperv1.AWSEndpointAvailable),
+			Status:  metav1.ConditionFalse,
+			Reason:  hyperv1.AWSErrorReason,
+			Message: "VPC endpoint has no DNS entries yet",
+		}
+	default:
+		cond = metav1.Condition{
+			Type:    string(hyperv1.AWSEndpointAvailable),
+			Status:  metav1.ConditionTrue,
+			Reason:  hyperv1.AWSSuccessReason,
+			Message: "",
+		}
+	}
+	meta.SetStatusCondition(&awsEndpointService.Status.Conditions, cond)
+	if !equality.Semantic.DeepEqual(*oldStatus, awsEndpointService.Status) {
+		if statusErr := r.Status().Update(ctx, awsEndpointService); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+	}
+	if err != nil {
 		if isAWSThrottleError(err) {
 			log.Info("AWS rate limit hit, backing off", "requeueAfter", throttleRequeueDelay)
 			return ctrl.Result{RequeueAfter: throttleRequeueDelay}, nil
 		}
 		return ctrl.Result{}, err
 	}
-
-	meta.SetStatusCondition(&awsEndpointService.Status.Conditions, metav1.Condition{
-		Type:    string(hyperv1.AWSEndpointAvailable),
-		Status:  metav1.ConditionTrue,
-		Reason:  hyperv1.AWSSuccessReason,
-		Message: "",
-	})
-
-	if !equality.Semantic.DeepEqual(*oldStatus, awsEndpointService.Status) {
-		if err := r.Status().Update(ctx, awsEndpointService); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	// Requeue sooner while the endpoint is still provisioning.
 	if !result.IsZero() {
 		return result, nil
 	}
