@@ -18,10 +18,16 @@ package tests
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"slices"
@@ -32,6 +38,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	kasmetrics "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/kas"
+	machineapprover "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/machine_approver"
 	hcmetrics "github.com/openshift/hypershift/pkg/metrics/hostedcluster"
 	npmetrics "github.com/openshift/hypershift/pkg/metrics/nodepool"
 	azureutil "github.com/openshift/hypershift/support/azureutil"
@@ -82,6 +89,7 @@ func RegisterHostedClusterMetricsTests(getTestCtx internal.TestContextGetter) {
 	ValidateInstallationMetricsTest(getTestCtx)
 	EnsureMetricsForwarderWorkingTest(getTestCtx)
 	EnsureNodeTuningOperatorMetricsEndpointTest(getTestCtx)
+	EnsureMachineApproverMetricsEndpointTest(getTestCtx)
 	EnsureKubeSchedulerMetricsEndpointTest(getTestCtx)
 	EnsureCAPIManagerMetricsEndpointTest(getTestCtx)
 	ValidateCPOMetricsTest(getTestCtx)
@@ -363,6 +371,114 @@ func EnsureMetricsForwarderWorkingTest(getTestCtx internal.TestContextGetter) {
 	})
 }
 
+func EnsureMachineApproverMetricsEndpointTest(getTestCtx internal.TestContextGetter) {
+	When("machine-approver metrics are reconciled", func() {
+		var tc *internal.TestContext
+		var hostedCluster *hyperv1.HostedCluster
+		var metricsSupported bool
+
+		BeforeEach(func() {
+			tc = getTestCtx()
+			var err error
+			hostedCluster, err = tc.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "failed to get HostedCluster for machine-approver metrics")
+			hcp := &hyperv1.HostedControlPlane{}
+			Expect(tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{
+				Namespace: tc.ControlPlaneNamespace,
+				Name:      hostedCluster.Name,
+			}, hcp)).To(Succeed(), "failed to get HostedControlPlane %s/%s for machine-approver metrics", tc.ControlPlaneNamespace, hostedCluster.Name)
+			for _, annotation := range []string{
+				hyperv1.DisableMachineManagement,
+				hyperv1.DisableMonitoringServices,
+				hyperv1.DisablePKIReconciliationAnnotation,
+			} {
+				if _, disabled := hcp.Annotations[annotation]; disabled {
+					Skip(fmt.Sprintf("machine-approver metrics are disabled by the %s annotation", annotation))
+				}
+			}
+			// The control plane payload supplies the machine-approver image, so the
+			// management-side version decides the gate even when the data plane lags.
+			controlPlaneVersion := hcp.Status.ControlPlaneVersion.Desired.Version
+			Expect(controlPlaneVersion).NotTo(BeEmpty(), "HostedControlPlane %s/%s does not report a control-plane version", hcp.Namespace, hcp.Name)
+			metricsSupported = machineapprover.MetricsSupported(controlPlaneVersion)
+		})
+
+		It("should not expose machine-approver metrics on a payload without metrics support", Label(internal.InformingLabel), func() {
+			if metricsSupported {
+				Skip("the control-plane payload supports machine-approver metrics")
+			}
+			serviceKey := crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: "machine-approver"}
+			monitorKey := crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: "cluster-machine-approver"}
+			err := tc.MgmtClient.Get(tc.Context, serviceKey, &corev1.Service{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "machine-approver Service %s should be absent on an unsupported payload: %v", serviceKey, err)
+			err = tc.MgmtClient.Get(tc.Context, monitorKey, &monitoringv1.ServiceMonitor{})
+			Expect(apierrors.IsNotFound(err)).To(BeTrue(), "cluster-machine-approver ServiceMonitor %s should be absent on an unsupported payload: %v", monitorKey, err)
+		})
+
+		It("should serve machine-approver metrics only to the authorized client certificate", Label(internal.InformingLabel), func() {
+			if !metricsSupported {
+				Skip("the control-plane payload does not support machine-approver metrics")
+			}
+			monitorKey := crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: "cluster-machine-approver"}
+			monitor := &monitoringv1.ServiceMonitor{}
+			Expect(tc.MgmtClient.Get(tc.Context, monitorKey, monitor)).To(Succeed(), "failed to get cluster-machine-approver ServiceMonitor %s for the scrape", monitorKey)
+			Expect(monitor.Spec.Endpoints).To(HaveLen(1), "cluster-machine-approver ServiceMonitor must have one endpoint for the scrape")
+			endpoint := monitor.Spec.Endpoints[0]
+			Expect(endpoint.TLSConfig).NotTo(BeNil(), "cluster-machine-approver ServiceMonitor must configure TLS for the scrape")
+			Expect(endpoint.TLSConfig.ServerName).NotTo(BeNil(), "cluster-machine-approver ServiceMonitor TLS must specify a server name for the scrape")
+			serverName := *endpoint.TLSConfig.ServerName
+
+			By("Scraping with the metrics-client certificate the ServiceMonitor uses")
+			scraperCert, err := metricsClientCertificate(tc)
+			Expect(err).NotTo(HaveOccurred(), "failed to load the metrics-client certificate")
+			Eventually(func(g Gomega) {
+				status, body, err := scrapeMetricsViaPortForward(tc, "machine-approver", 9192, "/metrics", serverName, scraperCert)
+				g.Expect(err).NotTo(HaveOccurred(), "failed to scrape machine-approver metrics over authenticated HTTPS")
+				g.Expect(status).To(Equal(http.StatusOK), "machine-approver must serve metrics to the metrics-client certificate")
+				g.Expect(body).To(ContainSubstring("mapi_current_pending_csr"), "machine-approver HTTPS scrape must expose the current pending CSR metric")
+				g.Expect(body).To(ContainSubstring("mapi_max_pending_csr"), "machine-approver HTTPS scrape must expose the maximum pending CSR metric")
+			}, 3*time.Minute, 10*time.Second).Should(Succeed())
+
+			By("Scraping without a client certificate")
+			status, _, err := scrapeMetricsViaPortForward(tc, "machine-approver", 9192, "/metrics", serverName, nil)
+			Expect(err).To(HaveOccurred(), "machine-approver must reject a scrape that presents no client certificate")
+			Expect(err.Error()).To(ContainSubstring("tls:"), "machine-approver must fail the TLS handshake without a client certificate, got %v", err)
+			Expect(status).To(BeZero(), "machine-approver must not answer a scrape that presents no client certificate")
+
+			By("Scraping with a trusted certificate whose common name is not authorized")
+			unauthorizedCert, err := issueMetricsClientCertificate(tc, "system:serviceaccount:hypershift:unauthorized")
+			Expect(err).NotTo(HaveOccurred(), "failed to issue a client certificate from the metrics client CA")
+			status, body, err := scrapeMetricsViaPortForward(tc, "machine-approver", 9192, "/metrics", serverName, unauthorizedCert)
+			Expect(err).NotTo(HaveOccurred(), "the unauthorized client certificate should complete the TLS handshake")
+			Expect(status).To(Equal(http.StatusForbidden), "machine-approver must reject a trusted certificate with an unauthorized common name")
+			Expect(body).NotTo(ContainSubstring("mapi_current_pending_csr"), "machine-approver must not serve metrics to an unauthorized common name")
+		})
+
+		It("should forward machine-approver CSR metrics to hosted cluster Prometheus", Label(internal.InformingLabel), func() {
+			if !metricsSupported {
+				Skip("the control-plane payload does not support machine-approver metrics")
+			}
+			if hostedCluster.Spec.Monitoring.MetricsForwarding.Mode != hyperv1.MetricsForwardingModeForward {
+				Skip("metrics forwarding not enabled on hosted cluster; skipping verification test")
+			}
+
+			hcRestConfig, err := tc.GetHostedClusterRESTConfig(hostedCluster)
+			Expect(err).NotTo(HaveOccurred(), "failed to get hosted cluster REST config")
+			hcClientset, err := kubernetes.NewForConfig(hcRestConfig)
+			Expect(err).NotTo(HaveOccurred(), "failed to create hosted cluster kubernetes clientset")
+
+			Eventually(func(g Gomega) {
+				output, err := v2util.RunCommandInPod(tc.Context, hcClientset, hcRestConfig,
+					"openshift-monitoring", "prometheus-k8s-0", "prometheus",
+					"curl", "-gs", `http://localhost:9090/api/v1/query?query=mapi_current_pending_csr`)
+				g.Expect(err).NotTo(HaveOccurred(), "should be able to query Prometheus for mapi_current_pending_csr")
+				g.Expect(output).NotTo(ContainSubstring(`"result":[]`), "hosted cluster Prometheus should have machine-approver CSR metrics forwarded from the control plane")
+				g.Expect(output).To(ContainSubstring(`"job":"machine-approver"`), "forwarded CSR metrics should carry the machine-approver job label")
+			}, 10*time.Minute, 15*time.Second).Should(Succeed())
+		})
+	})
+}
+
 func EnsureNodeTuningOperatorMetricsEndpointTest(getTestCtx internal.TestContextGetter) {
 	When("cluster has worker nodes", func() {
 		It("should have a functional node-tuning-operator metrics endpoint", func() {
@@ -509,8 +625,7 @@ func EnsureKubeSchedulerMetricsEndpointTest(getTestCtx internal.TestContextGette
 			for _, metricsPath := range []string{"/metrics", "/metrics/resources"} {
 				By(fmt.Sprintf("Testing kube-scheduler %s endpoint via port-forward", metricsPath))
 				Eventually(func(g Gomega) {
-					output, err := fetchMetricsViaPortForward(tc.Context, tc.MgmtClient,
-						tc.ControlPlaneNamespace, "kube-scheduler", metricsPortNum, metricsPath, "kube-scheduler")
+					output, err := fetchMetricsViaPortForward(tc, "kube-scheduler", metricsPortNum, metricsPath, "kube-scheduler")
 					g.Expect(err).NotTo(HaveOccurred(),
 						"should be able to fetch kube-scheduler metrics at %s", metricsPath)
 					g.Expect(output).NotTo(BeEmpty(),
@@ -559,8 +674,7 @@ func EnsureCAPIManagerMetricsEndpointTest(getTestCtx internal.TestContextGetter)
 			Expect(portIndex).To(BeNumerically(">=", 0), "metrics proxy should expose the PodMonitor port %q", *endpoint.Port)
 
 			By("Verifying the HTTPS metrics endpoint returns CAPI manager metrics")
-			output, err := fetchMetricsViaPortForward(tc.Context, tc.MgmtClient,
-				tc.ControlPlaneNamespace, "cluster-api", proxy.Ports[portIndex].ContainerPort, endpoint.Path, *endpoint.TLSConfig.ServerName)
+			output, err := fetchMetricsViaPortForward(tc, "cluster-api", proxy.Ports[portIndex].ContainerPort, endpoint.Path, *endpoint.TLSConfig.ServerName)
 			Expect(err).NotTo(HaveOccurred(), "should be able to fetch CAPI manager metrics")
 			Expect(output).To(ContainSubstring("controller_runtime_reconcile_total"),
 				"metrics response should contain controller-runtime metrics from the CAPI manager")
@@ -618,20 +732,104 @@ func ValidateCPOMetricsTest(getTestCtx internal.TestContextGetter) {
 	})
 }
 
-// fetchMetricsViaPortForward port-forwards to a running control plane pod selected by
-// the "app=<componentLabel>" label in hcpNamespace and issues an mTLS GET against
-// metricsPath on podPort. It authenticates with the "metrics-client" secret and trusts
-// the "root-ca" ConfigMap, both read from hcpNamespace, and validates the server
-// certificate against tlsServerName. It returns the response body on HTTP 200.
+// metricsClientCertificate loads the "metrics-client" credentials that the
+// ServiceMonitors scrape with from the control plane namespace.
+func metricsClientCertificate(tc *internal.TestContext) (*tls.Certificate, error) {
+	secret := &corev1.Secret{}
+	if err := tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: "metrics-client"}, secret); err != nil {
+		return nil, fmt.Errorf("failed to get metrics-client secret: %w", err)
+	}
+	cert, err := tls.X509KeyPair(secret.Data["tls.crt"], secret.Data["tls.key"])
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse metrics-client certificate: %w", err)
+	}
+	return &cert, nil
+}
+
+// issueMetricsClientCertificate signs a client certificate for commonName with the
+// "cluster-signer-ca" secret in the control plane namespace, the CA that also signs
+// "metrics-client" and that components verify scrapers against. Servers therefore trust
+// the chain, which isolates common-name authorization from certificate verification.
+func issueMetricsClientCertificate(tc *internal.TestContext, commonName string) (*tls.Certificate, error) {
+	signerSecret := &corev1.Secret{}
+	if err := tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{Namespace: tc.ControlPlaneNamespace, Name: "cluster-signer-ca"}, signerSecret); err != nil {
+		return nil, fmt.Errorf("failed to get cluster-signer-ca secret: %w", err)
+	}
+	signer, err := tls.X509KeyPair(signerSecret.Data["ca.crt"], signerSecret.Data["ca.key"])
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse cluster-signer-ca key pair: %w", err)
+	}
+	signerCert, err := x509.ParseCertificate(signer.Certificate[0])
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse cluster-signer-ca certificate: %w", err)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate client key: %w", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate certificate serial: %w", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: commonName, Organization: []string{"kubernetes"}},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, signerCert, &key.PublicKey, signer.PrivateKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to sign client certificate for %s: %w", commonName, err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal client key: %w", err)
+	}
+	cert, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build client key pair for %s: %w", commonName, err)
+	}
+	return &cert, nil
+}
+
+// fetchMetricsViaPortForward scrapes metricsPath with the "metrics-client" credentials
+// and returns the response body, failing when the endpoint does not answer with HTTP 200.
+func fetchMetricsViaPortForward(tc *internal.TestContext, componentLabel string, podPort int32, metricsPath, tlsServerName string) (string, error) {
+	clientCert, err := metricsClientCertificate(tc)
+	if err != nil {
+		return "", err
+	}
+	status, body, err := scrapeMetricsViaPortForward(tc, componentLabel, podPort, metricsPath, tlsServerName, clientCert)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("unexpected status %d from %s %s: %s", status, componentLabel, metricsPath, body)
+	}
+	return body, nil
+}
+
+// scrapeMetricsViaPortForward port-forwards to a running control plane pod selected by
+// the "app=<componentLabel>" label and issues a GET against metricsPath on podPort. It
+// trusts the control plane namespace's "root-ca" ConfigMap, validates the server
+// certificate against tlsServerName, and presents clientCert when it is not nil. It
+// returns the HTTP status and body; a status of 0 means the request never completed.
 //
 // It returns an error (rather than failing the test) so callers can retry inside
-// Eventually(). Errors are returned when no running pod is found, the TLS material
-// cannot be loaded, the port-forward cannot be established, or the endpoint returns a
-// non-200 status.
-func fetchMetricsViaPortForward(ctx context.Context, mgmtClient crclient.Client, hcpNamespace, componentLabel string, podPort int32, metricsPath, tlsServerName string) (string, error) {
+// Eventually() and can assert on rejected handshakes. Errors are returned when no
+// running pod is found, the TLS material cannot be loaded, the port-forward cannot be
+// established, or the request fails.
+func scrapeMetricsViaPortForward(tc *internal.TestContext, componentLabel string, podPort int32, metricsPath, tlsServerName string, clientCert *tls.Certificate) (int, string, error) {
+	ctx, hcpNamespace := tc.Context, tc.ControlPlaneNamespace
 	podList := &corev1.PodList{}
-	if err := mgmtClient.List(ctx, podList, crclient.InNamespace(hcpNamespace), crclient.MatchingLabels{"app": componentLabel}); err != nil {
-		return "", fmt.Errorf("failed to list %s pods: %w", componentLabel, err)
+	if err := tc.MgmtClient.List(ctx, podList, crclient.InNamespace(hcpNamespace), crclient.MatchingLabels{"app": componentLabel}); err != nil {
+		return 0, "", fmt.Errorf("failed to list %s pods: %w", componentLabel, err)
 	}
 	var runningPod *corev1.Pod
 	for i := range podList.Items {
@@ -641,39 +839,27 @@ func fetchMetricsViaPortForward(ctx context.Context, mgmtClient crclient.Client,
 		}
 	}
 	if runningPod == nil {
-		return "", fmt.Errorf("no running %s pod found in namespace %s", componentLabel, hcpNamespace)
+		return 0, "", fmt.Errorf("no running %s pod found in namespace %s", componentLabel, hcpNamespace)
 	}
 
 	rootCA := &corev1.ConfigMap{}
-	if err := mgmtClient.Get(ctx, crclient.ObjectKey{Namespace: hcpNamespace, Name: "root-ca"}, rootCA); err != nil {
-		return "", fmt.Errorf("failed to get root-ca ConfigMap: %w", err)
+	if err := tc.MgmtClient.Get(ctx, crclient.ObjectKey{Namespace: hcpNamespace, Name: "root-ca"}, rootCA); err != nil {
+		return 0, "", fmt.Errorf("failed to get root-ca ConfigMap: %w", err)
 	}
 	certPool := x509.NewCertPool()
 	if !certPool.AppendCertsFromPEM([]byte(rootCA.Data["ca.crt"])) {
-		return "", fmt.Errorf("failed to parse root-ca certificate")
+		return 0, "", fmt.Errorf("failed to parse root-ca certificate")
 	}
 
-	metricsClientSecret := &corev1.Secret{}
-	if err := mgmtClient.Get(ctx, crclient.ObjectKey{Namespace: hcpNamespace, Name: "metrics-client"}, metricsClientSecret); err != nil {
-		return "", fmt.Errorf("failed to get metrics-client secret: %w", err)
-	}
-	clientCert, err := tls.X509KeyPair(metricsClientSecret.Data["tls.crt"], metricsClientSecret.Data["tls.key"])
-	if err != nil {
-		return "", fmt.Errorf("failed to parse metrics-client certificate: %w", err)
-	}
-
-	restConfig, err := e2eutil.GetConfig()
-	if err != nil {
-		return "", fmt.Errorf("failed to get rest config: %w", err)
-	}
+	restConfig := tc.MgmtRESTConfig
 	kubeClient, err := kubernetes.NewForConfig(restConfig)
 	if err != nil {
-		return "", fmt.Errorf("failed to create kubernetes client: %w", err)
+		return 0, "", fmt.Errorf("failed to create kubernetes client: %w", err)
 	}
 
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "localhost:0")
 	if err != nil {
-		return "", fmt.Errorf("failed to allocate local port: %w", err)
+		return 0, "", fmt.Errorf("failed to allocate local port: %w", err)
 	}
 	localPort := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
@@ -689,41 +875,39 @@ func fetchMetricsViaPortForward(ctx context.Context, mgmtClient crclient.Client,
 		ErrOut:    io.Discard,
 	}
 	if err := fwd.ForwardPorts([]string{fmt.Sprintf("%d:%d", localPort, podPort)}, stopChan); err != nil {
-		return "", fmt.Errorf("failed to start port-forward: %w", err)
+		return 0, "", fmt.Errorf("failed to start port-forward: %w", err)
 	}
 
+	tlsConfig := &tls.Config{
+		RootCAs:    certPool,
+		ServerName: tlsServerName,
+		MinVersion: tls.VersionTLS12,
+	}
+	if clientCert != nil {
+		tlsConfig.Certificates = []tls.Certificate{*clientCert}
+	}
 	httpClient := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:      certPool,
-				Certificates: []tls.Certificate{clientCert},
-				ServerName:   tlsServerName,
-				MinVersion:   tls.VersionTLS12,
-			},
-		},
-		Timeout: 10 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: tlsConfig},
+		Timeout:   10 * time.Second,
 	}
 
 	url := fmt.Sprintf("https://localhost:%d%s", localPort, metricsPath)
 	metricsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", fmt.Errorf("failed to create request for %s: %w", url, err)
+		return 0, "", fmt.Errorf("failed to create request for %s: %w", url, err)
 	}
 	resp, err := httpClient.Do(metricsReq)
 	if err != nil {
-		return "", fmt.Errorf("failed to GET %s: %w", url, err)
+		return 0, "", fmt.Errorf("failed to GET %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("failed to read response body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("unexpected status %d from %s: %s", resp.StatusCode, url, string(body))
+		return resp.StatusCode, "", fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	return string(body), nil
+	return resp.StatusCode, string(body), nil
 }
 
 var _ = Describe("[sig-hypershift][Jira:Hypershift][Feature:Metrics] Hosted Cluster Metrics", Label("hosted-cluster-metrics"), func() {

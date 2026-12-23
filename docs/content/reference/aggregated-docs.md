@@ -33110,10 +33110,23 @@ The following components can be specified:
 * cvo
 * olm
 * catalogOperator
+* machineApprover
 * registryOperator
 * nodeTuningOperator
 * controlPlaneOperator
 * hostedClusterConfigOperator
+
+For control-plane payloads 5.2 and later, machine-approver metrics use an HTTPS
+ServiceMonitor with a root-CA-signed serving certificate and the existing
+`metrics-client` scraper certificate. `Telemetry` forwards
+`mapi_current_pending_csr` and `mapi_max_pending_csr`. `SRE` accepts a
+`machineApprover` relabel configuration; if omitted, its metrics are unfiltered.
+`All` forwards every machine-approver metric. Earlier payloads do not expose
+the machine-approver metrics Service or ServiceMonitor, and neither do control
+planes that set the `hypershift.openshift.io/disable-pki-reconciliation`
+annotation, because the serving certificate comes from PKI reconciliation.
+Pre-release payloads of an eligible minor, such as 5.2 nightlies and release
+candidates, expose the metrics like the released payload.
 
 ---
 
@@ -43650,6 +43663,7 @@ The metrics-proxy dynamically discovers all ServiceMonitors and PodMonitors in t
 | node-tuning-operator | 60000 | Tuning operator health metrics |
 | olm-operator | 8443 | `csv_succeeded`, operator lifecycle metrics |
 | catalog-operator | 8443 | Catalog source sync metrics |
+| machine-approver (control-plane payload 5.2+) | 9192 | `mapi_current_pending_csr`, `mapi_max_pending_csr` |
 
 **PodMonitor-based** (all metrics passed through, no filtering):
 
