@@ -599,8 +599,8 @@ github.com/openshift/custom-resource-status v1.1.3-0.20220503160415-f2fdb4999d87
 github.com/openshift/custom-resource-status v1.1.3-0.20220503160415-f2fdb4999d87/go.mod h1:DB/Mf2oTeiAmVVX1gN+NEqweonAPY0TKUwADizj8+ZA=
 github.com/openshift/kubernetes-sigs-karpenter v0.0.0-20261110172752-280f26969b1f h1:Kr6eWCg3pfRpV0lzOw9yyfdpTrOoyY8BqLmfApz37GI=
 github.com/openshift/kubernetes-sigs-karpenter v0.0.0-20261110172752-280f26969b1f/go.mod h1:6Dy4bC8Zx/2r57A1Jnu9i+/jyaEQfIdYU6aG+WpNCK8=
-github.com/openshift/library-go v0.0.0-20261028054900-dbcad7febe41 h1:s6+9juAF310TyiENs9RzoEM5g2jCfyce6OqXgVhiUTw=
-github.com/openshift/library-go v0.0.0-20261028054900-dbcad7febe41/go.mod h1:SOmIJLGV4ubkJnA2rXH0M5davuY1QpattP3zotdIY3E=
+github.com/openshift/library-go v0.0.0-20261222145646-e1d62f271d8e h1:4gxxhvfO9bzLXx9eMjcQyb1VllAz3I3zjVXNXRWSqDA=
+github.com/openshift/library-go v0.0.0-20261222145646-e1d62f271d8e/go.mod h1:s1G3few/8gleyuHGzLx5A/kT3ZDqY19Ll5aPJnn54d4=
 github.com/openshift/multi-operator-manager v0.0.0-20260112172834-b64ebc8c627b h1:KT/Lnx+xlPZ4cN9z58KGjTShfnr9FqRpXm1etTv158Q=
 github.com/openshift/multi-operator-manager v0.0.0-20260112172834-b64ebc8c627b/go.mod h1:I/ZGCCccD9fBEOFGEp8mfOtq5h4o2lbCC2KWxOstMHM=
 github.com/operator-framework/api v0.45.0 h1:hkROwtsLH3oszp4IW+WsXEFSDgveSahHI7DKStOtrUI=

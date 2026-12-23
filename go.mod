@@ -76,7 +76,7 @@ require (
 	github.com/openshift/cluster-node-tuning-operator v0.0.0-20260825115124-078cde8b7f7f
 	github.com/openshift/custom-resource-status v1.1.3-0.20220503160415-f2fdb4999d87
 	github.com/openshift/hypershift/api v0.0.0-20260824191009-a7f22d5ea3e5
-	github.com/openshift/library-go v0.0.0-20261028054900-dbcad7febe41
+	github.com/openshift/library-go v0.0.0-20261222145646-e1d62f271d8e
 	github.com/openshift/multi-operator-manager v0.0.0-20260112172834-b64ebc8c627b
 	github.com/operator-framework/api v0.45.0
 	github.com/pkg/errors v0.9.1

@@ -32,10 +32,21 @@ type TrackedSerializedRequest struct {
 
 type SerializedRequest struct {
 	ActionMetadata
+	// KindType is the GroupVersionKind of the resource object (create/update) or apply
+	// configuration (apply) carried in Body.  It is empty for actions whose body is not
+	// shaped like the target resource: patches carry patch content, and deletes carry
+	// DeleteOptions (a runtime.Object option payload parallel to query parameters, not a
+	// served resource).
 	KindType schema.GroupVersionKind
 
+	// Options holds the operation options (CreateOptions, PatchOptions, DeleteOptions, ...).
+	// For deletes, query parameters and a DeleteOptions request body are parallel, equivalent
+	// option encodings and are normalized into this field.
 	Options []byte
-	Body    []byte
+	// Body holds the target resource object (create/update), apply configuration (apply), or
+	// patch content (patch).  It is empty for deletes, whose DeleteOptions are recorded in
+	// Options.
+	Body []byte
 }
 
 func RequestsForResource[S ~[]E, E SerializedRequestish](mutations S, metadata ActionMetadata) []SerializedRequestish {
