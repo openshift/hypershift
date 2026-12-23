@@ -262,10 +262,11 @@ func (o *CreateOptions) ApplyPlatformSpecifics(cluster *hyperv1.HostedCluster) e
 		baseDomainPrefix = ptr.To(o.infra.BaseDomainPrefix)
 	}
 	cluster.Spec.DNS = hyperv1.DNSSpec{
-		BaseDomain:       o.infra.BaseDomain,
-		BaseDomainPrefix: baseDomainPrefix,
-		PublicZoneID:     o.infra.PublicZoneID,
-		PrivateZoneID:    o.infra.PrivateZoneID,
+		BaseDomain:           o.infra.BaseDomain,
+		BaseDomainPrefix:     baseDomainPrefix,
+		PublicZoneID:         o.infra.PublicZoneID,
+		PrivateZoneID:        o.infra.PrivateZoneID,
+		InitialPrivateZoneID: o.infra.PrivateZoneID,
 	}
 
 	endpointAccess := hyperv1.AWSEndpointAccessType(o.EndpointAccess)

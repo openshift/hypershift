@@ -59,7 +59,7 @@ func TestReconcile(t *testing.T) {
 		hcp := fakeHCP()
 		hcp.Generation = 7
 		hcp.Spec.Platform.Type = hyperv1.NonePlatform
-		hcp.Spec.DNS = hyperv1.DNSSpec{BaseDomain: "example.com", BaseDomainPrefix: ptr.To("configured"), PublicZoneID: "public-zone", PrivateZoneID: "private-zone"}
+		hcp.Spec.DNS = hyperv1.DNSSpec{BaseDomain: "example.com", BaseDomainPrefix: ptr.To("configured"), PublicZoneID: "public-zone", PrivateZoneID: "private-zone", InitialPrivateZoneID: "private-zone"}
 		hcp.Spec.InfraID = "configured-infra"
 		hcp.Spec.KubeAPIServerDNSName = "api.configured.example.com"
 		hcp.Spec.InfrastructureAvailabilityPolicy = hyperv1.HighlyAvailable

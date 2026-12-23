@@ -197,9 +197,10 @@ func (o *CreateOptions) ApplyPlatformSpecifics(cluster *hyperv1.HostedCluster) e
 		},
 	}
 	cluster.Spec.DNS = hyperv1.DNSSpec{
-		BaseDomain:    o.infra.BaseDomain,
-		PublicZoneID:  o.infra.CISDomainID,
-		PrivateZoneID: o.infra.CISDomainID,
+		BaseDomain:           o.infra.BaseDomain,
+		PublicZoneID:         o.infra.CISDomainID,
+		PrivateZoneID:        o.infra.CISDomainID,
+		InitialPrivateZoneID: o.infra.CISDomainID,
 	}
 	cluster.Spec.InfraID = o.infra.ID
 	cluster.Spec.Networking.MachineNetwork = []hyperv1.MachineNetworkEntry{{CIDR: *ipnet.MustParseCIDR(defaultCIDRBlock)}}

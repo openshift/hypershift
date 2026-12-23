@@ -1257,6 +1257,7 @@ type RoutePublishingStrategy struct {
 }
 
 // DNSSpec specifies the DNS configuration for the hosted cluster ingress.
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.initialPrivateZoneID) && !has(self.initialPrivateZoneID) ? has(self.privateZoneID) && self.privateZoneID == oldSelf.initialPrivateZoneID : true",message="initialPrivateZoneID can only be removed while privateZoneID records the same zone"
 type DNSSpec struct {
 	// baseDomain is the base domain of the hosted cluster.
 	// It will be used to configure ingress in the hosted cluster through the subdomain baseDomainPrefix.baseDomain.
@@ -1299,8 +1300,13 @@ type DNSSpec struct {
 	// +immutable
 	PublicZoneID string `json:"publicZoneID,omitempty"`
 
-	// privateZoneID is the Hosted Zone ID where all the DNS records that are only available internally to the cluster exist.
-	// This field is optional and mainly leveraged in cloud environments where the DNS records for the .baseDomain are created by controllers in this zone.
+	// privateZoneID is the identifier of a private DNS hosted zone for
+	// the cluster's base domain within the customer's VPC.
+	// This field is optional and mainly leveraged in cloud environments
+	// that support private hosted zones (e.g. AWS Route 53, Azure Private DNS).
+	//
+	// Deprecated: Use initialPrivateZoneID instead. When both fields are set,
+	// initialPrivateZoneID takes precedence.
 	// Once set, this value is immutable.
 	//
 	// On Azure, this is a full Azure resource ID for a Private DNS Zone in the format:
@@ -1311,11 +1317,27 @@ type DNSSpec struct {
 	//   + /providers/Microsoft.Network/privateDnsZones/ (45) + zone name (63) = 265
 	//
 	// +optional
-	// +kubebuilder:validation:XValidation:rule=`oldSelf == "" || self == oldSelf`, message="privateZoneID is immutable"
+	// +kubebuilder:validation:XValidation:rule=`oldSelf == "" || self == oldSelf`, message="privateZoneID is immutable; use initialPrivateZoneID for new clusters"
 	// +kubebuilder:validation:MaxLength=265
 	// +kubebuilder:validation:MinLength=1
 	// +immutable
 	PrivateZoneID string `json:"privateZoneID,omitempty"`
+
+	// initialPrivateZoneID records the private hosted-zone identifier
+	// assigned at cluster creation. When both this field and privateZoneID
+	// are set, this field takes precedence.
+	// Once set, this value is immutable. It can be removed only while
+	// privateZoneID records the same zone.
+	//
+	// On Azure, this is a full Azure resource ID for a Private DNS Zone in the same format and
+	// with the same maximum length of 265 as privateZoneID.
+	//
+	// +optional
+	// +kubebuilder:validation:XValidation:rule=`oldSelf == "" || self == oldSelf`, message="initialPrivateZoneID is immutable"
+	// +kubebuilder:validation:MaxLength=265
+	// +kubebuilder:validation:MinLength=1
+	// +immutable
+	InitialPrivateZoneID string `json:"initialPrivateZoneID,omitempty"`
 }
 
 // clusterNetworking specifies network configuration for a cluster.

@@ -53138,14 +53138,36 @@ string
 </td>
 <td>
 <em>(Optional)</em>
-<p>privateZoneID is the Hosted Zone ID where all the DNS records that are only available internally to the cluster exist.
-This field is optional and mainly leveraged in cloud environments where the DNS records for the .baseDomain are created by controllers in this zone.
+<p>privateZoneID is the identifier of a private DNS hosted zone for
+the cluster&rsquo;s base domain within the customer&rsquo;s VPC.
+This field is optional and mainly leveraged in cloud environments
+that support private hosted zones (e.g. AWS Route 53, Azure Private DNS).</p>
+<p>Deprecated: Use initialPrivateZoneID instead. When both fields are set,
+initialPrivateZoneID takes precedence.
 Once set, this value is immutable.</p>
 <p>On Azure, this is a full Azure resource ID for a Private DNS Zone in the format:
 /subscriptions/{subscriptionID}/resourceGroups/{resourceGroup}/providers/Microsoft.Network/privateDnsZones/{zoneName}
 The maximum length of 265 is derived from Azure resource naming limits
 (see <a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules):">https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules):</a>
 /subscriptions/ (15) + UUID (36) + /resourceGroups/ (16) + resource group name (90)</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>initialPrivateZoneID</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>initialPrivateZoneID records the private hosted-zone identifier
+assigned at cluster creation. When both this field and privateZoneID
+are set, this field takes precedence.
+Once set, this value is immutable. It can be removed only while
+privateZoneID records the same zone.</p>
+<p>On Azure, this is a full Azure resource ID for a Private DNS Zone in the same format and
+with the same maximum length of 265 as privateZoneID.</p>
 </td>
 </tr>
 </tbody>
