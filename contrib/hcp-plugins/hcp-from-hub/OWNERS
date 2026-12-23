@@ -1,0 +1,7 @@
+# hcp-from-hub is an hcp CLI plugin (hcp from-hub) maintained together with the
+# ACM hypershift-addon HCP proxy it talks to.
+approvers:
+- yiraeChristineKim
+
+reviewers:
+- yiraeChristineKim
