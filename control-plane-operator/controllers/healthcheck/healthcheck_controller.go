@@ -103,7 +103,7 @@ func (hcu *HealthCheckUpdater) update(ctx context.Context) (checkOutcome, error)
 	// NOTE: generic health checks (if added in the future) should be gated
 	// behind hostedControlPlane.DeletionTimestamp.IsZero(). Platform-specific
 	// credential checks below must keep running during deletion so that
-	// shouldCleanupCloudResources() sees an up-to-date ValidAWSIdentityProvider
+	// the deletion reconciler sees an up-to-date ValidAWSIdentityProvider
 	// condition.
 	var (
 		outcome  checkOutcome
