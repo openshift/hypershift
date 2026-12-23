@@ -88,7 +88,10 @@ func testHCP() *hyperv1.HostedControlPlane {
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "hcp"},
 		Spec: hyperv1.HostedControlPlaneSpec{
 			Configuration: &hyperv1.ClusterConfiguration{},
-			Platform:      hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+			// The platform detail must be populated: the effective-proxy computation
+			// (ReconcileProxyConfigWithStatus) derives the noProxy entries from it, and a real HCP
+			// always carries it.
+			Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform, AWS: &hyperv1.AWSPlatformSpec{Region: "us-east-1"}},
 		},
 	}
 }
@@ -176,6 +179,7 @@ func TestReconciler_Reconcile(t *testing.T) {
 	t.Run("FullConfigAndCloudConfigHashes", scenarioFullConfigAndCloudConfigHashes)
 	t.Run("PayloadGeneratedRecordsObservedGeneration", scenarioPayloadGeneratedRecordsObservedGeneration)
 	t.Run("RolloutInputsReadUncached", scenarioRolloutInputsReadUncached)
+	t.Run("UserDataCarriesProxyAndNodePoolRef", scenarioUserDataCarriesProxyAndNodePoolRef)
 }
 
 func scenarioRolloutThenRefresh(t *testing.T) {
@@ -219,6 +223,47 @@ func scenarioRolloutThenRefresh(t *testing.T) {
 	g.Expect(cr.Status.Current.UserDataSecret.Name).ToNot(Equal(firstUserData))
 	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 	g.Expect(apimeta.IsStatusConditionFalse(cr.Status.Conditions, "IgnitionReached")).To(BeTrue())
+}
+
+// scenarioUserDataCarriesProxyAndNodePoolRef: the authored pointer ignition carries the cluster's
+// effective proxy settings — the pointer is a booting node's first fetch, so a proxied node cannot
+// boot without them — and the NodePool back-reference annotation from the CR, so the NodePool
+// controller's Secret watch maps token re-issues to the owning NodePool and its steady-state
+// adoption refreshes the adopted legacy-named alias.
+func scenarioUserDataCarriesProxyAndNodePoolRef(t *testing.T) {
+	ctx := context.Background()
+	g := NewWithT(t)
+	cr := testCR()
+	cr.Annotations = map[string]string{nodePoolAnnotation: "clusters/np-1"}
+	hcp := testHCP()
+	hcp.Spec.Configuration.Proxy = &configv1.ProxySpec{HTTPProxy: "http://proxy.example.com:3128"}
+	r, c, _ := newTestReconciler(t,
+		cr, pullSecret("ps"), hcp,
+		cfgMap(testNS, "user-a", mc("00-user-a")),
+		cfgMap(testNS, "core-fips", mc("00-core-fips")),
+		cfgMap(testNS, "haproxy", mc("00-haproxy")),
+	)
+
+	reconcileCR(t, r)
+	cr = getCR(t, c)
+	secret := &corev1.Secret{}
+	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: testNS, Name: cr.Status.Current.UserDataSecret.Name}, secret)).To(Succeed())
+	g.Expect(secret.Annotations).To(HaveKeyWithValue(nodePoolAnnotation, "clusters/np-1"),
+		"the Secret watch maps token re-issues to the owning NodePool")
+	value := string(secret.Data[userDataValueKey])
+	g.Expect(value).To(ContainSubstring("proxy.example.com:3128"),
+		"the node's first fetch goes through the cluster proxy")
+	g.Expect(value).To(ContainSubstring(".ec2.internal"),
+		"the effective noProxy carries the platform-derived entries")
+
+	// A token re-issue past half the TTL refreshes the bytes and keeps the annotation: the
+	// annotation is what makes the re-issue visible to the NodePool controller at all.
+	r.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	reconcileCR(t, r)
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
+	g.Expect(secret.Annotations).To(HaveKeyWithValue(nodePoolAnnotation, "clusters/np-1"),
+		"the back-reference survives token re-issues")
+	g.Expect(string(secret.Data[userDataValueKey])).ToNot(Equal(value), "the token was re-minted")
 }
 
 // scenarioAToBToCRetainsUntilWatermark: rollouts that overtake each other never free a generation the

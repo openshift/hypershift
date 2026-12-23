@@ -332,6 +332,14 @@ func (cg *ConfigGenerator) getUserConfigs(ctx context.Context) ([]corev1.ConfigM
 // getCoreConfigs returns a slice with all the configMaps containing MachineConfigs managed by the CPO
 // and necessary for the node pool to function.
 func (cg *ConfigGenerator) getCoreConfigs(ctx context.Context) ([]corev1.ConfigMap, error) {
+	// On the IgnitionPayloadSystem path the consumer renders the core MachineConfigs (FIPS, worker
+	// SSH, image digest mirrors) itself, and the CPO stands its own core ignition ConfigMaps down
+	// (HostedControlPlaneReconciler.reconcileCoreIgnitionConfig), so their absence is by design: skip
+	// both the read and the count check. The legacy path below keeps requiring the full set.
+	if ignitionConsumerOwnsConfig(cg.hostedCluster) {
+		return nil, nil
+	}
+
 	// Generic core config resources: fips, ssh, haproxy for old cpo releases and optionally ImageContentSources.
 	// TODO (alberto): consider moving the expectedCoreConfigResources check
 	// into the token Secret controller so we don't block Machine infra creation on this.

@@ -2078,7 +2078,28 @@ func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Conte
 	// a HostedCluster on an older control plane whose CPO cannot stand ignition down must keep the
 	// CPO-managed components, so the HO must not also deploy its own.
 	_, cpoSupportsIgnitionPayloadSystem := controlPlaneOperatorImageLabels[controlPlaneOperatorSupportsIgnitionPayloadSystemLabel]
-	if featuregate.Gate().Enabled(featuregate.IgnitionPayloadSystem) && cpoSupportsIgnitionPayloadSystem {
+	// The CPO reports its runtime evaluation on the HostedControlPlane; the image label only proves
+	// the stand-down code is present in the image. Both are required: a control plane at a release
+	// whose CPO predates the gate enablement carries the label but never stands its components down,
+	// so taking over anyway would put two owners on the same-named components.
+	_, latched := hcluster.Annotations[hyperv1.IgnitionPayloadSystemActiveAnnotation]
+	_, cpoIgnitionPayloadSystemActive := hcp.Annotations[hyperv1.IgnitionPayloadSystemActiveAnnotation]
+	if featuregate.Gate().Enabled(featuregate.IgnitionPayloadSystem) && cpoSupportsIgnitionPayloadSystem && (latched || cpoIgnitionPayloadSystemActive) {
+		// The take-over is one-way: a CPO that supports the split system always supports it (its
+		// feature gate is fixed per image), so latch the decision on the HostedCluster. From then on
+		// the CPO's report is not consulted — an out-of-band deletion of it can never flip the
+		// cluster back onto the legacy system, which nothing supports once the components are taken
+		// over.
+		if !latched {
+			original := hcluster.DeepCopy()
+			if hcluster.Annotations == nil {
+				hcluster.Annotations = map[string]string{}
+			}
+			hcluster.Annotations[hyperv1.IgnitionPayloadSystemActiveAnnotation] = "true"
+			if err := r.Patch(cpContext, hcluster, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+				errs = append(errs, fmt.Errorf("failed to latch the IgnitionPayloadSystem take-over on the HostedCluster: %w", err))
+			}
+		}
 		if err := r.reconcileIgnitionPayloadComponents(cpContext,
 			r.HypershiftOperatorImage, releaseProvider); err != nil {
 			errs = append(errs, fmt.Errorf("failed to reconcile ignition payload components: %w", err))

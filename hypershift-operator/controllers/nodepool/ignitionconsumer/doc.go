@@ -1,8 +1,8 @@
 // Package ignitionconsumer is the NodePool controller's side of the split ignition system. For each
 // NodePool it authors an IgnitionPayload CR in the hosted control plane namespace, copies the
-// NodePool's config sources into CR-owned ConfigMaps for the generator, and returns the
-// generator-authored userData Secret for the NodePool's machines. The NodePool controller does not
-// call it yet.
+// NodePool's config sources into CR-owned ConfigMaps for the generator, and returns the no-roll
+// adoption decision: which userData Secret the NodePool's machines point at, and the InPlace config
+// version to stamp.
 //
 // # Consumer contract
 //

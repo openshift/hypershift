@@ -50,20 +50,26 @@ func (r *HostedClusterReconciler) reconcileIgnitionPayloadComponents(cpContext c
 		return fmt.Errorf("failed to reconcile ignition-server component: %w", err)
 	}
 
-	// Generation half: the leader-elected controller that authors payloads into the PayloadStore and
-	// mints node bearer tokens. Runs the HO image's ignition-payload-controller subcommand. Reconciled
-	// after the serving component so the ignition-server Route it depends on already exists.
-	generator := ignitionserverv2.NewGeneratorComponent(hypershiftOperatorImage, releaseProvider)
-	if err := generator.Reconcile(cpContext); err != nil {
-		return fmt.Errorf("failed to reconcile ignition-server-generator component: %w", err)
-	}
-
 	// Node-facing proxy (reused); its predicate skips IBM Cloud, where the server is exposed directly.
 	// The HO's instance stamps the Deployment with the owning HostedCluster annotation for its
-	// managed-resource watch; the CPO's legacy instance stays unwired.
+	// managed-resource watch; the CPO's legacy instance stays unwired. Reconciled before the
+	// generator: on a NodePort publishing strategy the node port is allocated on the proxy's Service
+	// (everywhere but IBM, where the direct ignition-server Service carries it), and the generator's
+	// endpoint resolution reads that port — ordering it first makes the first pass resolve
+	// deterministically instead of requeueing until a later pass creates the Service. The
+	// empty-endpoint requeue contract still covers a port not yet allocated.
 	proxy := ignitionproxyv2.NewComponentForHyperShiftOperator(defaultIngressDomain)
 	if err := proxy.Reconcile(cpContext); err != nil {
 		return fmt.Errorf("failed to reconcile ignition-server-proxy component: %w", err)
+	}
+
+	// Generation half: the leader-elected controller that authors payloads into the PayloadStore and
+	// mints node bearer tokens. Runs the HO image's ignition-payload-controller subcommand. Reconciled
+	// after the serving component (which authors the Route its endpoint resolution reads) and the
+	// proxy (which allocates the NodePort it reads on NodePort strategies).
+	generator := ignitionserverv2.NewGeneratorComponent(hypershiftOperatorImage, releaseProvider)
+	if err := generator.Reconcile(cpContext); err != nil {
+		return fmt.Errorf("failed to reconcile ignition-server-generator component: %w", err)
 	}
 
 	return nil

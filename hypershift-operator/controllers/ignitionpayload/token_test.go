@@ -13,6 +13,9 @@ import (
 
 	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 
+	configv1 "github.com/openshift/api/config/v1"
+
+	ignitionapi "github.com/coreos/ignition/v2/config/v3_2/types"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -78,22 +81,44 @@ func TestNewJWTMinter(t *testing.T) {
 }
 
 func TestPointerIgnitionConfig(t *testing.T) {
-	g := NewWithT(t)
-	cfg := pointerIgnitionConfig([]byte("CA"), "tok-abc", "ign.example.com", "np-1", 3)
+	t.Run("embeds the CA, per-payload path, token, and generation header", func(t *testing.T) {
+		g := NewWithT(t)
+		cfg := pointerIgnitionConfig([]byte("CA"), "tok-abc", "ign.example.com", "np-1", 3, nil)
 
-	g.Expect(cfg.Ignition.Version).To(Equal("3.2.0"))
-	g.Expect(cfg.Ignition.Security.TLS.CertificateAuthorities).To(HaveLen(1))
-	g.Expect(cfg.Ignition.Config.Merge).To(HaveLen(1))
+		g.Expect(cfg.Ignition.Version).To(Equal("3.2.0"))
+		g.Expect(cfg.Ignition.Security.TLS.CertificateAuthorities).To(HaveLen(1))
+		g.Expect(cfg.Ignition.Config.Merge).To(HaveLen(1))
+		g.Expect(cfg.Ignition.Proxy).To(BeZero(), "a cluster without proxy settings fetches directly")
 
-	merge := cfg.Ignition.Config.Merge[0]
-	g.Expect(*merge.Source).To(Equal("https://ign.example.com/ignition/np-1"), "per-payload path carries the CR name")
+		merge := cfg.Ignition.Config.Merge[0]
+		g.Expect(*merge.Source).To(Equal("https://ign.example.com/ignition/np-1"), "per-payload path carries the CR name")
 
-	headers := map[string]string{}
-	for _, h := range merge.HTTPHeaders {
-		headers[h.Name] = *h.Value
-	}
-	g.Expect(headers["Authorization"]).To(Equal("Bearer tok-abc"))
-	g.Expect(headers[payloadstore.RolloutGenerationHeader]).To(Equal("3"), "static header selects the rollout generation")
+		headers := map[string]string{}
+		for _, h := range merge.HTTPHeaders {
+			headers[h.Name] = *h.Value
+		}
+		g.Expect(headers["Authorization"]).To(Equal("Bearer tok-abc"))
+		g.Expect(headers[payloadstore.RolloutGenerationHeader]).To(Equal("3"), "static header selects the rollout generation")
+	})
+
+	t.Run("embeds the effective proxy settings so the first fetch goes through it", func(t *testing.T) {
+		g := NewWithT(t)
+		proxy := &configv1.Proxy{}
+		proxy.Status = configv1.ProxyStatus{
+			HTTPProxy:  "http://proxy.example.com:3128",
+			HTTPSProxy: "https://proxy.example.com:3128",
+			NoProxy:    ".example.com,10.0.0.0/16",
+		}
+
+		cfg := pointerIgnitionConfig([]byte("CA"), "tok-abc", "ign.example.com", "np-1", 3, proxy)
+
+		g.Expect(cfg.Ignition.Proxy.HTTPProxy).To(HaveValue(Equal("http://proxy.example.com:3128")))
+		g.Expect(cfg.Ignition.Proxy.HTTPSProxy).To(HaveValue(Equal("https://proxy.example.com:3128")))
+		g.Expect(cfg.Ignition.Proxy.NoProxy).To(ConsistOf(
+			ignitionapi.NoProxyItem(".example.com"),
+			ignitionapi.NoProxyItem("10.0.0.0/16"),
+		))
+	})
 }
 
 func TestLoadECDSAPrivateKey(t *testing.T) {

@@ -59,6 +59,44 @@ type CAPI struct {
 	scaleFromZeroPlatform hyperv1.PlatformType
 	awsNICCheck           awsNetworkInterfaceTypeCheck
 	upsert.ApplyProvider
+
+	// ignitionPayloadConsumerActive is true on the IgnitionPayloadSystem (gate-ON) path, where the
+	// IgnitionPayload consumer — not the legacy Token — owns userdata generation and naming for the
+	// NodePool. When true, CAPI bypasses the legacy hash-driven bootstrap re-point entirely and
+	// instead points Machines at userDataSecretNameOverride (the name the consumer decided via
+	// adoption). When false (gate-OFF) every consumer branch is skipped, so the legacy path is
+	// byte-for-byte unchanged. These fields live on CAPI — their only producer is the consumer and
+	// their only consumer is CAPI; the legacy Token is not involved on this path.
+	ignitionPayloadConsumerActive bool
+	// userDataSecretNameOverride is the userdata Secret name the consumer decided for this NodePool
+	// (the adopted legacy name, or the canonical <ignitionpayload-name>-<rolloutGeneration>). An empty
+	// value on the gate-ON path means no payload is published yet, so CAPI leaves the existing
+	// DataSecretName untouched and the reconcile requeues. Ignored when ignitionPayloadConsumerActive
+	// is false.
+	userDataSecretNameOverride string
+	// inPlaceConfigVersionOverride is the config version HCCO's in-place upgrader keys on
+	// (token-<machineSet>-<configVersion>), set on the gate-ON path to status.current.configHash for a
+	// genuine InPlace rollout. It is deliberately empty during adoption so CAPI does NOT re-stamp the
+	// MachineSet targetConfigVersion annotation (which would reboot the pool's already-joined nodes).
+	// Ignored when ignitionPayloadConsumerActive is false.
+	inPlaceConfigVersionOverride string
+	// hasExistingWorkload reports whether the pool's live CAPI workload (and its bootstrap reference)
+	// already exists. While the consumer has not yet published a payload for the current spec, a
+	// brand-new pool must wait for its first publish (the CAPI webhook rejects an empty bootstrap
+	// reference), but an existing workload keeps reconciling: only spec propagation is held back (see
+	// consumerHoldsSpecPropagation), so replicas, autoscaler bounds, MachineHealthChecks, and status
+	// keep working while the payload is pending.
+	hasExistingWorkload bool
+}
+
+// consumerHoldsSpecPropagation reports whether the IgnitionPayload consumer is between write passes:
+// the payload for the NodePool's current spec is not published yet (the userdata override is empty),
+// so a version or config change must not reach the workload's template — machines created from it
+// would run the new version against the old payload's config. Existing machines' bootstrap name is
+// left untouched either way (the gate-ON branches in the propagate functions), and everything else
+// reconciles normally; the hold lifts once the consumer's decision publishes the new payload.
+func (c *CAPI) consumerHoldsSpecPropagation() bool {
+	return c.ignitionPayloadConsumerActive && c.userDataSecretNameOverride == ""
 }
 
 // hasStatusCapacity checks if a machine template has Status.Capacity populated
@@ -726,53 +764,73 @@ func (c *CAPI) propagateVersionAndTemplate(log logr.Logger, machineDeployment *c
 	specUpdated := false
 
 	// Version: compared against the MachineDeployment's current spec version.
-	// A mismatch means a release upgrade is in progress.
+	// A mismatch means a release upgrade is in progress. Held back while the consumer's payload for
+	// the current spec is pending (consumerHoldsSpecPropagation): the template must not move to the
+	// new version before its payload exists, or machines roll onto a version whose config they
+	// cannot fetch.
 	targetVersion := c.Version()
-	if targetVersion != machineDeployment.Spec.Template.Spec.Version {
+	if !c.consumerHoldsSpecPropagation() && targetVersion != machineDeployment.Spec.Template.Spec.Version {
 		log.Info("Starting version update: Propagating new version to the MachineDeployment",
 			"releaseImage", c.nodePool.Spec.Release.Image, "target", targetVersion)
 		machineDeployment.Spec.Template.Spec.Version = targetVersion
 		specUpdated = true
 	}
 
-	// Bootstrap secret: the secret name encodes the full config Hash() including
-	// management-side content, so UserDataSecret().Name changes on any input
-	// change — even management-side-only ones like HAProxy image bumps. We must
-	// only propagate a new secret name when a spec-driven change occurred (version
-	// upgrade or rollout config change), otherwise we'd point the MachineDeployment
-	// at a secret that was never created (Token.isOutdated() skips creation for
-	// management-side-only changes).
-	versionChanged := specUpdated // at this point, specUpdated is true only if version changed
-	currentRolloutConfigHash := c.nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig]
-	rolloutConfigChanged := currentRolloutConfigHash != "" && c.RolloutHashWithoutVersion() != currentRolloutConfigHash
-	inProgressRollout := c.rolloutTargetHash()
-	revertPending := inProgressRollout != "" && c.RolloutHash() != inProgressRollout
-	if versionChanged || rolloutConfigChanged || revertPending {
-		_, effectiveUserData := c.secretsForHash(c.EffectiveHash())
-		targetDataSecretName := effectiveUserData.Name
-		if targetDataSecretName != ptr.Deref(machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName, "") {
-			log.Info("New user data Secret has been generated",
+	// Bootstrap secret. On the gate-ON IgnitionPayload path the consumer owns userdata naming
+	// (adoption / canonical re-point), so bypass the legacy hash-driven state machine entirely and
+	// point the MachineDeployment at the name the consumer decided. An empty override means no payload
+	// is published yet — leave the existing DataSecretName untouched and let the reconcile requeue.
+	if c.ignitionPayloadConsumerActive {
+		if c.userDataSecretNameOverride != "" &&
+			c.userDataSecretNameOverride != ptr.Deref(machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName, "") {
+			log.Info("Re-pointing MachineDeployment at the IgnitionPayload userdata Secret",
 				"current", machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName,
-				"target", targetDataSecretName)
-			machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName = ptr.To(targetDataSecretName)
+				"target", c.userDataSecretNameOverride)
+			machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName = ptr.To(c.userDataSecretNameOverride)
 			specUpdated = true
 		}
-		if c.nodePool.Annotations == nil {
-			c.nodePool.Annotations = make(map[string]string)
+	} else {
+		// The secret name encodes the full config Hash() including
+		// management-side content, so UserDataSecret().Name changes on any input
+		// change — even management-side-only ones like HAProxy image bumps. We must
+		// only propagate a new secret name when a spec-driven change occurred (version
+		// upgrade or rollout config change), otherwise we'd point the MachineDeployment
+		// at a secret that was never created (Token.isOutdated() skips creation for
+		// management-side-only changes).
+		versionChanged := specUpdated // at this point, specUpdated is true only if version changed
+		currentRolloutConfigHash := c.nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig]
+		rolloutConfigChanged := currentRolloutConfigHash != "" && c.RolloutHashWithoutVersion() != currentRolloutConfigHash
+		inProgressRollout := c.rolloutTargetHash()
+		revertPending := inProgressRollout != "" && c.RolloutHash() != inProgressRollout
+		if versionChanged || rolloutConfigChanged || revertPending {
+			_, effectiveUserData := c.secretsForHash(c.EffectiveHash())
+			targetDataSecretName := effectiveUserData.Name
+			if targetDataSecretName != ptr.Deref(machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName, "") {
+				log.Info("New user data Secret has been generated",
+					"current", machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName,
+					"target", targetDataSecretName)
+				machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName = ptr.To(targetDataSecretName)
+				specUpdated = true
+			}
+			if c.nodePool.Annotations == nil {
+				c.nodePool.Annotations = make(map[string]string)
+			}
+			c.nodePool.Annotations[nodePoolAnnotationInProgressRolloutConfig] = c.RolloutHash()
 		}
-		c.nodePool.Annotations[nodePoolAnnotationInProgressRolloutConfig] = c.RolloutHash()
+		// Persist request identity with the bootstrap reference, including when
+		// adopting an existing workload. This is metadata, not template content.
+		if machineDeployment.Annotations == nil {
+			machineDeployment.Annotations = make(map[string]string)
+		}
+		machineDeployment.Annotations[nodePoolAnnotationTargetRolloutConfig] = c.RolloutHash()
 	}
-	// Persist request identity with the bootstrap reference, including when
-	// adopting an existing workload. This is metadata, not template content.
-	if machineDeployment.Annotations == nil {
-		machineDeployment.Annotations = make(map[string]string)
-	}
-	machineDeployment.Annotations[nodePoolAnnotationTargetRolloutConfig] = c.RolloutHash()
 
 	// Infrastructure template: compared against the MachineDeployment's current
 	// infrastructure ref. A mismatch means a platform-level change (e.g. AMI,
-	// instance type) requires new machines.
-	if machineTemplateCR.GetName() != machineDeployment.Spec.Template.Spec.InfrastructureRef.Name {
+	// instance type) requires new machines. Held back together with the version while the
+	// consumer's payload is pending (consumerHoldsSpecPropagation), so a spec-driven roll never
+	// reaches the workload before the payload it belongs to exists.
+	if !c.consumerHoldsSpecPropagation() && machineTemplateCR.GetName() != machineDeployment.Spec.Template.Spec.InfrastructureRef.Name {
 		log.Info("New machine template has been generated",
 			"current", machineDeployment.Spec.Template.Spec.InfrastructureRef.Name,
 			"target", machineTemplateCR.GetName())
@@ -791,60 +849,91 @@ func (c *CAPI) propagateVersionAndTemplate(log logr.Logger, machineDeployment *c
 func (c *CAPI) propagateVersionAndTemplateToMachineSet(log logr.Logger, machineSet *capiv1.MachineSet, machineTemplateCR client.Object) bool {
 	specUpdated := false
 
-	// Version: compared against the MachineSet's current spec version.
+	// Version: compared against the MachineSet's current spec version. Held back while the
+	// consumer's payload for the current spec is pending (consumerHoldsSpecPropagation): the
+	// template must not move to the new version before its payload exists, or new machines boot a
+	// version whose config they cannot fetch.
 	targetVersion := c.Version()
-	if targetVersion != machineSet.Spec.Template.Spec.Version {
+	if !c.consumerHoldsSpecPropagation() && targetVersion != machineSet.Spec.Template.Spec.Version {
 		log.Info("Starting version upgrade: Propagating new version to the MachineSet",
 			"releaseImage", c.nodePool.Spec.Release.Image, "target", targetVersion)
 		machineSet.Spec.Template.Spec.Version = targetVersion
 		specUpdated = true
 	}
 
-	// Bootstrap secret: same gate as propagateVersionAndTemplate — only propagate
-	// when a spec-driven change occurred. See propagateVersionAndTemplate for
-	// full rationale.
-	versionChanged := specUpdated
-	currentRolloutConfigHash := c.nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig]
-	rolloutConfigChanged := currentRolloutConfigHash != "" && c.RolloutHashWithoutVersion() != currentRolloutConfigHash
-	inProgressRollout := c.rolloutTargetHash()
-	revertPending := inProgressRollout != "" && c.RolloutHash() != inProgressRollout
-	if versionChanged || rolloutConfigChanged || revertPending {
-		_, effectiveUserData := c.secretsForHash(c.EffectiveHash())
-		targetDataSecretName := effectiveUserData.Name
-		if targetDataSecretName != ptr.Deref(machineSet.Spec.Template.Spec.Bootstrap.DataSecretName, "") {
-			if rolloutConfigChanged {
-				log.Info("Starting config upgrade: Propagating new config to the MachineSet",
-					"current", currentRolloutConfigHash, "target", c.RolloutHashWithoutVersion())
-			}
-			log.Info("New user data Secret has been generated",
+	if c.ignitionPayloadConsumerActive {
+		// Gate-ON: the consumer owns userdata naming. Re-point at the override when set (empty = no
+		// payload yet, leave untouched). For InPlace, HCCO keys on the targetConfigVersion annotation
+		// (token-<machineSet>-<configVersion>); stamp it only for a genuine rollout
+		// (inPlaceConfigVersionOverride set) — during adoption it stays empty so already-joined nodes
+		// are not rebooted. A brand-new MachineSet still gets its currentConfigVersion initialized so
+		// the first in-place evaluation is a no-op.
+		if machineSet.Annotations == nil {
+			machineSet.Annotations = make(map[string]string)
+		}
+		if c.userDataSecretNameOverride != "" &&
+			c.userDataSecretNameOverride != ptr.Deref(machineSet.Spec.Template.Spec.Bootstrap.DataSecretName, "") {
+			log.Info("Re-pointing MachineSet at the IgnitionPayload userdata Secret",
 				"current", machineSet.Spec.Template.Spec.Bootstrap.DataSecretName,
-				"target", targetDataSecretName)
-			machineSet.Spec.Template.Spec.Bootstrap.DataSecretName = ptr.To(targetDataSecretName)
+				"target", c.userDataSecretNameOverride)
+			machineSet.Spec.Template.Spec.Bootstrap.DataSecretName = ptr.To(c.userDataSecretNameOverride)
 			specUpdated = true
 		}
+		if c.inPlaceConfigVersionOverride != "" {
+			machineSet.Annotations[nodePoolAnnotationTargetConfigVersion] = c.inPlaceConfigVersionOverride
+			if _, ok := machineSet.Annotations[nodePoolAnnotationCurrentConfigVersion]; !ok {
+				machineSet.Annotations[nodePoolAnnotationCurrentConfigVersion] = c.inPlaceConfigVersionOverride
+			}
+		}
+	} else {
+		// Bootstrap secret: same gate as propagateVersionAndTemplate — only propagate
+		// when a spec-driven change occurred. See propagateVersionAndTemplate for
+		// full rationale.
+		versionChanged := specUpdated
+		currentRolloutConfigHash := c.nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig]
+		rolloutConfigChanged := currentRolloutConfigHash != "" && c.RolloutHashWithoutVersion() != currentRolloutConfigHash
+		inProgressRollout := c.rolloutTargetHash()
+		revertPending := inProgressRollout != "" && c.RolloutHash() != inProgressRollout
+		if versionChanged || rolloutConfigChanged || revertPending {
+			_, effectiveUserData := c.secretsForHash(c.EffectiveHash())
+			targetDataSecretName := effectiveUserData.Name
+			if targetDataSecretName != ptr.Deref(machineSet.Spec.Template.Spec.Bootstrap.DataSecretName, "") {
+				if rolloutConfigChanged {
+					log.Info("Starting config upgrade: Propagating new config to the MachineSet",
+						"current", currentRolloutConfigHash, "target", c.RolloutHashWithoutVersion())
+				}
+				log.Info("New user data Secret has been generated",
+					"current", machineSet.Spec.Template.Spec.Bootstrap.DataSecretName,
+					"target", targetDataSecretName)
+				machineSet.Spec.Template.Spec.Bootstrap.DataSecretName = ptr.To(targetDataSecretName)
+				specUpdated = true
+			}
 
-		// In-place upgrade annotations (MachineSet-specific): signal the in-place
-		// upgrader when a version or config change is detected. For brand-new
-		// MachineSets, also initialize the current config version so the upgrade
-		// is a no-op.
-		targetConfigVersionHash := c.EffectiveHash()
-		machineSet.Annotations[nodePoolAnnotationTargetConfigVersion] = targetConfigVersionHash
-		if _, ok := machineSet.Annotations[nodePoolAnnotationCurrentConfigVersion]; !ok {
-			machineSet.Annotations[nodePoolAnnotationCurrentConfigVersion] = targetConfigVersionHash
+			// In-place upgrade annotations (MachineSet-specific): signal the in-place
+			// upgrader when a version or config change is detected. For brand-new
+			// MachineSets, also initialize the current config version so the upgrade
+			// is a no-op.
+			targetConfigVersionHash := c.EffectiveHash()
+			machineSet.Annotations[nodePoolAnnotationTargetConfigVersion] = targetConfigVersionHash
+			if _, ok := machineSet.Annotations[nodePoolAnnotationCurrentConfigVersion]; !ok {
+				machineSet.Annotations[nodePoolAnnotationCurrentConfigVersion] = targetConfigVersionHash
+			}
+			if c.nodePool.Annotations == nil {
+				c.nodePool.Annotations = make(map[string]string)
+			}
+			c.nodePool.Annotations[nodePoolAnnotationInProgressRolloutConfig] = c.RolloutHash()
 		}
-		if c.nodePool.Annotations == nil {
-			c.nodePool.Annotations = make(map[string]string)
+		if machineSet.Annotations == nil {
+			machineSet.Annotations = make(map[string]string)
 		}
-		c.nodePool.Annotations[nodePoolAnnotationInProgressRolloutConfig] = c.RolloutHash()
+		machineSet.Annotations[nodePoolAnnotationTargetRolloutConfig] = c.RolloutHash()
 	}
-	if machineSet.Annotations == nil {
-		machineSet.Annotations = make(map[string]string)
-	}
-	machineSet.Annotations[nodePoolAnnotationTargetRolloutConfig] = c.RolloutHash()
 
 	// Infrastructure template: compared against the MachineSet's current
-	// infrastructure ref.
-	if machineTemplateCR.GetName() != machineSet.Spec.Template.Spec.InfrastructureRef.Name {
+	// infrastructure ref. Held back together with the version while the consumer's payload is
+	// pending (consumerHoldsSpecPropagation), so a spec-driven roll never reaches the workload
+	// before the payload it belongs to exists.
+	if !c.consumerHoldsSpecPropagation() && machineTemplateCR.GetName() != machineSet.Spec.Template.Spec.InfrastructureRef.Name {
 		log.Info("New machine template has been generated",
 			"current", machineSet.Spec.Template.Spec.InfrastructureRef.Name,
 			"target", machineTemplateCR.GetName())
@@ -883,8 +972,16 @@ func (c *CAPI) reconcileMachineDeploymentStatus(ctx context.Context, log logr.Lo
 			nodePool.Annotations = make(map[string]string)
 		}
 
+		// Gate-ON: the legacy rollout-hash annotations below are computed from a degraded input set
+		// on the consumer path (getCoreConfigs returns nil), and their deployed-hash extraction is
+		// meaningless for adopted legacy names and canonical <name>-<generation> secrets, so they
+		// are neither consumed nor maintained there — the conditions derive from the IgnitionPayload
+		// instead. Status.Version stays: it is version-based, and is reported only once the
+		// propagation hold has lifted and the rollout actually completed — while the hold is active
+		// the template still runs the old version, and reporting the target would be a lie
+		// (UpdatingVersion carries the wait instead).
 		versionUpdated := false
-		if nodePool.Status.Version != targetVersion {
+		if !c.consumerHoldsSpecPropagation() && nodePool.Status.Version != targetVersion {
 			log.Info("Version update complete",
 				"previous", nodePool.Status.Version, "new", targetVersion)
 			nodePool.Status.Version = targetVersion
@@ -893,7 +990,7 @@ func (c *CAPI) reconcileMachineDeploymentStatus(ctx context.Context, log logr.Lo
 
 		rolloutConfigUpdated := false
 		previousRolloutConfig := nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig]
-		if previousRolloutConfig != targetRolloutConfigHash {
+		if !c.ignitionPayloadConsumerActive && previousRolloutConfig != targetRolloutConfigHash {
 			log.Info("Rollout config update complete",
 				"previous", previousRolloutConfig, "new", targetRolloutConfigHash)
 			nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig] = targetRolloutConfigHash
@@ -904,7 +1001,7 @@ func (c *CAPI) reconcileMachineDeploymentStatus(ctx context.Context, log logr.Lo
 			rolloutConfigUpdated = true
 		}
 
-		if rolloutConfigUpdated || versionUpdated {
+		if !c.ignitionPayloadConsumerActive && (rolloutConfigUpdated || versionUpdated) {
 			if nodePool.Annotations[nodePoolAnnotationCurrentConfig] != targetConfigHash {
 				log.Info("Config update complete",
 					"previous", nodePool.Annotations[nodePoolAnnotationCurrentConfig], "new", targetConfigHash)
@@ -920,10 +1017,12 @@ func (c *CAPI) reconcileMachineDeploymentStatus(ctx context.Context, log logr.Lo
 		// active request. A reversion or a rollout adopted during migration can
 		// finish with a different full hash while version and rollout config
 		// already match the completed baseline.
-		if deployedHash := extractHashFromSecretName(ptr.Deref(machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName, "")); deployedHash != "" {
-			nodePool.Annotations[nodePoolAnnotationCurrentConfigVersion] = deployedHash
+		if !c.ignitionPayloadConsumerActive {
+			if deployedHash := extractHashFromSecretName(ptr.Deref(machineDeployment.Spec.Template.Spec.Bootstrap.DataSecretName, "")); deployedHash != "" {
+				nodePool.Annotations[nodePoolAnnotationCurrentConfigVersion] = deployedHash
+			}
+			delete(nodePool.Annotations, nodePoolAnnotationInProgressRolloutConfig)
 		}
-		delete(nodePool.Annotations, nodePoolAnnotationInProgressRolloutConfig)
 
 		if nodePool.Annotations[nodePoolAnnotationPlatformMachineTemplate] != machineTemplateCR.GetName() {
 			log.Info("Rolling upgrade complete",
@@ -1332,8 +1431,14 @@ func (c *CAPI) reconcileMachineSetStatus(log logr.Logger, machineSet *capiv1.Mac
 		nodePool.Annotations = make(map[string]string)
 	}
 
+	// Gate-ON: as in reconcileMachineDeploymentStatus, the legacy rollout-hash annotations below are
+	// not maintained on the consumer path (degraded input set, deployed-hash extraction meaningless
+	// for adopted and canonical secret names); the conditions derive from the IgnitionPayload
+	// instead. Status.Version is reported only once the propagation hold has lifted and the in-place
+	// rollout completed (machineSetInPlaceRolloutIsComplete gates this function on the MachineSet's
+	// config-version annotations, which the consumer path stamps only for a decided rollout).
 	versionUpdated := false
-	if nodePool.Status.Version != targetVersion {
+	if !c.consumerHoldsSpecPropagation() && nodePool.Status.Version != targetVersion {
 		log.Info("Version upgrade complete",
 			"previous", nodePool.Status.Version, "new", targetVersion)
 		nodePool.Status.Version = targetVersion
@@ -1342,7 +1447,7 @@ func (c *CAPI) reconcileMachineSetStatus(log logr.Logger, machineSet *capiv1.Mac
 
 	rolloutConfigUpdated := false
 	previousRolloutConfig := nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig]
-	if previousRolloutConfig != targetRolloutConfigHash {
+	if !c.ignitionPayloadConsumerActive && previousRolloutConfig != targetRolloutConfigHash {
 		log.Info("Rollout config upgrade complete",
 			"previous", previousRolloutConfig, "new", targetRolloutConfigHash)
 		nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig] = targetRolloutConfigHash
@@ -1353,7 +1458,7 @@ func (c *CAPI) reconcileMachineSetStatus(log logr.Logger, machineSet *capiv1.Mac
 		rolloutConfigUpdated = true
 	}
 
-	if rolloutConfigUpdated || versionUpdated {
+	if !c.ignitionPayloadConsumerActive && (rolloutConfigUpdated || versionUpdated) {
 		if nodePool.Annotations[nodePoolAnnotationCurrentConfig] != targetConfigHash {
 			log.Info("Config upgrade complete",
 				"previous", nodePool.Annotations[nodePoolAnnotationCurrentConfig], "new", targetConfigHash)
@@ -1368,10 +1473,12 @@ func (c *CAPI) reconcileMachineSetStatus(log logr.Logger, machineSet *capiv1.Mac
 	// As with MachineDeployment completion, version/config equality does not
 	// imply that the completed bootstrap hash is unchanged (for example after
 	// reverting a rollout while management content has changed).
-	if deployedHash := extractHashFromSecretName(ptr.Deref(machineSet.Spec.Template.Spec.Bootstrap.DataSecretName, "")); deployedHash != "" {
-		nodePool.Annotations[nodePoolAnnotationCurrentConfigVersion] = deployedHash
+	if !c.ignitionPayloadConsumerActive {
+		if deployedHash := extractHashFromSecretName(ptr.Deref(machineSet.Spec.Template.Spec.Bootstrap.DataSecretName, "")); deployedHash != "" {
+			nodePool.Annotations[nodePoolAnnotationCurrentConfigVersion] = deployedHash
+		}
+		delete(nodePool.Annotations, nodePoolAnnotationInProgressRolloutConfig)
 	}
-	delete(nodePool.Annotations, nodePoolAnnotationInProgressRolloutConfig)
 
 	if nodePool.Annotations[nodePoolAnnotationPlatformMachineTemplate] != machineTemplateCR.GetName() {
 		log.Info("Rolling upgrade complete",
@@ -1459,6 +1566,139 @@ func (c *CAPI) machineSet() *capiv1.MachineSet {
 			Namespace: c.controlplaneNamespace,
 		},
 	}
+}
+
+// currentUserDataSecretName returns the pool's live CAPI Bootstrap.DataSecretName, read from the
+// MachineDeployment (Replace) or MachineSet (InPlace), or "" when the workload or its bootstrap ref
+// does not exist yet. The IgnitionPayload consumer adopts off this live name so an already-provisioned
+// pool keeps its exact userdata name across gate enablement (no roll).
+func (c *CAPI) currentUserDataSecretName(ctx context.Context) (string, error) {
+	if c.nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeInPlace {
+		ms := c.machineSet()
+		if err := c.Get(ctx, client.ObjectKeyFromObject(ms), ms); err != nil {
+			if apierrors.IsNotFound(err) {
+				return "", nil
+			}
+			return "", err
+		}
+		return ptr.Deref(ms.Spec.Template.Spec.Bootstrap.DataSecretName, ""), nil
+	}
+	md := c.machineDeployment()
+	if err := c.Get(ctx, client.ObjectKeyFromObject(md), md); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return ptr.Deref(md.Spec.Template.Spec.Bootstrap.DataSecretName, ""), nil
+}
+
+// currentInPlaceConfigVersion returns the config version stamped on the pool's InPlace MachineSet's
+// targetConfigVersion annotation, or "" when the pool is not InPlace or no version is stamped. The
+// IgnitionPayload consumer compares it with a decided InPlace rollout to tell an accepted rollout
+// from one that a preparation or apply failure left unaccepted.
+func (c *CAPI) currentInPlaceConfigVersion(ctx context.Context) (string, error) {
+	if c.nodePool.Spec.Management.UpgradeType != hyperv1.UpgradeTypeInPlace {
+		return "", nil
+	}
+	ms := c.machineSet()
+	if err := c.Get(ctx, client.ObjectKeyFromObject(ms), ms); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return ms.Annotations[nodePoolAnnotationTargetConfigVersion], nil
+}
+
+// currentWorkloadVersion returns the version the pool's live CAPI workload template declares
+// (MachineSet for InPlace, MachineDeployment for Replace), or "" when the workload does not exist
+// yet. The adoption decision compares it with the payload's release version: a workload behind the
+// payload means a version upgrade was requested before the gate latched and never propagated (the
+// legacy path was blocked, e.g. by MissingCoreConfigError during the standdown→latch window), and
+// must not be absorbed into the deployed-generation baseline — nodes would keep running the old
+// release while the pool reports the new one.
+func (c *CAPI) currentWorkloadVersion(ctx context.Context) (string, error) {
+	if c.nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeInPlace {
+		ms := c.machineSet()
+		if err := c.Get(ctx, client.ObjectKeyFromObject(ms), ms); err != nil {
+			if apierrors.IsNotFound(err) {
+				return "", nil
+			}
+			return "", err
+		}
+		return ms.Spec.Template.Spec.Version, nil
+	}
+	md := c.machineDeployment()
+	if err := c.Get(ctx, client.ObjectKeyFromObject(md), md); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return md.Spec.Template.Spec.Version, nil
+}
+
+// sweepInFlightMachines deletes not-yet-joined Machines whose baked-in userdata predates the adoption
+// refresh, so CAPI recreates them off the refreshed content. It runs on the first adoption reconcile
+// and is retried until it succeeds (the consumer's pending-sweep marker carries the stable cutoff,
+// enhancement §"In-flight Machines"): the candidate set — Machines of this pool with no NodeRef AND
+// creationTimestamp before cutoff — is fixed at cutoff and only shrinks, so a Machine created afterward
+// (already carrying the new userdata) is never a candidate and the sweep cannot loop. Already-joined
+// Machines consumed their userdata at first boot and never re-fetch, so they are left alone — also
+// when they join mid-sweep: each delete carries the listed resourceVersion as a precondition, and a
+// conflict re-reads the Machine and skips it once it has a NodeRef. Machines are listed and
+// re-read through the uncached reader: the manager's informer cache can lag a Machine created just
+// before the sweep by more than one reconcile, and the sweep's completion clears the pending
+// marker — a Machine missing from a cached list would never be swept. Deletes go through the cached
+// write client.
+func (c *CAPI) sweepInFlightMachines(ctx context.Context, reader client.Reader, cutoff time.Time) error {
+	log := ctrl.LoggerFrom(ctx)
+	machineList := &capiv1.MachineList{}
+	if err := reader.List(ctx, machineList, client.InNamespace(c.controlplaneNamespace)); err != nil {
+		return err
+	}
+	nodePoolKey := client.ObjectKeyFromObject(c.nodePool).String()
+	for i := range machineList.Items {
+		machine := &machineList.Items[i]
+		if machine.GetAnnotations()[nodePoolAnnotation] != nodePoolKey {
+			continue
+		}
+		if machine.Status.NodeRef.IsDefined() {
+			continue
+		}
+		if !machine.CreationTimestamp.Time.Before(cutoff) {
+			continue
+		}
+		log.Info("Deleting in-flight Machine with stale userdata so CAPI recreates it off the refreshed content",
+			"machine", machine.Name, "nodePool", nodePoolKey)
+		if err := c.Delete(ctx, machine, client.Preconditions{ResourceVersion: ptr.To(machine.ResourceVersion)}); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if apierrors.IsConflict(err) {
+				// The Machine changed after the list — most importantly it may have gained a
+				// NodeRef and joined, which must never be deleted. Re-read it: a joined Machine
+				// is skipped, a still-unjoined one is left for the retried sweep (the pending
+				// marker keeps the cutoff stable) instead of being deleted on stale evidence.
+				fresh := &capiv1.Machine{}
+				if getErr := reader.Get(ctx, client.ObjectKeyFromObject(machine), fresh); getErr != nil {
+					if apierrors.IsNotFound(getErr) {
+						continue
+					}
+					return getErr
+				}
+				if fresh.Status.NodeRef.IsDefined() {
+					log.Info("Skipping in-flight Machine that joined while the sweep was running",
+						"machine", fresh.Name, "nodePool", nodePoolKey)
+					continue
+				}
+				return fmt.Errorf("failed to delete in-flight Machine %s: %w", machine.Name, err)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *CAPI) machineHealthCheck() *capiv1.MachineHealthCheck {

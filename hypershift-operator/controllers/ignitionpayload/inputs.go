@@ -7,8 +7,11 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/backwardcompat"
+	"github.com/openshift/hypershift/support/globalconfig"
 	"github.com/openshift/hypershift/support/manifests"
 	supportutil "github.com/openshift/hypershift/support/util"
+
+	configv1 "github.com/openshift/api/config/v1"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -141,6 +144,23 @@ func (r *Reconciler) getHostedControlPlane(ctx context.Context) (*hyperv1.Hosted
 		return nil, fmt.Errorf("no HostedControlPlane found in namespace %q", r.Namespace)
 	}
 	return &list.Items[0], nil
+}
+
+// effectiveProxy returns the cluster-wide proxy settings the authored pointer ignition carries: the
+// pointer is a booting node's FIRST fetch, so a node that can only reach the serving endpoint
+// through the cluster's proxy fails to boot without them. It mirrors the legacy Token path's
+// ignConfig, which renders ReconcileProxyConfigWithStatusFromHostedCluster — the same computation
+// over the HostedControlPlane, whose configuration the HyperShift Operator mirrors from the
+// HostedCluster, including the platform-defaulted noProxy (defaultProxyStatus). A cluster without
+// proxy settings yields empty settings and ignition fetches directly, as it did before.
+func (r *Reconciler) effectiveProxy(ctx context.Context) (*configv1.Proxy, error) {
+	hcp, err := r.getHostedControlPlane(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the HostedControlPlane for the effective proxy: %w", err)
+	}
+	proxy := globalconfig.ProxyConfig()
+	globalconfig.ReconcileProxyConfigWithStatus(proxy, hcp)
+	return proxy, nil
 }
 
 // cloudConfigHash returns the hash of the platform cloud-provider config ConfigMap, mirroring

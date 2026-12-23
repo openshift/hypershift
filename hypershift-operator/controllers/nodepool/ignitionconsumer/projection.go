@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
@@ -38,7 +39,7 @@ type configMapProjection struct {
 
 // buildProjection computes the projection deterministically from the inputs, without touching the
 // cluster, so the full CR spec can be authored in the same pass that writes the ConfigMaps.
-func buildProjection(crName string, userConfigs []corev1.ConfigMap, coreConfig string, nto ntoCopySet, haproxyRaw string) configMapProjection {
+func buildProjection(crName string, userConfigs []corev1.ConfigMap, coreConfig string, platformConfigs []corev1.ConfigMap, nto ntoCopySet, haproxyRaw string) configMapProjection {
 	p := configMapProjection{
 		rolloutWrites: map[string]map[string]string{},
 		ntoWrites:     map[string]map[string]string{},
@@ -52,6 +53,19 @@ func buildProjection(crName string, userConfigs []corev1.ConfigMap, coreConfig s
 	core := coreConfigMapName(crName)
 	p.rolloutRefs = append(p.rolloutRefs, hyperv1.ConfigMapReference{Name: core})
 	p.rolloutWrites[core] = map[string]string{configDataKey: coreConfig}
+	// The platform configs are rollout inputs like the user configs: the pool's nodes must roll
+	// when they change. The legacy generator produces at most one platform ConfigMap today; its
+	// single manifest value is carried under the shared config key. Pools without platform config
+	// project nothing — the ConfigMap (and the rollout-hash term) appears only when there is one.
+	if len(platformConfigs) > 0 {
+		platform := platformConfigMapName(crName)
+		values := make([]string, 0, len(platformConfigs))
+		for i := range platformConfigs {
+			values = append(values, platformConfigs[i].Data[configDataKey])
+		}
+		p.rolloutRefs = append(p.rolloutRefs, hyperv1.ConfigMapReference{Name: platform})
+		p.rolloutWrites[platform] = map[string]string{configDataKey: strings.Join(values, "\n---\n")}
+	}
 	p.rolloutRefs = append(p.rolloutRefs, nto.refs...)
 	for name, data := range nto.writes {
 		p.ntoWrites[name] = data

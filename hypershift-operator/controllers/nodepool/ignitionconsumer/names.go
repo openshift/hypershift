@@ -18,10 +18,11 @@ import (
 // ConfigMap names are arbitrary, so this is what keeps a user ConfigMap named, for example,
 // "apiserver-haproxy" from overwriting the generated one.
 const (
-	userConfigCopyPrefix = "user-"
-	ntoCopyPrefix        = "nto-copy-"
-	coreConfigMapBase    = "core-machineconfig"
-	haproxyConfigMapBase = "apiserver-haproxy"
+	userConfigCopyPrefix  = "user-"
+	ntoCopyPrefix         = "nto-copy-"
+	coreConfigMapBase     = "core-machineconfig"
+	platformConfigMapBase = "platform-machineconfig"
+	haproxyConfigMapBase  = "apiserver-haproxy"
 )
 
 // userConfigCopyName is the name of the copy of the user ConfigMap sourceName.
@@ -32,6 +33,12 @@ func userConfigCopyName(crName, sourceName string) string {
 // coreConfigMapName is the name of the ConfigMap holding the pool's core MachineConfigs.
 func coreConfigMapName(crName string) string {
 	return netutil.ShortenName(coreConfigMapBase, crName, validation.DNS1123SubdomainMaxLength)
+}
+
+// platformConfigMapName is the name of the ConfigMap holding the pool's platform MachineConfigs
+// (today only the KubeVirt multus-IPv6 network override).
+func platformConfigMapName(crName string) string {
+	return netutil.ShortenName(platformConfigMapBase, crName, validation.DNS1123SubdomainMaxLength)
 }
 
 // haproxyConfigMapName is the name of the apiserver-HAProxy ConfigMap.

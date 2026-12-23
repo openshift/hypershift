@@ -10,6 +10,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
+	"github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/ignitionconsumer"
 	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	ignserver "github.com/openshift/hypershift/ignition-server/controllers"
 	"github.com/openshift/hypershift/pkg/manifests"
@@ -20,6 +21,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -460,8 +462,104 @@ func (r *NodePoolReconciler) validMachineConfigCondition(ctx context.Context, no
 	return nil, nil
 }
 
+// getIgnitionPayloadCR returns the NodePool's IgnitionPayload CR, or nil when it does not exist
+// yet (or its kind is not installed — the CRD ships gated by the TechPreviewNoUpgrade feature set).
+// The gate-ON conditions derive from the CR instead of the legacy token machinery.
+func (r *NodePoolReconciler) getIgnitionPayloadCR(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*hyperv1.IgnitionPayload, error) {
+	hcpNamespace := manifests.HostedControlPlaneNamespace(hcluster.Namespace, hcluster.Name)
+	cr := &hyperv1.IgnitionPayload{}
+	if err := r.Get(ctx, crclient.ObjectKey{Namespace: hcpNamespace, Name: nodePool.GetName()}, cr); err != nil {
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return cr, nil
+}
+
+// refineInPlaceUpgrade refines an in-progress update condition with the MachineSet annotations
+// HCCO's in-place upgrader maintains: its progress text when an upgrade is in flight, or its
+// failure reason and message when one failed. Both the legacy and the IgnitionPayload consumer
+// paths key on the same annotations; a missing MachineSet or missing annotations leave the passed-in
+// status, reason, and message untouched.
+func (r *NodePoolReconciler) refineInPlaceUpgrade(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster, status corev1.ConditionStatus, reason, message string) (corev1.ConditionStatus, string, string, error) {
+	if nodePool.Spec.Management.UpgradeType != hyperv1.UpgradeTypeInPlace {
+		return status, reason, message, nil
+	}
+	token, err := r.token(ctx, hcluster, nodePool)
+	if err != nil {
+		return status, reason, message, fmt.Errorf("error getting token: %w", err)
+	}
+	capi, err := newCAPI(token, hcluster.Spec.InfraID)
+	if err != nil {
+		return status, reason, message, fmt.Errorf("error getting capi client: %w", err)
+	}
+	machineSet := capi.machineSet()
+	if err := r.Get(ctx, crclient.ObjectKeyFromObject(machineSet), machineSet); err != nil {
+		if apierrors.IsNotFound(err) {
+			return status, reason, message, nil
+		}
+		return status, reason, message, fmt.Errorf("failed to get MachineSet: %w", err)
+	}
+	if msg, ok := machineSet.Annotations[nodePoolAnnotationUpgradeInProgressTrue]; ok {
+		return corev1.ConditionTrue, hyperv1.AsExpectedReason, msg, nil
+	}
+	if msg, ok := machineSet.Annotations[nodePoolAnnotationUpgradeInProgressFalse]; ok {
+		return corev1.ConditionFalse, hyperv1.NodePoolInplaceUpgradeFailedReason, msg, nil
+	}
+	return status, reason, message, nil
+}
+
 func (r *NodePoolReconciler) updatingConfigCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
+
+	// Gate-ON: derive from the consumer's rollout state instead of the legacy rollout hashes, which
+	// on this path are computed over a degraded input set (getCoreConfigs returns nil) and would
+	// phantom-transition at adoption and on changes the consumer deliberately does not roll. A config
+	// update is in progress while a decided rollout has not been accepted by the workload (the
+	// pending-rollout marker), or while the generator has not published a payload for the latest
+	// spec. A pool without a deployed-generation baseline (brand-new, or adoption still pending its
+	// first publish) is not updating: its initial config application is not a change from a baseline,
+	// matching the legacy semantics of an absent rollout annotation.
+	if ignitionConsumerOwnsConfig(hcluster) {
+		cr, err := r.getIgnitionPayloadCR(ctx, nodePool, hcluster)
+		if err != nil {
+			return &ctrl.Result{}, fmt.Errorf("failed to get IgnitionPayload for the updating-config condition: %w", err)
+		}
+		_, hasBaseline := nodePool.GetAnnotations()[ignitionconsumer.DeployedGenerationAnnotation]
+		specPending := cr != nil && hasBaseline && !ignitionconsumer.SpecProcessed(cr)
+		if !ignitionconsumer.RolloutPending(nodePool) && !specPending {
+			SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
+				Type:               hyperv1.NodePoolUpdatingConfigConditionType,
+				Status:             corev1.ConditionFalse,
+				Reason:             hyperv1.AsExpectedReason,
+				ObservedGeneration: nodePool.Generation,
+			})
+			return nil, nil
+		}
+		status, reason := corev1.ConditionTrue, hyperv1.AsExpectedReason
+		message := "Updating config in progress."
+		if specPending {
+			message = "Updating config in progress. Waiting for the IgnitionPayload generator to publish the updated config."
+		} else if cr != nil {
+			message = fmt.Sprintf("Updating config in progress. Target payload: generation %d (config %s)",
+				cr.Status.Current.RolloutGeneration, cr.Status.Current.ConfigHash)
+		}
+		status, reason, message, err = r.refineInPlaceUpgrade(ctx, nodePool, hcluster, status, reason, message)
+		if err != nil {
+			return &ctrl.Result{}, err
+		}
+		SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
+			Type:               hyperv1.NodePoolUpdatingConfigConditionType,
+			Status:             status,
+			Reason:             reason,
+			Message:            message,
+			ObservedGeneration: nodePool.Generation,
+		})
+		log.Info("NodePool config is updating", "pendingRollout", ignitionconsumer.RolloutPending(nodePool), "specPending", specPending)
+		return nil, nil
+	}
+
 	token, err := r.token(ctx, hcluster, nodePool)
 	if err != nil {
 		return &ctrl.Result{}, fmt.Errorf("error getting token: %w", err)
@@ -475,31 +573,9 @@ func (r *NodePoolReconciler) updatingConfigCondition(ctx context.Context, nodePo
 		message := fmt.Sprintf("Updating config in progress. Target config: %s", targetConfigHash)
 		status := corev1.ConditionTrue
 
-		if nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeInPlace {
-			capi, err := newCAPI(token, hcluster.Spec.InfraID)
-			if err != nil {
-				return &ctrl.Result{}, fmt.Errorf("error getting capi client: %w", err)
-			}
-
-			machineSet := capi.machineSet()
-			err = r.Get(ctx, crclient.ObjectKeyFromObject(machineSet), machineSet)
-			if err != nil {
-				if !apierrors.IsNotFound(err) {
-					return &ctrl.Result{}, fmt.Errorf("failed to get MachineSet: %w", err)
-				}
-			} else {
-				if _, ok := machineSet.Annotations[nodePoolAnnotationUpgradeInProgressTrue]; ok {
-					status = corev1.ConditionTrue
-					reason = hyperv1.AsExpectedReason
-					message = machineSet.Annotations[nodePoolAnnotationUpgradeInProgressTrue]
-				}
-
-				if _, ok := machineSet.Annotations[nodePoolAnnotationUpgradeInProgressFalse]; ok {
-					status = corev1.ConditionFalse
-					reason = hyperv1.NodePoolInplaceUpgradeFailedReason
-					message = machineSet.Annotations[nodePoolAnnotationUpgradeInProgressFalse]
-				}
-			}
+		status, reason, message, err = r.refineInPlaceUpgrade(ctx, nodePool, hcluster, status, reason, message)
+		if err != nil {
+			return &ctrl.Result{}, err
 		}
 
 		SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
@@ -524,6 +600,23 @@ func (r *NodePoolReconciler) updatingConfigCondition(ctx context.Context, nodePo
 }
 
 func (r *NodePoolReconciler) configUpdatePendingCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
+	// Gate-ON: the drift signal this condition reports — management-side content changed without
+	// triggering a rollout, so nodes retain the previous bytes until the next spec-driven rollout —
+	// exists on the consumer path too (same-generation payload refreshes), but cannot be derived
+	// from the legacy hash machinery, which is not computed there. Report not-tracked rather than a
+	// fabricated value: the legacy comparison would compare hashes from different formulas over
+	// different input sets and stick True forever.
+	if ignitionConsumerOwnsConfig(hcluster) {
+		SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
+			Type:               hyperv1.NodePoolConfigUpdatePendingConditionType,
+			Status:             corev1.ConditionFalse,
+			Reason:             hyperv1.IgnitionPayloadNotTrackedReason,
+			Message:            "Management-side config drift is not tracked on the IgnitionPayload path; refreshed payload bytes reach new and replacement machines, and existing nodes converge at the next spec-driven rollout.",
+			ObservedGeneration: nodePool.Generation,
+		})
+		return nil, nil
+	}
+
 	token, err := r.token(ctx, hcluster, nodePool)
 	if err != nil {
 		return &ctrl.Result{}, fmt.Errorf("error getting token: %w", err)
@@ -573,36 +666,9 @@ func (r *NodePoolReconciler) updatingVersionCondition(ctx context.Context, nodeP
 		message := fmt.Sprintf("Updating version in progress. Target version: %s", targetVersion)
 		status := corev1.ConditionTrue
 
-		if nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeInPlace {
-			token, err := r.token(ctx, hcluster, nodePool)
-			if err != nil {
-				return &ctrl.Result{}, fmt.Errorf("error getting token: %w", err)
-			}
-
-			capi, err := newCAPI(token, hcluster.Spec.InfraID)
-			if err != nil {
-				return &ctrl.Result{}, fmt.Errorf("error getting capi client: %w", err)
-			}
-
-			machineSet := capi.machineSet()
-			err = r.Get(ctx, crclient.ObjectKeyFromObject(machineSet), machineSet)
-			if err != nil {
-				if !apierrors.IsNotFound(err) {
-					return &ctrl.Result{}, fmt.Errorf("failed to get MachineSet: %w", err)
-				}
-			} else {
-				if _, ok := machineSet.Annotations[nodePoolAnnotationUpgradeInProgressTrue]; ok {
-					status = corev1.ConditionTrue
-					reason = hyperv1.AsExpectedReason
-					message = machineSet.Annotations[nodePoolAnnotationUpgradeInProgressTrue]
-				}
-
-				if _, ok := machineSet.Annotations[nodePoolAnnotationUpgradeInProgressFalse]; ok {
-					status = corev1.ConditionFalse
-					reason = hyperv1.NodePoolInplaceUpgradeFailedReason
-					message = machineSet.Annotations[nodePoolAnnotationUpgradeInProgressFalse]
-				}
-			}
+		status, reason, message, err = r.refineInPlaceUpgrade(ctx, nodePool, hcluster, status, reason, message)
+		if err != nil {
+			return &ctrl.Result{}, err
 		}
 
 		SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
@@ -626,7 +692,50 @@ func (r *NodePoolReconciler) updatingVersionCondition(ctx context.Context, nodeP
 	return nil, nil
 }
 
+// validGeneratedPayloadFromCR maps the IgnitionPayload's generation state onto the NodePool's
+// ValidGeneratedPayload condition on the consumer path, where the legacy token Secret the condition
+// otherwise reads never exists.
+func validGeneratedPayloadFromCR(cr *hyperv1.IgnitionPayload) (status corev1.ConditionStatus, reason, message string) {
+	switch {
+	case cr == nil:
+		return corev1.ConditionFalse, hyperv1.NodePoolNotFoundReason, "the IgnitionPayload has not been created yet; the consumer authors it on the pool's next reconcile"
+	case apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition) == nil:
+		return corev1.ConditionFalse, hyperv1.AsExpectedReason, "the IgnitionPayload generator has not reported a generation yet"
+	case !ignitionconsumer.SpecProcessed(cr):
+		return corev1.ConditionFalse, hyperv1.AsExpectedReason, "waiting for the IgnitionPayload generator to publish the payload for the latest config; machine replicas, autoscaling, and health checks keep reconciling, and version and config changes wait for the payload"
+	case apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition):
+		return corev1.ConditionTrue, hyperv1.AsExpectedReason, "the current payload was generated from the latest config"
+	default:
+		cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
+		if cond.Reason == "" {
+			cond.Reason = hyperv1.AsExpectedReason
+		}
+		return corev1.ConditionFalse, cond.Reason, cond.Message
+	}
+}
+
 func (r NodePoolReconciler) validGeneratedPayloadCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
+	// Gate-ON: derive from the IgnitionPayload CR's PayloadGenerated condition instead of the legacy
+	// token Secret, which the consumer path never creates. This is also the condition that explains
+	// a pending payload: while it is False the pool's machines keep reconciling (replicas,
+	// autoscaler bounds, MachineHealthChecks, status); only spec propagation waits
+	// (CAPI.consumerHoldsSpecPropagation), and a pool with no workload waits for its first publish.
+	if ignitionConsumerOwnsConfig(hcluster) {
+		cr, err := r.getIgnitionPayloadCR(ctx, nodePool, hcluster)
+		if err != nil {
+			return &ctrl.Result{}, fmt.Errorf("failed to get IgnitionPayload for the valid-generated-payload condition: %w", err)
+		}
+		status, reason, message := validGeneratedPayloadFromCR(cr)
+		SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
+			Type:               hyperv1.NodePoolValidGeneratedPayloadConditionType,
+			Status:             status,
+			Reason:             reason,
+			Message:            message,
+			ObservedGeneration: nodePool.Generation,
+		})
+		return nil, nil
+	}
+
 	// Signal ignition payload generation
 	token, err := r.token(ctx, hcluster, nodePool)
 	if err != nil {
@@ -655,6 +764,34 @@ func (r NodePoolReconciler) validGeneratedPayloadCondition(ctx context.Context, 
 }
 
 func (r NodePoolReconciler) reachedIgnitionEndpointCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, time.Duration, error) {
+	// New ignition path: the legacy token Secret (and its ignition-reached annotation) does not exist,
+	// so derive this condition from the IgnitionPayload CR's IgnitionReached condition — set True by the
+	// serving tier once a node fetches the current payload. Without this the condition is stuck False on
+	// the new path, which also blocks MachineHealthCheck creation on autoRepair pools. The CPO-capability
+	// gate matches the main reconcile so this condition is derived from the same source the active path uses.
+	cpoCapabilities, err := r.detectCPOCapabilities(ctx, hcluster)
+	if err != nil {
+		return &ctrl.Result{}, 0, fmt.Errorf("failed to detect CPO capabilities: %w", err)
+	}
+	if ignitionPayloadConsumerEnabled(hcluster, cpoCapabilities.SupportsIgnitionPayloadSystem) {
+		// No-roll adoption (and the steady state that follows) never replaces a pool's Machines, and
+		// adopted nodes booted against the legacy endpoint never re-fetch, so a previously True
+		// condition must be preserved: the new payload's initial IgnitionReached=False would
+		// otherwise stick — and, MachineHealthCheck creation being gated on this condition, silently
+		// disable autoRepair until an unrelated Machine happens to boot. A genuine Replace rollout
+		// resets it: once the generator has published a generation past the recorded baseline, the
+		// incoming Machines must prove a fetch of the current payload before the condition is True
+		// again. An InPlace rollout must not: its nodes upgrade in place and never fetch the
+		// endpoint (the upgrader copies the payload bytes from the compat Secret), so the reset
+		// could never be re-proven — a True condition stays True, mirroring the legacy path's
+		// InPlace exception below.
+		if old := FindStatusCondition(nodePool.Status.Conditions, hyperv1.NodePoolReachedIgnitionEndpoint); old != nil && old.Status == corev1.ConditionTrue &&
+			(nodePool.Spec.Management.UpgradeType == hyperv1.UpgradeTypeInPlace || !r.ignitionConsumerRolledOut(ctx, nodePool, hcluster)) {
+			return nil, 0, nil
+		}
+		SetStatusCondition(&nodePool.Status.Conditions, *r.ignitionPayloadReachedCondition(ctx, nodePool, hcluster))
+		return nil, 0, nil
+	}
 	token, err := r.token(ctx, hcluster, nodePool)
 	if err != nil {
 		return &ctrl.Result{}, 0, fmt.Errorf("error getting token: %w", err)
@@ -1154,6 +1291,67 @@ func (r *NodePoolReconciler) setCIDRConflictCondition(ctx context.Context, nodeP
 // When the NodePool expects workers, ignition has not been reached yet, and the platform
 // provides a troubleshooting hint, it also returns the remaining duration until
 // bootstrapStallThreshold so the controller can requeue at the threshold boundary.
+// ignitionPayloadReachedCondition maps the IgnitionPayload CR's IgnitionReached condition onto the
+// NodePool's NodePoolReachedIgnitionEndpoint condition for the gate-ON (new ignition) path. The
+// serving tier sets the CR's IgnitionReached to True once a booting node fetches the current payload,
+// which is the new-model equivalent of the legacy token Secret's ignition-reached annotation. The CR
+// lives in the HCP namespace under the NodePool's name.
+// ignitionConsumerRolledOut reports whether a genuine IgnitionPayload rollout is pending for this
+// NodePool: the generator has published a generation past the deployed-generation baseline recorded
+// at adoption. The baseline advances once the consumer decides the rollout, so this is true only
+// between the generator's generation advance and the consumer's next decision — exactly the window
+// in which the pool's Machines are about to be replaced and a previously True reached-ignition
+// condition must be re-derived from fresh fetches. Read errors and a missing or malformed baseline
+// count as "not rolled out": a transient failure must never reset an established True condition.
+func (r NodePoolReconciler) ignitionConsumerRolledOut(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) bool {
+	hcpNamespace := manifests.HostedControlPlaneNamespace(hcluster.Namespace, hcluster.Name)
+	cr := &hyperv1.IgnitionPayload{}
+	if err := r.Get(ctx, crclient.ObjectKey{Namespace: hcpNamespace, Name: nodePool.GetName()}, cr); err != nil {
+		return false
+	}
+	baseline, hasBaseline := nodePool.GetAnnotations()[ignitionconsumer.DeployedGenerationAnnotation]
+	if !hasBaseline {
+		return false
+	}
+	baselineGeneration, err := strconv.ParseInt(baseline, 10, 64)
+	if err != nil {
+		return false
+	}
+	return cr.Status.Current.RolloutGeneration > baselineGeneration
+}
+
+func (r NodePoolReconciler) ignitionPayloadReachedCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) *hyperv1.NodePoolCondition {
+	hcpNamespace := manifests.HostedControlPlaneNamespace(hcluster.Namespace, hcluster.Name)
+	cr := &hyperv1.IgnitionPayload{}
+	if err := r.Get(ctx, crclient.ObjectKey{Namespace: hcpNamespace, Name: nodePool.GetName()}, cr); err != nil {
+		reason := hyperv1.NodePoolNotFoundReason
+		if !apierrors.IsNotFound(err) {
+			reason = hyperv1.NodePoolFailedToGetReason
+		}
+		return &hyperv1.NodePoolCondition{
+			Type:               hyperv1.NodePoolReachedIgnitionEndpoint,
+			Status:             corev1.ConditionFalse,
+			Reason:             reason,
+			Message:            err.Error(),
+			ObservedGeneration: nodePool.Generation,
+		}
+	}
+	if apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadIgnitionReachedCondition) {
+		return &hyperv1.NodePoolCondition{
+			Type:               hyperv1.NodePoolReachedIgnitionEndpoint,
+			Status:             corev1.ConditionTrue,
+			Reason:             hyperv1.AsExpectedReason,
+			ObservedGeneration: nodePool.Generation,
+		}
+	}
+	return &hyperv1.NodePoolCondition{
+		Type:               hyperv1.NodePoolReachedIgnitionEndpoint,
+		Status:             corev1.ConditionFalse,
+		Reason:             hyperv1.IgnitionNotReached,
+		ObservedGeneration: nodePool.Generation,
+	}
+}
+
 func (r NodePoolReconciler) createReachedIgnitionEndpointCondition(ctx context.Context, tokenSecret *corev1.Secret, generation int64, expectsWorkers bool, oldCondition *hyperv1.NodePoolCondition, hc *hyperv1.HostedCluster) (*hyperv1.NodePoolCondition, time.Duration, error) { //nolint:unparam // error return kept for API consistency
 	var condition *hyperv1.NodePoolCondition
 	if err := r.Get(ctx, crclient.ObjectKeyFromObject(tokenSecret), tokenSecret); err != nil {

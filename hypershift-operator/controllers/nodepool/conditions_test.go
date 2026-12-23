@@ -11,12 +11,15 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
+	"github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/ignitionconsumer"
+	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	ignserver "github.com/openshift/hypershift/ignition-server/controllers"
 	"github.com/openshift/hypershift/support/api"
 	fakereleaseprovider "github.com/openshift/hypershift/support/releaseinfo/fake"
 	"github.com/openshift/hypershift/support/thirdparty/library-go/pkg/image/dockerv1client"
 	"github.com/openshift/hypershift/support/util/fakeimagemetadataprovider"
 
+	configv1 "github.com/openshift/api/config/v1"
 	"github.com/openshift/api/image/docker10"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +28,7 @@ import (
 
 	"sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/blang/semver"
@@ -1454,6 +1458,244 @@ func TestReachedIgnitionEndpointCondition(t *testing.T) {
 			g.Expect(condition.Reason).To(Equal(hyperv1.AsExpectedReason))
 		})
 	}
+
+	// Consumer-path cases: the legacy scenarios above run with the consumer path inactive. These
+	// exercise the consumer branch's preserve guard end-to-end: a previously proven True condition
+	// survives adoption and InPlace rollouts (whose nodes never re-fetch the endpoint, so a reset
+	// could never be re-proven), and only a genuine Replace rollout resets it so the incoming
+	// Machines must re-prove a fetch. Serial (no t.Parallel): mutates the global management
+	// feature gate, restored on return.
+	defer featuregate.ConfigureFeatureSet(string(configv1.Default))
+	g.Expect(featuregate.Gate().SetFromMap(map[string]bool{string(featuregate.IgnitionPayloadSystem): true})).To(Succeed())
+
+	const hcpNS = "clusters-test" // manifests.HostedControlPlaneNamespace(clusters, test)
+	consumerHC := &hyperv1.HostedCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "clusters",
+			Annotations: map[string]string{
+				hyperv1.IgnitionPayloadSystemActiveAnnotation: "true",
+				hyperv1.ControlPlaneOperatorImageAnnotation:   "quay.io/fake/control-plane-operator:test",
+			},
+		},
+		Spec: hyperv1.HostedClusterSpec{
+			PullSecret: corev1.LocalObjectReference{Name: "pull-secret"},
+			InfraID:    "infra",
+		},
+	}
+	consumerPullSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "pull-secret", Namespace: "clusters"},
+		Data:       map[string][]byte{".dockerconfigjson": []byte(`{"auths":{}}`)},
+	}
+	consumerCR := &hyperv1.IgnitionPayload{
+		ObjectMeta: metav1.ObjectMeta{Name: "np-1", Namespace: hcpNS},
+		Status: hyperv1.IgnitionPayloadStatus{
+			Current: hyperv1.PayloadReference{RolloutGeneration: 4},
+			Conditions: []metav1.Condition{{
+				Type: hyperv1.IgnitionPayloadIgnitionReachedCondition, Status: metav1.ConditionFalse,
+				Reason: "NewGeneration", LastTransitionTime: metav1.Now(),
+			}},
+		},
+	}
+	reachedTrue := func(upgradeType hyperv1.UpgradeType, baseline string) *hyperv1.NodePool {
+		return &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "np-1",
+				Namespace:   "clusters",
+				Annotations: map[string]string{ignitionconsumer.DeployedGenerationAnnotation: baseline},
+			},
+			Spec: hyperv1.NodePoolSpec{
+				ClusterName: "test",
+				Release:     hyperv1.Release{Image: "fake-release-image"},
+				Management:  hyperv1.NodePoolManagement{UpgradeType: upgradeType},
+			},
+			Status: hyperv1.NodePoolStatus{Conditions: []hyperv1.NodePoolCondition{{
+				Type:   hyperv1.NodePoolReachedIgnitionEndpoint,
+				Status: corev1.ConditionTrue,
+			}}},
+		}
+	}
+	consumerConditionOn := func(t *testing.T, np *hyperv1.NodePool) *hyperv1.NodePoolCondition {
+		g := NewGomegaWithT(t)
+		r := &NodePoolReconciler{
+			Client:          fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(consumerPullSecret, consumerHC, consumerCR).Build(),
+			ReleaseProvider: &fakereleaseprovider.FakeReleaseProvider{Version: semver.MustParse("4.18.0").String()},
+			ImageMetadataProvider: &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{
+				Result: &dockerv1client.DockerImageConfig{
+					Config: &docker10.DockerConfig{
+						Labels: map[string]string{controlPlaneOperatorSupportsIgnitionPayloadSystemLabel: "true"},
+					},
+				},
+			},
+		}
+		_, requeue, err := r.reachedIgnitionEndpointCondition(t.Context(), np, consumerHC)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(requeue).To(BeZero())
+		return FindStatusCondition(np.Status.Conditions, hyperv1.NodePoolReachedIgnitionEndpoint)
+	}
+
+	t.Run("When an InPlace pool rolls out a new generation, it should preserve the proven True condition", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+		cond := consumerConditionOn(t, reachedTrue(hyperv1.UpgradeTypeInPlace, "3"))
+		g.Expect(cond).ToNot(BeNil())
+		g.Expect(cond.Status).To(Equal(corev1.ConditionTrue), "InPlace nodes never re-fetch the endpoint; a True condition can never be re-proven, so it must be preserved")
+	})
+
+	t.Run("When an adopted Replace pool has not rolled out, it should preserve the proven True condition", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+		cond := consumerConditionOn(t, reachedTrue(hyperv1.UpgradeTypeReplace, "4"))
+		g.Expect(cond).ToNot(BeNil())
+		g.Expect(cond.Status).To(Equal(corev1.ConditionTrue), "adoption and steady state never replace the pool's Machines")
+	})
+
+	t.Run("When a Replace pool rolls out a new generation, it should reset the condition from the CR", func(t *testing.T) {
+		g := NewWithT(t)
+		cond := consumerConditionOn(t, reachedTrue(hyperv1.UpgradeTypeReplace, "3"))
+		g.Expect(cond).ToNot(BeNil())
+		g.Expect(cond.Status).To(Equal(corev1.ConditionFalse), "the incoming Machines must prove a fetch of the current payload")
+		g.Expect(cond.Reason).To(Equal(hyperv1.IgnitionNotReached))
+	})
+}
+
+// TestConsumerPathConditions exercises the conditions the IgnitionPayload consumer path derives
+// from the CR (UpdatingConfig, ConfigUpdatePending, ValidGeneratedPayload) instead of the legacy
+// rollout-hash machinery. The adopted-name and canonical-name cases pin that the derivation does
+// not depend on the workload's userdata Secret name — the legacy annotations fed from those names
+// are neither read nor maintained on this path. Serial (no t.Parallel): mutates the global
+// management feature gate, restored on return.
+//
+//nolint:hypershiftlinter // testfuncstructure: one scenario matrix snapshotting all three consumer-path conditions together; splitting it per function would hide the cross-condition contract
+func TestConsumerPathConditions(t *testing.T) {
+	defer featuregate.ConfigureFeatureSet(string(configv1.Default))
+	g := NewGomegaWithT(t)
+	g.Expect(featuregate.Gate().SetFromMap(map[string]bool{string(featuregate.IgnitionPayloadSystem): true})).To(Succeed())
+
+	const hcpNS = "clusters-test" // manifests.HostedControlPlaneNamespace(clusters, test)
+	hc := &hyperv1.HostedCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "clusters",
+			Annotations: map[string]string{
+				hyperv1.IgnitionPayloadSystemActiveAnnotation: "true",
+			},
+		},
+		Spec: hyperv1.HostedClusterSpec{
+			PullSecret: corev1.LocalObjectReference{Name: "pull-secret"},
+			InfraID:    "infra",
+		},
+	}
+	pullSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "pull-secret", Namespace: "clusters"},
+		Data:       map[string][]byte{".dockerconfigjson": []byte(`{"auths":{}}`)},
+	}
+	cr := func(generatedForLatestSpec bool) *hyperv1.IgnitionPayload {
+		observed, status := int64(2), metav1.ConditionTrue
+		if !generatedForLatestSpec {
+			observed = 1
+		}
+		return &hyperv1.IgnitionPayload{
+			ObjectMeta: metav1.ObjectMeta{Name: "np-1", Namespace: hcpNS, Generation: 2},
+			Status: hyperv1.IgnitionPayloadStatus{
+				Current: hyperv1.PayloadReference{RolloutGeneration: 2, ConfigHash: "cfg2", UserDataSecret: hyperv1.SecretReference{Name: "np-1-2"}},
+				Conditions: []metav1.Condition{{
+					Type: hyperv1.IgnitionPayloadPayloadGeneratedCondition, Status: status, Reason: "AsExpected",
+					ObservedGeneration: observed, LastTransitionTime: metav1.Now(),
+				}},
+			},
+		}
+	}
+	pool := func(baseline string, rolloutPending bool) *hyperv1.NodePool {
+		annotations := map[string]string{}
+		if baseline != "" {
+			annotations[ignitionconsumer.DeployedGenerationAnnotation] = baseline
+		}
+		if rolloutPending {
+			annotations[ignitionconsumer.PendingRolloutAnnotation] = "cfg2"
+		}
+		return &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "np-1", Namespace: "clusters", Annotations: annotations},
+			Spec: hyperv1.NodePoolSpec{
+				ClusterName: "test",
+				Release:     hyperv1.Release{Image: "fake-release-image"},
+				Management:  hyperv1.NodePoolManagement{UpgradeType: hyperv1.UpgradeTypeReplace},
+			},
+		}
+	}
+	reconciler := func(t *testing.T, objects ...crclient.Object) *NodePoolReconciler {
+		return &NodePoolReconciler{
+			Client:          fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).Build(),
+			ReleaseProvider: &fakereleaseprovider.FakeReleaseProvider{Version: semver.MustParse("4.18.0").String()},
+			ImageMetadataProvider: &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{
+				Result: &dockerv1client.DockerImageConfig{
+					Config: &docker10.DockerConfig{Labels: map[string]string{controlPlaneOperatorSupportsIgnitionPayloadSystemLabel: "true"}},
+				},
+			},
+		}
+	}
+	snapshot := func(t *testing.T, r *NodePoolReconciler, np *hyperv1.NodePool) map[string]*hyperv1.NodePoolCondition {
+		g := NewGomegaWithT(t)
+		ctx := t.Context()
+		_, err := r.updatingConfigCondition(ctx, np, hc)
+		g.Expect(err).ToNot(HaveOccurred())
+		_, err = r.configUpdatePendingCondition(ctx, np, hc)
+		g.Expect(err).ToNot(HaveOccurred())
+		_, err = r.validGeneratedPayloadCondition(ctx, np, hc)
+		g.Expect(err).ToNot(HaveOccurred())
+		return map[string]*hyperv1.NodePoolCondition{
+			"UpdatingConfig":        FindStatusCondition(np.Status.Conditions, hyperv1.NodePoolUpdatingConfigConditionType),
+			"ConfigUpdatePending":   FindStatusCondition(np.Status.Conditions, hyperv1.NodePoolConfigUpdatePendingConditionType),
+			"ValidGeneratedPayload": FindStatusCondition(np.Status.Conditions, hyperv1.NodePoolValidGeneratedPayloadConditionType),
+		}
+	}
+
+	for _, name := range []string{"adopted legacy name", "canonical name"} {
+		t.Run("steady state on an "+name, func(t *testing.T) {
+			g := NewWithT(t)
+			r := reconciler(t, pullSecret, hc, cr(true))
+			conds := snapshot(t, r, pool("2", false))
+			g.Expect(conds["UpdatingConfig"].Status).To(Equal(corev1.ConditionFalse))
+			g.Expect(conds["ConfigUpdatePending"].Status).To(Equal(corev1.ConditionFalse))
+			g.Expect(conds["ConfigUpdatePending"].Reason).To(Equal(hyperv1.IgnitionPayloadNotTrackedReason),
+				"drift is not tracked on the consumer path, and the condition must not fabricate it")
+			g.Expect(conds["ValidGeneratedPayload"].Status).To(Equal(corev1.ConditionTrue))
+		})
+	}
+
+	t.Run("a decided-but-unaccepted rollout reports the config update in progress", func(t *testing.T) {
+		g := NewWithT(t)
+		r := reconciler(t, pullSecret, hc, cr(true))
+		conds := snapshot(t, r, pool("2", true))
+		g.Expect(conds["UpdatingConfig"].Status).To(Equal(corev1.ConditionTrue))
+		g.Expect(conds["UpdatingConfig"].Message).To(ContainSubstring("generation 2"))
+	})
+
+	t.Run("a spec the generator has not published yet reports both the update and the wait", func(t *testing.T) {
+		g := NewWithT(t)
+		r := reconciler(t, pullSecret, hc, cr(false))
+		conds := snapshot(t, r, pool("2", false))
+		g.Expect(conds["UpdatingConfig"].Status).To(Equal(corev1.ConditionTrue))
+		g.Expect(conds["UpdatingConfig"].Message).To(ContainSubstring("Waiting for the IgnitionPayload generator"),
+			"the wait is explained: scaling keeps working, spec propagation holds")
+		g.Expect(conds["ValidGeneratedPayload"].Status).To(Equal(corev1.ConditionFalse))
+		g.Expect(conds["ValidGeneratedPayload"].Message).To(ContainSubstring("keep reconciling"))
+	})
+
+	t.Run("a pool without a baseline is not updating while its first publish is pending", func(t *testing.T) {
+		g := NewWithT(t)
+		r := reconciler(t, pullSecret, hc, cr(false))
+		conds := snapshot(t, r, pool("", false))
+		g.Expect(conds["UpdatingConfig"].Status).To(Equal(corev1.ConditionFalse),
+			"a pool's initial config application is not a change from a baseline")
+	})
+
+	t.Run("no IgnitionPayload yet reports a not-found payload", func(t *testing.T) {
+		g := NewWithT(t)
+		r := reconciler(t, pullSecret, hc)
+		conds := snapshot(t, r, pool("", false))
+		g.Expect(conds["ValidGeneratedPayload"].Status).To(Equal(corev1.ConditionFalse))
+		g.Expect(conds["ValidGeneratedPayload"].Reason).To(Equal(hyperv1.NodePoolNotFoundReason))
+		g.Expect(conds["UpdatingConfig"].Status).To(Equal(corev1.ConditionFalse))
+	})
 }
 
 func TestIgnitionNotReachedMessage(t *testing.T) {
@@ -2183,4 +2425,98 @@ func TestNodePoolReconciler_CreateReachedIgnitionEndpointCondition(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestIgnitionPayloadReachedCondition(t *testing.T) {
+	hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "test"}}
+	np := &hyperv1.NodePool{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "np-1", Generation: 3}}
+	const hcpNS = "clusters-test" // manifests.HostedControlPlaneNamespace(clusters, test)
+
+	crWith := func(status metav1.ConditionStatus) *hyperv1.IgnitionPayload {
+		cr := &hyperv1.IgnitionPayload{ObjectMeta: metav1.ObjectMeta{Namespace: hcpNS, Name: "np-1"}}
+		if status != "" {
+			cr.Status.Conditions = []metav1.Condition{{
+				Type: hyperv1.IgnitionPayloadIgnitionReachedCondition, Status: status,
+				Reason: "x", LastTransitionTime: metav1.Now(),
+			}}
+		}
+		return cr
+	}
+	condFor := func(cr *hyperv1.IgnitionPayload) *hyperv1.NodePoolCondition {
+		builder := fake.NewClientBuilder().WithScheme(api.Scheme)
+		if cr != nil {
+			builder = builder.WithObjects(cr)
+		}
+		r := &NodePoolReconciler{Client: builder.Build()}
+		return r.ignitionPayloadReachedCondition(context.Background(), np, hc)
+	}
+
+	t.Run("CR IgnitionReached True, it should set ReachedIgnitionEndpoint True", func(t *testing.T) {
+		g := NewWithT(t)
+		cond := condFor(crWith(metav1.ConditionTrue))
+		g.Expect(cond.Status).To(Equal(corev1.ConditionTrue))
+		g.Expect(cond.Reason).To(Equal(hyperv1.AsExpectedReason))
+		g.Expect(cond.ObservedGeneration).To(Equal(int64(3)))
+	})
+	t.Run("CR IgnitionReached False, it should set False with ignitionNotReached", func(t *testing.T) {
+		g := NewWithT(t)
+		cond := condFor(crWith(metav1.ConditionFalse))
+		g.Expect(cond.Status).To(Equal(corev1.ConditionFalse))
+		g.Expect(cond.Reason).To(Equal(hyperv1.IgnitionNotReached))
+	})
+	t.Run("CR without IgnitionReached condition, it should set False with ignitionNotReached", func(t *testing.T) {
+		g := NewWithT(t)
+		cond := condFor(crWith(""))
+		g.Expect(cond.Status).To(Equal(corev1.ConditionFalse))
+		g.Expect(cond.Reason).To(Equal(hyperv1.IgnitionNotReached))
+	})
+	t.Run("CR absent, it should set False with NotFound", func(t *testing.T) {
+		g := NewWithT(t)
+		cond := condFor(nil)
+		g.Expect(cond.Status).To(Equal(corev1.ConditionFalse))
+		g.Expect(cond.Reason).To(Equal(hyperv1.NodePoolNotFoundReason))
+	})
+}
+
+func TestIgnitionConsumerRolledOut(t *testing.T) {
+	np := &hyperv1.NodePool{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "np-1"}}
+	hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "test"}}
+	const hcpNS = "clusters-test" // manifests.HostedControlPlaneNamespace(clusters, test)
+
+	crAtGeneration := func(generation int64) *hyperv1.IgnitionPayload {
+		return &hyperv1.IgnitionPayload{
+			ObjectMeta: metav1.ObjectMeta{Namespace: hcpNS, Name: "np-1"},
+			Status:     hyperv1.IgnitionPayloadStatus{Current: hyperv1.PayloadReference{RolloutGeneration: generation}},
+		}
+	}
+
+	reconcilerWith := func(objects ...crclient.Object) *NodePoolReconciler {
+		return &NodePoolReconciler{Client: fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).Build()}
+	}
+
+	t.Run("when the payload generation passed the baseline, it should report a rollout", func(t *testing.T) {
+		g := NewWithT(t)
+		np := np.DeepCopy()
+		np.Annotations = map[string]string{ignitionconsumer.DeployedGenerationAnnotation: "3"}
+		g.Expect(reconcilerWith(crAtGeneration(4)).ignitionConsumerRolledOut(context.Background(), np, hc)).To(BeTrue())
+	})
+
+	t.Run("when the payload generation matches the baseline, it should report no rollout", func(t *testing.T) {
+		g := NewWithT(t)
+		np := np.DeepCopy()
+		np.Annotations = map[string]string{ignitionconsumer.DeployedGenerationAnnotation: "3"}
+		g.Expect(reconcilerWith(crAtGeneration(3)).ignitionConsumerRolledOut(context.Background(), np, hc)).To(BeFalse())
+	})
+
+	t.Run("when there is no baseline, it should report no rollout", func(t *testing.T) {
+		g := NewWithT(t)
+		g.Expect(reconcilerWith(crAtGeneration(4)).ignitionConsumerRolledOut(context.Background(), np.DeepCopy(), hc)).To(BeFalse())
+	})
+
+	t.Run("when the CR is absent, it should report no rollout", func(t *testing.T) {
+		g := NewWithT(t)
+		np := np.DeepCopy()
+		np.Annotations = map[string]string{ignitionconsumer.DeployedGenerationAnnotation: "3"}
+		g.Expect(reconcilerWith().ignitionConsumerRolledOut(context.Background(), np, hc)).To(BeFalse())
+	})
 }
