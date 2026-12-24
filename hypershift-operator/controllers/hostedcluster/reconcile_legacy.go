@@ -352,6 +352,12 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	pullSecretBytes, err := hyperutil.GetPullSecretBytes(ctx, r.Client, hcluster)
 	if err != nil {
 		log.Error(err, "failed to get pull secret")
+		// Record the adopted PKI management mode even on the recovery path so
+		// an Unmanaged cluster cannot silently flip to Managed if spec.pki is
+		// later pruned from the HostedCluster.
+		if recordErr := r.ensurePKIManagementTypeRecord(ctx, hcluster); recordErr != nil {
+			return ctrl.Result{}, fmt.Errorf("cannot record the adopted control plane PKI management mode: %w", recordErr)
+		}
 		// Ensure even with a bad pull secret we process pod placement decisions
 		// before returning the pull secret error for requeue.
 		hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace.Name, hcluster.Name)

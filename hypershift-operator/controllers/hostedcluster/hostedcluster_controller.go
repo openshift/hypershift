@@ -3326,13 +3326,21 @@ func (r *HostedClusterReconciler) kasServingCertHashFromEndpoint(ctx context.Con
 // an annotation the operator never overwrites. This keeps the adopted mode
 // durable if spec.pki is later pruned by the API server (for example when the
 // ConfigurablePKI feature gate is disabled), so an Unmanaged cluster cannot
-// silently become Managed. It is a no-op when spec.pki is unset or the
-// annotation is already present.
+// silently become Managed. It is a no-op when spec.pki is unset, the
+// annotation is already present, or spec.pki does not pass validation.
 func (r *HostedClusterReconciler) ensurePKIManagementTypeRecord(ctx context.Context, hc *hyperv1.HostedCluster) error {
 	if hc.Spec.PKI == nil {
 		return nil
 	}
 	if _, ok := hc.Annotations[hyperv1.PKIManagementTypeRecordAnnotation]; ok {
+		return nil
+	}
+	// Never record an invalid spec. Otherwise an adoption that fails validation
+	// (for example, a mode switch on an existing cluster) would be persisted
+	// here and could take effect later, such as after spec.pki is removed.
+	// The validation error is surfaced through ValidHostedClusterConfiguration
+	// by the caller of validateConfigAndClusterCapabilities.
+	if err := validatePKI(hc); err != nil {
 		return nil
 	}
 	original := hc.DeepCopy()
@@ -6347,6 +6355,14 @@ func validateClusterID(hc *hyperv1.HostedCluster) error {
 // ensurePKIManagementTypeRecord). A cluster whose spec.pki managementType
 // conflicts with the recorded mode fails validation instead of silently
 // changing who reconciles the control plane PKI.
+//
+// Adopting the field on an existing cluster (one reconciled before spec.pki
+// was set, recorded as generation > 1) must not change the effective mode:
+// the mode is resolved from the legacy disable-pki-reconciliation annotation
+// alone in that state, and the only valid adoption is a no-op that matches
+// it. Clusters created with spec.pki (generation 1) adopt the mode they were
+// created with. Switching an existing cluster between Managed and Unmanaged
+// is not supported; recreate the HostedCluster to change modes.
 func validatePKI(hc *hyperv1.HostedCluster) error {
 	if hc.Spec.PKI == nil {
 		// The field may be absent because the feature gate is disabled and the
@@ -6360,6 +6376,23 @@ func validatePKI(hc *hyperv1.HostedCluster) error {
 	if record, ok := hc.Annotations[hyperv1.PKIManagementTypeRecordAnnotation]; ok {
 		if record != string(hc.Spec.PKI.ManagementType) {
 			return fmt.Errorf("spec.pki.managementType %q conflicts with the adopted control plane PKI management mode %q recorded by annotation %q; remove the annotation to re-adopt, or recreate the HostedCluster with the desired mode", hc.Spec.PKI.ManagementType, record, hyperv1.PKIManagementTypeRecordAnnotation)
+		}
+		return nil
+	}
+	if hc.Generation > 1 {
+		// First sight of spec.pki on an existing cluster: reject an adoption
+		// that would change the effective mode rather than silently flip who
+		// reconciles the control plane PKI.
+		base := hyperv1.ManagedPKI
+		if _, ok := hc.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; ok {
+			base = hyperv1.UnmanagedPKI
+		}
+		desired := hc.Spec.PKI.ManagementType
+		if desired == "" {
+			desired = hyperv1.ManagedPKI
+		}
+		if desired != base {
+			return fmt.Errorf("spec.pki.managementType %q would change the control plane PKI management mode %q this HostedCluster runs with; adoption cannot change the mode, so set managementType %q or recreate the HostedCluster to switch modes", desired, base, base)
 		}
 	}
 	return nil
