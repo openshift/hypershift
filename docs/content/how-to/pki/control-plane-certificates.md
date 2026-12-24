@@ -59,7 +59,7 @@ graph LR
     route-controller-manager-cert
     cluster-policy-controller-cert
     kcm-server · cvo-server
-    ingress-crt · oauth-server-crt · mcs-crt
+    ingress-crt · oauth-server-crt
     node-tuning-operator-tls
     olm-operator · catalog-operator · packageserver
     multus · network-node-identity · ovn-metrics
