@@ -96,38 +96,3 @@ func TestIsControlPlanePKIUnmanaged(t *testing.T) {
 		})
 	}
 }
-
-func TestControlPlanePKIManagementType(t *testing.T) {
-	testCases := []struct {
-		name        string
-		annotations map[string]string
-		spec        *hyperv1.PKIManagementSpec
-		expected    hyperv1.PKIManagementType
-	}{
-		{
-			name:        "When no annotations and no spec are set, it should return Managed",
-			annotations: nil,
-			spec:        nil,
-			expected:    hyperv1.ManagedPKI,
-		},
-		{
-			name:        "When the spec is Unmanaged, it should return Unmanaged",
-			annotations: nil,
-			spec:        &hyperv1.PKIManagementSpec{ManagementType: hyperv1.UnmanagedPKI},
-			expected:    hyperv1.UnmanagedPKI,
-		},
-		{
-			name:        "When the legacy annotation is set, it should return Unmanaged",
-			annotations: map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
-			spec:        &hyperv1.PKIManagementSpec{ManagementType: hyperv1.ManagedPKI},
-			expected:    hyperv1.UnmanagedPKI,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			g.Expect(ControlPlanePKIManagementType(tc.annotations, tc.spec)).To(Equal(tc.expected))
-		})
-	}
-}

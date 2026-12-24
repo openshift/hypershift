@@ -4,19 +4,6 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 )
 
-// ControlPlanePKIManagementType resolves the effective management mode for the
-// hosted control plane PKI from the object's annotations and spec.pki.
-// Managed is the default. Unmanaged wins: the cluster is treated as Unmanaged
-// when the legacy hypershift.openshift.io/disable-pki-reconciliation annotation
-// is present, when the adopted-mode record annotation records Unmanaged, or
-// when spec.pki.managementType is Unmanaged.
-func ControlPlanePKIManagementType(annotations map[string]string, spec *hyperv1.PKIManagementSpec) hyperv1.PKIManagementType {
-	if IsControlPlanePKIUnmanaged(annotations, spec) {
-		return hyperv1.UnmanagedPKI
-	}
-	return hyperv1.ManagedPKI
-}
-
 // IsControlPlanePKIUnmanaged reports whether HyperShift reconciles the
 // hosted control plane PKI.
 //
