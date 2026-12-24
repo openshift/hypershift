@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	cpomanifests "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
 	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	ignserver "github.com/openshift/hypershift/ignition-server/controllers"
@@ -20,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -40,6 +43,14 @@ const (
 	// before appending platform networking troubleshooting hints, avoiding noisy
 	// advice during normal initial scale-up.
 	bootstrapStallThreshold = 10 * time.Minute
+
+	// awsPrivateZoneSuffix is the suffix of the private hosted zone that holds the
+	// AWS PrivateLink DNS records of a HostedCluster (<name>.hypershift.local).
+	awsPrivateZoneSuffix = ".hypershift.local"
+
+	// awsPrivateLinkDNSRequeueInterval is how often to recheck AWS PrivateLink DNS
+	// readiness while the ignition endpoint records do not exist yet.
+	awsPrivateLinkDNSRequeueInterval = 2 * time.Second
 )
 
 // These are copies pf metav1.Condition to accept hyperv1.NodePoolCondition
@@ -321,6 +332,44 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 			}
 		}
 	}
+	// On AWS, an ignition endpoint in the hypershift.local private zone only resolves
+	// from the guest VPC once the AWS PrivateLink DNS records exist. Machines that boot
+	// earlier get NXDOMAIN answers that the VPC resolver caches, which delays Ignition.
+	// Wait until the HostedCluster reports AWSEndpointAvailable=True or the private
+	// router AWSEndpointService has recorded DNS names. The DNS names are the direct
+	// signal: they are only set after the records are created and are kept across later
+	// AWS errors, so established clusters are not blocked while the condition is False.
+	// The HostedCluster condition aggregates all AWSEndpointServices and can become True
+	// before the private router records exist.
+	if hcluster.Spec.Platform.Type == hyperv1.AWSPlatform && isAWSLocalIgnitionEndpoint(hcluster.Status.IgnitionEndpoint) {
+		dnsAvailable := meta.IsStatusConditionTrue(hcluster.Status.Conditions, string(hyperv1.AWSEndpointAvailable))
+		if !dnsAvailable {
+			endpointService := &hyperv1.AWSEndpointService{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      cpomanifests.PrivateRouterService(controlPlaneNamespace).Name,
+					Namespace: controlPlaneNamespace,
+				},
+			}
+			if err := r.Get(ctx, crclient.ObjectKeyFromObject(endpointService), endpointService); err != nil {
+				if !apierrors.IsNotFound(err) {
+					return &ctrl.Result{}, fmt.Errorf("failed to get AWSEndpointService %s: %w", crclient.ObjectKeyFromObject(endpointService), err)
+				}
+			} else {
+				dnsAvailable = len(endpointService.Status.DNSNames) > 0
+			}
+		}
+		if !dnsAvailable {
+			SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
+				Type:               string(hyperv1.IgnitionEndpointAvailable),
+				Status:             corev1.ConditionFalse,
+				Reason:             hyperv1.IgnitionEndpointMissingReason,
+				Message:            fmt.Sprintf("Ignition endpoint %q is waiting for AWS PrivateLink DNS records to be created", hcluster.Status.IgnitionEndpoint),
+				ObservedGeneration: nodePool.Generation,
+			})
+			log.Info("Ignition endpoint AWS PrivateLink DNS records are not available, waiting", "ignitionEndpoint", hcluster.Status.IgnitionEndpoint)
+			return &ctrl.Result{RequeueAfter: awsPrivateLinkDNSRequeueInterval}, nil
+		}
+	}
 	removeStatusCondition(&nodePool.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable))
 
 	caSecret := ignitionserver.IgnitionCACertSecret(controlPlaneNamespace)
@@ -356,6 +405,24 @@ func (r *NodePoolReconciler) ignitionEndpointAvailableCondition(ctx context.Cont
 	}
 	removeStatusCondition(&nodePool.Status.Conditions, string(hyperv1.IgnitionEndpointAvailable))
 	return nil, nil
+}
+
+// isAWSLocalIgnitionEndpoint reports whether the host of the given ignition endpoint
+// belongs to the hypershift.local private zone. The endpoint may be a host, a
+// host:port pair, or an http(s) URL. Matching is case-insensitive and ignores a single
+// trailing dot; hosts that only contain the suffix text elsewhere do not match.
+func isAWSLocalIgnitionEndpoint(endpoint string) bool {
+	endpoint = strings.TrimSpace(endpoint)
+	lowerEndpoint := strings.ToLower(endpoint)
+	if !strings.HasPrefix(lowerEndpoint, "https://") && !strings.HasPrefix(lowerEndpoint, "http://") {
+		endpoint = "https://" + endpoint
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	return len(host) > len(awsPrivateZoneSuffix) && strings.HasSuffix(host, awsPrivateZoneSuffix)
 }
 
 func (r *NodePoolReconciler) validArchPlatformCondition(ctx context.Context, nodePool *hyperv1.NodePool, hcluster *hyperv1.HostedCluster) (*ctrl.Result, error) {
