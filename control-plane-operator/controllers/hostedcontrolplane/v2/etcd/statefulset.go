@@ -3,11 +3,13 @@ package etcd
 import (
 	_ "embed"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	"github.com/openshift/hypershift/support/certs"
 	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/netutil"
@@ -20,9 +22,21 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/utils/ptr"
 
 	"github.com/blang/semver"
 	"go.etcd.io/etcd/client/pkg/v3/tlsutil"
+)
+
+const (
+	// etcdInitTrustedCAVolumeName is the pod volume that projects the trusted CA bundle aggregated by the
+	// control-plane-operator from spec.additionalTrustBundle and spec.configuration.proxy.trustedCA.
+	etcdInitTrustedCAVolumeName = "etcd-init-trusted-ca"
+	// etcdInitTrustedCAMountPath is a dedicated directory so that the mount does not shadow the image
+	// trust store under /etc/pki/tls/certs or /etc/pki/ca-trust, which curl still needs.
+	etcdInitTrustedCAMountPath = "/etc/etcd-init/trusted-ca"
+	// etcdInitTrustedCAFileEnvVar tells etcd-init.sh where the trusted CA bundle is mounted.
+	etcdInitTrustedCAFileEnvVar = "ETCD_INIT_TRUSTED_CA_FILE"
 )
 
 // minTLSVersion assesses what is the minimum TLS version we should use. This
@@ -172,7 +186,8 @@ func adaptStatefulSet(cpContext component.WorkloadContext, sts *appsv1.StatefulS
 
 	snapshotRestored := meta.IsStatusConditionTrue(hcp.Status.Conditions, string(hyperv1.EtcdSnapshotRestored))
 	if managedEtcdSpec != nil && len(managedEtcdSpec.Storage.RestoreSnapshotURL) > 0 && !snapshotRestored {
-		etcdInit := buildEtcdInitContainer(managedEtcdSpec.Storage.RestoreSnapshotURL[0], hcp.Namespace, initialCluster) // RestoreSnapshotURL can only have 1 entry
+		trustUserCABundle := userCABundleConfigured(hcp)
+		etcdInit := buildEtcdInitContainer(managedEtcdSpec.Storage.RestoreSnapshotURL[0], hcp.Namespace, initialCluster, trustUserCABundle) // RestoreSnapshotURL can only have 1 entry
 		insertIdx := len(sts.Spec.Template.Spec.InitContainers)
 		for i, c := range sts.Spec.Template.Spec.InitContainers {
 			if c.Name == "reset-member" {
@@ -181,6 +196,22 @@ func adaptStatefulSet(cpContext component.WorkloadContext, sts *appsv1.StatefulS
 			}
 		}
 		sts.Spec.Template.Spec.InitContainers = slices.Insert(sts.Spec.Template.Spec.InitContainers, insertIdx, etcdInit)
+		if trustUserCABundle {
+			// The control-plane-operator reconciles this ConfigMap before the control plane components.
+			// It is optional so that a missing ConfigMap never blocks the etcd pod; etcd-init.sh then
+			// falls back to the image default CA bundle.
+			sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
+				Name: etcdInitTrustedCAVolumeName,
+				VolumeSource: corev1.VolumeSource{
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: manifests.TrustedCABundleConfigMap(hcp.Namespace).Name},
+						Items:                []corev1.KeyToPath{{Key: certs.UserCABundleMapKey, Path: certs.UserCABundleMapKey}},
+						DefaultMode:          ptr.To[int32](0644),
+						Optional:             ptr.To(true),
+					},
+				},
+			})
+		}
 	}
 
 	// adapt PersistentVolume
@@ -262,7 +293,20 @@ func configureEtcdMetricsProxyListeners(clusterNetwork []hyperv1.ClusterNetworkE
 //go:embed etcd-init.sh
 var etcdInitScript string
 
-func buildEtcdInitContainer(restoreUrl, namespace, initialCluster string) corev1.Container {
+// userCABundleConfigured reports whether the HostedControlPlane sets a user trust source that the
+// control-plane-operator aggregates into the trusted-ca-bundle-managed ConfigMap. Keep the sources in
+// sync with reconcilePKI in hostedcontrolplane_controller.go and the HCCO usercabundle controller.
+func userCABundleConfigured(hcp *hyperv1.HostedControlPlane) bool {
+	if hcp.Spec.AdditionalTrustBundle != nil {
+		return true
+	}
+	return hcp.Spec.Configuration != nil && hcp.Spec.Configuration.Proxy != nil && hcp.Spec.Configuration.Proxy.TrustedCA.Name != ""
+}
+
+// buildEtcdInitContainer builds the init container that restores the etcd snapshot. When trustUserCABundle
+// is true, it mounts the trusted CA bundle read-only so that etcd-init.sh trusts it in addition to the
+// image CA bundle when downloading the snapshot.
+func buildEtcdInitContainer(restoreUrl, namespace, initialCluster string, trustUserCABundle bool) corev1.Container {
 	c := corev1.Container{
 		Name: "etcd-init",
 	}
@@ -294,6 +338,17 @@ func buildEtcdInitContainer(restoreUrl, namespace, initialCluster string) corev1
 			Name:      "data",
 			MountPath: "/var/lib",
 		},
+	}
+	if trustUserCABundle {
+		c.Env = append(c.Env, corev1.EnvVar{
+			Name:  etcdInitTrustedCAFileEnvVar,
+			Value: path.Join(etcdInitTrustedCAMountPath, certs.UserCABundleMapKey),
+		})
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
+			Name:      etcdInitTrustedCAVolumeName,
+			MountPath: etcdInitTrustedCAMountPath,
+			ReadOnly:  true,
+		})
 	}
 	return c
 }

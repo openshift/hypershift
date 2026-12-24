@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -40,9 +42,10 @@ func TestBuildEtcdInitContainer(t *testing.T) {
 	)
 
 	testCases := []struct {
-		name       string
-		restoreUrl string
-		validate   func(g Gomega, c corev1.Container)
+		name              string
+		restoreUrl        string
+		trustUserCABundle bool
+		validate          func(g Gomega, c corev1.Container)
 	}{
 		{
 			name:       "When restoreUrl is provided, it should set RESTORE_URL_ETCD env var to that URL",
@@ -117,14 +120,101 @@ func TestBuildEtcdInitContainer(t *testing.T) {
 				}))
 			},
 		},
+		{
+			name:              "When the user CA bundle is not trusted, it should only mount the data volume and not set the trusted CA file env var",
+			restoreUrl:        "https://etcd-backup-bucket.s3.us-east-1.amazonaws.com/backups/etcd-snapshot-2024-01-15.db",
+			trustUserCABundle: false,
+			validate: func(g Gomega, c corev1.Container) {
+				g.Expect(c.VolumeMounts).To(Equal([]corev1.VolumeMount{{Name: "data", MountPath: "/var/lib"}}))
+				g.Expect(podspec.FindEnvVar(etcdInitTrustedCAFileEnvVar, c.Env)).To(BeNil())
+			},
+		},
+		{
+			name:              "When the user CA bundle is trusted, it should mount it read-only at a dedicated path and point the trusted CA file env var at it",
+			restoreUrl:        "https://etcd-backup-bucket.s3.us-east-1.amazonaws.com/backups/etcd-snapshot-2024-01-15.db",
+			trustUserCABundle: true,
+			validate: func(g Gomega, c corev1.Container) {
+				g.Expect(c.VolumeMounts).To(Equal([]corev1.VolumeMount{
+					{Name: "data", MountPath: "/var/lib"},
+					{Name: "etcd-init-trusted-ca", MountPath: "/etc/etcd-init/trusted-ca", ReadOnly: true},
+				}))
+				g.Expect(c.Env).To(ContainElement(corev1.EnvVar{
+					Name:  "ETCD_INIT_TRUSTED_CA_FILE",
+					Value: "/etc/etcd-init/trusted-ca/ca-bundle.crt",
+				}))
+				for _, trustStore := range []string{"/etc/pki/tls/certs", "/etc/pki/ca-trust"} {
+					overlaps := strings.HasPrefix(etcdInitTrustedCAMountPath+"/", trustStore+"/") ||
+						strings.HasPrefix(trustStore+"/", etcdInitTrustedCAMountPath+"/")
+					g.Expect(overlaps).To(BeFalse(), "the trusted CA mount must not shadow the image trust store %s", trustStore)
+				}
+			},
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
-			c := buildEtcdInitContainer(tc.restoreUrl, testNamespace, testInitialCluster)
+			c := buildEtcdInitContainer(tc.restoreUrl, testNamespace, testInitialCluster, tc.trustUserCABundle)
 			tc.validate(g, c)
+		})
+	}
+}
+
+func TestUserCABundleConfigured(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		spec     hyperv1.HostedControlPlaneSpec
+		expected bool
+	}{
+		{
+			name:     "When neither trust source is set and configuration is nil, it should return false",
+			spec:     hyperv1.HostedControlPlaneSpec{},
+			expected: false,
+		},
+		{
+			name:     "When configuration has no proxy, it should return false",
+			spec:     hyperv1.HostedControlPlaneSpec{Configuration: &hyperv1.ClusterConfiguration{}},
+			expected: false,
+		},
+		{
+			name: "When the proxy has no trusted CA, it should return false",
+			spec: hyperv1.HostedControlPlaneSpec{Configuration: &hyperv1.ClusterConfiguration{
+				Proxy: &configv1.ProxySpec{HTTPSProxy: "http://proxy.example.com:3128"},
+			}},
+			expected: false,
+		},
+		{
+			name:     "When only additionalTrustBundle is set, it should return true",
+			spec:     hyperv1.HostedControlPlaneSpec{AdditionalTrustBundle: &corev1.LocalObjectReference{Name: "user-ca-bundle"}},
+			expected: true,
+		},
+		{
+			name: "When only the proxy trusted CA is set, it should return true",
+			spec: hyperv1.HostedControlPlaneSpec{Configuration: &hyperv1.ClusterConfiguration{
+				Proxy: &configv1.ProxySpec{TrustedCA: configv1.ConfigMapNameReference{Name: "proxy-ca"}},
+			}},
+			expected: true,
+		},
+		{
+			name: "When both trust sources are set, it should return true",
+			spec: hyperv1.HostedControlPlaneSpec{
+				AdditionalTrustBundle: &corev1.LocalObjectReference{Name: "user-ca-bundle"},
+				Configuration: &hyperv1.ClusterConfiguration{
+					Proxy: &configv1.ProxySpec{TrustedCA: configv1.ConfigMapNameReference{Name: "proxy-ca"}},
+				},
+			},
+			expected: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			g.Expect(userCABundleConfigured(&hyperv1.HostedControlPlane{Spec: tc.spec})).To(Equal(tc.expected))
 		})
 	}
 }
@@ -711,11 +801,14 @@ func TestAdaptStatefulSet(t *testing.T) {
 	}
 
 	initContainerTestCases := []struct {
-		name               string
-		restoreURL         string
-		snapshotRestored   bool
-		baseInitContainers []corev1.Container
-		expectedOrder      []string
+		name                  string
+		restoreURL            string
+		snapshotRestored      bool
+		baseInitContainers    []corev1.Container
+		additionalTrustBundle *corev1.LocalObjectReference
+		proxyTrustedCA        string
+		expectedOrder         []string
+		expectTrustedCA       bool
 	}{
 		{
 			name:          "When restoreSnapshotURL is set, it should place etcd-init before reset-member",
@@ -738,6 +831,39 @@ func TestAdaptStatefulSet(t *testing.T) {
 			restoreURL:         "https://etcd-backup-bucket.s3.us-east-1.amazonaws.com/backups/etcd-snapshot-2024-01-15.db",
 			baseInitContainers: []corev1.Container{{Name: "ensure-dns"}},
 			expectedOrder:      []string{"ensure-dns", "etcd-init"},
+		},
+		{
+			name:                  "When restoreSnapshotURL and additionalTrustBundle are set, it should mount the trusted CA bundle only in etcd-init",
+			restoreURL:            "https://etcd-backup-bucket.s3.us-east-1.amazonaws.com/backups/etcd-snapshot-2024-01-15.db",
+			additionalTrustBundle: &corev1.LocalObjectReference{Name: "user-ca-bundle"},
+			expectedOrder:         []string{"ensure-dns", "etcd-init", "reset-member"},
+			expectTrustedCA:       true,
+		},
+		{
+			name:            "When restoreSnapshotURL and only the proxy trusted CA are set, it should mount the trusted CA bundle only in etcd-init",
+			restoreURL:      "https://etcd-backup-bucket.s3.us-east-1.amazonaws.com/backups/etcd-snapshot-2024-01-15.db",
+			proxyTrustedCA:  "proxy-ca",
+			expectedOrder:   []string{"ensure-dns", "etcd-init", "reset-member"},
+			expectTrustedCA: true,
+		},
+		{
+			name:          "When restoreSnapshotURL is set without additionalTrustBundle or proxy trusted CA, it should not add the trusted CA volume, mount or env var",
+			restoreURL:    "https://etcd-backup-bucket.s3.us-east-1.amazonaws.com/backups/etcd-snapshot-2024-01-15.db",
+			expectedOrder: []string{"ensure-dns", "etcd-init", "reset-member"},
+		},
+		{
+			name:                  "When EtcdSnapshotRestored is true and both trust sources are set, it should add neither etcd-init nor the trusted CA volume",
+			restoreURL:            "https://etcd-backup-bucket.s3.us-east-1.amazonaws.com/backups/etcd-snapshot-2024-01-15.db",
+			snapshotRestored:      true,
+			additionalTrustBundle: &corev1.LocalObjectReference{Name: "user-ca-bundle"},
+			proxyTrustedCA:        "proxy-ca",
+			expectedOrder:         []string{"ensure-dns", "reset-member"},
+		},
+		{
+			name:                  "When restoreSnapshotURL is not set and both trust sources are set, it should not add the trusted CA volume",
+			additionalTrustBundle: &corev1.LocalObjectReference{Name: "user-ca-bundle"},
+			proxyTrustedCA:        "proxy-ca",
+			expectedOrder:         []string{"ensure-dns", "reset-member"},
 		},
 	}
 
@@ -766,6 +892,12 @@ func TestAdaptStatefulSet(t *testing.T) {
 			}
 			if tc.restoreURL != "" {
 				hcp.Spec.Etcd.Managed.Storage.RestoreSnapshotURL = []string{tc.restoreURL}
+			}
+			hcp.Spec.AdditionalTrustBundle = tc.additionalTrustBundle
+			if tc.proxyTrustedCA != "" {
+				hcp.Spec.Configuration = &hyperv1.ClusterConfiguration{
+					Proxy: &configv1.ProxySpec{TrustedCA: configv1.ConfigMapNameReference{Name: tc.proxyTrustedCA}},
+				}
 			}
 			if tc.snapshotRestored {
 				hcp.Status.Conditions = []metav1.Condition{
@@ -808,6 +940,34 @@ func TestAdaptStatefulSet(t *testing.T) {
 				names[i] = c.Name
 			}
 			g.Expect(names).To(Equal(tc.expectedOrder))
+
+			expectedVolume := corev1.Volume{
+				Name: "etcd-init-trusted-ca",
+				VolumeSource: corev1.VolumeSource{
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "trusted-ca-bundle-managed"},
+						Items:                []corev1.KeyToPath{{Key: "ca-bundle.crt", Path: "ca-bundle.crt"}},
+						DefaultMode:          ptr.To[int32](420),
+						Optional:             ptr.To(true),
+					},
+				},
+			}
+			expectedMount := corev1.VolumeMount{Name: "etcd-init-trusted-ca", MountPath: "/etc/etcd-init/trusted-ca", ReadOnly: true}
+			allContainers := append(slices.Clone(sts.Spec.Template.Spec.InitContainers), sts.Spec.Template.Spec.Containers...)
+			for _, c := range allContainers {
+				if tc.expectTrustedCA && c.Name == "etcd-init" {
+					g.Expect(c.VolumeMounts).To(ContainElement(expectedMount))
+					g.Expect(podspec.FindEnvVar(etcdInitTrustedCAFileEnvVar, c.Env)).To(HaveField("Value", "/etc/etcd-init/trusted-ca/ca-bundle.crt"))
+					continue
+				}
+				g.Expect(c.VolumeMounts).NotTo(ContainElement(HaveField("Name", "etcd-init-trusted-ca")), "container %s must not mount the trusted CA bundle", c.Name)
+				g.Expect(podspec.FindEnvVar(etcdInitTrustedCAFileEnvVar, c.Env)).To(BeNil(), "container %s must not set the trusted CA file env var", c.Name)
+			}
+			if tc.expectTrustedCA {
+				g.Expect(sts.Spec.Template.Spec.Volumes).To(ContainElement(expectedVolume))
+			} else {
+				g.Expect(sts.Spec.Template.Spec.Volumes).NotTo(ContainElement(HaveField("Name", "etcd-init-trusted-ca")))
+			}
 		})
 	}
 
