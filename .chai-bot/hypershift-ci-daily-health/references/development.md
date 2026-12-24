@@ -94,6 +94,20 @@ the only free-form content is chaibot's optional `--annotations` JSON —
 `{"summary": …, "incident": …, "job_notes": {"<job_id>": …}}` (an overall summary, the
 incident narrative, and per-job notes), bounded and HTML-escaped on render.
 
+The HTML also includes a periodic comparison section after the release-first triage views.
+`collect` snapshots the configured platforms, frameworks and exact job IDs from the checkout's
+`.chai-bot/ci-status-jobs.yaml`. `report` renders that snapshot from `data.json`. The matrix covers
+ARO HCP (AKS) v1, Azure Self-Managed v1 and v2 separately, AWS v2, and KubeVirt v1. A row matches the
+exact job suffix after the release prefix. Each cell represents its own job configuration.
+Release columns use numeric order, newest first. Expand AWS v1 to browse by release, or MCE Agent
+to browse by release and job-name family.
+
+**Not configured** means the checked-in registry has no exact job for that cell. **Configured, no
+data** means the report has no pass-rate observation for that job in that release. The comparison
+reuses rates from the release tables and exact public Prow history links already available from the
+dashboard inventory. It performs no extra network requests. Missing or invalid comparison inventory
+leaves the normal report available. Reports can still be rendered from older data documents.
+
 ## Offline verification
 
 Committed fixtures (`scripts/testdata/hypershift_ci_daily_health/`) model the real sources the
@@ -116,6 +130,4 @@ make verify-hypershift-ci-daily-health
 
 ## Roadmap / known gaps
 
-- **v1 vs v2 framework split.** The report treats each job individually; it does not yet roll a
-  platform up into its old-framework (`v1`) vs new-framework (`v2`) health the way the legacy
-  report did (e.g. "AWS v1 55% / v2 81%"). Tracked as future work.
+- Platform health rollups by framework remain future work. The comparison shows individual job rates.
