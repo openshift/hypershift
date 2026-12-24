@@ -84,6 +84,9 @@ spec:
       - name: client-ca
         secret:
           defaultMode: 416
+          items:
+          - key: ca.crt
+            path: ca.crt
           secretName: cluster-signer-ca
       - configMap:
           name: metrics-proxy-config
@@ -91,5 +94,8 @@ spec:
         name: scrape-config
       - name: endpoint-resolver-ca
         secret:
+          items:
+          - key: tls.crt
+            path: tls.crt
           optional: true
           secretName: endpoint-resolver-ca

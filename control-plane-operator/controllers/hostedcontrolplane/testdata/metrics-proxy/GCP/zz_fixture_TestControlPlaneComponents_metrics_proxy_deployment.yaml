@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 347cc2e4fe85e4d576606f617f2e3ca77bb4e57de86ef56e3775b2dda347bb8e
+    hypershift.openshift.io/desired-state-hash: 548df97c58a7d6cfd7f26b9287298ee5f68e0fe3efe54b14cc869e41a11ae83d
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: metrics-proxy
@@ -171,6 +171,9 @@ spec:
       - name: client-ca
         secret:
           defaultMode: 416
+          items:
+          - key: ca.crt
+            path: ca.crt
           secretName: cluster-signer-ca
       - configMap:
           defaultMode: 420
@@ -180,6 +183,9 @@ spec:
       - name: endpoint-resolver-ca
         secret:
           defaultMode: 416
+          items:
+          - key: tls.crt
+            path: tls.crt
           optional: true
           secretName: endpoint-resolver-ca
       - emptyDir: {}
