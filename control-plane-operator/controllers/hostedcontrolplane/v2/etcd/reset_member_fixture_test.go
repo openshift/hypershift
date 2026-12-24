@@ -18,6 +18,7 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/etcd/testdata/fake-etcdctl/mock"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
+	"github.com/openshift/hypershift/support/testutil"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -42,14 +43,18 @@ func loadResetMemberScript(t *testing.T, shard bool) resetMemberScript {
 	sts, err := assets.LoadStatefulSetManifestTemplated(ComponentName, etcdTemplateData(name))
 	g.Expect(err).NotTo(HaveOccurred())
 	if shard {
-		cpContext := component.WorkloadContext{HCP: &hyperv1.HostedControlPlane{
-			ObjectMeta: metav1.ObjectMeta{Namespace: resetMemberNamespace},
-			Spec: hyperv1.HostedControlPlaneSpec{
-				Networking: hyperv1.ClusterNetworking{ClusterNetwork: []hyperv1.ClusterNetworkEntry{
-					{CIDR: mustParseCIDR("10.0.0.0/16")},
-				}},
+		cpContext := component.WorkloadContext{
+			Context:              t.Context(),
+			ReleaseImageProvider: testutil.FakeImageProvider(),
+			HCP: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: resetMemberNamespace},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Networking: hyperv1.ClusterNetworking{ClusterNetwork: []hyperv1.ClusterNetworkEntry{
+						{CIDR: mustParseCIDR("10.0.0.0/16")},
+					}},
+				},
 			},
-		}}
+		}
 		g.Expect(adaptStatefulSetForShard(cpContext, sts, hyperv1.ManagedEtcdShardSpec{
 			Name: "events", Replicas: 3,
 			Storage: hyperv1.ManagedEtcdShardStorageSpec{Type: hyperv1.EmptyDirEtcdShardStorage},
