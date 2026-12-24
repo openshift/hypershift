@@ -260,26 +260,42 @@ func TestSetKarpenterAzureMarketplaceAnnotations(t *testing.T) {
 		}
 	}
 	amd64Annotations := map[string]string{
-		"hypershift.openshift.io/azure-marketplace-publisher": "azureopenshift",
-		"hypershift.openshift.io/azure-marketplace-offer":     "aro4",
-		"hypershift.openshift.io/azure-marketplace-sku":       "420-v2",
-		"hypershift.openshift.io/azure-marketplace-version":   "420.9.20250701",
+		"azure-marketplace-image-urn.karpenter.hypershift.openshift.io/amd64": "azureopenshift:aro4:420-v2:420.9.20250701",
 	}
 	arm64Annotations := map[string]string{
+		"azure-marketplace-image-urn.karpenter.hypershift.openshift.io/arm64": "azureopenshift:aro4:420-arm:420.9.20250702",
+	}
+	bothAnnotations := maps.Clone(amd64Annotations)
+	maps.Copy(bothAnnotations, arm64Annotations)
+
+	legacyAnnotations := map[string]string{
+		"hypershift.openshift.io/azure-marketplace-publisher":       "azureopenshift",
+		"hypershift.openshift.io/azure-marketplace-offer":           "aro4",
+		"hypershift.openshift.io/azure-marketplace-sku":             "420-v2",
+		"hypershift.openshift.io/azure-marketplace-version":         "420.9.20250701",
 		"hypershift.openshift.io/azure-marketplace-publisher-arm64": "azureopenshift",
 		"hypershift.openshift.io/azure-marketplace-offer-arm64":     "aro4",
 		"hypershift.openshift.io/azure-marketplace-sku-arm64":       "420-arm",
 		"hypershift.openshift.io/azure-marketplace-version-arm64":   "420.9.20250702",
+		"example.com/owner": "preserved",
 	}
-	bothAnnotations := maps.Clone(amd64Annotations)
-	maps.Copy(bothAnnotations, arm64Annotations)
+	annotationsAfterLegacyCleanup := maps.Clone(bothAnnotations)
+	annotationsAfterLegacyCleanup["example.com/owner"] = "preserved"
+	annotationsWithLegacyArm64Preserved := maps.Clone(legacyAnnotations)
+	for _, baseKey := range legacyAzureMarketplaceAnnotationBases {
+		delete(annotationsWithLegacyArm64Preserved, karpenterutil.ArchToImageMetadataKey(hyperv1.ArchitectureAMD64, baseKey))
+	}
+	maps.Copy(annotationsWithLegacyArm64Preserved, amd64Annotations)
+
 	namedStreamAnnotations := maps.Clone(amd64Annotations)
-	namedStreamAnnotations["hypershift.openshift.io/azure-marketplace-version"] = "420.9.20250801"
+	namedStreamAnnotations["azure-marketplace-image-urn.karpenter.hypershift.openshift.io/amd64"] = "azureopenshift:aro4:420-v2:420.9.20250801"
+
 	staleAnnotations := maps.Clone(bothAnnotations)
 	for key := range staleAnnotations {
 		staleAnnotations[key] = "stale"
 	}
 	staleAnnotations["example.com/owner"] = "preserved"
+
 	updatedAnnotations := maps.Clone(staleAnnotations)
 	maps.Copy(updatedAnnotations, amd64Annotations)
 
@@ -290,16 +306,20 @@ func TestSetKarpenterAzureMarketplaceAnnotations(t *testing.T) {
 		expectedAnnotations map[string]string
 		expectedError       string
 	}{
-		"When both architectures and image generations are available, it should publish only Gen2 images with architecture-specific keys": {
+		"When both architectures and image generations are available, it should publish only Gen2 images as explicit architecture-specific URN annotations": {
 			expectedAnnotations: bothAnnotations,
 		},
-		"When only amd64 is available, it should publish only unsuffixed annotations": {
+		"When legacy Azure Marketplace annotations exist, it should replace them with URN annotations": {
+			initialAnnotations:  legacyAnnotations,
+			expectedAnnotations: annotationsAfterLegacyCleanup,
+		},
+		"When only amd64 is available, it should publish the explicit amd64 URN annotation": {
 			prepareRelease: func(release *releaseinfo.ReleaseImage) {
 				delete(release.StreamMetadata.Architectures, "aarch64")
 			},
 			expectedAnnotations: amd64Annotations,
 		},
-		"When only arm64 is available, it should publish only arm64-suffixed annotations": {
+		"When only arm64 is available, it should publish the explicit arm64 URN annotation": {
 			prepareRelease: func(release *releaseinfo.ReleaseImage) {
 				delete(release.StreamMetadata.Architectures, "x86_64")
 			},
@@ -360,32 +380,39 @@ func TestSetKarpenterAzureMarketplaceAnnotations(t *testing.T) {
 			initialAnnotations: staleAnnotations,
 			expectedError:      `stream "rhel-10" not found`,
 		},
-		"When arm64 becomes unavailable, it should refresh amd64 annotations and preserve arm64 and unrelated metadata": {
+		"When arm64 becomes unavailable, it should refresh the amd64 URN annotation and preserve arm64 and unrelated metadata": {
 			prepareRelease: func(release *releaseinfo.ReleaseImage) {
 				delete(release.StreamMetadata.Architectures, "aarch64")
 			},
 			initialAnnotations:  staleAnnotations,
 			expectedAnnotations: updatedAnnotations,
 		},
-		"When the arm64 image has no publisher, it should omit the entire arm64 annotation group": {
+		"When arm64 becomes unavailable, it should preserve existing legacy arm64 metadata": {
+			prepareRelease: func(release *releaseinfo.ReleaseImage) {
+				delete(release.StreamMetadata.Architectures, "aarch64")
+			},
+			initialAnnotations:  legacyAnnotations,
+			expectedAnnotations: annotationsWithLegacyArm64Preserved,
+		},
+		"When the arm64 image has no publisher, it should omit the arm64 URN annotation": {
 			prepareRelease: func(release *releaseinfo.ReleaseImage) {
 				release.StreamMetadata.Architectures["aarch64"].RHELCoreOSExtensions.Marketplace.Azure.NoPurchasePlan.Gen2.Publisher = ""
 			},
 			expectedAnnotations: amd64Annotations,
 		},
-		"When the arm64 image has no offer, it should omit the entire arm64 annotation group": {
+		"When the arm64 image has no offer, it should omit the arm64 URN annotation": {
 			prepareRelease: func(release *releaseinfo.ReleaseImage) {
 				release.StreamMetadata.Architectures["aarch64"].RHELCoreOSExtensions.Marketplace.Azure.NoPurchasePlan.Gen2.Offer = ""
 			},
 			expectedAnnotations: amd64Annotations,
 		},
-		"When the arm64 image has no SKU, it should omit the entire arm64 annotation group": {
+		"When the arm64 image has no SKU, it should omit the arm64 URN annotation": {
 			prepareRelease: func(release *releaseinfo.ReleaseImage) {
 				release.StreamMetadata.Architectures["aarch64"].RHELCoreOSExtensions.Marketplace.Azure.NoPurchasePlan.Gen2.SKU = ""
 			},
 			expectedAnnotations: amd64Annotations,
 		},
-		"When the arm64 image has no version, it should preserve the entire existing arm64 annotation group": {
+		"When the arm64 image has no version, it should preserve the existing arm64 URN annotation": {
 			prepareRelease: func(release *releaseinfo.ReleaseImage) {
 				release.StreamMetadata.Architectures["aarch64"].RHELCoreOSExtensions.Marketplace.Azure.NoPurchasePlan.Gen2.Version = ""
 			},
