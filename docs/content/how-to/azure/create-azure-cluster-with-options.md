@@ -218,8 +218,8 @@ This section walks through how to:
     The KMS vault type is immutable. An existing HostedCluster that uses Azure Key Vault cannot migrate to Managed HSM through key rotation; create a new HostedCluster to change between those services.
     Custom Azure Stack Key Vault endpoints are not supported.
 
-There is a `setup_etcd_kv.sh` script in the contrib folder in the HyperShift repo to help automate the first couple of
-steps mentioned above. For Managed HSM, use `setup_etcd_managed_hsm.sh` instead. This guide will manually walk through the Key Vault setup steps below.
+There is a [`setup_etcd_kv.sh`](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_etcd_kv.sh) script in the hypershift-examples repo to help automate the first couple of
+steps mentioned above. For Managed HSM, use [`setup_etcd_managed_hsm.sh`](https://github.com/hypershift-community/hypershift-examples/blob/main/contrib/managed-azure/setup_etcd_managed_hsm.sh) instead. This guide will manually walk through the Key Vault setup steps below.
 
 1a) Create a resource group for the key vault that will house the key used for etcd encryption.
 
