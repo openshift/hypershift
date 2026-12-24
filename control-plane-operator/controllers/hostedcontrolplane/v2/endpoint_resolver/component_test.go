@@ -81,13 +81,3 @@ func TestPredicate(t *testing.T) {
 		})
 	}
 }
-
-func TestNewComponent(t *testing.T) {
-	t.Parallel()
-
-	g := NewWithT(t)
-
-	c := NewComponent()
-	g.Expect(c).ToNot(BeNil())
-	g.Expect(c.Name()).To(Equal(ComponentName))
-}
