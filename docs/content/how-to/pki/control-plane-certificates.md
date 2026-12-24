@@ -6,6 +6,19 @@ This document describes how internal control plane certificates are managed in H
 
 The control-plane-operator (CPO) manages all internal PKI for the hosted control plane. These certificates secure communication between control plane components and are separate from [break-glass credentials](break-glass-credentials.md), which are managed by the control-plane-pki-operator.
 
+## Control-plane PKI management mode
+
+By default, HyperShift generates and rotates all control plane certificates. The optional `spec.pki` field of the HostedCluster (mirrored onto the HostedControlPlane) governs this. It is available only with the `ConfigurablePKI` feature gate (the TechPreviewNoUpgrade feature set).
+
+- `spec.pki.managementType` selects who reconciles the control plane PKI. `Managed` (the default) means HyperShift generates and rotates all control plane certificates; `Unmanaged` disables HyperShift's PKI reconciliation entirely, and certificate material must be supplied externally. The field is immutable: switching modes after creation is not supported.
+- `managementType: Unmanaged` is equivalent to setting the legacy `hypershift.openshift.io/disable-pki-reconciliation` annotation on the HostedCluster. Either one is sufficient to disable reconciliation. When both are set, the cluster stays Unmanaged until the annotation is removed; removing the annotation while `spec.pki.managementType` is `Unmanaged` keeps the cluster Unmanaged.
+- An existing cluster may adopt `spec.pki` once. The operator records the adopted mode in the `hypershift.openshift.io/pki-management-type` annotation on first sight of `spec.pki` and never overwrites it. The record keeps an Unmanaged cluster from silently becoming Managed if the feature gate is later disabled and the API server prunes `spec.pki`. If `spec.pki.managementType` conflicts with the recorded mode, the HostedCluster fails validation (`ValidHostedClusterConfiguration=False`).
+- `spec.pki.managed.configuration` is accepted by the API but is not yet consumed by any controller.
+
+To adopt the field on a cluster that uses the legacy annotation, set `spec.pki.managementType: Unmanaged`; the annotation may then be removed (the mode is preserved). To switch a cluster from `Unmanaged` back to `Managed`, the cluster must be recreated without setting `spec.pki` (`managementType` is immutable). Per-name and per-category overrides under `managed.configuration` will be honored once controllers consume the field.
+
+Rolling back to an operator version before `spec.pki` was supported: add the legacy annotation to Unmanaged-by-field clusters before the rollback, otherwise the older operator reverts the cluster to Managed.
+
 ## Unmanaged etcd
 
 For unmanaged etcd, the external provider manages etcd certificates and their renewal. The CPO does not generate etcd signers, client, server, peer, or metrics certificates.
