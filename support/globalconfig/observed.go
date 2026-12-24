@@ -25,6 +25,7 @@ const (
 type ObservedConfig struct {
 	Build   *configv1.Build
 	Project *configv1.Project
+	Image   *configv1.Image
 }
 
 func ReconcileObservedConfig(cm *corev1.ConfigMap, config runtime.Object) error {
@@ -62,6 +63,10 @@ func ReadObservedConfig(ctx context.Context, c client.Reader, observedConfig *Ob
 			observed: ObservedBuildConfig(namespace),
 			dest:     BuildConfig(),
 		},
+		"image": {
+			observed: ObservedImageConfig(namespace),
+			dest:     ImageConfig(),
+		},
 	}
 
 	for _, config := range configs {
@@ -81,6 +86,7 @@ func ReadObservedConfig(ctx context.Context, c client.Reader, observedConfig *Ob
 
 	observedConfig.Build = configs["build"].dest.(*configv1.Build)
 	observedConfig.Project = configs["project"].dest.(*configv1.Project)
+	observedConfig.Image = configs["image"].dest.(*configv1.Image)
 
 	return utilerrors.NewAggregate(errs)
 }
