@@ -2,6 +2,7 @@ package util
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -190,15 +191,23 @@ func TestNewSession_ContextPropagation(t *testing.T) {
 
 func TestGetSession(t *testing.T) {
 	ctx := context.Background()
+	errAssumeRole := errors.New("assume role failed")
 
 	testCases := []struct {
-		name        string
-		opts        AWSCredentialsOptions
-		agent       string
-		region      string
-		setupFunc   func(t *testing.T) string
-		expectError bool
-		errorMsg    string
+		name            string
+		opts            AWSCredentialsOptions
+		agent           string
+		region          string
+		setupFunc       func(t *testing.T) string
+		stsCredsContent string
+		assumeRoleErr   error
+		expectError     bool
+		errorMsg        string
+		expectErrorIs   error
+		// expectNotRetryable asserts that IsErrorRetryable rejects the returned error.
+		expectNotRetryable bool
+		// expectAssumeRoleRegion is the region AssumeRole must be called with; empty means it must not be called.
+		expectAssumeRoleRegion string
 	}{
 		{
 			name:   "When given AWS credentials file, it should create session successfully",
@@ -230,11 +239,14 @@ aws_secret_access_key = test-secret-key
 			expectError: false,
 		},
 		{
-			name:        "When RoleArn set without credentials files, it should attempt role assumption via default chain and fail",
-			opts:        AWSCredentialsOptions{RoleArn: "arn:aws:iam::123456789012:role/test-role"},
-			agent:       "test-agent",
-			region:      "us-east-1",
-			expectError: true,
+			name:                   "When RoleArn set without credentials files, it should attempt role assumption via default chain and fail",
+			opts:                   AWSCredentialsOptions{RoleArn: "arn:aws:iam::123456789012:role/test-role"},
+			agent:                  "test-agent",
+			region:                 "us-east-1",
+			assumeRoleErr:          errAssumeRole,
+			expectError:            true,
+			expectErrorIs:          errAssumeRole,
+			expectAssumeRoleRegion: "us-east-1",
 		},
 		{
 			name:        "When STS credentials file does not exist, it should return error",
@@ -249,14 +261,54 @@ aws_secret_access_key = test-secret-key
 			setupFunc: func(t *testing.T) string {
 				return "use-secret-data"
 			},
-			agent:       "test-agent",
-			region:      "us-east-1",
-			expectError: true,
+			agent:                  "test-agent",
+			region:                 "us-east-1",
+			assumeRoleErr:          errAssumeRole,
+			expectError:            true,
+			expectErrorIs:          errAssumeRole,
+			expectAssumeRoleRegion: "us-east-1",
+		},
+		{
+			name: "When secret data is provided without a region and none is configured, it should return a non-retryable region required error without calling AssumeRole",
+			opts: AWSCredentialsOptions{RoleArn: "arn:aws:iam::123456789012:role/test-role"},
+			setupFunc: func(t *testing.T) string {
+				return "use-secret-data"
+			},
+			agent:              "test-agent",
+			expectError:        true,
+			expectErrorIs:      errRegionRequired,
+			expectNotRetryable: true,
+		},
+		{
+			name: "When STS credentials file and region are provided, it should pass the region to AssumeRole",
+			opts: AWSCredentialsOptions{RoleArn: "arn:aws:iam::123456789012:role/test-role"},
+			stsCredsContent: `{
+  "Credentials": {
+    "AccessKeyId": "test-access-key",
+    "SecretAccessKey": "test-secret-key",
+    "SessionToken": "test-session-token",
+    "Expiration": "2025-01-30T10:00:00Z"
+  }
+}`,
+			agent:                  "test-agent",
+			region:                 "us-east-1",
+			expectAssumeRoleRegion: "us-east-1",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			setHermeticAWSEnv(t, "")
+			recorder := stubAssumeRole(t, tc.assumeRoleErr)
+
+			if tc.stsCredsContent != "" {
+				stsCredsFile := filepath.Join(t.TempDir(), "sts-creds.json")
+				if err := os.WriteFile(stsCredsFile, []byte(tc.stsCredsContent), 0600); err != nil {
+					t.Fatalf("Failed to write STS credentials file: %v", err)
+				}
+				tc.opts.STSCredentialsFile = stsCredsFile
+			}
+
 			var secretData *util.CredentialsSecretData
 			if tc.setupFunc != nil {
 				result := tc.setupFunc(t)
@@ -273,11 +325,21 @@ aws_secret_access_key = test-secret-key
 
 			cfg, err := tc.opts.GetSession(ctx, tc.agent, secretData, tc.region)
 
+			assertAssumeRoleRegion(t, recorder, tc.expectAssumeRoleRegion)
+
 			if tc.expectError {
 				if err == nil {
 					t.Error("Expected error but got nil")
-				} else if tc.errorMsg != "" && err.Error() != tc.errorMsg {
+					return
+				}
+				if tc.errorMsg != "" && err.Error() != tc.errorMsg {
 					t.Errorf("Expected error message %q, got %q", tc.errorMsg, err.Error())
+				}
+				if tc.expectErrorIs != nil && !errors.Is(err, tc.expectErrorIs) {
+					t.Errorf("Expected error to wrap %q, got %q", tc.expectErrorIs, err.Error())
+				}
+				if tc.expectNotRetryable && IsErrorRetryable(err) {
+					t.Errorf("Expected error %q not to be retryable", err.Error())
 				}
 				return
 			}
@@ -288,6 +350,8 @@ aws_secret_access_key = test-secret-key
 
 			if cfg == nil {
 				t.Error("Expected non-nil config")
+			} else if tc.region != "" && cfg.Region != tc.region {
+				t.Errorf("Expected config region %q, got %q", tc.region, cfg.Region)
 			}
 		})
 	}
