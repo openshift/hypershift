@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -30,11 +32,15 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/go-logr/logr"
@@ -56,11 +62,21 @@ const (
 	originatingServiceBetaAnnotation  = "service.beta.openshift.io/originating-service-name"
 	originatingServiceAlphaAnnotation = "service.alpha.openshift.io/originating-service-name"
 
-	// service-ca annotation on webhook configs that triggers CA bundle injection.
+	// service-ca annotation on webhook configs and CRDs that triggers CA bundle injection.
 	injectCABundleAnnotation = "service.beta.openshift.io/inject-cabundle"
 
 	webhookConfigName = "hypershift.openshift.io"
 )
+
+// crdConversionCABundleBootstrapBackoff bounds the conflict retries of EnsureCRDConversionWebhookCABundles:
+// up to 10 attempts with at most about 16.5s of jittered waiting between them. Cap is deliberately unset,
+// because once a delay would exceed Cap, wait.Backoff sets the remaining steps to zero and ends the retries early.
+var crdConversionCABundleBootstrapBackoff = wait.Backoff{
+	Steps:    10,
+	Duration: 200 * time.Millisecond,
+	Factor:   1.5,
+	Jitter:   0.1,
+}
 
 // WebhookCertReconciler reconciles the self-managed webhook CA and serving cert.
 // It is used on non-OpenShift clusters where the service-ca operator is not available.
@@ -81,7 +97,61 @@ func (r *WebhookCertReconciler) SetupWithManager(mgr ctrl.Manager, createOrUpdat
 			return o.GetNamespace() == r.Namespace &&
 				(o.GetName() == CASecretName || o.GetName() == ServingCertSecretName)
 		}))).
+		// Watch CRDs whose conversion webhook targets the operator Service so that caBundle drift
+		// (for example, re-injection by the service-ca operator) is corrected without waiting for
+		// the periodic requeue.
+		Watches(&apiextensionsv1.CustomResourceDefinition{},
+			handler.EnqueueRequestsFromMapFunc(r.mapCRDToReconcileRequests),
+			builder.WithPredicates(r.operatorConversionCRDPredicate())).
 		Complete(r)
+}
+
+// operatorConversionCRDPredicate selects CRDs whose conversion webhook is served by the operator Service.
+// Create and generic events are selected for every such CRD. Delete events are ignored, because a
+// reconcile cannot act on a CRD that no longer exists. Update events are selected only when they can
+// require a patch: the CRD was retargeted to the operator Service, its conversion webhook caBundle
+// changed, or the service-ca inject-cabundle annotation was added. Status-only and other unrelated
+// updates are ignored.
+func (r *WebhookCertReconciler) operatorConversionCRDPredicate() predicate.Predicate {
+	operatorCRD := func(o client.Object) (*apiextensionsv1.CustomResourceDefinition, bool) {
+		crd, ok := o.(*apiextensionsv1.CustomResourceDefinition)
+		if !ok || !conversionWebhookTargetsService(crd, r.Namespace, r.ServiceName) {
+			return nil, false
+		}
+		return crd, true
+	}
+	targetsOperator := func(o client.Object) bool {
+		_, ok := operatorCRD(o)
+		return ok
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return targetsOperator(e.Object) },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(e event.GenericEvent) bool { return targetsOperator(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			newCRD, ok := operatorCRD(e.ObjectNew)
+			if !ok {
+				return false
+			}
+			// A CRD that did not target the operator Service before (or an unknown old object) was retargeted to it.
+			oldCRD, ok := operatorCRD(e.ObjectOld)
+			if !ok {
+				return true
+			}
+			if !bytes.Equal(oldCRD.Spec.Conversion.Webhook.ClientConfig.CABundle, newCRD.Spec.Conversion.Webhook.ClientConfig.CABundle) {
+				return true
+			}
+			_, hadInjectAnnotation := oldCRD.Annotations[injectCABundleAnnotation]
+			_, hasInjectAnnotation := newCRD.Annotations[injectCABundleAnnotation]
+			return hasInjectAnnotation && !hadInjectAnnotation
+		},
+	}
+}
+
+// mapCRDToReconcileRequests maps a CRD event to the reconcile key used for the webhook CA Secret.
+// Reconcile does not depend on the request, so all events coalesce on this single key.
+func (r *WebhookCertReconciler) mapCRDToReconcileRequests(_ context.Context, _ client.Object) []ctrl.Request {
+	return []ctrl.Request{{NamespacedName: client.ObjectKey{Namespace: r.Namespace, Name: CASecretName}}}
 }
 
 func (r *WebhookCertReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -129,20 +199,26 @@ func (r *WebhookCertReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// 3. Patch caBundle on CRDs with conversion webhooks.
 	caBundle := caSecret.Data[certs.CASignerCertMapKey]
-	if err := r.patchCRDsCABundle(ctx, caBundle); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to patch CRD caBundle: %w", err)
+	crdErr := r.patchCRDsCABundle(ctx, caBundle)
+	if crdErr != nil {
+		crdErr = fmt.Errorf("failed to patch CRD caBundle: %w", crdErr)
 	}
 
-	// 4. Patch caBundle on webhook configurations.
+	// 4. Patch caBundle on webhook configurations. They do not depend on the CRDs, so they are updated
+	// even when patching the CRDs failed; the CRD error is returned afterwards so that it is retried.
 	if err := r.patchWebhookConfigsCABundle(ctx, caBundle); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to patch webhook config caBundle: %w", err)
+		return ctrl.Result{}, errors.Join(crdErr, fmt.Errorf("failed to patch webhook config caBundle: %w", err))
+	}
+	if crdErr != nil {
+		return ctrl.Result{}, crdErr
 	}
 
 	log.Info("Webhook certs reconciled", "requeueAfter", requeueInterval)
 	return ctrl.Result{RequeueAfter: requeueInterval}, nil
 }
 
-// patchCRDsCABundle patches the caBundle on all CRDs whose conversion webhook points to our service.
+// patchCRDsCABundle patches the caBundle on all CRDs whose conversion webhook points to our service
+// and removes the service-ca inject-cabundle annotation from them.
 func (r *WebhookCertReconciler) patchCRDsCABundle(ctx context.Context, caBundle []byte) error {
 	return patchCRDConversionWebhookCABundles(ctx, r.Client, r.Namespace, r.ServiceName, caBundle)
 }
@@ -182,6 +258,11 @@ func (r *WebhookCertReconciler) removeInjectCABundleAnnotation(ctx context.Conte
 // patchWebhookConfigsCABundle patches the caBundle on MutatingWebhookConfiguration and ValidatingWebhookConfiguration
 // resources named hypershift.openshift.io.
 func (r *WebhookCertReconciler) patchWebhookConfigsCABundle(ctx context.Context, caBundle []byte) error {
+	// An empty caBundle would leave the API server unable to verify the operator's webhook serving certificate.
+	if len(caBundle) == 0 {
+		return fmt.Errorf("refusing to patch webhook configurations with an empty caBundle")
+	}
+
 	// Patch MutatingWebhookConfiguration
 	mwc := &admissionregistrationv1.MutatingWebhookConfiguration{}
 	if err := r.Client.Get(ctx, client.ObjectKey{Name: webhookConfigName}, mwc); err != nil {
@@ -467,11 +548,59 @@ func removeInjectCABundleAnnotationBootstrap(ctx context.Context, c client.Clien
 	return nil
 }
 
+// conversionWebhookTargetsService returns true if the CRD's conversion webhook is served by the
+// Service with the given namespace and name.
+func conversionWebhookTargetsService(crd *apiextensionsv1.CustomResourceDefinition, namespace, serviceName string) bool {
+	if crd.Spec.Conversion == nil || crd.Spec.Conversion.Webhook == nil || crd.Spec.Conversion.Webhook.ClientConfig == nil {
+		return false
+	}
+	svc := crd.Spec.Conversion.Webhook.ClientConfig.Service
+	return svc != nil && svc.Namespace == namespace && svc.Name == serviceName
+}
+
+// buildCRDConversionCABundlePatch returns a JSON merge patch that sets the CRD conversion webhook
+// caBundle and, when removeInjectAnnotation is true, deletes only the service-ca inject-cabundle
+// annotation key. The observed resourceVersion makes the API server reject the patch with a conflict
+// if the CRD changed after it was read, for example if its conversion webhook was retargeted to another
+// Service or another writer added an annotation. Deleting only the annotation key, instead of using
+// client.MergeFrom (which serializes "annotations": null when the last annotation is deleted), keeps
+// the patch from ever touching other annotations.
+func buildCRDConversionCABundlePatch(caBundle []byte, resourceVersion string, removeInjectAnnotation bool) ([]byte, error) {
+	metadata := map[string]any{
+		"resourceVersion": resourceVersion,
+	}
+	if removeInjectAnnotation {
+		metadata["annotations"] = map[string]any{
+			injectCABundleAnnotation: nil,
+		}
+	}
+	patch := map[string]any{
+		"metadata": metadata,
+		"spec": map[string]any{
+			"conversion": map[string]any{
+				"webhook": map[string]any{
+					"clientConfig": map[string]any{
+						"caBundle": caBundle,
+					},
+				},
+			},
+		},
+	}
+	return json.Marshal(patch)
+}
+
 // patchCRDConversionWebhookCABundles patches the caBundle field on all CRDs with conversion
-// webhooks pointing to the specified service. This is the shared implementation used by both
-// the bootstrap function and the reconciler.
+// webhooks pointing to the specified service, and removes the service-ca inject-cabundle
+// annotation from them. While that annotation is present, the service-ca operator overwrites
+// the caBundle with its own signer, which does not sign the operator's serving certificate.
+// This is the shared implementation used by both the bootstrap function and the reconciler.
 func patchCRDConversionWebhookCABundles(ctx context.Context, c client.Client, namespace, serviceName string, caBundle []byte) error {
 	log := ctrl.LoggerFrom(ctx)
+
+	// An empty caBundle would be sent as null in the merge patch and delete the field.
+	if len(caBundle) == 0 {
+		return fmt.Errorf("refusing to patch CRD conversion webhooks with an empty caBundle")
+	}
 
 	crdList := &apiextensionsv1.CustomResourceDefinitionList{}
 	if err := c.List(ctx, crdList); err != nil {
@@ -479,43 +608,59 @@ func patchCRDConversionWebhookCABundles(ctx context.Context, c client.Client, na
 	}
 
 	patchedCount := 0
+	var conflictErr error
 	for i := range crdList.Items {
 		crd := &crdList.Items[i]
 
-		// Skip CRDs without conversion webhooks.
-		if crd.Spec.Conversion == nil || crd.Spec.Conversion.Webhook == nil || crd.Spec.Conversion.Webhook.ClientConfig == nil {
+		// Skip CRDs without conversion webhooks or whose conversion webhook doesn't point to our service.
+		if !conversionWebhookTargetsService(crd, namespace, serviceName) {
 			continue
 		}
 
-		// Skip CRDs whose conversion webhook doesn't point to our service.
-		svc := crd.Spec.Conversion.Webhook.ClientConfig.Service
-		if svc == nil || svc.Name != serviceName || svc.Namespace != namespace {
+		// Skip CRDs that already have the correct caBundle and no service-ca injection annotation.
+		_, hasInjectAnnotation := crd.Annotations[injectCABundleAnnotation]
+		bundleMatches := bytes.Equal(crd.Spec.Conversion.Webhook.ClientConfig.CABundle, caBundle)
+		if bundleMatches && !hasInjectAnnotation {
 			continue
 		}
 
-		// Skip CRDs that already have the correct caBundle.
-		if bytes.Equal(crd.Spec.Conversion.Webhook.ClientConfig.CABundle, caBundle) {
-			continue
+		// Remove the inject-cabundle annotation (if present) and set the caBundle in a single patch,
+		// conditional on the CRD not having changed since it was listed.
+		data, err := buildCRDConversionCABundlePatch(caBundle, crd.ResourceVersion, hasInjectAnnotation)
+		if err != nil {
+			return fmt.Errorf("failed to build patch for CRD %s: %w", crd.Name, err)
 		}
-
-		// Patch the caBundle.
-		patch := client.MergeFrom(crd.DeepCopy())
-		crd.Spec.Conversion.Webhook.ClientConfig.CABundle = caBundle
-		if err := c.Patch(ctx, crd, patch); err != nil {
-			return fmt.Errorf("failed to patch CRD %s caBundle: %w", crd.Name, err)
+		if err := c.Patch(ctx, crd, client.RawPatch(types.MergePatchType, data)); err != nil {
+			err = fmt.Errorf("failed to patch CRD %s conversion webhook caBundle/annotation: %w", crd.Name, err)
+			// The CRD changed after it was listed. Keep patching the other CRDs and return the conflict
+			// at the end so that the caller lists the CRDs and selects them again.
+			if apierrors.IsConflict(err) {
+				log.Info("CRD changed after it was listed, skipping it in this pass", "crd", crd.Name)
+				if conflictErr == nil {
+					conflictErr = err
+				}
+				continue
+			}
+			return err
 		}
 		patchedCount++
-		log.Info("Patched CRD conversion webhook caBundle", "crd", crd.Name)
+		if hasInjectAnnotation {
+			log.Info("Removed inject-cabundle annotation from CRD", "crd", crd.Name)
+		}
+		if !bundleMatches {
+			log.Info("Patched CRD conversion webhook caBundle", "crd", crd.Name)
+		}
 	}
 
 	if patchedCount > 0 {
 		log.Info("CRD conversion webhook caBundles patched", "count", patchedCount)
 	}
-	return nil
+	return conflictErr
 }
 
 // EnsureCRDConversionWebhookCABundles patches the caBundle field on all CRDs with conversion
-// webhooks pointing to the HyperShift operator service. This must be called during bootstrap,
+// webhooks pointing to the HyperShift operator service and removes the service-ca inject-cabundle
+// annotation from them. This must be called during bootstrap,
 // before the controller manager starts, to avoid a deadlock where:
 //   - CAPI CRDs have conversion webhooks but no caBundle
 //   - Informers cannot sync because conversion webhook TLS verification fails
@@ -526,7 +671,35 @@ func patchCRDConversionWebhookCABundles(ctx context.Context, c client.Client, na
 func EnsureCRDConversionWebhookCABundles(ctx context.Context, c client.Client, namespace, serviceName string) error {
 	log := ctrl.LoggerFrom(ctx).WithName("crd-cabundle-bootstrap")
 
-	// Get the CA bundle from the webhook-serving-ca secret.
+	// Retry conflicts, for example when another operator replica bootstraps at the same time or the
+	// CRDs are being updated by another writer. Each attempt reads the current CA bundle and lists the
+	// CRDs again, so a retry never writes a CA that was replaced while the previous attempt was in
+	// progress. Any other error ends the retries immediately.
+	var lastConflict error
+	err := wait.ExponentialBackoffWithContext(ctx, crdConversionCABundleBootstrapBackoff, func(ctx context.Context) (bool, error) {
+		err := patchCRDConversionWebhookCABundlesWithCurrentCA(ctx, c, namespace, serviceName)
+		if apierrors.IsConflict(err) {
+			lastConflict = err
+			return false, nil
+		}
+		return err == nil, err
+	})
+	// Like retry.OnError, but with a context-aware wait: when every attempt conflicted, return the last
+	// conflict instead of the generic timeout error. A canceled or expired context is returned as is.
+	if wait.Interrupted(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && lastConflict != nil {
+		err = lastConflict
+	}
+	if err != nil {
+		return err
+	}
+
+	log.Info("All CRD conversion webhook caBundles up to date")
+	return nil
+}
+
+// patchCRDConversionWebhookCABundlesWithCurrentCA reads the current CA bundle from the webhook CA Secret and
+// patches the conversion webhooks of the CRDs that target the given service with it.
+func patchCRDConversionWebhookCABundlesWithCurrentCA(ctx context.Context, c client.Client, namespace, serviceName string) error {
 	ca := &corev1.Secret{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: CASecretName}, ca); err != nil {
 		return fmt.Errorf("failed to get webhook CA secret: %w", err)
@@ -535,11 +708,5 @@ func EnsureCRDConversionWebhookCABundles(ctx context.Context, c client.Client, n
 	if len(caBundle) == 0 {
 		return fmt.Errorf("webhook CA secret exists but has empty caBundle")
 	}
-
-	if err := patchCRDConversionWebhookCABundles(ctx, c, namespace, serviceName, caBundle); err != nil {
-		return err
-	}
-
-	log.Info("All CRD conversion webhook caBundles up to date")
-	return nil
+	return patchCRDConversionWebhookCABundles(ctx, c, namespace, serviceName, caBundle)
 }
