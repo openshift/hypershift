@@ -247,6 +247,9 @@ aws_secret_access_key = test-secret-key
 			name: "When secret data provided with RoleArn, it should attempt STS session and fail",
 			opts: AWSCredentialsOptions{RoleArn: "arn:aws:iam::123456789012:role/test-role"},
 			setupFunc: func(t *testing.T) string {
+				// Send the AssumeRole attempt to a loopback STS endpoint that rejects it.
+				isolateAWSEnv(t)
+				newSTSStub(t, true)
 				return "use-secret-data"
 			},
 			agent:       "test-agent",
