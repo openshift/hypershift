@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 5d33d97e308ca41778661a71ea5af5feebd0179e1de2244ed31e1c35df93f5d9
+    hypershift.openshift.io/desired-state-hash: 6604ff92e2fedd4321c4a6244faf0335e47d9ea7c162ea522b5e222e539d58e3
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: olm-operator
@@ -206,6 +206,9 @@ spec:
       - name: client-ca
         secret:
           defaultMode: 416
+          items:
+          - key: ca.crt
+            path: ca.crt
           secretName: metrics-client
       - name: kubeconfig
         secret:

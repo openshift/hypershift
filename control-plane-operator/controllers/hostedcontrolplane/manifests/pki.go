@@ -78,6 +78,12 @@ func KubeletClientCABundle(ns string) *corev1.ConfigMap {
 
 func MetricsClientCertSecret(ns string) *corev1.Secret { return secretFor(ns, "metrics-client") }
 
+// OLMCollectProfilesClientCertSecret holds the client certificate that olm-collect-profiles presents to the
+// olm-operator and catalog-operator pprof endpoints.
+func OLMCollectProfilesClientCertSecret(ns string) *corev1.Secret {
+	return secretFor(ns, "olm-collect-profiles-client")
+}
+
 func UserCAConfigMap(ns string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{

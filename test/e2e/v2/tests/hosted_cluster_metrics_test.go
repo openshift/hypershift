@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -381,14 +382,10 @@ func EnsureNodeTuningOperatorMetricsEndpointTest(getTestCtx internal.TestContext
 
 			Expect(svc.Spec.Ports).NotTo(BeEmpty(), "node-tuning-operator service should have at least one port")
 
-			hasMetricsPort := false
-			for _, port := range svc.Spec.Ports {
-				if port.Name == "metrics" || port.Port == 60000 {
-					hasMetricsPort = true
-					break
-				}
-			}
-			Expect(hasMetricsPort).To(BeTrue(), "node-tuning-operator service should expose a metrics port (named 'metrics' or on port 60000)")
+			metricsPortIndex := slices.IndexFunc(svc.Spec.Ports, func(port corev1.ServicePort) bool {
+				return port.Name == "metrics" || port.Port == 60000
+			})
+			Expect(metricsPortIndex).To(BeNumerically(">=", 0), "node-tuning-operator service should expose a metrics port (named 'metrics' or on port 60000)")
 
 			By("Validating ServiceMonitor exists with metrics endpoint")
 			serviceMonitor := &monitoringv1.ServiceMonitor{}
@@ -397,10 +394,12 @@ func EnsureNodeTuningOperatorMetricsEndpointTest(getTestCtx internal.TestContext
 				Namespace: tc.ControlPlaneNamespace,
 			}, serviceMonitor)).To(Succeed(), "node-tuning-operator ServiceMonitor should exist")
 
-			var targetPort string
+			var targetPort, metricsPath string
 			scheme := "https"
+			var serverName *string
 			for _, endpoint := range serviceMonitor.Spec.Endpoints {
 				if endpoint.Path == "/metrics" {
+					metricsPath = endpoint.Path
 					targetPort = endpoint.Port
 					if targetPort == "" && endpoint.TargetPort != nil {
 						targetPort = endpoint.TargetPort.String()
@@ -408,43 +407,54 @@ func EnsureNodeTuningOperatorMetricsEndpointTest(getTestCtx internal.TestContext
 					if endpoint.Scheme != nil {
 						scheme = string(*endpoint.Scheme)
 					}
+					if endpoint.TLSConfig != nil {
+						serverName = endpoint.TLSConfig.ServerName
+					}
 					break
 				}
 			}
 			Expect(targetPort).NotTo(BeEmpty(), "ServiceMonitor should have a /metrics endpoint with a target port")
+			Expect(scheme).To(Equal("https"), "ServiceMonitor should scrape the metrics endpoint over HTTPS")
+			Expect(serverName).To(HaveValue(Not(BeEmpty())), "ServiceMonitor should verify the metrics server name")
+
+			// Resolve the container port the ServiceMonitor targets so the scrape can be port-forwarded to the
+			// pod with the ServiceMonitor's client certificate, instead of depending on files mounted into the
+			// operator pod.
+			deployment := &appsv1.Deployment{}
+			Expect(tc.MgmtClient.Get(tc.Context, crclient.ObjectKey{
+				Name:      "cluster-node-tuning-operator",
+				Namespace: tc.ControlPlaneNamespace,
+			}, deployment)).To(Succeed(), "cluster-node-tuning-operator Deployment should exist")
+			container := podspec.FindContainer("cluster-node-tuning-operator", deployment.Spec.Template.Spec.Containers)
+			Expect(container).NotTo(BeNil(), "cluster-node-tuning-operator Deployment should have the operator container")
+			portIndex := slices.IndexFunc(container.Ports, func(port corev1.ContainerPort) bool {
+				return port.Name == targetPort || strconv.Itoa(int(port.ContainerPort)) == targetPort
+			})
+			Expect(portIndex).To(BeNumerically(">=", 0), "operator container should expose the ServiceMonitor target port %s", targetPort)
+
+			// The scrape is port-forwarded to an operator pod, so validate the Service wiring that Prometheus
+			// discovery relies on: the selector and the port mapping to the scraped container port.
+			Expect(svc.Spec.Selector).NotTo(BeEmpty(), "node-tuning-operator service should select the operator pods")
+			serviceTargetPort := svc.Spec.Ports[metricsPortIndex].TargetPort.String()
+			Expect(serviceTargetPort).To(BeElementOf(container.Ports[portIndex].Name, strconv.Itoa(int(container.Ports[portIndex].ContainerPort))),
+				"node-tuning-operator service metrics port should target the scraped container port")
 
 			By("Verifying the HTTPS metrics endpoint returns Prometheus data")
-			mgmtRestConfig, err := e2eutil.GetConfig()
-			Expect(err).NotTo(HaveOccurred(), "should be able to load management cluster REST config")
-			clientset, err := kubernetes.NewForConfig(mgmtRestConfig)
-			Expect(err).NotTo(HaveOccurred(), "should be able to create kubernetes clientset")
-
-			httpsServiceURL := fmt.Sprintf("%s://node-tuning-operator.%s.svc.cluster.local:%s/metrics", scheme, tc.ControlPlaneNamespace, targetPort)
 			Eventually(func(g Gomega) {
-				ntoPods := &corev1.PodList{}
-				g.Expect(tc.MgmtClient.List(tc.Context, ntoPods,
+				selectedPods := &corev1.PodList{}
+				g.Expect(tc.MgmtClient.List(tc.Context, selectedPods,
 					crclient.InNamespace(tc.ControlPlaneNamespace),
-					crclient.MatchingLabels{"app": "cluster-node-tuning-operator"},
+					crclient.MatchingLabels(svc.Spec.Selector),
 				)).To(Succeed())
-				g.Expect(ntoPods.Items).NotTo(BeEmpty(), "cluster-node-tuning-operator pod should exist")
+				g.Expect(selectedPods.Items).NotTo(BeEmpty(), "node-tuning-operator service selector should match the operator pods")
+				g.Expect(selectedPods.Items).To(ContainElement(SatisfyAll(
+					WithTransform(func(pod corev1.Pod) bool { return podspec.IsPodReady(&pod) }, BeTrue()),
+					HaveField("ObjectMeta.Labels", HaveKeyWithValue("app", "cluster-node-tuning-operator")),
+				)), "node-tuning-operator service should select a ready operator pod")
 
-				var runningPodName string
-				for _, p := range ntoPods.Items {
-					if p.Status.Phase == corev1.PodRunning {
-						runningPodName = p.Name
-						break
-					}
-				}
-				g.Expect(runningPodName).NotTo(BeEmpty(), "a running cluster-node-tuning-operator pod should exist")
-
-				output, err := v2util.RunCommandInPod(tc.Context, clientset, mgmtRestConfig,
-					tc.ControlPlaneNamespace, runningPodName, "cluster-node-tuning-operator",
-					"curl", "-s", "-f", "--max-time", "10",
-					"--cacert", "/etc/secrets/ca.crt",
-					"--cert", "/tmp/metrics-client-ca/tls.crt",
-					"--key", "/tmp/metrics-client-ca/tls.key",
-					httpsServiceURL)
-				g.Expect(err).NotTo(HaveOccurred(), "should be able to curl NTO metrics endpoint at %s", httpsServiceURL)
+				output, err := fetchMetricsViaPortForward(tc.Context, tc.MgmtClient, tc.ControlPlaneNamespace,
+					"cluster-node-tuning-operator", container.Ports[portIndex].ContainerPort, metricsPath, *serverName)
+				g.Expect(err).NotTo(HaveOccurred(), "should be able to fetch NTO metrics with the ServiceMonitor TLS configuration")
 				g.Expect(output).NotTo(BeEmpty(), "metrics response should not be empty")
 				g.Expect(output).To(ContainSubstring("# HELP"),
 					"metrics response should contain Prometheus format data")

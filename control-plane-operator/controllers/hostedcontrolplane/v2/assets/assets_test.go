@@ -40,6 +40,32 @@ func TestLoadDeploymentManifest(t *testing.T) {
 				g.Expect(deployment).To(BeNil())
 			},
 		},
+		{
+			name:          "When loading the olm-operator deployment manifest, it should mount only the metrics client CA certificate",
+			componentName: "olm-operator",
+			validate: func(g Gomega, deployment *appsv1.Deployment, err error) {
+				g.Expect(err).ToNot(HaveOccurred())
+				expectMetricsClientCAOnly(g, &deployment.Spec.Template.Spec, "olm-operator", "client-ca", "/client-ca")
+				expectArgValue(g, &deployment.Spec.Template.Spec, "olm-operator", "--client-ca", "/client-ca/ca.crt")
+			},
+		},
+		{
+			name:          "When loading the catalog-operator deployment manifest, it should mount only the metrics client CA certificate",
+			componentName: "catalog-operator",
+			validate: func(g Gomega, deployment *appsv1.Deployment, err error) {
+				g.Expect(err).ToNot(HaveOccurred())
+				expectMetricsClientCAOnly(g, &deployment.Spec.Template.Spec, "catalog-operator", "profile-collector", "/client-ca")
+				expectArgValue(g, &deployment.Spec.Template.Spec, "catalog-operator", "--client-ca", "/client-ca/ca.crt")
+			},
+		},
+		{
+			name:          "When loading the cluster-node-tuning-operator deployment manifest, it should mount only the metrics client CA certificate",
+			componentName: "cluster-node-tuning-operator",
+			validate: func(g Gomega, deployment *appsv1.Deployment, err error) {
+				g.Expect(err).ToNot(HaveOccurred())
+				expectMetricsClientCAOnly(g, &deployment.Spec.Template.Spec, "cluster-node-tuning-operator", "metrics-client-ca", "/tmp/metrics-client-ca")
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -157,6 +183,31 @@ func TestLoadCronJobManifest(t *testing.T) {
 				g.Expect(cronJob).ToNot(BeNil())
 				g.Expect(cronJob.Kind).To(Equal("CronJob"))
 				g.Expect(cronJob.Name).To(Equal("olm-collect-profiles"))
+			},
+		},
+		{
+			name:          "When loading the olm-collect-profiles cronjob manifest, it should mount only its own client key pair",
+			componentName: "olm-collect-profiles",
+			validate: func(g Gomega, cronJob *batchv1.CronJob, err error) {
+				g.Expect(err).ToNot(HaveOccurred())
+				podSpec := &cronJob.Spec.JobTemplate.Spec.Template.Spec
+				for _, volume := range podSpec.Volumes {
+					if volume.Secret != nil {
+						g.Expect(volume.Secret.SecretName).ToNot(Equal("metrics-client"),
+							"collect-profiles should not mount the metrics client secret")
+					}
+				}
+				volume := findVolume(g, podSpec, "secret-volume")
+				g.Expect(volume.Secret).ToNot(BeNil())
+				g.Expect(volume.Secret.SecretName).To(Equal("olm-collect-profiles-client"))
+				g.Expect(volume.Secret.Items).To(ConsistOf(
+					corev1.KeyToPath{Key: corev1.TLSCertKey, Path: corev1.TLSCertKey},
+					corev1.KeyToPath{Key: corev1.TLSPrivateKeyKey, Path: corev1.TLSPrivateKeyKey},
+				))
+				g.Expect(volume.Secret.Optional).To(HaveValue(BeTrue()),
+					"a missing client certificate should skip profile collection rather than block the job pod")
+				expectVolumeMount(g, podSpec, "collect-profiles", "secret-volume", "/var/run/secrets/serving-cert")
+				expectArgValue(g, podSpec, "collect-profiles", "--cert-mount-path", "/var/run/secrets/serving-cert")
 			},
 		},
 		{
@@ -535,4 +586,49 @@ func TestLoadManifestTemplated(t *testing.T) {
 			tc.validate(g, obj, gvk, err)
 		})
 	}
+}
+
+// findVolume returns the named volume of the pod spec.
+func findVolume(g Gomega, podSpec *corev1.PodSpec, volumeName string) corev1.Volume {
+	index := slices.IndexFunc(podSpec.Volumes, func(v corev1.Volume) bool { return v.Name == volumeName })
+	g.Expect(index).To(BeNumerically(">=", 0), "volume %s should exist", volumeName)
+	return podSpec.Volumes[index]
+}
+
+// expectVolumeMount asserts that the named container mounts the volume at mountPath.
+func expectVolumeMount(g Gomega, podSpec *corev1.PodSpec, containerName, volumeName, mountPath string) {
+	index := slices.IndexFunc(podSpec.Containers, func(c corev1.Container) bool { return c.Name == containerName })
+	g.Expect(index).To(BeNumerically(">=", 0), "container %s should exist", containerName)
+	g.Expect(podSpec.Containers[index].VolumeMounts).To(ContainElement(SatisfyAll(
+		HaveField("Name", volumeName),
+		HaveField("MountPath", mountPath),
+	)), "container %s should mount %s at %s", containerName, volumeName, mountPath)
+}
+
+// expectArgValue asserts that the named container passes value to flag.
+func expectArgValue(g Gomega, podSpec *corev1.PodSpec, containerName, flag, value string) {
+	index := slices.IndexFunc(podSpec.Containers, func(c corev1.Container) bool { return c.Name == containerName })
+	g.Expect(index).To(BeNumerically(">=", 0), "container %s should exist", containerName)
+	args := podSpec.Containers[index].Args
+	flagIndex := slices.Index(args, flag)
+	g.Expect(flagIndex).To(BeNumerically(">=", 0), "container %s should pass %s", containerName, flag)
+	g.Expect(flagIndex+1).To(BeNumerically("<", len(args)), "flag %s should have a value", flag)
+	g.Expect(args[flagIndex+1]).To(Equal(value), "container %s should pass %s %s", containerName, flag, value)
+}
+
+// expectMetricsClientCAOnly asserts that every volume backed by the metrics client secret projects only its CA
+// certificate, and that the named volume is mounted at the expected path.
+func expectMetricsClientCAOnly(g Gomega, podSpec *corev1.PodSpec, containerName, volumeName, mountPath string) {
+	volume := findVolume(g, podSpec, volumeName)
+	g.Expect(volume.Secret).ToNot(BeNil(), "volume %s should be backed by a secret", volumeName)
+	g.Expect(volume.Secret.SecretName).To(Equal("metrics-client"), "volume %s should use the metrics client secret", volumeName)
+	g.Expect(volume.Secret.Optional).To(Or(BeNil(), HaveValue(BeFalse())),
+		"the client CA should be required so that client certificate verification cannot be silently disabled")
+	for _, v := range podSpec.Volumes {
+		if v.Secret != nil && v.Secret.SecretName == "metrics-client" {
+			g.Expect(v.Secret.Items).To(ConsistOf(corev1.KeyToPath{Key: "ca.crt", Path: "ca.crt"}),
+				"volume %s should project only the metrics client CA certificate", v.Name)
+		}
+	}
+	expectVolumeMount(g, podSpec, containerName, volumeName, mountPath)
 }

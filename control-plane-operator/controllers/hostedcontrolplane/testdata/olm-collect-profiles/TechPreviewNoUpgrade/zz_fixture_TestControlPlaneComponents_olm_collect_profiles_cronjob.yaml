@@ -2,7 +2,7 @@ apiVersion: batch/v1
 kind: CronJob
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 9acb53608071423f0a0b474970d72370d1b6eb32c4d7a90833bfd08f59480773
+    hypershift.openshift.io/desired-state-hash: d453a7baabb1b2a67757259c7161b3f1524edc391fd4681b7a8e7b6bf2f00fa4
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: olm-collect-profiles
@@ -112,7 +112,13 @@ spec:
           - name: secret-volume
             secret:
               defaultMode: 416
-              secretName: metrics-client
+              items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+              optional: true
+              secretName: olm-collect-profiles-client
           - emptyDir: {}
             name: tmp-dir
   schedule: 41 5 * * *

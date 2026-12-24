@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net"
+	"net/http"
 	"os"
 	"reflect"
 	"slices"
@@ -4508,34 +4510,55 @@ func EnsureNodeTuningOperatorMetricsEndpoint(t *testing.T, ctx context.Context, 
 		t.Logf("ServiceMonitor has metrics endpoint configured")
 
 		// 3. Test the actual endpoint functionality - use ServiceMonitor configuration exactly
-		// Parse the target port and scheme from ServiceMonitor (what Prometheus actually uses)
-		var targetPort, scheme string
+		// Parse the target port, scheme and TLS server name from ServiceMonitor (what Prometheus actually uses)
+		var targetPort, scheme, serverName string
 		for _, endpoint := range serviceMonitor.Spec.Endpoints {
 			if endpoint.Path == "/metrics" {
 				targetPort = endpoint.TargetPort.String()
 				scheme = string(*endpoint.Scheme)
+				if endpoint.TLSConfig != nil && endpoint.TLSConfig.ServerName != nil {
+					serverName = *endpoint.TLSConfig.ServerName
+				}
 				break
 			}
 		}
+		g.Expect(scheme).To(Equal("https"), "servicemonitor should scrape the metrics endpoint over HTTPS")
+		g.Expect(serverName).NotTo(BeEmpty(), "servicemonitor should verify the metrics server name")
+
+		// Resolve the container port that the ServiceMonitor target port refers to, so the scrape can be
+		// port-forwarded to the pod and does not depend on credentials mounted into the operator pod.
+		deployment := &appsv1.Deployment{}
+		err = mgmtClient.Get(ctx, crclient.ObjectKey{
+			Namespace: hcpNamespace,
+			Name:      "cluster-node-tuning-operator",
+		}, deployment)
+		g.Expect(err).NotTo(HaveOccurred(), "cluster-node-tuning-operator deployment should exist when cluster has workers")
+		container := podspec.FindContainer("cluster-node-tuning-operator", deployment.Spec.Template.Spec.Containers)
+		g.Expect(container).NotTo(BeNil(), "cluster-node-tuning-operator deployment should have the operator container")
+		portIndex := slices.IndexFunc(container.Ports, func(port corev1.ContainerPort) bool {
+			return port.Name == targetPort || strconv.Itoa(int(port.ContainerPort)) == targetPort
+		})
+		g.Expect(portIndex).To(BeNumerically(">=", 0), "operator container should expose the servicemonitor target port %s", targetPort)
+		podPort := container.Ports[portIndex].ContainerPort
+
+		// The scrape is port-forwarded to a pod selected by the service, so validate the service wiring that
+		// Prometheus discovery relies on: the selector and the port mapping to the scraped container port.
+		g.Expect(service.Spec.Selector).NotTo(BeEmpty(), "node-tuning-operator service should select the operator pods")
+		serviceTargetPort := metricsPort.TargetPort.String()
+		g.Expect(serviceTargetPort).To(BeElementOf(container.Ports[portIndex].Name, strconv.Itoa(int(podPort))),
+			"service metrics port should target the scraped container port")
 
 		t.Logf("Testing node-tuning-operator metrics endpoint accessibility...")
 		t.Logf("  - ServiceMonitor scheme: %s", scheme)
 		t.Logf("  - ServiceMonitor targetPort: %s", targetPort)
-		httpsServiceURL := fmt.Sprintf("%s://node-tuning-operator.%s.svc.cluster.local:%s/metrics", scheme, hcpNamespace, targetPort)
+		t.Logf("  - ServiceMonitor serverName: %s", serverName)
 		g.Eventually(func() error {
-			httpsCommand := []string{
-				"curl", "-s", "-f", "--max-time", "10",
-				"--cacert", "/etc/secrets/ca.crt",
-				"--cert", "/tmp/metrics-client-ca/tls.crt",
-				"--key", "/tmp/metrics-client-ca/tls.key",
-				httpsServiceURL,
-			}
-			cmdOutput, err := RunCommandInPod(ctx, mgmtClient, "cluster-node-tuning-operator", hcpNamespace, httpsCommand, "cluster-node-tuning-operator", 30*time.Second)
+			cmdOutput, err := fetchMetricsOverPortForward(ctx, mgmtClient, hcpNamespace, service.Spec.Selector, podPort, "/metrics", serverName)
 			if err != nil {
-				return fmt.Errorf("failed to get metrics via ServiceMonitor HTTPS at %s: %w", httpsServiceURL, err)
+				return fmt.Errorf("failed to get metrics via ServiceMonitor HTTPS configuration: %w", err)
 			}
 			if len(cmdOutput) == 0 {
-				return fmt.Errorf("no metrics returned via ServiceMonitor HTTPS at %s", httpsServiceURL)
+				return fmt.Errorf("no metrics returned via ServiceMonitor HTTPS configuration")
 			}
 			if !strings.Contains(cmdOutput, "# HELP") {
 				return fmt.Errorf("ServiceMonitor HTTPS access did not return prometheus format metrics")
@@ -4545,4 +4568,96 @@ func EnsureNodeTuningOperatorMetricsEndpoint(t *testing.T, ctx context.Context, 
 		}, 3*time.Minute, 10*time.Second).Should(Succeed(), "should be able to get metrics via ServiceMonitor HTTPS configuration")
 
 	})
+}
+
+// fetchMetricsOverPortForward port-forwards to a ready pod matching podSelector in hcpNamespace and issues an
+// mTLS GET against metricsPath on podPort, the same way the control plane ServiceMonitors scrape: it presents the
+// "metrics-client" certificate, trusts the "root-ca" ConfigMap and verifies the server certificate against
+// serverName. The TLS material is read from the management cluster and kept in memory only. It returns the
+// response body on HTTP 200 and an error otherwise, so callers can retry.
+func fetchMetricsOverPortForward(ctx context.Context, mgmtClient crclient.Client, hcpNamespace string, podSelector map[string]string, podPort int32, metricsPath, serverName string) (string, error) {
+	podList := &corev1.PodList{}
+	if err := mgmtClient.List(ctx, podList, crclient.InNamespace(hcpNamespace), crclient.MatchingLabels(podSelector)); err != nil {
+		return "", fmt.Errorf("failed to list pods matching %v: %w", podSelector, err)
+	}
+	podIndex := slices.IndexFunc(podList.Items, func(pod corev1.Pod) bool { return podspec.IsPodReady(&pod) })
+	if podIndex < 0 {
+		return "", fmt.Errorf("no ready pod matching %v found in namespace %s", podSelector, hcpNamespace)
+	}
+
+	rootCA := &corev1.ConfigMap{}
+	if err := mgmtClient.Get(ctx, crclient.ObjectKey{Namespace: hcpNamespace, Name: "root-ca"}, rootCA); err != nil {
+		return "", fmt.Errorf("failed to get root-ca ConfigMap: %w", err)
+	}
+	rootCAs := x509.NewCertPool()
+	if !rootCAs.AppendCertsFromPEM([]byte(rootCA.Data["ca.crt"])) {
+		return "", fmt.Errorf("failed to parse root-ca certificate")
+	}
+	metricsClient := &corev1.Secret{}
+	if err := mgmtClient.Get(ctx, crclient.ObjectKey{Namespace: hcpNamespace, Name: "metrics-client"}, metricsClient); err != nil {
+		return "", fmt.Errorf("failed to get metrics-client secret: %w", err)
+	}
+	clientCert, err := tls.X509KeyPair(metricsClient.Data[corev1.TLSCertKey], metricsClient.Data[corev1.TLSPrivateKeyKey])
+	if err != nil {
+		return "", fmt.Errorf("failed to parse metrics-client certificate: %w", err)
+	}
+
+	restConfig, err := GetConfig()
+	if err != nil {
+		return "", fmt.Errorf("failed to get management cluster REST config: %w", err)
+	}
+	clientset, err := kubeclient.NewForConfig(restConfig)
+	if err != nil {
+		return "", fmt.Errorf("failed to create management cluster clientset: %w", err)
+	}
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+	pf := &forwarder.PortForwarder{
+		Namespace: hcpNamespace,
+		PodName:   podList.Items[podIndex].Name,
+		Client:    clientset,
+		Config:    restConfig,
+		Out:       io.Discard,
+		ErrOut:    io.Discard,
+	}
+	if err := pf.ForwardPorts([]string{fmt.Sprintf("0:%d", podPort)}, stopChan); err != nil {
+		return "", fmt.Errorf("failed to start port-forward: %w", err)
+	}
+	forwardedPorts, err := pf.GetPorts()
+	if err != nil {
+		return "", fmt.Errorf("failed to get forwarded ports: %w", err)
+	}
+	if len(forwardedPorts) == 0 {
+		return "", fmt.Errorf("no forwarded ports returned")
+	}
+
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs:      rootCAs,
+			Certificates: []tls.Certificate{clientCert},
+			ServerName:   serverName,
+			MinVersion:   tls.VersionTLS12,
+		},
+	}
+	defer transport.CloseIdleConnections()
+	httpClient := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+
+	url := fmt.Sprintf("https://localhost:%d%s", forwardedPorts[0].Local, metricsPath)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to create request for %s: %w", url, err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("failed to GET %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("failed to read response body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET %s returned status %d", url, resp.StatusCode)
+	}
+	return string(body), nil
 }

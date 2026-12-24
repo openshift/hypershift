@@ -85,6 +85,9 @@ spec:
           secret:
             defaultMode: 0640
             secretName: metrics-client
+            items:
+              - key: ca.crt
+                path: ca.crt
         - name: kubeconfig
           secret:
             defaultMode: 0640

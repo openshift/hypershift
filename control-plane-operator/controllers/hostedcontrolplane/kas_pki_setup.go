@@ -247,6 +247,16 @@ func (r *HostedControlPlaneReconciler) setupKASClientSigners(
 		return fmt.Errorf("failed to reconcile metrics client cert secret: %w", err)
 	}
 
+	// OLM collect-profiles client cert. It is a separate identity from the metrics client, signed by the
+	// same CSR signer so that the olm-operator and catalog-operator pprof endpoints, which trust the
+	// metrics client CA, accept it.
+	olmCollectProfilesClientCert := manifests.OLMCollectProfilesClientCertSecret(hcp.Namespace)
+	if _, err := createOrUpdate(ctx, r, olmCollectProfilesClientCert, func() error {
+		return pki.ReconcileOLMCollectProfilesClientCertSecret(olmCollectProfilesClientCert, csrSigner, p.OwnerRef)
+	}); err != nil {
+		return fmt.Errorf("failed to reconcile olm collect-profiles client cert secret: %w", err)
+	}
+
 	totalClientCA := manifests.TotalClientCABundle(hcp.Namespace)
 	if _, err := createOrUpdate(ctx, r, totalClientCA, func() error {
 		return pki.ReconcileTotalClientCA(

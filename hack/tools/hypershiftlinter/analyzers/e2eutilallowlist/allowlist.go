@@ -410,7 +410,6 @@ var allowlist = map[string]map[string][]string{
 			"Version422",
 		},
 		"EnsureNodeTuningOperatorMetricsEndpointTest/When(\"cluster has worker nodes\")#1/It(\"should have a functional node-tuning-operator metrics endpoint\")#1": {
-			"GetConfig",
 			"Version422",
 		},
 		"ValidateCPOMetricsTest/When(\"KAS health metrics are exposed\")#1/BeforeEach()#1": {

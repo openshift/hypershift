@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 4918fb7801688233dcc0569b1dd777ed6ec5fe8660a7b567b9793226f694615e
+    hypershift.openshift.io/desired-state-hash: a10e0e8693b105c4dcbe71f46c2cb4e1d7f1121c5b143e3fb5b2f0b1cd9c3130
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-node-tuning-operator
@@ -140,6 +140,9 @@ spec:
       - name: metrics-client-ca
         secret:
           defaultMode: 416
+          items:
+          - key: ca.crt
+            path: ca.crt
           secretName: metrics-client
       - configMap:
           defaultMode: 420

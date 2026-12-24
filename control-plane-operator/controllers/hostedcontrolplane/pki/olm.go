@@ -8,6 +8,20 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+// olmCollectProfilesClientCommonName identifies olm-collect-profiles to the olm-operator and catalog-operator
+// pprof endpoints, which accept any client certificate that chains to their client CA. It is deliberately
+// distinct from the metrics client identity, carries no organization (and therefore no group membership),
+// and avoids the service account and node user prefixes. HyperShift grants it no RBAC bindings, so where the
+// signer is trusted for authentication it only receives the default permissions of authenticated users.
+const olmCollectProfilesClientCommonName = "system:hypershift:olm-collect-profiles"
+
+// ReconcileOLMCollectProfilesClientCertSecret issues the olm-collect-profiles client certificate. It must be
+// signed by the same CA that signs the metrics client certificate, because the OLM operators verify client
+// certificates against the CA bundle of the metrics client secret.
+func ReconcileOLMCollectProfilesClientCertSecret(secret, ca *corev1.Secret, ownerRef config.OwnerRef) error {
+	return reconcileSignedCert(secret, ca, ownerRef, olmCollectProfilesClientCommonName, nil, X509UsageClientAuth)
+}
+
 func ReconcileOLMPackageServerCertSecret(secret, ca *corev1.Secret, ownerRef config.OwnerRef) error {
 	dnsNames := []string{
 		"packageserver",

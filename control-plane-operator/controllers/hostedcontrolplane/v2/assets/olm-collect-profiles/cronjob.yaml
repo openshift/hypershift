@@ -49,5 +49,13 @@ spec:
             - name: secret-volume
               secret:
                 defaultMode: 0640
-                secretName: metrics-client
+                secretName: olm-collect-profiles-client
+                items:
+                  - key: tls.crt
+                    path: tls.crt
+                  - key: tls.key
+                    path: tls.key
+                # The client certificate is optional so that a control plane whose PKI is provided externally
+                # and lacks this secret skips profile collection instead of leaving job pods pending.
+                optional: true
           restartPolicy: Never
