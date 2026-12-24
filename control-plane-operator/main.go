@@ -18,6 +18,7 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/kas"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/cvo"
 	endpointresolver "github.com/openshift/hypershift/control-plane-operator/endpoint-resolver"
 	"github.com/openshift/hypershift/control-plane-operator/featuregates"
 	"github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator"
@@ -184,6 +185,7 @@ func defaultCommand() *cobra.Command {
 	cmd.AddCommand(etcdbackup.NewFetchCertsCommand())
 	cmd.AddCommand(etcdupload.NewStartCommand())
 	cmd.AddCommand(kasbootstrap.NewRunCommand())
+	cmd.AddCommand(cvo.NewPrepareBootstrapManifestsCommand())
 	cmd.AddCommand(syncfgconfigmap.NewRunCommand())
 	cmd.AddCommand(syncglobalpullsecret.NewRunCommand())
 	cmd.AddCommand(endpointresolver.NewStartCommand())

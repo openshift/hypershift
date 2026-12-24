@@ -3,6 +3,7 @@ package cvo
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -199,7 +200,8 @@ func TestBootstrapScriptAppliesClusterVersionCRDBeforeClusterVersion(t *testing.
 	deployment, err := assets.LoadDeploymentManifest(ComponentName)
 	g.Expect(err).ToNot(HaveOccurred())
 
-	bootstrap := podspec.FindContainer("bootstrap", deployment.Spec.Template.Spec.InitContainers)
+	pod := deployment.Spec.Template.Spec
+	bootstrap := podspec.FindContainer("bootstrap", pod.InitContainers)
 	g.Expect(bootstrap).ToNot(BeNil())
 	g.Expect(bootstrap.Args).To(HaveLen(2))
 	script := bootstrap.Args[1]
@@ -209,18 +211,55 @@ func TestBootstrapScriptAppliesClusterVersionCRDBeforeClusterVersion(t *testing.
 	// /var/payload/manifests regardless of whether the payload ships them in
 	// /manifests (older payloads) or only in /release-manifests (payloads built
 	// after openshift/api#3155 and cluster-version-operator#1507).
-	g.Expect(script).To(ContainSubstring("clusterversion_crds=(/var/payload/manifests/0000_00_cluster-version-operator_01_clusterversions*)"))
+	// prepare-bootstrap-manifests filters that directory into the separate
+	// /var/bootstrap-manifests volume, preserving filenames and apply order.
+	g.Expect(script).To(ContainSubstring("clusterversion_crds=(/var/bootstrap-manifests/0000_00_cluster-version-operator_01_clusterversions*)"))
 	crdApplyIdx := strings.Index(script, `oc apply -f "${clusterversion_crds[@]}"`)
 	clusterVersionApplyIdx := strings.Index(script, "oc apply -f /tmp/clusterversion.json")
 	g.Expect(crdApplyIdx).To(BeNumerically(">=", 0))
 	g.Expect(clusterVersionApplyIdx).To(BeNumerically(">=", 0))
 	g.Expect(crdApplyIdx).To(BeNumerically("<", clusterVersionApplyIdx))
+	emptyCheckIdx := strings.Index(script, `if [[ ${#bootstrap_manifests[@]} -eq 0 ]]; then`)
+	g.Expect(emptyCheckIdx).To(BeNumerically(">", clusterVersionApplyIdx))
+	bulkApplyIdx := strings.Index(script, "oc apply -f /var/bootstrap-manifests")
+	g.Expect(bulkApplyIdx).To(BeNumerically(">", emptyCheckIdx))
+	g.Expect(script[emptyCheckIdx:bulkApplyIdx]).To(ContainSubstring("No bootstrap manifests in /var/bootstrap-manifests from /var/payload/manifests; skipping bulk apply."))
+	g.Expect(script[emptyCheckIdx:bulkApplyIdx]).To(ContainSubstring("exit 0"))
 
 	// An unexpectedly missing CRD must not crash the bootstrap container on an
 	// unexpanded glob (a crashlooping init container is a total control plane
 	// outage); the clusterversion apply below surfaces a clear error instead.
 	g.Expect(script).To(ContainSubstring("shopt -s nullglob"))
 	g.Expect(script).To(ContainSubstring("if [[ ${#clusterversion_crds[@]} -gt 0 ]]; then"))
+
+	payloadIdx := slices.IndexFunc(pod.InitContainers, func(c corev1.Container) bool { return c.Name == "prepare-payload" })
+	prepareIdx := slices.IndexFunc(pod.InitContainers, func(c corev1.Container) bool { return c.Name == "prepare-bootstrap-manifests" })
+	bootstrapIdx := slices.IndexFunc(pod.InitContainers, func(c corev1.Container) bool { return c.Name == "bootstrap" })
+	g.Expect(payloadIdx).To(BeNumerically(">=", 0))
+	g.Expect(prepareIdx).To(BeNumerically(">", payloadIdx))
+	g.Expect(bootstrapIdx).To(BeNumerically(">", prepareIdx))
+	prepare := pod.InitContainers[prepareIdx]
+	g.Expect(prepare.Image).To(Equal(podspec.CPOImageName))
+	g.Expect(prepare.Args).To(Equal([]string{"prepare-cvo-bootstrap-manifests", "/var/payload", "/var/bootstrap-manifests"}))
+	g.Expect(prepare.VolumeMounts).To(ContainElements(
+		corev1.VolumeMount{Name: "payload", MountPath: "/var/payload", ReadOnly: true},
+		corev1.VolumeMount{Name: "bootstrap-manifests", MountPath: "/var/bootstrap-manifests"},
+	))
+	g.Expect(bootstrap.VolumeMounts).To(ContainElement(corev1.VolumeMount{Name: "bootstrap-manifests", MountPath: "/var/bootstrap-manifests", ReadOnly: true}))
+	g.Expect(pod.Volumes).To(ContainElement(corev1.Volume{Name: "bootstrap-manifests", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}))
+	var outputUsers []string
+	for _, container := range slices.Concat(pod.InitContainers, pod.Containers) {
+		for _, mount := range container.VolumeMounts {
+			if mount.Name == "bootstrap-manifests" {
+				outputUsers = append(outputUsers, container.Name)
+			}
+		}
+	}
+	g.Expect(outputUsers).To(ConsistOf("prepare-bootstrap-manifests", "bootstrap"))
+	for _, container := range []corev1.Container{pod.InitContainers[payloadIdx], prepare, *bootstrap} {
+		g.Expect(container.SecurityContext).NotTo(BeNil())
+		g.Expect(container.SecurityContext.RunAsNonRoot).To(Equal(ptr.To(true)))
+	}
 }
 
 func TestResourcesToRemove(t *testing.T) {
