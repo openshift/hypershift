@@ -88,7 +88,8 @@ graph LR
     HCCO_CA -->|signs| HCCO_CERT["hcco-client"]
     CSR_CA -->|signs| CSR_CERTS["kas-bootstrap-client
     openshift-authenticator
-    metrics-client"]
+    metrics-client
+    olm-collect-profiles-client"]
     IGN_CA -->|signs| IGN_CERT["ignition-server-serving-cert"]
 ```
 
@@ -107,7 +108,7 @@ All root CAs are self-signed with a **10-year validity** and are generated once 
 | `kube-apiserver-to-kubelet-signer` | KAS-to-kubelet auth | KAS kubelet client cert |
 | `system-admin-signer` | Admin access | system:admin client cert |
 | `hcco-signer` | HCCO auth | hosted-cluster-config-operator client cert |
-| `csr-signer` | Bootstrap and authenticator | KAS bootstrap client, openshift-authenticator, metrics client |
+| `csr-signer` | Bootstrap and authenticator | KAS bootstrap client, openshift-authenticator, metrics client, OLM collect-profiles client |
 
 ### CPOv2 Component CAs
 
@@ -136,6 +137,24 @@ Other CAs distribute their trust via dedicated ConfigMaps:
 | `aggregator-client-ca` | aggregator-client-signer public cert | KAS aggregation layer |
 | `client-ca` | Aggregate of all KAS client signers | KAS client certificate verification |
 | `kubelet-client-ca` | kube-apiserver-to-kubelet-signer + csr-signer | Kubelet client verification |
+
+### Metrics and Profiling Client Certificates
+
+The `csr-signer` issues two client certificates for control plane observability:
+
+| Secret | Identity | Used by |
+|--------|----------|---------|
+| `metrics-client` | `system:serviceaccount:hypershift:prometheus` | The management cluster Prometheus and the metrics proxy, through the ServiceMonitors and PodMonitors that reference its `tls.crt` and `tls.key` |
+| `olm-collect-profiles-client` | `system:hypershift:olm-collect-profiles` | The `olm-collect-profiles` CronJob, to collect heap profiles from the `olm-operator` and `catalog-operator` pprof endpoints |
+
+HyperShift grants the `olm-collect-profiles-client` identity no RBAC bindings, and its certificate has no organization, so it carries no group membership. Because the `csr-signer` is also trusted by the hosted cluster API server and kubelets for client authentication, the identity only receives the default permissions of authenticated users there.
+
+Components that verify these client certificates against the `metrics-client` Secret mount only its `ca.crt` key: `olm-operator` and `catalog-operator` accept both client certificates, while `cluster-node-tuning-operator` and `cluster-api` serve metrics to the metrics client. Both client certificates must chain to that CA.
+
+When `hypershift.openshift.io/disable-pki-reconciliation` is set, the external provider supplies these Secrets:
+
+- `metrics-client` must contain `ca.crt`, `tls.crt`, and `tls.key`.
+- `olm-collect-profiles-client` must contain `tls.crt` and `tls.key` for a client certificate (client authentication extended key usage) that chains to the `ca.crt` of `metrics-client`. Until it exists, for example on a cluster that already used externally provided PKI before upgrading, the `olm-collect-profiles` CronJob runs without a client certificate and skips profile collection. The CronJob is not deployed on the IBM Cloud platform.
 
 ## Certificates Managed
 
