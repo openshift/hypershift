@@ -36,6 +36,7 @@ func (c *CAPIManagerOptions) NeedsManagementKASAccess() bool {
 	return true
 }
 
+// NewComponent builds the CAPI manager and defers its PodMonitor until the scrape credentials exist.
 func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) component.ControlPlaneComponent {
 	capi := &CAPIManagerOptions{
 		imageOverride:               imageOverride,
@@ -76,6 +77,7 @@ func NewComponent(imageOverride string, usesBackwardCompatibleImage bool) compon
 		WithManifestAdapter(
 			"podmonitor.yaml",
 			component.WithAdaptFunction(adaptPodMonitor),
+			component.WithManifestReadiness(podMonitorTLSReady),
 		).
 		Build()
 }
