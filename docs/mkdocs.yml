@@ -222,6 +222,8 @@ nav:
       - how-to/gcp/workload-identity-webhook.md
       - how-to/gcp/e2e-gke-ci-job.md
       - how-to/gcp/setup-management-cluster.md
+      - 'Troubleshooting':
+        - how-to/gcp/troubleshooting/index.md
     - 'Kubevirt':
       - how-to/kubevirt/configuring-network.md
       - how-to/kubevirt/create-kubevirt-cluster.md

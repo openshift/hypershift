@@ -17,7 +17,6 @@ package gcpprivateserviceconnect
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -29,7 +28,6 @@ import (
 
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/dns/v1"
-	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
 
@@ -72,17 +70,6 @@ func ensureDNSDot(name string) string {
 	return name
 }
 
-// isNotFound checks if a GCP API error indicates a resource was not found.
-func isNotFound(err error) bool {
-	var apiErr *googleapi.Error
-	if errors.As(err, &apiErr) {
-		return apiErr.Code == 404 // HTTP 404 Not Found
-	}
-	// Fallback: check if error message contains "404" or "not found" patterns
-	errStr := strings.ToLower(err.Error())
-	return strings.Contains(errStr, "error 404") || strings.Contains(errStr, "notfound") || strings.Contains(errStr, "not found")
-}
-
 // zoneNames contains the generated DNS zone names for a cluster.
 type zoneNames struct {
 	hypershiftLocalZoneName string
@@ -107,7 +94,7 @@ func createZone(ctx context.Context, svc *dns.Service, projectID, zoneName, dnsN
 	// Check if zone already exists
 	existing, err := getZone(ctx, svc, projectID, zoneName)
 	if err != nil {
-		if !isNotFound(err) {
+		if !isNotFoundError(err) {
 			return nil, err
 		}
 		// Zone doesn't exist, proceed to create it
@@ -195,11 +182,17 @@ func deleteAllRecordsFromZone(ctx context.Context, svc *dns.Service, projectID, 
 
 // deleteZone deletes a Cloud DNS zone.
 // It first removes all custom records, then deletes the zone.
+// Errors — including terminal customer-identity failures — are returned to the
+// caller, which classifies them: identity-gone failures skip the zone with a
+// WARNING instead of wedging finalization.
 func deleteZone(ctx context.Context, svc *dns.Service, projectID, zoneName string) error {
 	// First, try to delete all custom records from the zone
 	if err := deleteAllRecordsFromZone(ctx, svc, projectID, zoneName); err != nil {
-		// If zone doesn't exist, that's fine - it's already deleted
-		if isNotFound(err) {
+		// If zone doesn't exist, that's fine - it's already deleted. A typed 404
+		// carrying a project-deletion reason is not treated as already-deleted:
+		// with the project gone the zone's state is unknowable, so let the caller
+		// classify it.
+		if isNotFoundError(err) && !gcputil.IsCustomerIdentityGone(err) {
 			return nil
 		}
 		return fmt.Errorf("failed to clean up records before deleting zone %s: %w", zoneName, err)
@@ -210,7 +203,7 @@ func deleteZone(ctx context.Context, svc *dns.Service, projectID, zoneName strin
 	defer cancel()
 	err := svc.ManagedZones.Delete(projectID, zoneName).Context(apiCtx).Do()
 	if err != nil {
-		if isNotFound(err) {
+		if isNotFoundError(err) && !gcputil.IsCustomerIdentityGone(err) {
 			return nil // Idempotent: already deleted
 		}
 		return fmt.Errorf("failed to delete DNS zone %s in project %s: %w", zoneName, projectID, err)

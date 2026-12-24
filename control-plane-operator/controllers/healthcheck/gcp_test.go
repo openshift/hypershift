@@ -31,23 +31,36 @@ func TestGCPHealthCheckIdentityProviderConditionLogic(t *testing.T) {
 		expectedMessage string
 	}{
 		{
-			name:            "When KAS condition is missing, it should set credentials condition to Unknown",
-			kasCondition:    nil,
-			expectError:     false,
-			expectedStatus:  metav1.ConditionUnknown,
-			expectedReason:  hyperv1.StatusUnknownReason,
-			expectedMessage: "Cannot validate GCP credentials while KubeAPIServer is not available",
-		},
-		{
-			name: "When KAS condition is False, it should set credentials condition to Unknown",
-			kasCondition: &metav1.Condition{
-				Type:   string(hyperv1.KubeAPIServerAvailable),
-				Status: metav1.ConditionFalse,
+			// The check must not gate on the guest KAS: its subject token comes
+			// from the management cluster, so it stays fresh during teardown with
+			// KAS down. A missing KAS condition runs the real check; without
+			// credentials the compute client is unavailable, so this stays
+			// Unknown/pending.
+			name:         "When KAS condition is missing and no credentials are available, it should set credentials condition to Unknown",
+			kasCondition: nil,
+			gcpSpec: &hyperv1.GCPPlatformSpec{
+				Project: "test-project",
+				Region:  "us-central1",
 			},
 			expectError:     false,
 			expectedStatus:  metav1.ConditionUnknown,
 			expectedReason:  hyperv1.StatusUnknownReason,
-			expectedMessage: "Cannot validate GCP credentials while KubeAPIServer is not available",
+			expectedMessage: "GCP compute client is not available",
+		},
+		{
+			name: "When KAS condition is False and no credentials are available, it should set credentials condition to Unknown",
+			kasCondition: &metav1.Condition{
+				Type:   string(hyperv1.KubeAPIServerAvailable),
+				Status: metav1.ConditionFalse,
+			},
+			gcpSpec: &hyperv1.GCPPlatformSpec{
+				Project: "test-project",
+				Region:  "us-central1",
+			},
+			expectError:     false,
+			expectedStatus:  metav1.ConditionUnknown,
+			expectedReason:  hyperv1.StatusUnknownReason,
+			expectedMessage: "GCP compute client is not available",
 		},
 		{
 			name: "When KAS is available but GCP spec is missing, it should set credentials condition to Unknown",
@@ -214,6 +227,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 
 	testCases := []struct {
 		name               string
+		kasCondition       *metav1.Condition
 		regionErr          error
 		expectedWIFStatus  metav1.ConditionStatus
 		expectedCredStatus metav1.ConditionStatus
@@ -221,15 +235,65 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 		expectError        bool
 	}{
 		{
-			name:               "When WIF token exchange fails, it should set WIF to False and Credentials to Unknown",
-			regionErr:          &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusUnauthorized}},
+			// A 400 invalid_grant without a gone-signal body is ambiguous — it
+			// is also what a stale subject token produces — so it must stay
+			// Unknown and keep retrying, never the False that authorizes
+			// orphan-machine cleanup.
+			name:               "When the WIF exchange fails ambiguously, it should set both conditions to Unknown",
+			kasCondition:       kasTrue,
+			regionErr:          &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusUnauthorized}, Body: []byte(`{"error":"invalid_client"}`)},
+			expectedWIFStatus:  metav1.ConditionUnknown,
+			expectedCredStatus: metav1.ConditionUnknown,
+			expectedOutcome:    checkFailed,
+			expectError:        true,
+		},
+		{
+			// During teardown the guest KAS is down. The check must still
+			// report a verified gone-signal exchange failure as
+			// False/InvalidIdentityProvider so DeleteOrphanedMachines can strip
+			// GCPMachine finalizers, instead of masking it as Unknown behind
+			// the KAS gate.
+			name:               "When KAS is unavailable and the WIF pool is deleted, it should set WIF to False and Credentials to Unknown",
+			kasCondition:       nil,
+			regionErr:          &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadRequest}, Body: []byte(`{"error":"invalid_grant","error_description":"pool does not exist"}`)},
 			expectedWIFStatus:  metav1.ConditionFalse,
 			expectedCredStatus: metav1.ConditionUnknown,
 			expectedOutcome:    checkFailed,
 			expectError:        true,
 		},
 		{
+			// Regression: a disabled Compute API is a per-API state on a live
+			// project the customer can fix; it must not be classified as
+			// project deletion (which would set False/InvalidIdentityProvider
+			// and strip GCPMachine finalizers, leaking VMs in a live project).
+			name:         "When Compute API returns SERVICE_DISABLED, it should set both conditions to Unknown",
+			kasCondition: kasTrue,
+			regionErr: &googleapi.Error{
+				Code:    http.StatusForbidden,
+				Message: "permission denied",
+				Errors:  []googleapi.ErrorItem{{Reason: "SERVICE_DISABLED"}},
+			},
+			expectedWIFStatus:  metav1.ConditionUnknown,
+			expectedCredStatus: metav1.ConditionUnknown,
+			expectedOutcome:    checkFailed,
+			expectError:        true,
+		},
+		{
+			name:         "When Compute API reports the project deleted, it should set WIF to True and Credentials to False",
+			kasCondition: kasTrue,
+			regionErr: &googleapi.Error{
+				Code:    http.StatusForbidden,
+				Message: "permission denied",
+				Errors:  []googleapi.ErrorItem{{Reason: "PROJECT_DELETED"}},
+			},
+			expectedWIFStatus:  metav1.ConditionTrue,
+			expectedCredStatus: metav1.ConditionFalse,
+			expectedOutcome:    checkFailed,
+			expectError:        true,
+		},
+		{
 			name:               "When Compute API returns 401, it should set WIF to True and Credentials to False",
+			kasCondition:       kasTrue,
 			regionErr:          &googleapi.Error{Code: 401, Message: "Unauthorized"},
 			expectedWIFStatus:  metav1.ConditionTrue,
 			expectedCredStatus: metav1.ConditionFalse,
@@ -238,6 +302,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 		},
 		{
 			name:               "When Compute API returns transient error, it should set both conditions to Unknown",
+			kasCondition:       kasTrue,
 			regionErr:          &googleapi.Error{Code: 500, Message: "Internal Server Error"},
 			expectedWIFStatus:  metav1.ConditionUnknown,
 			expectedCredStatus: metav1.ConditionUnknown,
@@ -246,6 +311,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 		},
 		{
 			name:               "When Compute API succeeds, it should set both conditions to True",
+			kasCondition:       kasTrue,
 			regionErr:          nil,
 			expectedWIFStatus:  metav1.ConditionTrue,
 			expectedCredStatus: metav1.ConditionTrue,
@@ -254,6 +320,7 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 		},
 		{
 			name:               "When compute client is unavailable, it should set both conditions to Unknown without returning an error",
+			kasCondition:       kasTrue,
 			regionErr:          errComputeClientUnavailable,
 			expectedWIFStatus:  metav1.ConditionUnknown,
 			expectedCredStatus: metav1.ConditionUnknown,
@@ -276,7 +343,9 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 				},
 				Status: hyperv1.HostedControlPlaneStatus{Conditions: []metav1.Condition{}},
 			}
-			meta.SetStatusCondition(&hcp.Status.Conditions, *kasTrue)
+			if tc.kasCondition != nil {
+				meta.SetStatusCondition(&hcp.Status.Conditions, *tc.kasCondition)
+			}
 
 			outcome, err := gcpHealthCheckIdentityProvider(t.Context(), hcp)
 			if tc.expectError && err == nil {
@@ -303,52 +372,6 @@ func TestGCPHealthCheckConditionDifferentiation(t *testing.T) {
 			}
 			if credCond.Status != tc.expectedCredStatus {
 				t.Errorf("ValidGCPCredentials: expected status %v, got %v", tc.expectedCredStatus, credCond.Status)
-			}
-		})
-	}
-}
-
-func TestIsWIFTokenError(t *testing.T) {
-	testCases := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{
-			name: "When OAuth2 returns HTTP 401, it should classify the error as a WIF token error",
-			err:  &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusUnauthorized}},
-			want: true,
-		},
-		{
-			name: "When OAuth2 returns HTTP 400, it should classify the error as a WIF token error",
-			err:  &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadRequest}},
-			want: true,
-		},
-		{
-			name: "When OAuth2 returns HTTP 403, it should classify the error as a WIF token error",
-			err:  &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusForbidden}},
-			want: true,
-		},
-		{
-			name: "When OAuth2 returns HTTP 429, it should not classify the error as a WIF token error",
-			err:  &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusTooManyRequests}},
-			want: false,
-		},
-		{
-			name: "When a googleapi 401 error occurs, it should not classify the error as a WIF token error",
-			err:  &googleapi.Error{Code: 401, Message: "Unauthorized"},
-			want: false,
-		},
-		{
-			name: "When a generic error occurs, it should not classify the error as a WIF token error",
-			err:  fmt.Errorf("network timeout"),
-			want: false,
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isWIFTokenError(tc.err); got != tc.want {
-				t.Errorf("isWIFTokenError() = %v, want %v", got, tc.want)
 			}
 		})
 	}

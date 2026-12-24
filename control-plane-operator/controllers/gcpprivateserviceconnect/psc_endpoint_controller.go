@@ -469,7 +469,12 @@ func reconcileACMECNAMECondition(gcpPSC *hyperv1.GCPPrivateServiceConnect, outco
 	meta.SetStatusCondition(&gcpPSC.Status.Conditions, condition)
 }
 
-// cleanupDNS cleans up DNS zones and DNSEndpoint using zone names stored in PSC status
+// cleanupDNS cleans up DNS zones and DNSEndpoint using zone names stored in PSC status.
+// Zones whose deletion fails because the customer's GCP identity is permanently
+// gone (WIF exchange failure or deleted/suspended project) are skipped with a
+// WARNING — they can never be deleted through these credentials, so skipping
+// is preferable to wedging finalization. Any other failure is returned as an
+// error so deletion is retried.
 func (r *GCPPrivateServiceConnectReconciler) cleanupDNS(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect) error {
 	log := ctrl.LoggerFrom(ctx)
 
@@ -516,12 +521,18 @@ func (r *GCPPrivateServiceConnectReconciler) cleanupDNS(ctx context.Context, gcp
 		}
 
 		if err := deleteZone(ctx, svc, customerProject, zoneStatus.Name); err != nil {
+			// The customer's WIF identity or project is permanently gone; the
+			// zone can never be deleted through these credentials.
+			if reason := gcputil.CustomerIdentityGoneReason(err); reason != "" {
+				logCleanupSkipped(log, "DNS zone "+zoneStatus.Name, customerProject, reason)
+				continue
+			}
 			errs = append(errs, fmt.Errorf("failed to delete DNS zone %s: %w", zoneStatus.Name, err))
 		}
 	}
 
 	if len(errs) > 0 {
-		return fmt.Errorf("DNS zone cleanup errors: %v", errs)
+		return utilerrors.NewAggregate(errs)
 	}
 
 	return nil
@@ -864,9 +875,20 @@ func (r *GCPPrivateServiceConnectReconciler) updateStatusFromEndpoint(ctx contex
 
 // reconcileDelete handles cleanup when the CR is being deleted.
 // For each resource: delete, check operation status/error, then verify resource is gone.
+//
+// When a step fails because the customer's GCP identity is permanently gone
+// (the WIF token exchange fails or the project is deleted/suspended), that
+// step is terminally skipped — retrying can never succeed — and a WARNING
+// naming the resource that may remain in the customer project is logged.
+// Transient errors keep today's retry behavior: they are returned and the
+// finalizer is retained.
 func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context, gcpPSC *hyperv1.GCPPrivateServiceConnect, customerGCPClient *compute.Service, log logr.Logger) (bool, error) {
 	customerProject := r.gcpClientBuilder.customerProject
 	region := r.gcpClientBuilder.region
+
+	skipResource := func(resource, reason string) {
+		logCleanupSkipped(log, resource, customerProject, reason)
+	}
 
 	// Clean up DNS zones and records using zone names from PSC status (following AWS blocking pattern)
 	log.Info("Cleaning up DNS zones and records")
@@ -874,7 +896,6 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context
 		log.Error(dnsErr, "failed to clean up DNS zones")
 		return false, fmt.Errorf("failed to clean up DNS zones: %w", dnsErr)
 	}
-	log.Info("DNS cleanup completed successfully")
 
 	// Step 1: Delete PSC endpoint (ForwardingRule)
 	endpointName := r.constructEndpointName(gcpPSC)
@@ -883,11 +904,14 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context
 	defer deleteCancel()
 	endpointOp, err := customerGCPClient.ForwardingRules.Delete(customerProject, region, endpointName).Context(deleteCtx).Do()
 	if err != nil {
-		if !isNotFoundError(err) {
+		if isNotFoundError(err) {
+			// Already deleted, continue to IP deletion
+			log.Info("PSC endpoint already deleted", "name", endpointName)
+		} else if reason := gcputil.CustomerIdentityGoneReason(err); reason != "" {
+			skipResource("PSC endpoint (forwarding rule) "+endpointName, reason)
+		} else {
 			return false, fmt.Errorf("failed to delete PSC endpoint: %w", err)
 		}
-		// Already deleted, continue to IP deletion
-		log.Info("PSC endpoint already deleted", "name", endpointName)
 	} else {
 		// Check operation status - DONE doesn't guarantee success, must check Error
 		if endpointOp.Status != "DONE" {
@@ -906,10 +930,13 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context
 			log.Info("PSC endpoint still exists after DONE, waiting", "name", endpointName)
 			return false, nil
 		}
-		if !isNotFoundError(err) {
+		if isNotFoundError(err) {
+			log.Info("PSC endpoint deleted", "name", endpointName)
+		} else if reason := gcputil.CustomerIdentityGoneReason(err); reason != "" {
+			skipResource("PSC endpoint (forwarding rule) "+endpointName, reason)
+		} else {
 			return false, fmt.Errorf("failed to verify PSC endpoint deletion: %w", err)
 		}
-		log.Info("PSC endpoint deleted", "name", endpointName)
 	}
 
 	// Step 2: Delete reserved IP address
@@ -919,11 +946,14 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context
 	defer ipDeleteCancel()
 	ipOp, err := customerGCPClient.Addresses.Delete(customerProject, region, ipName).Context(ipDeleteCtx).Do()
 	if err != nil {
-		if !isNotFoundError(err) {
+		if isNotFoundError(err) {
+			// Already deleted
+			log.Info("Reserved IP address already deleted", "name", ipName)
+		} else if reason := gcputil.CustomerIdentityGoneReason(err); reason != "" {
+			skipResource("reserved IP address "+ipName, reason)
+		} else {
 			return false, fmt.Errorf("failed to delete reserved IP: %w", err)
 		}
-		// Already deleted
-		log.Info("Reserved IP address already deleted", "name", ipName)
 	} else {
 		// Check operation status - DONE doesn't guarantee success, must check Error
 		if ipOp.Status != "DONE" {
@@ -942,13 +972,16 @@ func (r *GCPPrivateServiceConnectReconciler) reconcileDelete(ctx context.Context
 			log.Info("Reserved IP address still exists after DONE, waiting", "name", ipName)
 			return false, nil
 		}
-		if !isNotFoundError(err) {
+		if isNotFoundError(err) {
+			log.Info("Reserved IP address deleted", "name", ipName)
+		} else if reason := gcputil.CustomerIdentityGoneReason(err); reason != "" {
+			skipResource("reserved IP address "+ipName, reason)
+		} else {
 			return false, fmt.Errorf("failed to verify IP address deletion: %w", err)
 		}
-		log.Info("Reserved IP address deleted", "name", ipName)
 	}
 
-	return true, nil // Both resources confirmed deleted
+	return true, nil // All resources deleted or terminally skipped
 }
 
 // Helper functions for resource naming and URL construction
@@ -1133,13 +1166,30 @@ func (r *GCPPrivateServiceConnectReconciler) handleGCPError(ctx context.Context,
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
-// isNotFoundError checks if the error is a GCP "not found" error
+// isNotFoundError checks whether err is a typed GCP "not found" error.
+// Deliberately typed-only: GCP reports missing resources as typed
+// *googleapi.Error 404s, and a message-based fallback would misclassify other
+// errors whose text merely contains "not found" (e.g. a WIF token-exchange
+// failure describing a missing pool) as already-deleted.
 func isNotFoundError(err error) bool {
 	var googleErr *googleapi.Error
 	if errors.As(err, &googleErr) {
 		return googleErr.Code == 404
 	}
 	return false
+}
+
+// logCleanupSkipped logs the WARNING for a customer-project resource whose
+// deletion was terminally skipped because the customer's GCP identity is
+// permanently unavailable. The reason is the stable string from
+// gcputil.CustomerIdentityGoneReason — not the raw provider error — so the
+// log is a durable, greppable record of which classifier fired (project loss
+// vs identity loss). The "WARNING: skipped deleting" prefix is shared by
+// every skip site (the firewall manager's skip logs it too), so operators
+// can find what may remain by searching for it in retained
+// control-plane-operator logs.
+func logCleanupSkipped(log logr.Logger, resource, customerProject, reason string) {
+	log.Info(fmt.Sprintf("WARNING: skipped deleting %s in project %s because %s; the resource may remain in the project", resource, customerProject, reason))
 }
 
 // InitCustomerGCPClient initializes the GCP client for customer project operations.
