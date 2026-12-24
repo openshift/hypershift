@@ -21,6 +21,7 @@ type Predicate func(cpContext WorkloadContext) bool
 type genericAdapter struct {
 	adapt             func(cpContext WorkloadContext, resource client.Object) error
 	predicate         Predicate
+	ready             func(WorkloadContext) (bool, error)
 	reconcileExisting bool // if true, causes the existing resource to be fetched before adapting
 	skip              bool // if true, the manifest is neither created nor deleted
 }
@@ -38,6 +39,14 @@ func WithAdaptFunction[T client.Object](adapt func(cpContext WorkloadContext, re
 func WithPredicate(predicate Predicate) option {
 	return func(ga *genericAdapter) {
 		ga.predicate = predicate
+	}
+}
+
+// WithManifestReadiness defers writes without deleting an existing resource. A failed
+// check requests a retry after the workload reconciles; missing inputs rely on watches.
+func WithManifestReadiness(ready func(WorkloadContext) (bool, error)) option {
+	return func(ga *genericAdapter) {
+		ga.ready = ready
 	}
 }
 

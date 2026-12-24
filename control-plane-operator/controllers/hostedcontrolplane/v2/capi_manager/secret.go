@@ -20,23 +20,53 @@ import (
 
 const metricsServerName = "cluster-api"
 
+// The proxy only needs the client CA, whereas the PodMonitor also needs the client key pair.
 func metricsProxyTLSReady(cpContext component.WorkloadContext) (bool, error) {
+	metricsClient, err := metricsProxyCredentials(cpContext)
+	return metricsClient != nil, err
+}
+
+// Return the client credentials only when the proxy has its serving key pair and client CA.
+func metricsProxyCredentials(cpContext component.WorkloadContext) (*corev1.Secret, error) {
 	serving := &corev1.Secret{}
 	if err := cpContext.Client.Get(cpContext, client.ObjectKey{
 		Namespace: cpContext.HCP.Namespace,
 		Name:      config.CAPIMetricsServingSecretName,
 	}, serving); err != nil {
-		return false, client.IgnoreNotFound(err)
+		return nil, client.IgnoreNotFound(err)
 	}
 	if len(serving.Data[corev1.TLSCertKey]) == 0 || len(serving.Data[corev1.TLSPrivateKeyKey]) == 0 {
-		return false, nil
+		return nil, nil
 	}
 
 	metricsClient := manifests.MetricsClientCertSecret(cpContext.HCP.Namespace)
 	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(metricsClient), metricsClient); err != nil {
-		return false, client.IgnoreNotFound(err)
+		return nil, client.IgnoreNotFound(err)
 	}
-	return len(metricsClient.Data[certs.CASignerCertMapKey]) > 0, nil
+	if len(metricsClient.Data[certs.CASignerCertMapKey]) == 0 {
+		return nil, nil
+	}
+	return metricsClient, nil
+}
+
+// Wait for the TLS inputs that Prometheus Operator validates when selecting the PodMonitor.
+func podMonitorTLSReady(cpContext component.WorkloadContext) (bool, error) {
+	metricsClient, err := metricsProxyCredentials(cpContext)
+	if err != nil {
+		return false, fmt.Errorf("reading CAPI metrics proxy credentials: %w", err)
+	}
+	if metricsClient == nil || len(metricsClient.Data[corev1.TLSCertKey]) == 0 || len(metricsClient.Data[corev1.TLSPrivateKeyKey]) == 0 {
+		return false, nil
+	}
+
+	rootCA := manifests.RootCAConfigMap(cpContext.HCP.Namespace)
+	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(rootCA), rootCA); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading root-ca ConfigMap: %w", err)
+	}
+	return len(rootCA.Data[certs.CASignerCertMapKey]) > 0, nil
 }
 
 func adaptWebhookTLSSecret(cpContext component.WorkloadContext, secret *corev1.Secret) error {

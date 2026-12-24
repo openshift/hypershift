@@ -32,8 +32,10 @@ import (
 	prometheusoperatorv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 )
 
+// TestNewComponent checks the CAPI manager workload and its supporting resources.
 func TestNewComponent(t *testing.T) {
 	t.Parallel()
+	t.Run("When metrics PKI changes, it should keep PodMonitor status consistent", testPodMonitorReadiness)
 
 	testCases := []struct {
 		name                        string
@@ -134,6 +136,8 @@ func TestNewComponent(t *testing.T) {
 		hostedCluster = "clusters/example"
 	)
 	servingCert, metricsClientCA := metricsProxyTestSecrets(hcpNamespace)
+	metricsClientCert := metricsClientTestSecret(hcpNamespace)
+	rootCAConfigMap := rootCATestConfigMap(hcpNamespace)
 
 	existingPodMonitor := func() *prometheusoperatorv1.PodMonitor {
 		return &prometheusoperatorv1.PodMonitor{
@@ -156,15 +160,47 @@ func TestNewComponent(t *testing.T) {
 		existingObjects  []crclient.Object
 		expectPodMonitor bool
 		expectDeployment bool
+		expectProxy      bool
 	}{
 		{
-			name: "When machine management is enabled, it should reconcile the cluster-api PodMonitor, the metrics TLS sidecar and its certificate and config",
+			name: "When machine management is enabled and all metrics TLS assets exist, it should reconcile the cluster-api PodMonitor, the metrics TLS sidecar and its certificate and config",
 			hcpAnnotations: map[string]string{
 				k8sutil.HostedClusterAnnotation: hostedCluster,
 			},
-			existingObjects:  []crclient.Object{servingCert, metricsClientCA},
+			existingObjects:  []crclient.Object{servingCert, metricsClientCert, rootCAConfigMap},
 			expectPodMonitor: true,
 			expectDeployment: true,
+			expectProxy:      true,
+		},
+		{
+			name: "When machine management is enabled and the root-ca ConfigMap is missing, it should defer creating the cluster-api PodMonitor",
+			hcpAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation: hostedCluster,
+			},
+			existingObjects:  []crclient.Object{servingCert, metricsClientCert},
+			expectPodMonitor: false,
+			expectDeployment: true,
+			expectProxy:      true,
+		},
+		{
+			name: "When machine management is enabled and metrics-client lacks client cert keys, it should defer creating the cluster-api PodMonitor",
+			hcpAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation: hostedCluster,
+			},
+			existingObjects:  []crclient.Object{servingCert, metricsClientCA, rootCAConfigMap},
+			expectPodMonitor: false,
+			expectDeployment: true,
+			expectProxy:      true,
+		},
+		{
+			name: "When machine management is enabled and the metrics serving Secret is missing, it should defer creating the cluster-api PodMonitor",
+			hcpAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation: hostedCluster,
+			},
+			existingObjects:  []crclient.Object{metricsClientCert, rootCAConfigMap},
+			expectPodMonitor: false,
+			expectDeployment: true,
+			expectProxy:      false,
 		},
 		{
 			name: "When DisableMachineManagement annotation is set and the cluster-api resources exist, it should delete the PodMonitor, the Deployment and the metrics resources",
@@ -180,6 +216,7 @@ func TestNewComponent(t *testing.T) {
 			},
 			expectPodMonitor: false,
 			expectDeployment: false,
+			expectProxy:      false,
 		},
 		{
 			name: "When DisableMachineManagement annotation is set and no PodMonitor exists, it should not create one",
@@ -189,6 +226,7 @@ func TestNewComponent(t *testing.T) {
 			},
 			expectPodMonitor: false,
 			expectDeployment: false,
+			expectProxy:      false,
 		},
 	}
 
@@ -208,6 +246,10 @@ func TestNewComponent(t *testing.T) {
 				},
 			}
 
+			// The fake tracker assigns resource versions to its inputs. Parallel cases share fixture pointers.
+			for i, obj := range tc.existingObjects {
+				tc.existingObjects[i] = obj.DeepCopyObject().(crclient.Object)
+			}
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(api.Scheme).
 				WithObjects(tc.existingObjects...).
@@ -263,12 +305,16 @@ func TestNewComponent(t *testing.T) {
 				g.Expect(manager.Ports).To(BeEmpty())
 				g.Expect(manager.Args).To(ContainElements("--diagnostics-address=127.0.0.1:8080", "--insecure-diagnostics"))
 				proxy := podspec.FindContainer("kube-rbac-proxy", deployment.Spec.Template.Spec.Containers)
-				g.Expect(proxy).ToNot(BeNil())
-				g.Expect(proxy.Ports).To(ConsistOf(corev1.ContainerPort{
-					Name:          "metrics",
-					ContainerPort: 8444,
-					Protocol:      corev1.ProtocolTCP,
-				}))
+				if tc.expectProxy {
+					g.Expect(proxy).ToNot(BeNil())
+					g.Expect(proxy.Ports).To(ConsistOf(corev1.ContainerPort{
+						Name:          "metrics",
+						ContainerPort: 8444,
+						Protocol:      corev1.ProtocolTCP,
+					}))
+				} else {
+					g.Expect(proxy).To(BeNil())
+				}
 			}
 
 			metricsTLSSecret := &corev1.Secret{}
@@ -378,6 +424,117 @@ func metricsProxyTestSecrets(namespace string) (*corev1.Secret, *corev1.Secret) 
 	metricsClient := manifests.MetricsClientCertSecret(namespace)
 	metricsClient.Data = map[string][]byte{certs.CASignerCertMapKey: []byte("client CA")}
 	return serving, metricsClient
+}
+
+// Check that the monitor and component status agree across PKI changes.
+func testPodMonitorReadiness(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name       string
+		ownerRef   bool
+		readFailed bool
+	}{
+		{name: "When the root CA arrives last and disappears, it should retain the monitor in status"},
+		{name: "When the root CA read fails, it should retry without blocking the deployment", readFailed: true},
+		{name: "When the root CA read fails for an HCP-owned monitor, it should preserve the monitor", ownerRef: true, readFailed: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			ctx := t.Context()
+			key := crclient.ObjectKey{Namespace: "clusters-example", Name: ComponentName}
+			serving, _ := metricsProxyTestSecrets(key.Namespace)
+			rootCA := rootCATestConfigMap(key.Namespace)
+			readErr := fmt.Errorf("root CA read failed")
+			failRead := tc.readFailed
+			cpc := &hyperv1.ControlPlaneComponent{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+			c := fake.NewClientBuilder().WithScheme(api.Scheme).
+				WithStatusSubresource(cpc).
+				WithObjects(cpc, serving, metricsClientTestSecret(key.Namespace)).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c crclient.WithWatch, k crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+						if _, ok := obj.(*corev1.ConfigMap); ok && failRead && k == crclient.ObjectKeyFromObject(rootCA) {
+							return readErr
+						}
+						return c.Get(ctx, k, obj, opts...)
+					},
+				}).Build()
+			cpContext := component.ControlPlaneContext{
+				Context:              ctx,
+				Client:               c,
+				ApplyProvider:        upsert.NewApplyProvider(false),
+				ReleaseImageProvider: testutil.FakeImageProvider(),
+				HCP: &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{
+					Name: "hcp", Namespace: key.Namespace, UID: "hcp-uid",
+				}},
+				OmitOwnerReference:     !tc.ownerRef,
+				SkipCertificateSigning: true,
+			}
+			capi := NewComponent("", false)
+			resource := hyperv1.ComponentResource{Group: "monitoring.coreos.com", Kind: "PodMonitor", Name: ComponentName}
+			check := func(wantMonitor bool) {
+				t.Helper()
+				err := capi.Reconcile(cpContext)
+				if failRead {
+					g.Expect(err).To(MatchError(readErr))
+				} else {
+					g.Expect(err).NotTo(HaveOccurred())
+				}
+				g.Expect(c.Get(ctx, key, &appsv1.Deployment{})).To(Succeed())
+				status := &hyperv1.ControlPlaneComponent{}
+				g.Expect(c.Get(ctx, key, status)).To(Succeed())
+				monitor := &prometheusoperatorv1.PodMonitor{}
+				err = c.Get(ctx, key, monitor)
+				if !wantMonitor {
+					g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+					g.Expect(status.Status.Resources).NotTo(ContainElement(resource))
+					return
+				}
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(monitor.Spec.PodMetricsEndpoints).To(HaveLen(1))
+				g.Expect(monitor.Spec.PodMetricsEndpoints[0].TLSConfig).To(Equal(expectedTLSConfig()))
+				g.Expect(status.Status.Resources).To(ContainElement(resource))
+			}
+
+			if tc.readFailed {
+				g.Expect(c.Create(ctx, rootCA)).To(Succeed())
+			}
+			check(false)
+			if !tc.readFailed {
+				g.Expect(c.Create(ctx, rootCA)).To(Succeed())
+			}
+			failRead = false
+			check(true)
+			if tc.readFailed {
+				failRead = true
+			} else {
+				g.Expect(c.Delete(ctx, rootCA)).To(Succeed())
+			}
+			check(true)
+		})
+	}
+}
+
+// Build the metrics client credentials used by both the proxy and the monitor.
+func metricsClientTestSecret(namespace string) *corev1.Secret {
+	metricsClient := manifests.MetricsClientCertSecret(namespace)
+	metricsClient.Data = map[string][]byte{
+		certs.CASignerCertMapKey: []byte("client CA"),
+		corev1.TLSCertKey:        []byte("client certificate"),
+		corev1.TLSPrivateKeyKey:  []byte("client key"),
+	}
+	return metricsClient
+}
+
+// Build the CA bundle referenced by the PodMonitor.
+func rootCATestConfigMap(namespace string) *corev1.ConfigMap {
+	rootCA := manifests.RootCAConfigMap(namespace)
+	rootCA.Data = map[string]string{
+		certs.CASignerCertMapKey: "root CA",
+	}
+	return rootCA
 }
 
 func TestPredicate(t *testing.T) {
