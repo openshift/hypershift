@@ -35570,7 +35570,7 @@ graph LR
     openshift-apiserver-cert
     openshift-oauth-apiserver-cert
     openshift-controller-manager-cert
-    route-controller-manager-cert
+    openshift-route-controller-manager-cert
     cluster-policy-controller-cert
     kcm-server · cvo-server
     ingress-crt · oauth-server-crt · mcs-crt
@@ -35660,6 +35660,22 @@ The CPO manages certificates for:
 - etcd peer and client certificates
 - Aggregator proxy certificates
 - Service account signing keys
+
+### OpenShift Controller Serving Certificate Identities
+
+The openshift-controller-manager, openshift-route-controller-manager, and cluster-policy-controller components each serve TLS with their own certificate. When the CPO manages PKI, each certificate is signed by `root-ca`, has the organization `openshift`, has the client and server authentication extended key usages, and carries exactly the identity below, where `<hcp-namespace>` is the hosted control plane namespace:
+
+| Secret | Component | Common name | DNS subject alternative names |
+|--------|-----------|-------------|-------------------------------|
+| `openshift-controller-manager-cert` | openshift-controller-manager | `openshift-controller-manager` | `openshift-controller-manager`, `openshift-controller-manager.<hcp-namespace>.svc`, `openshift-controller-manager.<hcp-namespace>.svc.cluster.local` |
+| `openshift-route-controller-manager-cert` | openshift-route-controller-manager | `openshift-route-controller-manager` | `openshift-route-controller-manager`, `openshift-route-controller-manager.<hcp-namespace>.svc`, `openshift-route-controller-manager.<hcp-namespace>.svc.cluster.local` |
+| `cluster-policy-controller-cert` | cluster-policy-controller | `cluster-policy-controller` | `cluster-policy-controller`, `cluster-policy-controller.<hcp-namespace>.svc`, `cluster-policy-controller.<hcp-namespace>.svc.cluster.local` |
+
+The `openshift-route-controller-manager` ServiceMonitor verifies the route controller manager serving certificate with the TLS server name `openshift-route-controller-manager`. No Service or ServiceMonitor exists for cluster-policy-controller, so nothing verifies `cluster-policy-controller-cert` by server name.
+
+Earlier releases issued the `openshift-route-controller-manager-cert` and `cluster-policy-controller-cert` Secrets with the `openshift-controller-manager` identity. When an existing certificate does not carry the expected identity, the CPO re-signs it in place during the next reconciliation, keeping the Secret name. Because the `component.hypershift.openshift.io/config-hash` pod template annotation covers the data of mounted Secrets, the component Deployment then rolls out with the new certificate. During the upgrade that delivers this change, scrapes of the route controller manager metrics endpoint can fail transiently until the ServiceMonitor update and the Deployment rollout complete.
+
+When the `hypershift.openshift.io/disable-pki-reconciliation` annotation is set on the HostedCluster (it is mirrored to the HostedControlPlane), the CPO does not issue these certificates. In that case the `openshift-route-controller-manager` ServiceMonitor keeps the TLS server name `openshift-controller-manager` that certificates were issued for before the component had its own identity, so existing externally supplied certificates continue to work without replacement. While the annotation is set, an externally supplied `openshift-route-controller-manager-cert` must include the DNS name `openshift-controller-manager` for the ServiceMonitor to verify it. This also applies when the annotation is added to a hosted cluster whose route controller manager certificate the CPO already issued with the `openshift-route-controller-manager` identity.
 
 ## CA Certificate Lifecycle
 
