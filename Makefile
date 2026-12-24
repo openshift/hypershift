@@ -219,6 +219,9 @@ cluster-api-provider-ibmcloud: $(CONTROLLER_GEN)
 cluster-api-provider-kubevirt: $(CONTROLLER_GEN)
 	rm -rf cmd/install/assets/cluster-api-provider-kubevirt/*.yaml
 	$(CONTROLLER_GEN) $(CRD_OPTIONS) paths="./vendor/sigs.k8s.io/cluster-api-provider-kubevirt/api/v1alpha1" output:crd:artifacts:config=cmd/install/assets/cluster-api-provider-kubevirt
+	# v1beta1 Condition.message is documented as allowed to be empty, but its kubebuilder
+	# MinLength marker rejects the empty message written by conditions.MarkTrue.
+	hack/strip-kubevirt-condition-message-minlength.sh cmd/install/assets/cluster-api-provider-kubevirt
 
 .PHONY: cluster-api-provider-agent
 cluster-api-provider-agent: $(CONTROLLER_GEN)
