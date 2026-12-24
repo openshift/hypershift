@@ -27,6 +27,10 @@ func ReconcileObserved(ctx context.Context, hosted HostedCluster, controlPlane C
 			source:     globalconfig.ProjectConfig(),
 			observedCM: globalconfig.ObservedProjectConfig(params.Namespace),
 		},
+		{
+			source:     globalconfig.ImageConfig(),
+			observedCM: globalconfig.ObservedImageConfig(params.Namespace),
+		},
 	}
 
 	ownerRef := params.OwnerRef
