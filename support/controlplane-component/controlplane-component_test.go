@@ -145,9 +145,15 @@ func TestReconcile(t *testing.T) {
 	}
 
 	scheme := runtime.NewScheme()
-	_ = hyperv1.AddToScheme(scheme)
-	_ = corev1.AddToScheme(scheme)
-	_ = appsv1.AddToScheme(scheme)
+	if err := hyperv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -558,9 +564,15 @@ func TestWorkloadContext(t *testing.T) {
 //nolint:hypershiftlinter // testfuncstructure: the SA kubeconfig skip is enforced inside controlPlaneWorkload.Reconcile, whose canonical test would conflict with the legacy baselined TestReconcile; a single top-level test for this scenario has no unambiguous canonical name
 func TestReconcileServiceAccountKubeConfigWhenPKIUnmanaged(t *testing.T) {
 	scheme := runtime.NewScheme()
-	_ = hyperv1.AddToScheme(scheme)
-	_ = corev1.AddToScheme(scheme)
-	_ = appsv1.AddToScheme(scheme)
+	if err := hyperv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 
 	fakeObjects, err := componentsFakeObjects()
 	if err != nil {
