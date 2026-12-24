@@ -72,6 +72,14 @@ func (b *controlPlaneWorkloadBuilder[T]) WithAdaptFunction(adapt func(cpContext 
 	return b
 }
 
+// WithWorkloadCreationPredicate tests the adapted workload before its first apply.
+// Returning false defers creation while the component's other manifests continue to reconcile.
+// The component must arrange a reconcile when its prerequisites change.
+func (b *controlPlaneWorkloadBuilder[T]) WithWorkloadCreationPredicate(canCreate func(WorkloadContext, T) bool) *controlPlaneWorkloadBuilder[T] {
+	b.workload.canCreateWorkload = canCreate
+	return b
+}
+
 func (b *controlPlaneWorkloadBuilder[T]) WithPredicate(predicate func(cpContext WorkloadContext) (bool, error)) *controlPlaneWorkloadBuilder[T] {
 	b.workload.predicate = predicate
 	return b
