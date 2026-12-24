@@ -1,4 +1,4 @@
-FROM registry.access.redhat.com/ubi9/go-toolset:1.27 AS builder
+FROM registry.access.redhat.com/ubi9/go-toolset:1.27@sha256:e4d929b06a0eb3388e3cd3ffa031f405e3c42426e1b04d3641dae07b89abd195 AS builder
 ARG COMMIT_HASH
 
 WORKDIR /hypershift
@@ -20,9 +20,9 @@ RUN make product-cli-release && \
     find ./bin -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
 
 # PQC-enabled crypto policy for ACM 5.0 / MCE 5.0 (OpenSSL DEFAULT:PQ).
-FROM registry.redhat.io/ubi9/ubi-minimal-pqc:latest AS policy
+FROM registry.redhat.io/ubi9/ubi-minimal-pqc:latest@sha256:2194774637ee0b10c63bfaa9810e3b069edf9db6cf9030229e2ba999fec23c4c AS policy
 
-FROM registry.redhat.io/ubi9/nginx-124:latest
+FROM registry.redhat.io/ubi9/nginx-124:latest@sha256:eee907d1f9b03f6c90f43fdf6279c088408bce57d775e551922dfb0d3dc019ac
 
 COPY --from=policy /etc/crypto-policies /etc/crypto-policies
 COPY --from=builder /hypershift/bin/ /opt/app-root/src/

@@ -1,5 +1,8 @@
 {
     "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+    "extends": [
+        "github>konflux-ci/mintmaker-presets:cve-automerge-high"
+    ],
     "baseBranchPatterns": [
         "main",
         "release-4.14",
