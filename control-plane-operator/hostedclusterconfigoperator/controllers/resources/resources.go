@@ -20,6 +20,7 @@ import (
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/cvo"
 	cpomanifests "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	"github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/ocm"
+	cvov2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/cvo"
 	"github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/api"
 	alerts "github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/controllers/resources/alerts"
 	azureresources "github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/controllers/resources/azure"
@@ -594,6 +595,68 @@ func (r *reconciler) cleanupLegacyResources(ctx context.Context, log logr.Logger
 			}
 		}
 	})
+	// Unlike the one-time cleanups above, this runs on every reconcile so that a ClusterOperator
+	// recreated by a still-terminating pre-upgrade operator is deleted again.
+	if err := r.deleteStaleKubeStorageVersionMigratorClusterOperator(ctx, log, hcp.Spec.Platform.Type); err != nil {
+		*errs = append(*errs, err)
+	}
+}
+
+// deleteStaleKubeStorageVersionMigratorClusterOperator deletes the kube-storage-version-migrator
+// ClusterOperator that the in-guest operator created before the CVO payload stopped shipping it.
+// Omitting a manifest from the payload does not delete the existing object, and nothing updates
+// its status afterwards, so it would keep reporting the pre-upgrade version forever.
+//
+// The caller runs this only after ClusterVersion reports the current release as desired. That only
+// means the active CVO has started syncing the current data-plane payload, not that the update has
+// completed or that the in-guest operator is gone: the CVO removes the operator Deployment through
+// its cleanup manifest only while updating, and after a control-plane-only rollout the previous CVO
+// pod or a payload that still ships the operator can remain active. The ClusterOperator is therefore
+// kept while the in-guest operator Deployment exists, because that operator maintains and recreates
+// it; this check, not the version check, is what prevents a delete/recreate loop.
+//
+// Remove this cleanup if HCCO ever starts managing this ClusterOperator in
+// configuration/cluster_operators.go, as the two would conflict.
+func (r *reconciler) deleteStaleKubeStorageVersionMigratorClusterOperator(ctx context.Context, log logr.Logger, platformType hyperv1.PlatformType) error {
+	if !cvov2.OmitsInGuestKubeStorageVersionMigrator(platformType) {
+		return nil
+	}
+
+	clusterOperator := &configv1.ClusterOperator{ObjectMeta: metav1.ObjectMeta{Name: "kube-storage-version-migrator"}}
+	if err := r.client.Get(ctx, client.ObjectKeyFromObject(clusterOperator), clusterOperator); err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get ClusterOperator %s: %w", clusterOperator.Name, err)
+	}
+	if !clusterOperator.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
+	operatorDeployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name:      "kube-storage-version-migrator-operator",
+		Namespace: "openshift-kube-storage-version-migrator-operator",
+	}}
+	// This must use the uncached client: the HCCO cache only holds Deployments labeled
+	// hypershift.openshift.io/managed=true, so the CVO-managed operator Deployment is invisible to r.client.
+	switch err := r.uncachedClient.Get(ctx, client.ObjectKeyFromObject(operatorDeployment), operatorDeployment); {
+	case err == nil:
+		log.V(4).Info("keeping ClusterOperator until the in-guest operator Deployment is removed",
+			"clusterOperator", clusterOperator.Name, "deployment", client.ObjectKeyFromObject(operatorDeployment).String())
+		return nil
+	case !apierrors.IsNotFound(err):
+		return fmt.Errorf("failed to get Deployment %s before deleting stale ClusterOperator %s: %w",
+			client.ObjectKeyFromObject(operatorDeployment), clusterOperator.Name, err)
+	}
+
+	if err := r.client.Delete(ctx, clusterOperator); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to delete stale ClusterOperator %s: %w", clusterOperator.Name, err)
+	}
+	log.Info("deleted stale ClusterOperator", "clusterOperator", clusterOperator.Name)
+	return nil
 }
 
 func (r *reconciler) reconcileDeletion(ctx context.Context, log logr.Logger, hcp *hyperv1.HostedControlPlane) (ctrl.Result, error) {

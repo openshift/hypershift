@@ -4621,6 +4621,286 @@ func TestCleanupLegacyResources(t *testing.T) {
 			}
 		})
 	}
+
+	const (
+		staleClusterOperatorName = "kube-storage-version-migrator"
+		previousVersion          = "4.22.20"
+		currentVersion           = "4.23.0"
+	)
+	staleClusterOperator := func() *configv1.ClusterOperator {
+		return &configv1.ClusterOperator{
+			ObjectMeta: metav1.ObjectMeta{Name: staleClusterOperatorName},
+			Status: configv1.ClusterOperatorStatus{
+				Versions: []configv1.OperandVersion{{Name: "operator", Version: previousVersion}},
+				Conditions: []configv1.ClusterOperatorStatusCondition{
+					{Type: configv1.OperatorAvailable, Status: configv1.ConditionTrue},
+				},
+			},
+		}
+	}
+	unrelatedClusterOperator := func() *configv1.ClusterOperator {
+		return &configv1.ClusterOperator{
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver"},
+			Status: configv1.ClusterOperatorStatus{
+				Versions: []configv1.OperandVersion{{Name: "operator", Version: currentVersion}},
+			},
+		}
+	}
+	inGuestOperatorDeployment := func() *appsv1.Deployment {
+		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+			Name:      "kube-storage-version-migrator-operator",
+			Namespace: "openshift-kube-storage-version-migrator-operator",
+		}}
+	}
+	isStaleClusterOperator := func(obj client.Object) bool {
+		_, ok := obj.(*configv1.ClusterOperator)
+		return ok && obj.GetName() == staleClusterOperatorName
+	}
+
+	staleClusterOperatorTests := []struct {
+		name                     string
+		platformType             hyperv1.PlatformType
+		desiredVersion           string
+		clusterOperatorExists    bool
+		clusterOperatorDeleting  bool
+		operatorDeploymentExists bool
+		guestGetErr              error
+		guestDeleteErr           error
+		concurrentDelete         bool
+		uncachedGetErr           error
+		recreateBetweenRuns      bool
+		expectClusterOperator    bool
+		expectDeleteAttempts     int
+		expectErrorSubstring     string
+	}{
+		{
+			name:                  "When platform is AWS and the cluster version is updated, it should delete only the stale kube-storage-version-migrator ClusterOperator",
+			platformType:          hyperv1.AWSPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			expectClusterOperator: false,
+			expectDeleteAttempts:  1,
+		},
+		{
+			name:                  "When platform is Azure and the cluster version is updated, it should delete the stale kube-storage-version-migrator ClusterOperator",
+			platformType:          hyperv1.AzurePlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			expectClusterOperator: false,
+			expectDeleteAttempts:  1,
+		},
+		{
+			name:                  "When platform is IBMCloud, it should keep the kube-storage-version-migrator ClusterOperator",
+			platformType:          hyperv1.IBMCloudPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			expectClusterOperator: true,
+		},
+		{
+			name:                  "When platform is PowerVS, it should keep the kube-storage-version-migrator ClusterOperator",
+			platformType:          hyperv1.PowerVSPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			expectClusterOperator: true,
+		},
+		{
+			name:                  "When the cluster version is not yet updated, it should keep the kube-storage-version-migrator ClusterOperator",
+			platformType:          hyperv1.AWSPlatform,
+			desiredVersion:        previousVersion,
+			clusterOperatorExists: true,
+			expectClusterOperator: true,
+		},
+		{
+			name:                  "When the kube-storage-version-migrator ClusterOperator does not exist, it should not error or create it",
+			platformType:          hyperv1.AWSPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: false,
+			expectClusterOperator: false,
+		},
+		{
+			name:                  "When the ClusterOperator is recreated after deletion, it should delete it again on the next reconcile",
+			platformType:          hyperv1.AWSPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			recreateBetweenRuns:   true,
+			expectClusterOperator: false,
+			expectDeleteAttempts:  2,
+		},
+		{
+			name:                     "When the in-guest operator Deployment still exists, it should keep the ClusterOperator that operator maintains",
+			platformType:             hyperv1.AWSPlatform,
+			desiredVersion:           currentVersion,
+			clusterOperatorExists:    true,
+			operatorDeploymentExists: true,
+			expectClusterOperator:    true,
+		},
+		{
+			name:                    "When the ClusterOperator is already being deleted, it should not issue another delete",
+			platformType:            hyperv1.AWSPlatform,
+			desiredVersion:          currentVersion,
+			clusterOperatorExists:   true,
+			clusterOperatorDeleting: true,
+			expectClusterOperator:   true,
+		},
+		{
+			name:                  "When the ClusterOperator is deleted concurrently, it should treat the not found delete as success",
+			platformType:          hyperv1.AWSPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			concurrentDelete:      true,
+			expectClusterOperator: false,
+			expectDeleteAttempts:  1,
+		},
+		{
+			name:                  "When deleting the ClusterOperator fails, it should return an error naming the ClusterOperator",
+			platformType:          hyperv1.AWSPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			guestDeleteErr:        apierrors.NewInternalError(errors.New("etcd unavailable")),
+			expectClusterOperator: true,
+			expectDeleteAttempts:  2,
+			expectErrorSubstring:  "failed to delete stale ClusterOperator kube-storage-version-migrator",
+		},
+		{
+			name:                  "When getting the ClusterOperator fails, it should return an error naming the ClusterOperator",
+			platformType:          hyperv1.AWSPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			guestGetErr:           apierrors.NewInternalError(errors.New("etcd unavailable")),
+			expectClusterOperator: true,
+			expectErrorSubstring:  "failed to get ClusterOperator kube-storage-version-migrator",
+		},
+		{
+			name:                  "When checking the in-guest operator Deployment fails, it should return an error and keep the ClusterOperator",
+			platformType:          hyperv1.AWSPlatform,
+			desiredVersion:        currentVersion,
+			clusterOperatorExists: true,
+			uncachedGetErr:        apierrors.NewInternalError(errors.New("etcd unavailable")),
+			expectClusterOperator: true,
+			expectErrorSubstring:  "failed to get Deployment openshift-kube-storage-version-migrator-operator/kube-storage-version-migrator-operator before deleting stale ClusterOperator kube-storage-version-migrator",
+		},
+	}
+
+	for _, tt := range staleClusterOperatorTests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			// Reset the sync.Once variables so each test case runs independently
+			deleteDNSOperatorDeploymentOnce = sync.Once{}
+			deleteCVORemovedResourcesOnce = sync.Once{}
+
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-ns"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: tt.platformType},
+				},
+			}
+
+			guestObjects := []client.Object{
+				&configv1.ClusterVersion{
+					ObjectMeta: metav1.ObjectMeta{Name: "version"},
+					Status:     configv1.ClusterVersionStatus{Desired: configv1.Release{Version: tt.desiredVersion}},
+				},
+				unrelatedClusterOperator(),
+			}
+			if tt.clusterOperatorExists {
+				co := staleClusterOperator()
+				if tt.clusterOperatorDeleting {
+					co.Finalizers = []string{"test.hypershift.openshift.io/finalizer"}
+					co.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				}
+				guestObjects = append(guestObjects, co)
+			}
+			deleteAttempts := 0
+			// guestClient observes the real state; the reconciler uses an intercepted view of it.
+			guestClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(guestObjects...).Build()
+			interceptedGuestClient := interceptor.NewClient(guestClient, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if tt.guestGetErr != nil && key.Name == staleClusterOperatorName {
+						if _, ok := obj.(*configv1.ClusterOperator); ok {
+							return tt.guestGetErr
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if !isStaleClusterOperator(obj) {
+						return fmt.Errorf("unexpected delete of %T %s", obj, obj.GetName())
+					}
+					deleteAttempts++
+					if tt.guestDeleteErr != nil {
+						return tt.guestDeleteErr
+					}
+					if tt.concurrentDelete {
+						// Another client deletes the object between the Get and the Delete.
+						if err := c.Delete(ctx, obj, opts...); err != nil {
+							return err
+						}
+						return apierrors.NewNotFound(configv1.Resource("clusteroperators"), obj.GetName())
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+
+			var uncachedObjects []client.Object
+			if tt.operatorDeploymentExists {
+				uncachedObjects = append(uncachedObjects, inGuestOperatorDeployment())
+			}
+			uncachedClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(uncachedObjects...).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if tt.uncachedGetErr != nil {
+						if _, ok := obj.(*appsv1.Deployment); ok && key == client.ObjectKeyFromObject(inGuestOperatorDeployment()) {
+							return tt.uncachedGetErr
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+
+			r := &reconciler{
+				client:                 interceptedGuestClient,
+				uncachedClient:         uncachedClient,
+				CreateOrUpdateProvider: &simpleCreateOrUpdater{},
+			}
+			fakeReleaseImage := &releaseinfo.ReleaseImage{
+				ImageStream: &imageapi.ImageStream{ObjectMeta: metav1.ObjectMeta{Name: currentVersion}},
+			}
+
+			var errs []error
+			r.cleanupLegacyResources(t.Context(), log, hcp, fakeReleaseImage, &errs)
+			if tt.recreateBetweenRuns {
+				g.Expect(errs).To(BeEmpty())
+				g.Expect(apierrors.IsNotFound(guestClient.Get(t.Context(), client.ObjectKey{Name: staleClusterOperatorName}, &configv1.ClusterOperator{}))).To(BeTrue(),
+					"first reconcile should delete the stale ClusterOperator")
+				g.Expect(guestClient.Create(t.Context(), staleClusterOperator())).To(Succeed())
+				r.cleanupLegacyResources(t.Context(), log, hcp, fakeReleaseImage, &errs)
+			}
+			// A further reconcile must stay idempotent.
+			r.cleanupLegacyResources(t.Context(), log, hcp, fakeReleaseImage, &errs)
+
+			if tt.expectErrorSubstring == "" {
+				g.Expect(errs).To(BeEmpty())
+			} else {
+				g.Expect(errs).ToNot(BeEmpty())
+				for _, err := range errs {
+					g.Expect(err).To(MatchError(ContainSubstring(tt.expectErrorSubstring)))
+					g.Expect(apierrors.IsInternalError(err)).To(BeTrue(), "the API error should be wrapped, not replaced")
+				}
+			}
+
+			// Every case reconciles at least twice, so a failing delete is attempted on each reconcile.
+			g.Expect(deleteAttempts).To(Equal(tt.expectDeleteAttempts))
+
+			getErr := guestClient.Get(t.Context(), client.ObjectKey{Name: staleClusterOperatorName}, &configv1.ClusterOperator{})
+			if tt.expectClusterOperator {
+				g.Expect(getErr).ToNot(HaveOccurred(), "kube-storage-version-migrator ClusterOperator should be kept")
+			} else {
+				g.Expect(apierrors.IsNotFound(getErr)).To(BeTrue(), "kube-storage-version-migrator ClusterOperator should not exist")
+			}
+			g.Expect(guestClient.Get(t.Context(), client.ObjectKeyFromObject(unrelatedClusterOperator()), &configv1.ClusterOperator{})).To(Succeed(),
+				"unrelated ClusterOperators should not be touched")
+		})
+	}
 }
 
 func TestIsServiceAccountPullSecretsControllerDisabled(t *testing.T) {
