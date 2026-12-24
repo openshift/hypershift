@@ -43,6 +43,14 @@ rules:
       - "get"
       - "list"
       - "watch"
+  # list and watch: rollout diagnostic of the karpenter Deployment, read through the cached client.
+  - apiGroups:
+      - "apps"
+    resources:
+      - "replicasets"
+    verbs:
+      - "list"
+      - "watch"
   - apiGroups:
       - ""
     resources:
@@ -101,9 +109,12 @@ rules:
       - "get"
       - "list"
       - "watch"
+  # get: operator info metric; list and watch: rollout diagnostic (see the replicasets rule).
   - apiGroups:
       - ""
     resources:
       - "pods"
     verbs:
       - "get"
+      - "list"
+      - "watch"
