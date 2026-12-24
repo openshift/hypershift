@@ -169,7 +169,7 @@ func TestAdaptScrapeConfig(t *testing.T) {
 			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
 		newServiceMonitor("openshift-controller-manager", namespace, "openshift-controller-manager", "https", "https", "openshift-controller-manager",
 			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
-		newServiceMonitor("openshift-route-controller-manager", namespace, "openshift-route-controller-manager", "https", "https", "openshift-controller-manager",
+		newServiceMonitor("openshift-route-controller-manager", namespace, "openshift-route-controller-manager", "https", "https", "openshift-route-controller-manager",
 			"root-ca", "ca.crt", "metrics-client", "tls.crt", "metrics-client", "tls.key"),
 		// CVO has no client cert.
 		newServiceMonitor("cluster-version-operator", namespace, "cluster-version-operator", "https", "https", "cluster-version-operator",
