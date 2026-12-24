@@ -10,6 +10,8 @@ import (
 	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 	"github.com/openshift/hypershift/support/releaseinfo"
 
+	configv1 "github.com/openshift/api/config/v1"
+
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -103,6 +105,11 @@ type generatorReconcile struct {
 	// currentUserDataReady reports whether token renewal ensured the current generation's userData
 	// Secret earlier in the reconcile.
 	currentUserDataReady bool
+	// proxy is the cluster-wide proxy config the authored pointer ignition carries, so a node whose
+	// only egress to the serving endpoint is through the proxy can complete its first fetch. It is
+	// computed once per reconcile (see Reconciler.effectiveProxy) and shared by every generation's
+	// Secret this reconcile ensures.
+	proxy *configv1.Proxy
 }
 
 // Reconcile runs in a fixed order:
@@ -131,6 +138,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	rec := &generatorReconcile{cr: cr, owner: owner, committedGen: cr.Status.Current.RolloutGeneration}
+	// The proxy read happens before the steps so every Secret ensured this reconcile — token renewal
+	// and generation alike — carries the same settings; a failed read fails the reconcile, and all
+	// steps (token renewal included) retry next pass, well within the token's half-TTL refresh
+	// budget.
+	proxy, err := r.effectiveProxy(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	rec.proxy = proxy
 	reclaimErr := r.reclaimUnretainedGenerations(ctx, rec)
 	tokenErr := r.reissueRetainedTokens(ctx, rec)
 	rec.observedGen = cr.Generation
@@ -246,7 +262,7 @@ func (r *Reconciler) rolloutNewGeneration(ctx context.Context, rec *generatorRec
 	if _, err := r.Generator.ensurePayload(ctx, rec.owner, newGen, in.identityHash, in.render); err != nil {
 		return r.recordGenerationFailure(ctx, rec, generationFailure(hyperv1.IgnitionPayloadRenderFailedReason, err))
 	}
-	userDataName, err := r.ensureUserDataSecret(ctx, rec.cr, rec.owner, newGen)
+	userDataName, err := r.ensureUserDataSecret(ctx, rec, newGen)
 	if err != nil {
 		return r.recordGenerationFailure(ctx, rec, generationFailure(hyperv1.IgnitionPayloadUserDataUnavailableReason, err))
 	}
@@ -293,7 +309,7 @@ func (r *Reconciler) refreshCurrentGeneration(ctx context.Context, rec *generato
 	// fails); only then retry here. Ensuring it again after a successful renewal could read a cache
 	// that has not yet seen renewal's write and conflict.
 	if !rec.currentUserDataReady {
-		if _, err := r.ensureUserDataSecret(ctx, rec.cr, rec.owner, rec.committedGen); err != nil {
+		if _, err := r.ensureUserDataSecret(ctx, rec, rec.committedGen); err != nil {
 			return r.recordGenerationFailure(ctx, rec, generationFailure(hyperv1.IgnitionPayloadUserDataUnavailableReason, err))
 		}
 	}

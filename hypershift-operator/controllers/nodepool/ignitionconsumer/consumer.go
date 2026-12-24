@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/controlplaneoperator"
@@ -14,9 +15,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/ptr"
 
+	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -66,21 +70,92 @@ func AdvanceRetiredRolloutGeneration(ctx context.Context, c client.Client, cr *h
 	return nil
 }
 
-// joinAdditionalRolloutInputs combines the caller's additionalRolloutInputs with the global-config
-// term, comma-separated like the endpoint identity terms.
-func joinAdditionalRolloutInputs(additional, globalConfig string) string {
-	if additional == "" {
-		return globalConfig
+// previousGenerationDrained reports whether the Replace rollout onto currentUserData has fully
+// completed — the MachineSet on the current userdata is fully rolled out, no other MachineSet still
+// runs Machines, and the MachineDeployment status is observed for the latest spec generation. Only
+// then are the superseded generation's Machines gone and its payload can be retired. It is the
+// trigger for advancing retiredRolloutGeneration: after a full drain every Machine is on the current
+// generation, so the watermark is the lowest referenced generation minus one. InPlace pools upgrade
+// Machines in place (no MachineDeployment rollout) and are out of scope here; their superseded
+// payloads stay bounded by the generator's retention cap.
+func previousGenerationDrained(ctx context.Context, c client.Client, hcpNamespace, nodePoolName string, upgradeType hyperv1.UpgradeType, currentUserData string) (bool, error) {
+	if upgradeType != hyperv1.UpgradeTypeReplace {
+		return false, nil
 	}
-	return additional + "," + globalConfig
+	md := &capiv1.MachineDeployment{ObjectMeta: metav1.ObjectMeta{Namespace: hcpNamespace, Name: nodePoolName}}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(md), md); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	// The MD must actually be pointed at the current userdata; otherwise "up-to-date" would count
+	// replicas still on the previous generation as current.
+	if ptr.Deref(md.Spec.Template.Spec.Bootstrap.DataSecretName, "") != currentUserData || md.Spec.Replicas == nil {
+		return false, nil
+	}
+	want := *md.Spec.Replicas
+	s := md.Status
+	if s.ObservedGeneration < md.Generation ||
+		ptr.Deref(s.Replicas, -1) != want ||
+		ptr.Deref(s.AvailableReplicas, -1) != want {
+		return false, nil
+	}
+	// upToDateReplicas is deliberately not consulted: since upstream CAPI v1.14.0 the Machine
+	// UpToDate condition behind it compares Node.status.nodeInfo.kubeletVersion against
+	// Machine.spec.version, which HyperShift sets to the OCP release version, so it can never be true
+	// for Replace pools and the counter stays at zero forever
+	// (https://github.com/kubernetes-sigs/cluster-api/issues/14086; the nodepool package's
+	// MachineDeploymentComplete avoids it for the same reason). Derive the drain from the
+	// MachineSets instead: the rollout has drained when the MachineSet on the current userdata is
+	// fully rolled out and no other MachineSet still runs Machines on a superseded one.
+	machineSets := &capiv1.MachineSetList{}
+	if err := c.List(ctx, machineSets,
+		client.InNamespace(hcpNamespace),
+		client.MatchingLabels{capiv1.MachineDeploymentNameLabel: nodePoolName},
+	); err != nil {
+		return false, err
+	}
+	// Aggregated across the MachineSets on the current userdata: an infrastructure-template change
+	// rolls a new MachineSet without changing the userdata, leaving an empty same-userdata MachineSet
+	// behind, and a per-MachineSet equality check would block retirement on it forever. Machines on
+	// the current userdata are on the current generation wherever they run, so only the aggregate
+	// must match the MachineDeployment's counters.
+	var currentReplicas, currentAvailable int32
+	for i := range machineSets.Items {
+		ms := &machineSets.Items[i]
+		if ptr.Deref(ms.Spec.Template.Spec.Bootstrap.DataSecretName, "") == currentUserData {
+			currentReplicas += ptr.Deref(ms.Status.Replicas, 0)
+			currentAvailable += ptr.Deref(ms.Status.AvailableReplicas, 0)
+			continue
+		}
+		if ptr.Deref(ms.Status.Replicas, 0) > 0 {
+			return false, nil
+		}
+	}
+	return currentReplicas == want && currentAvailable == want, nil
 }
 
-// Inputs carries the resolved inputs the Phase-5 live reconcile supplies to the consumer: the
-// gathered config ConfigMaps, the release-derived values, and the endpoint-identity rollout input.
-// Release-image resolution, HAProxy generation, the
-// endpoint derivation (endpointConfigString), and reading the HostedCluster's SSH key Secret are the
-// live-reconcile wiring deferred to Phase 5; here they are inputs so the orchestration is
-// unit-testable. Node-facing userData authoring and token minting are the generator's job.
+// joinAdditionalRolloutInputs joins the rollout-input terms that live outside the referenced
+// ConfigMaps into the single spec.additionalRolloutInputs string. Empty terms are skipped, so a
+// cluster without an endpoint term, global-config term, or trust-bundle reference contributes
+// nothing.
+func joinAdditionalRolloutInputs(terms ...string) string {
+	nonEmpty := make([]string, 0, len(terms))
+	for _, term := range terms {
+		if term != "" {
+			nonEmpty = append(nonEmpty, term)
+		}
+	}
+	return strings.Join(nonEmpty, ",")
+}
+
+// Inputs carries the resolved inputs the NodePool reconcile's consumer wiring supplies: the gathered
+// config ConfigMaps, the release-derived values, and the endpoint-identity rollout input. Release-image
+// resolution, HAProxy generation, the endpoint derivation (endpointConfigString), and reading the
+// HostedCluster's SSH key Secret happen in the wiring (reconcileIgnitionPayloadConsumerForNodePool);
+// here they are inputs so the orchestration is unit-testable. Node-facing userData authoring and token
+// minting are the generator's job.
 type Inputs struct {
 	ReleaseVersion string
 	OSStream       string
@@ -89,6 +164,11 @@ type Inputs struct {
 	// term to it before writing spec.additionalRolloutInputs.
 	AdditionalRolloutInputs string
 	UserConfigs             []corev1.ConfigMap
+	// PlatformConfigs are the platform-specific MachineConfig ConfigMaps for this NodePool (today
+	// only the KubeVirt multus-IPv6 network override; empty for every other pool). They are
+	// projected as CR-owned rollout ConfigMaps, so a platform-config change rolls the pool's nodes
+	// — the legacy Token path folds the same content into its payload via getPlatformConfigs.
+	PlatformConfigs []corev1.ConfigMap
 	// SSHKey is the authorized key from the HostedCluster's SSH key Secret (its id_rsa.pub), or ""
 	// when the HostedCluster has none. It feeds the consumer-rendered core MachineConfigs.
 	SSHKey string
@@ -100,6 +180,19 @@ type Inputs struct {
 	TuningInputHash string
 	HAProxyRaw      string
 	MachineSetName  string
+	// ExistingUserDataSecretName is the pool's live CAPI Bootstrap.DataSecretName ("" for a
+	// never-provisioned pool). Adoption keys off this live name so an already-provisioned pool keeps
+	// its exact userdata name across gate enablement (no roll).
+	ExistingUserDataSecretName string
+	// ExistingInPlaceConfigVersion is the config version currently stamped on an InPlace pool's
+	// MachineSet ("" when none is). Adoption compares it with a decided InPlace rollout to tell an
+	// accepted rollout from one a preparation or apply failure left unaccepted.
+	ExistingInPlaceConfigVersion string
+	// ExistingWorkloadVersion is the release version the pool's live CAPI workload template declares
+	// ("" when no workload exists yet). Adoption compares it with ReleaseVersion to detect a version
+	// upgrade that was requested before the gate latched and never propagated: it must be delivered
+	// as a genuine rollout, not absorbed into the deployed-generation baseline.
+	ExistingWorkloadVersion string
 }
 
 // Reconcile drives one NodePool's IgnitionPayload under the consumer contract (see the package
@@ -108,25 +201,27 @@ type Inputs struct {
 //  1. Write the management-only ConfigMaps, without a gate.
 //  2. Wait for the write gate, unless the CR is paused.
 //  3. If anything differs from what exists, run a write pass.
-//  4. Otherwise status.current was generated from these inputs: return its userData Secret name for
-//     the caller to point the machines at. For InPlace pools, also write the legacy compat Secret.
+//  4. Otherwise status.current was generated from these inputs: resolve the no-roll adoption
+//     decision for it (which userdata Secret the machines point at, and the InPlace config version
+//     to stamp). For InPlace pools, also write the legacy compat Secret.
 //
-// It returns "" while there is nothing new to point the machines at, and the caller keeps them on
-// the userData they already use. It returns ErrHostedControlPlaneConfigurationPending until the
-// HostedControlPlane carries the HostedCluster's configuration; the caller requeues.
+// It returns the zero AdoptionDecision while there is nothing new to point the machines at, and the
+// caller keeps them on the userData they already use. It returns
+// ErrHostedControlPlaneConfigurationPending until the HostedControlPlane carries the HostedCluster's
+// configuration; the caller requeues.
 func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadStore,
-	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (string, error) {
+	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (AdoptionDecision, error) {
 	rec, err := newConsumerReconcile(ctx, c, store, nodePool, hc, in)
 	if err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	cr, err := rec.getIgnitionPayload(ctx)
 	if err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	nto, err := decideNTOCopies(ctx, c, rec.hcpNamespace, cr, rec.hcp, nodePool.GetName(), in.TuningInputHash, in.NTOConfigs)
 	if err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	desired := rec.buildDesiredState(nto)
 
@@ -135,24 +230,24 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 	created := cr == nil
 	if created {
 		if cr, err = createIgnitionPayloadCR(ctx, c, rec.hcpNamespace, nodePool, desired.spec, nto.annotations); err != nil {
-			return "", err
+			return AdoptionDecision{}, err
 		}
 	}
 	if err := writeConfigMaps(ctx, c, rec.hcpNamespace, cr, desired.projection.mgmtWrites, false); err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	if created {
-		return "", rec.writeInputsUnderPause(ctx, cr, desired)
+		return AdoptionDecision{}, rec.writeInputsUnderPause(ctx, cr, desired)
 	}
 
 	// The generator does not report a paused spec as processed, so an interrupted write pass is
 	// finished without waiting for it.
 	if !isPaused(cr) && !generatorObservedSpec(cr) {
-		return "", nil
+		return AdoptionDecision{}, nil
 	}
 	changes, err := rec.pendingChanges(ctx, cr, desired)
 	if err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	if changes.rollout && desired.nto.deferred {
 		// The pool rolls for another reason anyway: take NTO's current output with it, rather than
@@ -161,13 +256,13 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 		desired = rec.buildDesiredState(takeLiveNTOOutput(nodePool.GetName(), in.NTOConfigs))
 	}
 	if isPaused(cr) || changes.rollout || changes.other {
-		return "", rec.writeInputsUnderPause(ctx, cr, desired)
+		return AdoptionDecision{}, rec.writeInputsUnderPause(ctx, cr, desired)
 	}
 
 	if !payloadGeneratedForSpec(cr) || cr.Status.Current.UserDataSecret.Name == "" {
-		return "", nil
+		return AdoptionDecision{}, nil
 	}
-	return rec.currentUserDataSecretName(ctx, cr)
+	return rec.currentAdoptionDecision(ctx, cr)
 }
 
 // consumerReconcile is what one consumer Reconcile works on.
@@ -183,6 +278,9 @@ type consumerReconcile struct {
 	coreConfig string
 	// globalConfigInput is the global-config term of additionalRolloutInputs.
 	globalConfigInput string
+	// trustBundleRefInput is the trust-bundle reference term of additionalRolloutInputs (see
+	// trustBundleRefInput).
+	trustBundleRefInput string
 }
 
 // newConsumerReconcile reads the HostedControlPlane and derives the inputs every write pass shares.
@@ -202,15 +300,16 @@ func newConsumerReconcile(ctx context.Context, c client.Client, store payloadsto
 		return nil, fmt.Errorf("failed to render core MachineConfigs: %w", err)
 	}
 	return &consumerReconcile{
-		c:                 c,
-		store:             store,
-		hcpNamespace:      hcpNamespace,
-		nodePool:          nodePool,
-		hc:                hc,
-		hcp:               hcp,
-		in:                in,
-		coreConfig:        coreConfig,
-		globalConfigInput: globalConfigInput,
+		c:                   c,
+		store:               store,
+		hcpNamespace:        hcpNamespace,
+		nodePool:            nodePool,
+		hc:                  hc,
+		hcp:                 hcp,
+		in:                  in,
+		coreConfig:          coreConfig,
+		globalConfigInput:   globalConfigInput,
+		trustBundleRefInput: trustBundleRefInput(hc),
 	}, nil
 }
 
@@ -235,9 +334,9 @@ type desiredState struct {
 
 // buildDesiredState builds the state a write pass would write with the given NTO decision.
 func (rec *consumerReconcile) buildDesiredState(nto ntoDecision) desiredState {
-	proj := buildProjection(rec.nodePool.GetName(), rec.in.UserConfigs, rec.coreConfig, nto.set, rec.in.HAProxyRaw)
+	proj := buildProjection(rec.nodePool.GetName(), rec.in.UserConfigs, rec.coreConfig, rec.in.PlatformConfigs, nto.set, rec.in.HAProxyRaw)
 	spec := ignitionPayloadSpec(rec.nodePool, rec.hc, proj.rolloutRefs, proj.mgmtRefs, rec.in.OSStream,
-		joinAdditionalRolloutInputs(rec.in.AdditionalRolloutInputs, rec.globalConfigInput))
+		joinAdditionalRolloutInputs(rec.in.AdditionalRolloutInputs, rec.globalConfigInput, rec.trustBundleRefInput))
 	return desiredState{nto: nto, projection: proj, spec: spec}
 }
 
@@ -312,16 +411,60 @@ func (rec *consumerReconcile) pendingChanges(ctx context.Context, cr *hyperv1.Ig
 	return changes, nil
 }
 
-// currentUserDataSecretName returns status.current's userData Secret name for the caller to point
-// machines at. For InPlace pools it first writes the legacy Secret the HCCO reads directly, pairing
-// status.current's payload with the consumer's ReleaseVersion. That pairing is only correct for a
-// payload generated from the latest spec, which the caller has checked.
-func (rec *consumerReconcile) currentUserDataSecretName(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
+// currentAdoptionDecision resolves the no-roll adoption decision for status.current (see adoption.go)
+// and, while the decision keeps the pool's live userdata name, copies the generator's content under it
+// so scale-up Machines boot new-model userdata without rolling the pool. For InPlace pools it also
+// writes the legacy Secret the HCCO reads directly, pairing status.current's payload with the
+// consumer's ReleaseVersion. That pairing is only correct for a payload generated from the latest
+// spec, which the caller has checked.
+func (rec *consumerReconcile) currentAdoptionDecision(ctx context.Context, cr *hyperv1.IgnitionPayload) (AdoptionDecision, error) {
+	decision := resolveAdoption(rec.nodePool, cr.Status.Current, liveWorkload{
+		userDataSecretName:   rec.in.ExistingUserDataSecretName,
+		inPlaceConfigVersion: rec.in.ExistingInPlaceConfigVersion,
+		version:              rec.in.ExistingWorkloadVersion,
+		payloadVersion:       rec.in.ReleaseVersion,
+	})
+	if decision.copyContent {
+		changed, err := copyUserDataSecret(ctx, rec.c, rec.hcpNamespace, cr.Status.Current.UserDataSecret.Name, decision.UserDataSecretName, cr)
+		if err != nil {
+			return AdoptionDecision{}, err
+		}
+		// The sweep cutoff must reflect the moment the pool's userdata content actually refreshed,
+		// not the moment the adoption was decided: while a failed copy is being retried, CAPI can
+		// create Machines off the not-yet-refreshed Secret, and those bake stale content that must
+		// be swept. Re-anchor the marker on every content-changing copy while a sweep is pending;
+		// once the content matches, retries leave the cutoff alone (stability across sweep
+		// failures), and Machines created after the refresh are never candidates.
+		if changed && decision.SweepInFlight {
+			cutoff := time.Now()
+			setPendingSweep(rec.nodePool, cutoff)
+			decision.SweepCutoff = cutoff
+		}
+	}
 	if err := reconcileLegacyInPlaceSecret(ctx, rec.c, rec.store, rec.in.MachineSetName,
 		rec.nodePool.Spec.Management.UpgradeType, rec.in.ReleaseVersion, cr.Status.Current, cr); err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
-	return cr.Status.Current.UserDataSecret.Name, nil
+
+	// Once the Replace rollout onto the current generation has drained every superseded one, advance
+	// the retiredRolloutGeneration watermark: the generator's retention floor follows the watermark,
+	// so it frees the superseded payloads and userData Secrets. After a full drain every Machine is
+	// on the current generation, so the watermark is the lowest referenced generation minus one.
+	// Level-triggered and monotonic; a no-op until the drain, and never below what a superseding
+	// rollout still references. InPlace pools are out of scope (see previousGenerationDrained).
+	if cr.Status.Current.RolloutGeneration > cr.Status.OldestRetainedRolloutGeneration {
+		drained, err := previousGenerationDrained(ctx, rec.c, rec.hcpNamespace, rec.nodePool.GetName(),
+			rec.nodePool.Spec.Management.UpgradeType, cr.Status.Current.UserDataSecret.Name)
+		if err != nil {
+			return AdoptionDecision{}, err
+		}
+		if drained {
+			if err := AdvanceRetiredRolloutGeneration(ctx, rec.c, cr, cr.Status.Current.RolloutGeneration-1); err != nil {
+				return AdoptionDecision{}, err
+			}
+		}
+	}
+	return decision, nil
 }
 
 // generatorObservedSpec reports whether the generator has processed the CR's latest spec, whether or
@@ -330,6 +473,28 @@ func (rec *consumerReconcile) currentUserDataSecretName(ctx context.Context, cr 
 func generatorObservedSpec(cr *hyperv1.IgnitionPayload) bool {
 	cond := apimeta.FindStatusCondition(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
 	return cond != nil && cond.ObservedGeneration == cr.Generation
+}
+
+// RolloutPending reports whether a decided-but-unaccepted genuine rollout is recorded on the
+// NodePool (the pending-rollout marker; see adoption.go). The NodePool conditions use it to report
+// a config rollout in progress on the consumer path, replacing the legacy rollout-hash comparison.
+func RolloutPending(nodePool *hyperv1.NodePool) bool {
+	_, pending := nodePool.GetAnnotations()[PendingRolloutAnnotation]
+	return pending
+}
+
+// SpecProcessed reports whether the generator has processed the CR's latest spec (see
+// generatorObservedSpec). The NodePool conditions use it on the consumer path to report a config
+// change whose payload has not been published yet.
+func SpecProcessed(cr *hyperv1.IgnitionPayload) bool {
+	return generatorObservedSpec(cr)
+}
+
+// PayloadGenerated reports whether the generator generated status.current from the CR's latest
+// spec (see payloadGeneratedForSpec). The NodePool conditions use it on the consumer path in place
+// of the legacy token Secret existence check.
+func PayloadGenerated(cr *hyperv1.IgnitionPayload) bool {
+	return payloadGeneratedForSpec(cr)
 }
 
 // payloadGeneratedForSpec reports whether the generator has generated status.current from the CR's
@@ -344,7 +509,10 @@ func payloadGeneratedForSpec(cr *hyperv1.IgnitionPayload) bool {
 func RemoveConsumerFinalizer(ctx context.Context, c client.Client, hcpNamespace, nodePoolName string) error {
 	cr := &hyperv1.IgnitionPayload{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: hcpNamespace, Name: nodePoolName}, cr); err != nil {
-		if apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
+			// Nothing to finalize: the CR is gone, or the kind is not installed (the CRD ships
+			// gated by the TechPreviewNoUpgrade feature set, so Default installations never have
+			// it — the same tolerance the hostedcluster controller applies).
 			return nil
 		}
 		return err

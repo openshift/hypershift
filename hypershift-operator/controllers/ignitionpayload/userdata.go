@@ -9,8 +9,9 @@ import (
 	"strings"
 	"time"
 
-	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
+
+	configv1 "github.com/openshift/api/config/v1"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
@@ -29,6 +30,13 @@ const (
 	// tokenIssuedAtAnnotation records when the userData Secret's token was last minted, so the
 	// re-issue timer re-mints only once the token is past half its TTL.
 	tokenIssuedAtAnnotation = "hypershift.openshift.io/ignition-payload-token-issued-at"
+
+	// nodePoolAnnotation is the back-reference annotation (namespace/name) from the IgnitionPayload CR
+	// to its NodePool. It matches the NodePool controller's and the consumer's nodePoolAnnotation, and
+	// is propagated onto the authored userData Secret so the NodePool controller's Secret watch maps
+	// the Secret's events — token re-issues in particular — to the owning NodePool, whose
+	// steady-state adoption then copies the refreshed content into the adopted legacy-named alias.
+	nodePoolAnnotation = "hypershift.openshift.io/nodePool"
 
 	// defaultTokenTTL is how long a minted bearer token is valid. The re-issue timer re-mints at half
 	// the TTL so a future CAPI instance created hours after the rollout still boots with a valid token.
@@ -55,7 +63,7 @@ func (r *Reconciler) reissueRetainedTokens(ctx context.Context, rec *generatorRe
 	}
 	var errs []error
 	for g := current; g >= oldest; g-- {
-		if _, err := r.ensureUserDataSecret(ctx, cr, rec.owner, g); err != nil {
+		if _, err := r.ensureUserDataSecret(ctx, rec, g); err != nil {
 			errs = append(errs, fmt.Errorf("failed to re-issue the token for generation %d: %w", g, err))
 		} else if g == current {
 			rec.currentUserDataReady = true
@@ -67,8 +75,14 @@ func (r *Reconciler) reissueRetainedTokens(ctx context.Context, rec *generatorRe
 // ensureUserDataSecret creates-or-updates the CR-owned pointer-ignition userData Secret named
 // <ignitionpayload-name>-<rolloutGeneration>. It mints a fresh token only when the Secret is missing
 // or its token is past half its TTL, so re-issue never churns on every reconcile and never advances
-// serving identity (the name, path, and header stay the same). It returns the Secret name.
-func (r *Reconciler) ensureUserDataSecret(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef, rolloutGeneration int64) (string, error) {
+// serving identity (the name, path, and header stay the same). The NodePool back-reference
+// annotation is propagated from the CR on every pass — including token re-issues, whose content
+// change is otherwise invisible to the NodePool controller: the canonical Secret carries no
+// controller-generation event mapping of its own, so the annotation is what lets the NodePool
+// controller's Secret watch enqueue the owning NodePool and refresh its adopted alias. It returns
+// the Secret name.
+func (r *Reconciler) ensureUserDataSecret(ctx context.Context, rec *generatorReconcile, rolloutGeneration int64) (string, error) {
+	cr := rec.cr
 	name := userDataSecretName(cr.Name, rolloutGeneration)
 	secret := &corev1.Secret{}
 	secret.Namespace = cr.Namespace
@@ -81,14 +95,17 @@ func (r *Reconciler) ensureUserDataSecret(ctx context.Context, cr *hyperv1.Ignit
 		if secret.Annotations == nil {
 			secret.Annotations = map[string]string{}
 		}
+		if ref, ok := cr.Annotations[nodePoolAnnotation]; ok {
+			secret.Annotations[nodePoolAnnotation] = ref
+		}
 		if r.tokenFresh(secret) && len(secret.Data[userDataValueKey]) > 0 {
 			return nil
 		}
-		token, err := r.Minter.Mint(owner, r.tokenTTL())
+		token, err := r.Minter.Mint(rec.owner, r.tokenTTL())
 		if err != nil {
 			return err
 		}
-		value, err := marshalPointerIgnition(pointerIgnitionConfig(r.IgnitionCACert, token, r.IgnitionServerEndpoint, cr.Name, rolloutGeneration))
+		value, err := marshalPointerIgnition(pointerIgnitionConfig(r.IgnitionCACert, token, r.IgnitionServerEndpoint, cr.Name, rolloutGeneration, rec.proxy))
 		if err != nil {
 			return err
 		}
@@ -159,10 +176,13 @@ func userDataSecretGeneration(payloadName, secretName string) (int64, bool) {
 
 // pointerIgnitionConfig builds the pointer-ignition config a node fetches with at first boot. It
 // embeds the node-facing CA, the per-payload endpoint GET /ignition/<payloadName>, the bearer token
-// (Authorization header), and the static rollout-generation selector header.
-func pointerIgnitionConfig(caCert []byte, token, endpoint, payloadName string, rolloutGeneration int64) ignitionapi.Config {
+// (Authorization header), and the static rollout-generation selector header. The cluster's effective
+// proxy settings are embedded too — the pointer is the node's first fetch, so a node that can only
+// reach the serving endpoint through the proxy fails to boot without them (mirroring the legacy
+// Token path's ignConfig, which sets the same fields from the same source).
+func pointerIgnitionConfig(caCert []byte, token, endpoint, payloadName string, rolloutGeneration int64, proxy *configv1.Proxy) ignitionapi.Config {
 	encodedCACert := base64.StdEncoding.EncodeToString(caCert)
-	return ignitionapi.Config{
+	cfg := ignitionapi.Config{
 		Ignition: ignitionapi.Ignition{
 			Version: "3.2.0",
 			Security: ignitionapi.Security{
@@ -185,6 +205,20 @@ func pointerIgnitionConfig(caCert []byte, token, endpoint, payloadName string, r
 			},
 		},
 	}
+	if proxy != nil {
+		if proxy.Status.HTTPProxy != "" {
+			cfg.Ignition.Proxy.HTTPProxy = ptr.To(proxy.Status.HTTPProxy)
+		}
+		if proxy.Status.HTTPSProxy != "" {
+			cfg.Ignition.Proxy.HTTPSProxy = ptr.To(proxy.Status.HTTPSProxy)
+		}
+		if proxy.Status.NoProxy != "" {
+			for _, item := range strings.Split(proxy.Status.NoProxy, ",") {
+				cfg.Ignition.Proxy.NoProxy = append(cfg.Ignition.Proxy.NoProxy, ignitionapi.NoProxyItem(item))
+			}
+		}
+	}
+	return cfg
 }
 
 // marshalPointerIgnition serializes a pointer-ignition config into the userData Secret "value" bytes.

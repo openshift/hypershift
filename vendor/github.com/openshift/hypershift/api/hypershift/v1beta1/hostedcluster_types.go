@@ -452,6 +452,17 @@ const (
 	// DisableIgnitionServerAnnotation controls skipping of the ignition server deployment.
 	DisableIgnitionServerAnnotation = "hypershift.openshift.io/disable-ignition-server"
 
+	// IgnitionPayloadSystemActiveAnnotation reports that a control plane runs the re-architected
+	// (split) ignition system. The control-plane operator sets it on the HostedControlPlane while its
+	// IgnitionPayloadSystem feature-gate evaluation is enabled for the control plane, i.e. while it
+	// stands its own ignition components down. The HyperShift Operator consumes that report, together
+	// with the CPO image label (which only proves the stand-down code is present in the image), to
+	// decide whether to take the ignition components over — and then sets the same annotation on the
+	// HostedCluster as a one-way latch: a CPO that supports the split system always supports it (its
+	// feature gate is fixed per image), so the decision is never re-evaluated and the cluster cannot
+	// flip back onto the legacy system.
+	IgnitionPayloadSystemActiveAnnotation = "hypershift.openshift.io/ignition-payload-system-active"
+
 	// KubeAPIServerGoAwayChance allows the --goaway-chance parameter of the kube-apiserver to be overridden from its default of 0
 	KubeAPIServerGoAwayChance = "hypershift.openshift.io/kube-apiserver-goaway-chance"
 

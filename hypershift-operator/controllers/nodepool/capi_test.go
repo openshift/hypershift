@@ -3143,6 +3143,71 @@ func TestPropagateVersionAndTemplate(t *testing.T) {
 			"bootstrap secret should still reference the old secret, not the new computed name")
 	})
 
+	// Gate-ON: the IgnitionPayload consumer owns userdata naming, so CAPI re-points at the override
+	// (or leaves the bootstrap untouched when no payload is published yet), bypassing the legacy
+	// hash-driven state machine.
+	t.Run("When the IgnitionPayload consumer is active, it re-points at the override name", func(t *testing.T) {
+		g := NewWithT(t)
+		cg := &ConfigGenerator{
+			rolloutConfig: &rolloutConfig{
+				releaseImage: &releaseinfo.ReleaseImage{
+					ImageStream: &imageapi.ImageStream{ObjectMeta: metav1.ObjectMeta{Name: "4.17.0"}},
+				},
+			},
+			nodePool:              &hyperv1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "test-np", Namespace: "test-ns"}},
+			controlplaneNamespace: "cp-ns",
+		}
+		newMD := func() *capiv1.MachineDeployment {
+			return &capiv1.MachineDeployment{Spec: capiv1.MachineDeploymentSpec{Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+				Bootstrap:         capiv1.Bootstrap{DataSecretName: ptr.To("existing-userdata")},
+				InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: "same-template"},
+				Version:           "4.17.0",
+			}}}}
+		}
+		templateCR := &capiaws.AWSMachineTemplate{ObjectMeta: metav1.ObjectMeta{Name: "same-template"}}
+
+		// Override set and different → re-point, return true.
+		capi := &CAPI{Token: &Token{ConfigGenerator: cg}, ignitionPayloadConsumerActive: true, userDataSecretNameOverride: "np-gen-2"}
+		md := newMD()
+		g.Expect(capi.propagateVersionAndTemplate(logr.Discard(), md, templateCR)).To(BeTrue())
+		g.Expect(*md.Spec.Template.Spec.Bootstrap.DataSecretName).To(Equal("np-gen-2"))
+
+		// Empty override (no payload yet) → leave the existing DataSecretName untouched, return false.
+		capiEmpty := &CAPI{Token: &Token{ConfigGenerator: cg}, ignitionPayloadConsumerActive: true}
+		mdEmpty := newMD()
+		g.Expect(capiEmpty.propagateVersionAndTemplate(logr.Discard(), mdEmpty, templateCR)).To(BeFalse())
+		g.Expect(*mdEmpty.Spec.Template.Spec.Bootstrap.DataSecretName).To(Equal("existing-userdata"))
+
+		// Payload pending on an existing pool: a version bump and an infrastructure template change
+		// are held back too — machines must not move to a version whose payload does not exist yet.
+		// Once the payload publishes, they land together with the re-point.
+		cgPending := &ConfigGenerator{
+			rolloutConfig: &rolloutConfig{
+				releaseImage: &releaseinfo.ReleaseImage{
+					ImageStream: &imageapi.ImageStream{ObjectMeta: metav1.ObjectMeta{Name: "4.18.0"}},
+				},
+			},
+			nodePool:              &hyperv1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "test-np", Namespace: "test-ns"}},
+			controlplaneNamespace: "cp-ns",
+		}
+		held := &CAPI{Token: &Token{ConfigGenerator: cgPending}, ignitionPayloadConsumerActive: true}
+		mdHeld := &capiv1.MachineDeployment{Spec: capiv1.MachineDeploymentSpec{Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+			Bootstrap:         capiv1.Bootstrap{DataSecretName: ptr.To("existing-userdata")},
+			InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: "same-template"},
+			Version:           "4.17.0",
+		}}}}
+		newTemplate := &capiaws.AWSMachineTemplate{ObjectMeta: metav1.ObjectMeta{Name: "new-template"}}
+		g.Expect(held.propagateVersionAndTemplate(logr.Discard(), mdHeld, newTemplate)).To(BeFalse())
+		g.Expect(mdHeld.Spec.Template.Spec.Version).To(Equal("4.17.0"), "the version is held until the payload exists")
+		g.Expect(mdHeld.Spec.Template.Spec.InfrastructureRef.Name).To(Equal("same-template"), "the template change is held too")
+
+		released := &CAPI{Token: &Token{ConfigGenerator: cgPending}, ignitionPayloadConsumerActive: true, userDataSecretNameOverride: "np-gen-2"}
+		g.Expect(released.propagateVersionAndTemplate(logr.Discard(), mdHeld, newTemplate)).To(BeTrue())
+		g.Expect(mdHeld.Spec.Template.Spec.Version).To(Equal("4.18.0"))
+		g.Expect(mdHeld.Spec.Template.Spec.InfrastructureRef.Name).To(Equal("new-template"))
+		g.Expect(*mdHeld.Spec.Template.Spec.Bootstrap.DataSecretName).To(Equal("np-gen-2"))
+	})
+
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -3223,6 +3288,73 @@ func TestPropagateVersionAndTemplate(t *testing.T) {
 }
 
 func TestPropagateVersionAndTemplateToMachineSet(t *testing.T) {
+	// Gate-ON: the IgnitionPayload consumer owns userdata naming. For InPlace pools, CAPI stamps the
+	// MachineSet targetConfigVersion (HCCO's in-place key) only for a genuine rollout
+	// (inPlaceConfigVersionOverride set); during adoption it stays empty so already-joined nodes are
+	// not rebooted.
+	t.Run("When the IgnitionPayload consumer is active, it re-points and stamps config version only on a genuine rollout", func(t *testing.T) {
+		g := NewWithT(t)
+		cg := &ConfigGenerator{
+			rolloutConfig: &rolloutConfig{
+				releaseImage: &releaseinfo.ReleaseImage{
+					ImageStream: &imageapi.ImageStream{ObjectMeta: metav1.ObjectMeta{Name: "4.17.0"}},
+				},
+			},
+			nodePool:              &hyperv1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "test-np", Namespace: "test-ns"}},
+			controlplaneNamespace: "cp-ns",
+		}
+		newMS := func() *capiv1.MachineSet {
+			return &capiv1.MachineSet{Spec: capiv1.MachineSetSpec{Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+				Bootstrap:         capiv1.Bootstrap{DataSecretName: ptr.To("existing-userdata")},
+				InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: "same-template"},
+				Version:           "4.17.0",
+			}}}}
+		}
+		templateCR := &capiaws.AWSMachineTemplate{ObjectMeta: metav1.ObjectMeta{Name: "same-template"}}
+
+		// Adoption: override set, but no config-version override → re-point, do NOT stamp targetConfigVersion.
+		adopt := &CAPI{Token: &Token{ConfigGenerator: cg}, ignitionPayloadConsumerActive: true, userDataSecretNameOverride: "existing-userdata"}
+		msAdopt := newMS()
+		adopt.propagateVersionAndTemplateToMachineSet(logr.Discard(), msAdopt, templateCR)
+		g.Expect(msAdopt.Annotations).ToNot(HaveKey(nodePoolAnnotationTargetConfigVersion))
+
+		// Genuine rollout: override + config-version override → re-point and stamp targetConfigVersion.
+		roll := &CAPI{Token: &Token{ConfigGenerator: cg}, ignitionPayloadConsumerActive: true, userDataSecretNameOverride: "np-gen-3", inPlaceConfigVersionOverride: "cfg-3"}
+		msRoll := newMS()
+		g.Expect(roll.propagateVersionAndTemplateToMachineSet(logr.Discard(), msRoll, templateCR)).To(BeTrue())
+		g.Expect(*msRoll.Spec.Template.Spec.Bootstrap.DataSecretName).To(Equal("np-gen-3"))
+		g.Expect(msRoll.Annotations[nodePoolAnnotationTargetConfigVersion]).To(Equal("cfg-3"))
+		g.Expect(msRoll.Annotations[nodePoolAnnotationCurrentConfigVersion]).To(Equal("cfg-3"))
+
+		// Payload pending on an existing pool: a version bump and an infrastructure template change
+		// are held back until the payload publishes, then land together with the re-point.
+		cgPending := &ConfigGenerator{
+			rolloutConfig: &rolloutConfig{
+				releaseImage: &releaseinfo.ReleaseImage{
+					ImageStream: &imageapi.ImageStream{ObjectMeta: metav1.ObjectMeta{Name: "4.18.0"}},
+				},
+			},
+			nodePool:              &hyperv1.NodePool{ObjectMeta: metav1.ObjectMeta{Name: "test-np", Namespace: "test-ns"}},
+			controlplaneNamespace: "cp-ns",
+		}
+		held := &CAPI{Token: &Token{ConfigGenerator: cgPending}, ignitionPayloadConsumerActive: true}
+		msHeld := &capiv1.MachineSet{Spec: capiv1.MachineSetSpec{Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+			Bootstrap:         capiv1.Bootstrap{DataSecretName: ptr.To("existing-userdata")},
+			InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: "same-template"},
+			Version:           "4.17.0",
+		}}}}
+		newTemplate := &capiaws.AWSMachineTemplate{ObjectMeta: metav1.ObjectMeta{Name: "new-template"}}
+		g.Expect(held.propagateVersionAndTemplateToMachineSet(logr.Discard(), msHeld, newTemplate)).To(BeFalse())
+		g.Expect(msHeld.Spec.Template.Spec.Version).To(Equal("4.17.0"), "the version is held until the payload exists")
+		g.Expect(msHeld.Spec.Template.Spec.InfrastructureRef.Name).To(Equal("same-template"), "the template change is held too")
+
+		released := &CAPI{Token: &Token{ConfigGenerator: cgPending}, ignitionPayloadConsumerActive: true, userDataSecretNameOverride: "np-gen-3", inPlaceConfigVersionOverride: "cfg-3"}
+		g.Expect(released.propagateVersionAndTemplateToMachineSet(logr.Discard(), msHeld, newTemplate)).To(BeTrue())
+		g.Expect(msHeld.Spec.Template.Spec.Version).To(Equal("4.18.0"))
+		g.Expect(msHeld.Spec.Template.Spec.InfrastructureRef.Name).To(Equal("new-template"))
+		g.Expect(*msHeld.Spec.Template.Spec.Bootstrap.DataSecretName).To(Equal("np-gen-3"))
+	})
+
 	testCases := []struct {
 		name                     string
 		currentBootstrapName     string
@@ -3779,6 +3911,113 @@ func TestReconcileMachineDeploymentStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Gate-ON: reconcileMachineDeploymentStatus / reconcileMachineSetStatus report the target version
+// only once the propagation hold has lifted (the payload for the current spec is published), and
+// never maintain the legacy rollout-hash annotations — the consumer-path conditions derive from the
+// IgnitionPayload instead, and those hashes are computed over a degraded input set on this path.
+//
+//nolint:hypershiftlinter // testfuncstructure: covers both status reporters (reconcileMachineDeploymentStatus and reconcileMachineSetStatus) with one shared consumer-path fixture
+func TestReconcileStatusConsumerPath(t *testing.T) {
+	completeMD := func() *capiv1.MachineDeployment {
+		return &capiv1.MachineDeployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-md",
+				Generation:  1,
+				Annotations: map[string]string{capiv1.RevisionAnnotation: "1"},
+			},
+			Spec: capiv1.MachineDeploymentSpec{Replicas: ptr.To[int32](3)},
+			Status: capiv1.MachineDeploymentStatus{
+				Replicas:           ptr.To[int32](3),
+				UpToDateReplicas:   ptr.To[int32](3),
+				ReadyReplicas:      ptr.To[int32](3),
+				AvailableReplicas:  ptr.To[int32](3),
+				ObservedGeneration: 1,
+			},
+		}
+	}
+	matchingMS := func(md *capiv1.MachineDeployment) *capiv1.MachineSet {
+		return &capiv1.MachineSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-ms",
+				Namespace: "cp-ns",
+				Labels:    map[string]string{capiv1.MachineDeploymentNameLabel: md.Name},
+				Annotations: map[string]string{
+					capiv1.RevisionAnnotation: md.Annotations[capiv1.RevisionAnnotation],
+				},
+			},
+			Status: capiv1.MachineSetStatus{
+				Replicas:          md.Status.Replicas,
+				AvailableReplicas: md.Status.AvailableReplicas,
+			},
+		}
+	}
+	newConsumerCAPI := func(override string) (*CAPI, *hyperv1.NodePool, *capiv1.MachineDeployment) {
+		nodePool := &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-np", Namespace: "test-ns", Annotations: map[string]string{}},
+			Status:     hyperv1.NodePoolStatus{Version: "4.16.0"},
+		}
+		md := completeMD()
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(matchingMS(md)).Build()
+		cg := &ConfigGenerator{
+			Client:                fakeClient,
+			nodePool:              nodePool,
+			controlplaneNamespace: "cp-ns",
+			rolloutConfig: &rolloutConfig{
+				releaseImage: &releaseinfo.ReleaseImage{
+					ImageStream: &imageapi.ImageStream{ObjectMeta: metav1.ObjectMeta{Name: "4.17.0"}},
+				},
+			},
+		}
+		return &CAPI{
+			Token:                         &Token{ConfigGenerator: cg},
+			ignitionPayloadConsumerActive: true,
+			userDataSecretNameOverride:    override,
+		}, nodePool, md
+	}
+	templateCR := &capiaws.AWSMachineTemplate{ObjectMeta: metav1.ObjectMeta{Name: "template-name"}}
+
+	t.Run("holds the version report while the payload for the current spec is pending", func(t *testing.T) {
+		g := NewWithT(t)
+		capi, nodePool, md := newConsumerCAPI("") // no payload published yet
+		capi.reconcileMachineDeploymentStatus(context.Background(), logr.Discard(), md, templateCR)
+		g.Expect(nodePool.Status.Version).To(Equal("4.16.0"),
+			"the workload template still runs the old version; reporting the target would be a lie")
+		g.Expect(nodePool.Status.Replicas).To(Equal(int32(3)), "status bubbling keeps working during the wait")
+		g.Expect(nodePool.Annotations).ToNot(HaveKey(nodePoolAnnotationCurrentRolloutConfig))
+		g.Expect(nodePool.Annotations).ToNot(HaveKey(nodePoolAnnotationCurrentConfigVersion))
+	})
+
+	t.Run("reports the version once the payload is published, without legacy hash annotations", func(t *testing.T) {
+		g := NewWithT(t)
+		capi, nodePool, md := newConsumerCAPI("np-1-2")
+		capi.reconcileMachineDeploymentStatus(context.Background(), logr.Discard(), md, templateCR)
+		g.Expect(nodePool.Status.Version).To(Equal("4.17.0"))
+		g.Expect(nodePool.Annotations).ToNot(HaveKey(nodePoolAnnotationCurrentRolloutConfig))
+		g.Expect(nodePool.Annotations).ToNot(HaveKey(nodePoolAnnotationCurrentConfig))
+		g.Expect(nodePool.Annotations).ToNot(HaveKey(nodePoolAnnotationCurrentConfigVersion))
+		g.Expect(nodePool.Annotations).To(HaveKeyWithValue(nodePoolAnnotationPlatformMachineTemplate, "template-name"),
+			"machine-template tracking is path-agnostic")
+	})
+
+	t.Run("the MachineSet status path reports the version without legacy hash annotations", func(t *testing.T) {
+		g := NewWithT(t)
+		capi, nodePool, _ := newConsumerCAPI("np-1-2")
+		ms := &capiv1.MachineSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-ms", Namespace: "cp-ns"},
+			Spec: capiv1.MachineSetSpec{Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+				Bootstrap:         capiv1.Bootstrap{DataSecretName: ptr.To("np-1-2")},
+				InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: "template-name"},
+				Version:           "4.17.0",
+			}}},
+		}
+		capi.reconcileMachineSetStatus(logr.Discard(), ms, templateCR)
+		g.Expect(nodePool.Status.Version).To(Equal("4.17.0"))
+		g.Expect(nodePool.Annotations).ToNot(HaveKey(nodePoolAnnotationCurrentRolloutConfig))
+		g.Expect(nodePool.Annotations).ToNot(HaveKey(nodePoolAnnotationCurrentConfigVersion))
+		g.Expect(nodePool.Annotations).To(HaveKeyWithValue(nodePoolAnnotationPlatformMachineTemplate, "template-name"))
+	})
 }
 
 func TestReconcileMachineSetStatus(t *testing.T) {
@@ -5422,4 +5661,182 @@ func TestMHCRemediationAllowedChangedPredicate(t *testing.T) {
 			g.Expect(pred.Update(e)).To(Equal(tt.expected))
 		})
 	}
+}
+
+func TestSweepInFlightMachines(t *testing.T) {
+	const ns = "hcp-ns"
+	nodePool := &hyperv1.NodePool{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "np-1"}}
+	nodePoolKey := client.ObjectKeyFromObject(nodePool).String()
+
+	cutoff := time.Now()
+	old := metav1.NewTime(cutoff.Add(-time.Hour))
+	recent := metav1.NewTime(cutoff.Add(time.Hour))
+
+	machine := func(name, npAnnotation string, created metav1.Time, joined bool) *capiv1.Machine {
+		m := &capiv1.Machine{ObjectMeta: metav1.ObjectMeta{
+			Namespace:         ns,
+			Name:              name,
+			CreationTimestamp: created,
+			Annotations:       map[string]string{nodePoolAnnotation: npAnnotation},
+		}}
+		if joined {
+			m.Status.NodeRef = capiv1.MachineNodeReference{Name: "node-" + name}
+		}
+		return m
+	}
+
+	t.Run("sweeps only pre-cutoff unjoined Machines of this pool", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+
+		// Only the not-yet-joined Machine of this pool created before the cutoff is swept.
+		inflightOld := machine("inflight-old", nodePoolKey, old, false)    // deleted
+		inflightNew := machine("inflight-new", nodePoolKey, recent, false) // kept: created after the refresh
+		joinedOld := machine("joined-old", nodePoolKey, old, true)         // kept: already joined
+		otherPool := machine("other-pool", "clusters/np-2", old, false)    // kept: different NodePool
+
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(inflightOld, inflightNew, joinedOld, otherPool).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: c, nodePool: nodePool, controlplaneNamespace: ns}}}
+
+		g.Expect(capi.sweepInFlightMachines(ctx, c, cutoff)).To(Succeed())
+
+		remaining := &capiv1.MachineList{}
+		g.Expect(c.List(ctx, remaining, client.InNamespace(ns))).To(Succeed())
+		names := make([]string, 0, len(remaining.Items))
+		for i := range remaining.Items {
+			names = append(names, remaining.Items[i].Name)
+		}
+		g.Expect(names).To(ConsistOf("inflight-new", "joined-old", "other-pool"))
+	})
+
+	t.Run("skips a Machine that joined mid-sweep", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+
+		// The list snapshot predates the join: the delete conflicts on the resourceVersion
+		// precondition, and the re-read shows the NodeRef, so the joined Machine is left alone.
+		conflict := apierrors.NewConflict(capiv1.GroupVersion.WithResource("machines").GroupResource(), "joiner", errors.New("the object has been modified"))
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+				list.(*capiv1.MachineList).Items = []capiv1.Machine{*machine("joiner", nodePoolKey, old, false)}
+				return nil
+			},
+			Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+				*obj.(*capiv1.Machine) = *machine("joiner", nodePoolKey, old, true)
+				return nil
+			},
+			Delete: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.DeleteOption) error {
+				return conflict
+			},
+		}).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: c, nodePool: nodePool, controlplaneNamespace: ns}}}
+
+		g.Expect(capi.sweepInFlightMachines(ctx, c, cutoff)).To(Succeed())
+	})
+
+	t.Run("lists through the uncached reader so a stale informer cache cannot hide a Machine", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+
+		// The cached client's list lags (the informer has not seen the Machine yet); the uncached
+		// reader returns it. The sweep must act on the authoritative list — its completion clears
+		// the pending marker, so a Machine missing from a cached list would never be swept.
+		hidden := machine("hidden-stale", nodePoolKey, old, false)
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hidden).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+					list.(*capiv1.MachineList).Items = nil
+					return nil
+				},
+			}).Build()
+		reader := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hidden).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: c, nodePool: nodePool, controlplaneNamespace: ns}}}
+
+		g.Expect(capi.sweepInFlightMachines(ctx, reader, cutoff)).To(Succeed())
+
+		remaining := &capiv1.MachineList{}
+		g.Expect(c.List(ctx, remaining, client.InNamespace(ns))).To(Succeed())
+		g.Expect(remaining.Items).To(BeEmpty(), "the Machine only the reader could see is swept")
+	})
+
+	t.Run("requeues a still-unjoined Machine whose delete conflicted", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+
+		// A conflict without a NodeRef (e.g. an unrelated status update) must not delete the
+		// Machine on stale evidence: the sweep errors, the pending-sweep marker survives, and the
+		// retried pass re-evaluates the Machine.
+		conflict := apierrors.NewConflict(capiv1.GroupVersion.WithResource("machines").GroupResource(), "unjoined", errors.New("the object has been modified"))
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+				list.(*capiv1.MachineList).Items = []capiv1.Machine{*machine("unjoined", nodePoolKey, old, false)}
+				return nil
+			},
+			Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+				*obj.(*capiv1.Machine) = *machine("unjoined", nodePoolKey, old, false)
+				return nil
+			},
+			Delete: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.DeleteOption) error {
+				return conflict
+			},
+		}).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: c, nodePool: nodePool, controlplaneNamespace: ns}}}
+
+		err := capi.sweepInFlightMachines(ctx, c, cutoff)
+		g.Expect(err).To(MatchError(ContainSubstring("failed to delete in-flight Machine")))
+	})
+}
+
+func TestCurrentInPlaceConfigVersion(t *testing.T) {
+	const ns = "hcp-ns"
+
+	nodePool := func(upgradeType hyperv1.UpgradeType) *hyperv1.NodePool {
+		return &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "clusters", Name: "np-1"},
+			Spec:       hyperv1.NodePoolSpec{Management: hyperv1.NodePoolManagement{UpgradeType: upgradeType}},
+		}
+	}
+	machineSet := func(stamped string) *capiv1.MachineSet {
+		ms := &capiv1.MachineSet{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "np-1"}}
+		if stamped != "" {
+			ms.Annotations = map[string]string{nodePoolAnnotationTargetConfigVersion: stamped}
+		}
+		return ms
+	}
+
+	t.Run("returns the stamped version for an InPlace pool", func(t *testing.T) {
+		g := NewWithT(t)
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(machineSet("cfg-2")).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: c, nodePool: nodePool(hyperv1.UpgradeTypeInPlace), controlplaneNamespace: ns}}}
+		version, err := capi.currentInPlaceConfigVersion(t.Context())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(version).To(Equal("cfg-2"))
+	})
+
+	t.Run("returns empty when no version is stamped", func(t *testing.T) {
+		g := NewWithT(t)
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(machineSet("")).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: c, nodePool: nodePool(hyperv1.UpgradeTypeInPlace), controlplaneNamespace: ns}}}
+		version, err := capi.currentInPlaceConfigVersion(t.Context())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(version).To(BeEmpty())
+	})
+
+	t.Run("returns empty when the MachineSet does not exist", func(t *testing.T) {
+		g := NewWithT(t)
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: c, nodePool: nodePool(hyperv1.UpgradeTypeInPlace), controlplaneNamespace: ns}}}
+		version, err := capi.currentInPlaceConfigVersion(t.Context())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(version).To(BeEmpty())
+	})
+
+	t.Run("returns empty for a Replace pool", func(t *testing.T) {
+		g := NewWithT(t)
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(machineSet("cfg-2")).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: c, nodePool: nodePool(hyperv1.UpgradeTypeReplace), controlplaneNamespace: ns}}}
+		version, err := capi.currentInPlaceConfigVersion(t.Context())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(version).To(BeEmpty())
+	})
 }

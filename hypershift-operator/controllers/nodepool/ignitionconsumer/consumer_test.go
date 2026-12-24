@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 
@@ -20,9 +21,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/ptr"
 
+	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -173,10 +178,11 @@ func consumerProjection(g *WithT, nodePool *hyperv1.NodePool, hc *hyperv1.Hosted
 	coreConfig, err := renderCoreConfig(hc, in.SSHKey)
 	g.Expect(err).ToNot(HaveOccurred())
 	nto := adoptNTO(nodePool.GetName(), hcp, in.TuningInputHash, in.NTOConfigs)
-	p := buildProjection(nodePool.GetName(), in.UserConfigs, coreConfig, nto.set, in.HAProxyRaw)
+	p := buildProjection(nodePool.GetName(), in.UserConfigs, coreConfig, in.PlatformConfigs, nto.set, in.HAProxyRaw)
 	globalConfigInput, err := globalConfigRolloutInput(hc, hcp, in.ReleaseVersion)
 	g.Expect(err).ToNot(HaveOccurred())
-	spec := ignitionPayloadSpec(nodePool, hc, p.rolloutRefs, p.mgmtRefs, in.OSStream, joinAdditionalRolloutInputs(in.AdditionalRolloutInputs, globalConfigInput))
+	spec := ignitionPayloadSpec(nodePool, hc, p.rolloutRefs, p.mgmtRefs, in.OSStream,
+		joinAdditionalRolloutInputs(in.AdditionalRolloutInputs, globalConfigInput, trustBundleRefInput(hc)))
 	return spec, p, nto
 }
 
@@ -283,9 +289,9 @@ func TestReconcile(t *testing.T) {
 		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2})
 		c := &writeRecorder{Client: seeded}
 
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(Equal("np-1-1"))
+		g.Expect(decision.UserDataSecretName).To(Equal("np-1-1"))
 		g.Expect(c.writes).ToNot(ContainElement("IgnitionPayload"), "a converged pass does not write the CR")
 		g.Expect(c.writes).ToNot(ContainElement("ConfigMap"), "a converged pass does not write ConfigMaps")
 
@@ -315,6 +321,106 @@ func TestReconcile(t *testing.T) {
 		g.Expect(getConsumerCR(ctx, g, c, hcpNS).Generation).To(Equal(int64(2)))
 	})
 
+	t.Run("When the trust-bundle reference swaps between identical-content ConfigMaps, it should roll the pool", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+		// The CR references the fixed HCP-local copy of the bundle, so a source-reference swap changes
+		// neither the CR's spec references nor any projected ConfigMap content. The reference term in
+		// additionalRolloutInputs is the only signal — the same rule the legacy hash encoded by folding
+		// the name in — so even a swap between two ConfigMaps holding identical bytes rolls.
+		trustHC := hc.DeepCopy()
+		trustHC.Spec.AdditionalTrustBundle = &corev1.LocalObjectReference{Name: "ca-a"}
+		nodePool := testNodePool("np-1")
+		in := baseInputs()
+		seeded, store := seedConsumerCR(ctx, g, trustHC, nodePool, in, seedOpts{observedGeneration: 2})
+		c := &writeRecorder{Client: seeded}
+
+		_, err := Reconcile(ctx, c, store, nodePool, trustHC, in)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(c.writes).To(BeEmpty(), "the seeded state is converged")
+
+		trustHC.Spec.AdditionalTrustBundle.Name = "ca-b"
+		decision, err := Reconcile(ctx, c, store, nodePool, trustHC, in)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(decision).To(Equal(AdoptionDecision{}), "a write pass returns the zero decision")
+		cr := getConsumerCR(ctx, g, c, hcpNS)
+		g.Expect(cr.Spec.AdditionalRolloutInputs).To(ContainSubstring("trustBundleRef=ca-b"))
+		g.Expect(c.writes).To(ContainElement("IgnitionPayload"), "the reference swap runs a write pass")
+		// The write pass updates the CR spec twice (pause, then complete), and each spec change
+		// bumps the generation — the fake client models the API server's behavior.
+		g.Expect(cr.Generation).To(Equal(int64(4)), "the spec change bumps the generation")
+	})
+
+	t.Run("When a retried adoption copy refreshes stale content, it should re-anchor the sweep cutoff to the refresh", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+		// A prior pass decided the adoption and persisted the baseline and the sweep marker, but the
+		// userdata copy failed: the adopted Secret still carries (or lacks) the pre-refresh content,
+		// and Machines created meanwhile baked it. The retry's copy changes the content, so the
+		// cutoff must move to the moment of that refresh — Machines created before it are swept.
+		nodePool := testNodePool("np-1")
+		nodePool.Spec.Management.UpgradeType = hyperv1.UpgradeTypeReplace
+		nodePool.Annotations = map[string]string{
+			DeployedGenerationAnnotation: "1",
+			pendingSweepAnnotation:       time.Now().Add(-time.Hour).Format(time.RFC3339Nano),
+		}
+		in := baseInputs()
+		in.ExistingUserDataSecretName = "user-data-np-1-legacy"
+		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2})
+
+		canonical := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "np-1-1", Namespace: hcpNS},
+			Data:       map[string][]byte{"value": []byte("jwt-pointer-ignition")},
+		}
+		g.Expect(seeded.Create(ctx, canonical)).To(Succeed())
+
+		decision, err := Reconcile(ctx, seeded, store, nodePool, hc, in)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(decision.SweepInFlight).To(BeTrue())
+		past, ok := pendingSweepCutoff(nodePool)
+		g.Expect(ok).To(BeTrue())
+		g.Expect(past.After(time.Now().Add(-time.Minute))).To(BeTrue(), "the cutoff must anchor to the copy that just refreshed the content, not the failed pass an hour ago")
+
+		adopted := &corev1.Secret{}
+		g.Expect(seeded.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: "user-data-np-1-legacy"}, adopted)).To(Succeed())
+		g.Expect(adopted.Data).To(Equal(canonical.Data))
+	})
+
+	t.Run("When the adopted Secret already carries the content, it should keep the sweep cutoff stable", func(t *testing.T) {
+		g := NewWithT(t)
+		ctx := context.Background()
+		// The copy succeeded and the sweep failed: retries re-copy idempotently (no content change),
+		// so the cutoff must stay anchored to the original refresh — Machines created after it are
+		// never sweep candidates.
+		nodePool := testNodePool("np-1")
+		nodePool.Spec.Management.UpgradeType = hyperv1.UpgradeTypeReplace
+		cutoff := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+		nodePool.Annotations = map[string]string{
+			DeployedGenerationAnnotation: "1",
+			pendingSweepAnnotation:       cutoff.Format(time.RFC3339Nano),
+		}
+		in := baseInputs()
+		in.ExistingUserDataSecretName = "user-data-np-1-legacy"
+		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2})
+
+		cr := &hyperv1.IgnitionPayload{}
+		g.Expect(seeded.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: "np-1"}, cr)).To(Succeed())
+		canonical := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "np-1-1", Namespace: hcpNS},
+			Data:       map[string][]byte{"value": []byte("jwt-pointer-ignition")},
+		}
+		adopted := canonical.DeepCopy()
+		adopted.Name = "user-data-np-1-legacy"
+		adopted.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(cr, hyperv1.GroupVersion.WithKind("IgnitionPayload"))}
+		g.Expect(seeded.Create(ctx, canonical)).To(Succeed())
+		g.Expect(seeded.Create(ctx, adopted)).To(Succeed())
+
+		decision, err := Reconcile(ctx, seeded, store, nodePool, hc, in)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(decision.SweepInFlight).To(BeTrue())
+		g.Expect(decision.SweepCutoff.Equal(cutoff)).To(BeTrue(), "a converged re-copy must not move the cutoff")
+	})
+
 	t.Run("When a rollout input changes and the gate is open, it should write it under a pause: pause, ConfigMaps, then spec and unpause", func(t *testing.T) {
 		g := NewWithT(t)
 		ctx := context.Background()
@@ -328,9 +434,9 @@ func TestReconcile(t *testing.T) {
 
 		// A release change plus a user-config change in the same pass.
 		in.UserConfigs = userConfigs("u-v2")
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty(), "machines are not re-pointed until the generator processes the new spec")
+		g.Expect(decision.UserDataSecretName).To(BeEmpty(), "machines are not re-pointed until the generator processes the new spec")
 
 		g.Expect(c.writes).ToNot(BeEmpty())
 		g.Expect(c.writes[0]).To(Equal("IgnitionPayload"), "the pause is written before any ConfigMap: %v", c.writes)
@@ -357,9 +463,9 @@ func TestReconcile(t *testing.T) {
 		c := &writeRecorder{Client: seeded}
 
 		in.UserConfigs = userConfigs("u-v2")
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty())
+		g.Expect(decision.UserDataSecretName).To(BeEmpty())
 		g.Expect(c.writes).To(BeEmpty())
 		g.Expect(configMapData(ctx, g, c, hcpNS, userConfigCopyName("np-1", "user-mc"))[configDataKey]).To(Equal("u"))
 		err = c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: "token-np-1-cfg1"}, &corev1.Secret{})
@@ -379,10 +485,10 @@ func TestReconcile(t *testing.T) {
 		returned := []string{}
 		reconcile := func(in Inputs) {
 			t.Helper()
-			name, err := Reconcile(ctx, c, store, nodePool, hc, in)
+			decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 			g.Expect(err).ToNot(HaveOccurred())
-			if name != "" {
-				returned = append(returned, name)
+			if decision.UserDataSecretName != "" {
+				returned = append(returned, decision.UserDataSecretName)
 			}
 		}
 		// commit simulates the generator committing generation gen for the CR's latest spec.
@@ -432,9 +538,9 @@ func TestReconcile(t *testing.T) {
 		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2})
 		c := &writeRecorder{Client: seeded}
 
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(Equal("np-1-1"))
+		g.Expect(decision.UserDataSecretName).To(Equal("np-1-1"))
 		g.Expect(c.writes).To(BeEmpty())
 	})
 
@@ -447,9 +553,9 @@ func TestReconcile(t *testing.T) {
 		c := &writeRecorder{Client: seeded}
 
 		in.UserConfigs = userConfigs("u-fixed")
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty(), "no re-point at a payload not generated for the latest spec")
+		g.Expect(decision.UserDataSecretName).To(BeEmpty(), "no re-point at a payload not generated for the latest spec")
 		g.Expect(configMapData(ctx, g, c, hcpNS, userConfigCopyName("np-1", "user-mc"))[configDataKey]).To(Equal("u-fixed"))
 		g.Expect(getConsumerCR(ctx, g, c, hcpNS).Spec.Reconciliation).To(Equal(hyperv1.IgnitionPayloadReconciliationActive))
 	})
@@ -462,9 +568,9 @@ func TestReconcile(t *testing.T) {
 		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 1, paused: true})
 		c := &writeRecorder{Client: seeded}
 
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty())
+		g.Expect(decision.UserDataSecretName).To(BeEmpty())
 		g.Expect(getConsumerCR(ctx, g, c, hcpNS).Spec.Reconciliation).To(Equal(hyperv1.IgnitionPayloadReconciliationActive))
 		g.Expect(c.writes).To(Equal([]string{"IgnitionPayload", "IgnitionPayload"}), "the ConfigMaps already landed; only the pause fence and the unpause are written")
 	})
@@ -513,9 +619,9 @@ func TestReconcile(t *testing.T) {
 		base := generationTrackingClient{fake.NewClientBuilder().WithScheme(api.Scheme).WithStatusSubresource(&hyperv1.IgnitionPayload{}).WithObjects(mirroredHCP(hc)).Build()}
 		c := &writeRecorder{Client: base}
 
-		userDataName, err := Reconcile(ctx, c, payloadstore.NewMemStore(), nodePool, hc, baseInputs())
+		decision, err := Reconcile(ctx, c, payloadstore.NewMemStore(), nodePool, hc, baseInputs())
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty(), "no userData Secret until the generator publishes status.current")
+		g.Expect(decision.UserDataSecretName).To(BeEmpty(), "no userData Secret until the generator publishes status.current")
 		// Create (paused), the management ConfigMaps, the write pass's pause fence (a no-op here), the
 		// rollout ConfigMaps, then the unpause.
 		g.Expect(c.writes[0]).To(Equal("IgnitionPayload"))
@@ -768,9 +874,9 @@ func TestReconcile(t *testing.T) {
 		g.Expect(writeConfigMaps(ctx, seeded, hcpNS, cr, leftover.writes, true)).To(Succeed())
 
 		// A steady-state pass hands back the ready payload and leaves cleanup to a write pass.
-		userDataName, err := Reconcile(ctx, seeded, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, seeded, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(Equal("np-1-1"))
+		g.Expect(decision.UserDataSecretName).To(Equal("np-1-1"))
 		g.Expect(seeded.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: leftover.refs[0].Name}, &corev1.ConfigMap{})).To(Succeed())
 
 		in.UserConfigs = userConfigs("u-v2")
@@ -861,6 +967,21 @@ func TestRemoveConsumerFinalizer(t *testing.T) {
 		g.Expect(RemoveConsumerFinalizer(ctx, c, hcpNS, "missing")).To(Succeed())
 	})
 
+	t.Run("a missing kind is a no-op", func(t *testing.T) {
+		g := NewWithT(t)
+		// The IgnitionPayload CRD ships gated by the TechPreviewNoUpgrade feature set, so a
+		// Default installation never has the kind: the REST mapping fails with a no-match error
+		// that IsNotFound does not match, and surfacing it would wedge NodePool deletion.
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "hypershift.openshift.io", Kind: "IgnitionPayload"}, SearchedVersions: []string{"v1beta1"}}
+				},
+			}).Build()
+
+		g.Expect(RemoveConsumerFinalizer(ctx, c, hcpNS, "np-1")).To(Succeed())
+	})
+
 	// A finalizer another controller adds between the consumer's read and its patch must survive: the
 	// patch conflicts instead of overwriting the list.
 	t.Run("keeps a finalizer added concurrently", func(t *testing.T) {
@@ -900,5 +1021,131 @@ func TestRemoveConsumerFinalizer(t *testing.T) {
 		g.Expect(RemoveConsumerFinalizer(ctx, c, hcpNS, "np-1")).To(Succeed())
 		g.Expect(c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: "np-1"}, fetched)).To(Succeed())
 		g.Expect(fetched.Finalizers).To(Equal([]string{generatorFinalizer}))
+	})
+}
+
+func TestPreviousGenerationDrained(t *testing.T) {
+	ctx := context.Background()
+	const ns, np, current = "hcp", "np-1", "np-1-2"
+
+	// md builds a Replace MachineDeployment pointed at dataSecret with the given rollout counts.
+	// upToDateReplicas is always 0: CAPI >= 1.14 leaves the counter there for HyperShift pools (it
+	// compares the kubelet version against the OCP release version), and the drain check must not
+	// consult it. See https://github.com/kubernetes-sigs/cluster-api/issues/14086.
+	md := func(dataSecret string, gen, observed int64, replicas, available int32) *capiv1.MachineDeployment {
+		return &capiv1.MachineDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: np, Namespace: ns, Generation: gen},
+			Spec: capiv1.MachineDeploymentSpec{
+				Replicas: ptr.To[int32](2),
+				Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+					Bootstrap: capiv1.Bootstrap{DataSecretName: ptr.To(dataSecret)},
+				}},
+			},
+			Status: capiv1.MachineDeploymentStatus{
+				ObservedGeneration: observed,
+				Replicas:           ptr.To(replicas),
+				UpToDateReplicas:   ptr.To[int32](0),
+				AvailableReplicas:  ptr.To(available),
+			},
+		}
+	}
+	// ms builds a MachineSet of the NodePool's MachineDeployment running replicas Machines on
+	// dataSecret's userdata.
+	ms := func(name, dataSecret string, replicas, available int32) *capiv1.MachineSet {
+		return &capiv1.MachineSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: ns,
+				Labels:    map[string]string{capiv1.MachineDeploymentNameLabel: np},
+			},
+			Spec: capiv1.MachineSetSpec{
+				Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+					Bootstrap: capiv1.Bootstrap{DataSecretName: ptr.To(dataSecret)},
+				}},
+			},
+			Status: capiv1.MachineSetStatus{
+				Replicas:          ptr.To(replicas),
+				AvailableReplicas: ptr.To(available),
+			},
+		}
+	}
+	check := func(objs []client.Object, upgradeType hyperv1.UpgradeType) (bool, error) {
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objs...).Build()
+		return previousGenerationDrained(ctx, c, ns, np, upgradeType, current)
+	}
+
+	t.Run("Replace fully rolled out onto current, it should be drained", func(t *testing.T) {
+		g := NewWithT(t)
+		drained, err := check([]client.Object{
+			md(current, 1, 1, 2, 2),
+			ms("np-current", current, 2, 2),
+			ms("np-previous", "np-1-1", 0, 0),
+		}, hyperv1.UpgradeTypeReplace)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(drained).To(BeTrue())
+	})
+	t.Run("Replace drained with an empty historical set on the current userdata (infrastructure roll), it should be drained", func(t *testing.T) {
+		g := NewWithT(t)
+		drained, err := check([]client.Object{
+			md(current, 1, 1, 2, 2),
+			ms("np-current", current, 2, 2),
+			ms("np-current-old", current, 0, 0),
+			ms("np-previous", "np-1-1", 0, 0),
+		}, hyperv1.UpgradeTypeReplace)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(drained).To(BeTrue())
+	})
+	t.Run("Replace old MachineSet still running Machines, it should not be drained", func(t *testing.T) {
+		g := NewWithT(t)
+		drained, err := check([]client.Object{
+			md(current, 1, 1, 2, 2),
+			ms("np-current", current, 2, 2),
+			ms("np-previous", "np-1-1", 1, 1),
+		}, hyperv1.UpgradeTypeReplace)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(drained).To(BeFalse())
+	})
+	t.Run("Replace current MachineSet not fully rolled out, it should not be drained", func(t *testing.T) {
+		g := NewWithT(t)
+		drained, err := check([]client.Object{
+			md(current, 1, 1, 2, 2),
+			ms("np-current", current, 2, 1),
+			ms("np-previous", "np-1-1", 0, 0),
+		}, hyperv1.UpgradeTypeReplace)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(drained).To(BeFalse())
+	})
+	t.Run("Replace status lagging spec generation, it should not be drained", func(t *testing.T) {
+		g := NewWithT(t)
+		drained, err := check([]client.Object{
+			md(current, 2, 1, 2, 2),
+			ms("np-current", current, 2, 2),
+		}, hyperv1.UpgradeTypeReplace)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(drained).To(BeFalse())
+	})
+	t.Run("Replace MD still on previous userdata, it should not be drained", func(t *testing.T) {
+		g := NewWithT(t)
+		drained, err := check([]client.Object{
+			md("np-1-1", 1, 1, 2, 2),
+			ms("np-previous", "np-1-1", 2, 2),
+		}, hyperv1.UpgradeTypeReplace)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(drained).To(BeFalse())
+	})
+	t.Run("Replace MD absent, it should not be drained", func(t *testing.T) {
+		g := NewWithT(t)
+		drained, err := check(nil, hyperv1.UpgradeTypeReplace)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(drained).To(BeFalse())
+	})
+	t.Run("InPlace is out of scope, it should not be drained", func(t *testing.T) {
+		g := NewWithT(t)
+		drained, err := check([]client.Object{
+			md(current, 1, 1, 2, 2),
+			ms("np-current", current, 2, 2),
+		}, hyperv1.UpgradeTypeInPlace)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(drained).To(BeFalse())
 	})
 }

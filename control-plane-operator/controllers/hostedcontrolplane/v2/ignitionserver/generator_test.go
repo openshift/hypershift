@@ -16,6 +16,7 @@ import (
 
 	routev1 "github.com/openshift/api/route/v1"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -202,45 +203,92 @@ func TestAdaptGeneratorDeployment(t *testing.T) {
 	})
 
 	t.Run("configures the endpoint with the allocated nodeport", func(t *testing.T) {
-		g := NewWithT(t)
-		hcp := &hyperv1.HostedControlPlane{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-namespace"},
-			Spec: hyperv1.HostedControlPlaneSpec{
-				Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
-				Services: []hyperv1.ServicePublishingStrategyMapping{
-					{
-						Service: hyperv1.Ignition,
-						ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
-							Type:     hyperv1.NodePort,
-							NodePort: &hyperv1.NodePortPublishingStrategy{Address: "10.0.0.5"},
+		nodePortHCP := func() *hyperv1.HostedControlPlane {
+			return &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test-namespace"},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+					Services: []hyperv1.ServicePublishingStrategyMapping{
+						{
+							Service: hyperv1.Ignition,
+							ServicePublishingStrategy: hyperv1.ServicePublishingStrategy{
+								Type:     hyperv1.NodePort,
+								NodePort: &hyperv1.NodePortPublishingStrategy{Address: "10.0.0.5"},
+							},
 						},
 					},
 				},
-			},
-		}
-		ignitionService := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Namespace: hcp.Namespace, Name: ComponentName},
-			Spec: corev1.ServiceSpec{
-				Type:  corev1.ServiceTypeNodePort,
-				Ports: []corev1.ServicePort{{Name: "https", Port: 443, NodePort: 31234}},
-			},
-		}
-		client := crfake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(ignitionService).Build()
-
-		deployment, err := assets.LoadDeploymentManifest(GeneratorComponentName)
-		g.Expect(err).ToNot(HaveOccurred())
-
-		err = newGenerator(t).adaptGeneratorDeployment(component.WorkloadContext{Context: t.Context(), Client: client, HCP: hcp}, deployment)
-		g.Expect(err).ToNot(HaveOccurred())
-
-		var container *corev1.Container
-		for i := range deployment.Spec.Template.Spec.Containers {
-			if deployment.Spec.Template.Spec.Containers[i].Name == GeneratorComponentName {
-				container = &deployment.Spec.Template.Spec.Containers[i]
 			}
 		}
-		g.Expect(container).ToNot(BeNil())
-		g.Expect(container.Args).To(ContainElements("--ignition-server-endpoint", "10.0.0.5:31234"))
+		service := func(name string, serviceType corev1.ServiceType, nodePort int32) *corev1.Service {
+			return &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "test-namespace", Name: name},
+				Spec: corev1.ServiceSpec{
+					Type:  serviceType,
+					Ports: []corev1.ServicePort{{Name: "https", Port: 443, NodePort: nodePort}},
+				},
+			}
+		}
+		adapt := func(t *testing.T, objs ...client.Object) (*appsv1.Deployment, error) {
+			g := NewWithT(t)
+			deployment, err := assets.LoadDeploymentManifest(GeneratorComponentName)
+			g.Expect(err).ToNot(HaveOccurred())
+			client := crfake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objs...).Build()
+			return deployment, newGenerator(t).adaptGeneratorDeployment(
+				component.WorkloadContext{Context: t.Context(), Client: client, HCP: nodePortHCP()}, deployment)
+		}
+		containerArg := func(t *testing.T, deployment *appsv1.Deployment) string {
+			g := NewWithT(t)
+			var container *corev1.Container
+			for i := range deployment.Spec.Template.Spec.Containers {
+				if deployment.Spec.Template.Spec.Containers[i].Name == GeneratorComponentName {
+					container = &deployment.Spec.Template.Spec.Containers[i]
+				}
+			}
+			g.Expect(container).ToNot(BeNil())
+			for i, arg := range container.Args {
+				if arg == "--ignition-server-endpoint" && i+1 < len(container.Args) {
+					return container.Args[i+1]
+				}
+			}
+			g.Fail("no --ignition-server-endpoint arg")
+			return ""
+		}
+
+		t.Run("reads the nodeport from the proxy service", func(t *testing.T) {
+			g := NewWithT(t)
+			// The realistic non-IBM shape: ignition-server stays ClusterIP and the NodePort is
+			// allocated on ignition-server-proxy.
+			deployment, err := adapt(t,
+				service("ignition-server-proxy", corev1.ServiceTypeNodePort, 31443),
+				service(ComponentName, corev1.ServiceTypeClusterIP, 0))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(containerArg(t, deployment)).To(Equal("10.0.0.5:31443"))
+		})
+
+		t.Run("falls back to the direct service on IBM Cloud", func(t *testing.T) {
+			g := NewWithT(t)
+			// On IBM Cloud the proxy component is skipped and the direct Service carries the NodePort.
+			deployment, err := adapt(t, service(ComponentName, corev1.ServiceTypeNodePort, 31234))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(containerArg(t, deployment)).To(Equal("10.0.0.5:31234"))
+		})
+
+		t.Run("prefers the proxy nodeport when both carry one", func(t *testing.T) {
+			g := NewWithT(t)
+			deployment, err := adapt(t,
+				service("ignition-server-proxy", corev1.ServiceTypeNodePort, 31443),
+				service(ComponentName, corev1.ServiceTypeNodePort, 31234))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(containerArg(t, deployment)).To(Equal("10.0.0.5:31443"))
+		})
+
+		t.Run("requeues while no nodeport is allocated", func(t *testing.T) {
+			g := NewWithT(t)
+			_, err := adapt(t, service(ComponentName, corev1.ServiceTypeClusterIP, 0))
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(err.Error()).To(ContainSubstring("ignition server address not yet available"))
+		})
 	})
 }
 

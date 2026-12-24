@@ -51,6 +51,27 @@ func globalConfigRolloutInput(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedCont
 	return "globalConfig=" + hex.EncodeToString(sum[:]), nil
 }
 
+// trustBundleRefInput returns the additionalRolloutInputs term for the HostedCluster's
+// additional-trust-bundle REFERENCE: "trustBundleRef=" followed by the referenced ConfigMap's name.
+// The legacy rollout hashes fold that name in (config.go), which is what makes the documented rule
+// work — swapping spec.additionalTrustBundle to a different ConfigMap rolls the pool (even when the
+// content is identical, since a content hash cannot see a reference swap), while editing the
+// referenced ConfigMap's bytes in place does not. The CR references the fixed HCP-local copy of the
+// bundle, so the original name reaches the rollout hash only through this term; without it a
+// reference swap would change neither the CR spec nor the rollout inputs and existing nodes would
+// never roll.
+//
+// The pull-secret reference is deliberately NOT folded in: a spec.pullSecret swap does not roll
+// under the payload system. Credential content still refreshes the payload identity (new and
+// replacement nodes get current credentials), and the Global Pull Secret DaemonSet refreshes
+// credentials on existing nodes in place, so no roll is needed.
+func trustBundleRefInput(hc *hyperv1.HostedCluster) string {
+	if hc.Spec.AdditionalTrustBundle == nil {
+		return ""
+	}
+	return "trustBundleRef=" + hc.Spec.AdditionalTrustBundle.Name
+}
+
 // rolloutGlobalConfigData returns the canonical, user-set subset of a cluster configuration that
 // rolls nodes when it changes: proxy + image + (release >= 4.23.0) the APIServer TLS security
 // profile, WITHOUT the computed Status defaults.

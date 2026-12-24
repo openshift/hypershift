@@ -13,6 +13,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	haproxy "github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/apiserver-haproxy"
+	"github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/ignitionconsumer"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/instancetype"
 	azureinstancetype "github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/instancetype/azure"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/nodepool/kubevirt"
@@ -110,6 +111,11 @@ const (
 	controlPlaneOperatorManagesDecompressAndDecodeConfig = "io.openshift.hypershift.control-plane-operator-manages.decompress-decode-config"
 
 	controlPlaneOperatorCreatesDefaultAWSSecurityGroup = "io.openshift.hypershift.control-plane-operator-creates-aws-sg"
+	// controlPlaneOperatorSupportsIgnitionPayloadSystemLabel marks a CPO image whose control plane stands
+	// its ignition components down so the HO owns the re-architected (split) ignition system. The consumer
+	// only takes the new path for a HostedCluster whose CPO advertises this, so enabling the gate on a
+	// fleet with older control planes keeps those NodePools on the legacy ignition path.
+	controlPlaneOperatorSupportsIgnitionPayloadSystemLabel = "io.openshift.hypershift.control-plane-operator-supports-ignition-payload-system"
 
 	labelManagedPrefix = "managed.hypershift.openshift.io"
 )
@@ -137,6 +143,7 @@ type NotReadyError struct {
 type CPOCapabilities struct {
 	DecompressAndDecodeConfig     bool
 	CreateDefaultAWSSecurityGroup bool
+	SupportsIgnitionPayloadSystem bool
 }
 
 // when using the conditions.SetSummary, with the WithStepCounter or WithStepCounterIf(true) options,
@@ -175,6 +182,17 @@ func (r *NodePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			RateLimiter:             workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](1*time.Second, 1*time.Minute),
 			MaxConcurrentReconciles: 10,
 		})
+	// On the IgnitionPayloadSystem path, re-reconcile a NodePool when its IgnitionPayload CR changes
+	// (e.g. the generator advanced status.current), so the consumer re-points CAPI promptly.
+	// Registered only under the gate: the IgnitionPayload CRD ships gated by the same feature set
+	// (release.openshift.io/feature-set: TechPreviewNoUpgrade), so on an install where the gate is
+	// disabled the kind does not exist and controller-runtime's source would wait on its informer
+	// forever — the controller would silently reconcile nothing. A gate-enabled install renders and
+	// applies the CRD before the operator starts.
+	if featuregate.Gate().Enabled(featuregate.IgnitionPayloadSystem) {
+		bldr.Watches(&hyperv1.IgnitionPayload{}, handler.EnqueueRequestsFromMapFunc(ignitionconsumer.EnqueueNodePool),
+			builder.WithPredicates(reconcilerpolicy.PredicatesForHostedClusterAnnotationScoping(mgr.GetClient())))
+	}
 	for _, managedResource := range r.managedResources() {
 		bldr.Watches(managedResource, handler.EnqueueRequestsFromMapFunc(enqueueParentNodePool), builder.WithPredicates(reconcilerpolicy.PredicatesForHostedClusterAnnotationScoping(mgr.GetClient())))
 	}
@@ -520,21 +538,38 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 
 	// 2. - Reconcile towards expected state of the world.
 
-	// Look up the CAPI workload's current bootstrap hash before token
-	// reconciliation so effectiveSecrets() can maintain the in-progress
-	// rollout target when management-side drift changes the calculated hash.
-	if err := r.resolveDeployedBootstrapHash(ctx, token, nodePool, hcluster); err != nil {
-		return ctrl.Result{}, err
-	}
+	// On the IgnitionPayloadSystem (gate-ON) path the IgnitionPayload consumer — not the legacy
+	// Token — owns userdata generation and CAPI naming for this NodePool. The gate-OFF path below is
+	// unchanged.
+	useIgnitionPayloadConsumer := ignitionPayloadConsumerEnabled(hcluster, cpoCapabilities.SupportsIgnitionPayloadSystem)
+	if useIgnitionPayloadConsumer {
+		if err := r.reconcileIgnitionPayloadConsumerForNodePool(ctx, capi, nodePool, hcluster,
+			configGenerator, releaseImage, resolvedRHELStream, haproxyRawConfig, controlPlaneNamespace, sharedIngressEndpoint); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else {
+		// Look up the CAPI workload's current bootstrap hash before token
+		// reconciliation so effectiveSecrets() can maintain the in-progress
+		// rollout target when management-side drift changes the calculated hash.
+		if err := r.resolveDeployedBootstrapHash(ctx, token, nodePool, hcluster); err != nil {
+			return ctrl.Result{}, err
+		}
 
-	if err := token.Reconcile(ctx); err != nil {
-		return ctrl.Result{}, err
-	}
+		if err := token.Reconcile(ctx); err != nil {
+			return ctrl.Result{}, err
+		}
 
-	seedRolloutAnnotation(token)
+		seedRolloutAnnotation(token)
+	}
 
 	// non automated infrastructure should not have any machine level cluster-api components
 	if !isAutomatedMachineManagement(nodePool) {
+		if useIgnitionPayloadConsumer {
+			// The IgnitionPayload CR and its projected configs are authored above so the serving tier
+			// can serve this pool; there are no Machines to manage or re-point.
+			nodePool.Status.Version = releaseImage.Version()
+			return ctrl.Result{}, nil
+		}
 		targetConfigHash := token.HashWithoutVersion()
 		targetPayloadConfigHash := token.Hash()
 		targetRolloutConfigHash := token.RolloutHashWithoutVersion()
@@ -550,6 +585,20 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		nodePool.Annotations[nodePoolAnnotationCurrentConfigVersion] = targetPayloadConfigHash
 		nodePool.Annotations[nodePoolAnnotationCurrentRolloutConfig] = targetRolloutConfigHash
 		return ctrl.Result{RequeueAfter: stallRequeueAfter}, nil
+	}
+
+	// Gate-ON: the IgnitionPayload generator publishes this pool's userdata asynchronously, so the
+	// consumer leaves userDataSecretNameOverride empty until status.current is set. A pool with no
+	// existing workload must wait for that first publish — reconciling CAPI now would create a
+	// MachineDeployment/MachineSet with an empty bootstrap, which the CAPI webhook rejects
+	// ("spec.template.spec.bootstrap: Required value"); born on the published userdata instead. A pool
+	// with an existing workload does NOT wait: its replicas, autoscaler bounds, MachineHealthChecks,
+	// and status keep reconciling while the payload is pending, and only spec propagation is held
+	// back (CAPI.consumerHoldsSpecPropagation), so a version bump never reaches the workload template
+	// before its payload exists. (The legacy Token path is synchronous, so it cannot hit this.)
+	if useIgnitionPayloadConsumer && capi.userDataSecretNameOverride == "" && !capi.hasExistingWorkload {
+		log.Info("Waiting for the IgnitionPayload to publish userdata before reconciling Machines", "nodePool", nodePool.Name)
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
 	if err := capi.Reconcile(ctx); err != nil {
@@ -777,6 +826,25 @@ func (r *NodePoolReconciler) delete(ctx context.Context, nodePool *hyperv1.NodeP
 	// Delete all secrets related to the NodePool
 	if err = r.deleteNodePoolSecrets(ctx, nodePool); err != nil {
 		return fmt.Errorf("failed to delete NodePool secrets: %w", err)
+	}
+
+	// Tear down this NodePool's IgnitionPayload CR (if any): delete it, then remove the consumer
+	// finalizer so it can be reclaimed once the generator's store-cleanup finalizer also clears. A
+	// no-op on clusters that never created one (gate-OFF, or the CR cannot live cross-namespace with the
+	// NodePool so there is no owner-reference GC). Runs unconditionally so a CR left from a prior
+	// gate-ON period is still cleaned up.
+	ignitionPayloadCR := &hyperv1.IgnitionPayload{
+		ObjectMeta: metav1.ObjectMeta{Namespace: controlPlaneNamespace, Name: nodePool.GetName()},
+	}
+	if err = r.Delete(ctx, ignitionPayloadCR); err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+		// A no-match error means the IgnitionPayload kind is not installed (the CRD ships gated by
+		// the TechPreviewNoUpgrade feature set), which a Default installation never has — the same
+		// tolerance the hostedcluster controller applies. Without it the delete would fail on every
+		// reconcile and the NodePool would never leave deletion.
+		return fmt.Errorf("failed to delete IgnitionPayload: %w", err)
+	}
+	if err = ignitionconsumer.RemoveConsumerFinalizer(ctx, r.Client, controlPlaneNamespace, nodePool.GetName()); err != nil {
+		return fmt.Errorf("failed to finalize IgnitionPayload consumer: %w", err)
 	}
 
 	err = r.deleteKubeVirtCache(ctx, nodePool, controlPlaneNamespace)
@@ -1422,6 +1490,7 @@ func (r *NodePoolReconciler) detectCPOCapabilities(ctx context.Context, hostedCl
 	result := &CPOCapabilities{}
 	_, result.DecompressAndDecodeConfig = imageLabels[controlPlaneOperatorManagesDecompressAndDecodeConfig]
 	_, result.CreateDefaultAWSSecurityGroup = imageLabels[controlPlaneOperatorCreatesDefaultAWSSecurityGroup]
+	_, result.SupportsIgnitionPayloadSystem = imageLabels[controlPlaneOperatorSupportsIgnitionPayloadSystemLabel]
 
 	return result, nil
 }

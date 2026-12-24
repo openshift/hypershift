@@ -127,9 +127,9 @@ func resolveIgnitionServerHost(cpContext component.WorkloadContext) (string, err
 
 // resolveIgnitionServerEndpoint returns the host[:port] the generator embeds in authored userData: a
 // Route is served on 443, so its host needs no port; a NodePort strategy appends the allocated node
-// port read from the live ignition-server Service, so dynamically assigned ports work — matching the
-// legacy IgnitionEndpoint derivation. It returns ("", nil) while the Service does not exist yet or
-// its port has not been allocated, so the generator requeues as it does for an unadmitted Route.
+// port read from the live Services, so dynamically assigned ports work — matching the legacy
+// IgnitionEndpoint derivation. It returns ("", nil) while neither Service exists yet or no port has
+// been allocated, so the generator requeues as it does for an unadmitted Route.
 func resolveIgnitionServerEndpoint(cpContext component.WorkloadContext) (string, error) {
 	host, err := resolveIgnitionServerHost(cpContext)
 	if err != nil || host == "" {
@@ -139,17 +139,35 @@ func resolveIgnitionServerEndpoint(cpContext component.WorkloadContext) (string,
 	if strategy.Type != hyperv1.NodePort {
 		return host, nil
 	}
-	ignitionService := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: cpContext.HCP.Namespace, Name: ComponentName},
+	nodePort, err := resolveIgnitionNodePort(cpContext)
+	if err != nil || nodePort == 0 {
+		return "", err
 	}
-	if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(ignitionService), ignitionService); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
+	return net.JoinHostPort(host, strconv.Itoa(int(nodePort))), nil
+}
+
+// resolveIgnitionNodePort reads the allocated node port from the live Services: the proxy's first —
+// on every platform but IBM Cloud the ignition-server Service stays ClusterIP (adaptService only
+// switches it on IBM) and the NodePort is allocated on ignition-server-proxy — then the direct
+// ignition-server Service, which carries the NodePort on IBM Cloud, where the proxy component is
+// skipped. This mirrors the HostedCluster status derivation, which resolves the same way. It returns
+// (0, nil) while neither Service exists yet or no port is allocated, so the generator requeues
+// instead of embedding an empty port.
+func resolveIgnitionNodePort(cpContext component.WorkloadContext) (int32, error) {
+	services := []*corev1.Service{
+		ignitionserver.ProxyService(cpContext.HCP.Namespace),
+		ignitionserver.Service(cpContext.HCP.Namespace),
+	}
+	for _, svc := range services {
+		if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(svc), svc); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return 0, fmt.Errorf("failed to get ignition service %s: %w", svc.Name, err)
 		}
-		return "", fmt.Errorf("failed to get ignition service: %w", err)
+		if len(svc.Spec.Ports) > 0 && svc.Spec.Ports[0].NodePort != 0 {
+			return svc.Spec.Ports[0].NodePort, nil
+		}
 	}
-	if len(ignitionService.Spec.Ports) == 0 || ignitionService.Spec.Ports[0].NodePort == 0 {
-		return "", nil
-	}
-	return net.JoinHostPort(host, strconv.Itoa(int(ignitionService.Spec.Ports[0].NodePort))), nil
+	return 0, nil
 }

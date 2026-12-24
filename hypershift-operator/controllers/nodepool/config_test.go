@@ -14,6 +14,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/api/util/ipnet"
 	cpomanifests "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
+	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	api "github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/releaseinfo"
 	supportutil "github.com/openshift/hypershift/support/util"
@@ -2297,6 +2298,71 @@ func TestGetCoreConfigs(t *testing.T) {
 			g.Expect(configs).To(HaveLen(tc.expectedConfigMapCount))
 		})
 	}
+
+	t.Run("When the ignition consumer owns the config, it should not require the core configs", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// Serial (no t.Parallel): mutates the global management feature gate, restored on return.
+		defer featuregate.ConfigureFeatureSet(string(configv1.Default))
+		g.Expect(featuregate.Gate().SetFromMap(map[string]bool{string(featuregate.IgnitionPayloadSystem): true})).To(Succeed())
+
+		// The CPO stood its core ignition ConfigMaps down (reconcileCoreIgnitionConfig) and the
+		// HO latched the take-over: their absence is by design, not a missing-prerequisite error.
+		hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{hyperv1.IgnitionPayloadSystemActiveAnnotation: "true"}}}
+		cg := &ConfigGenerator{
+			Client:                fake.NewClientBuilder().Build(),
+			hostedCluster:         hc,
+			controlplaneNamespace: namespace,
+			rolloutConfig:         &rolloutConfig{},
+		}
+
+		configs, err := cg.getCoreConfigs(t.Context())
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(configs).To(BeEmpty())
+	})
+
+	t.Run("When ignition is disabled on a latched HostedCluster, it should keep requiring the core configs", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// Serial (no t.Parallel): mutates the global management feature gate, restored on return.
+		defer featuregate.ConfigureFeatureSet(string(configv1.Default))
+		g.Expect(featuregate.Gate().SetFromMap(map[string]bool{string(featuregate.IgnitionPayloadSystem): true})).To(Succeed())
+
+		// A latched HostedCluster with ignition disabled takes the legacy Token path, which renders
+		// from the core ConfigMaps the CPO no longer creates: the skip must not silently drop them.
+		hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			hyperv1.IgnitionPayloadSystemActiveAnnotation: "true",
+			hyperv1.DisableIgnitionServerAnnotation:       "true",
+		}}}
+		cg := &ConfigGenerator{
+			Client:                fake.NewClientBuilder().Build(),
+			hostedCluster:         hc,
+			controlplaneNamespace: namespace,
+			rolloutConfig:         &rolloutConfig{},
+		}
+
+		_, err := cg.getCoreConfigs(t.Context())
+		var missing *MissingCoreConfigError
+		g.Expect(errors.As(err, &missing)).To(BeTrue())
+	})
+
+	t.Run("When the gate is off, it should keep requiring the core configs", func(t *testing.T) {
+		g := NewWithT(t)
+
+		// A latched HostedCluster alone is not enough: with the gate off, the legacy path (and
+		// its full validation) stays in effect.
+		hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{hyperv1.IgnitionPayloadSystemActiveAnnotation: "true"}}}
+		cg := &ConfigGenerator{
+			Client:                fake.NewClientBuilder().Build(),
+			hostedCluster:         hc,
+			controlplaneNamespace: namespace,
+			rolloutConfig:         &rolloutConfig{},
+		}
+
+		_, err := cg.getCoreConfigs(t.Context())
+		var missing *MissingCoreConfigError
+		g.Expect(errors.As(err, &missing)).To(BeTrue())
+	})
 }
 
 func TestGetUserConfigs(t *testing.T) {

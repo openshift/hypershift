@@ -39,7 +39,11 @@ var (
 
 // testProjection builds the projection for np-1 with the live NTO output tracked.
 func testProjection(userConfigs []corev1.ConfigMap) configMapProjection {
-	return buildProjection("np-1", userConfigs, "core-data", liveNTOCopies("np-1", testNTOConfigs), "haproxy-raw")
+	return testProjectionWithPlatform(userConfigs, nil)
+}
+
+func testProjectionWithPlatform(userConfigs, platformConfigs []corev1.ConfigMap) configMapProjection {
+	return buildProjection("np-1", userConfigs, "core-data", platformConfigs, liveNTOCopies("np-1", testNTOConfigs), "haproxy-raw")
 }
 
 // TestBuildProjection pins the classification and that it is pure (no cluster writes): every rollout
@@ -60,6 +64,21 @@ func TestBuildProjection(t *testing.T) {
 	}))
 	g.Expect(p.ntoWrites).To(Equal(map[string]map[string]string{ntoCopy: {configDataKey: "nto-data"}}))
 	g.Expect(p.mgmtWrites).To(Equal(map[string]map[string]string{haproxyConfigMapName("np-1"): {configDataKey: "haproxy-raw"}}))
+
+	t.Run("When the pool has platform configs, they project as a rollout ConfigMap", func(t *testing.T) {
+		g := NewWithT(t)
+		platform := []corev1.ConfigMap{{Data: map[string]string{configDataKey: "platform-mc"}}}
+		p := testProjectionWithPlatform(testUserConfigs, platform)
+		platformCM := platformConfigMapName("np-1")
+		g.Expect(refNames(p.rolloutRefs)).To(ContainElement(platformCM))
+		g.Expect(p.rolloutWrites[platformCM]).To(Equal(map[string]string{configDataKey: "platform-mc"}))
+	})
+
+	t.Run("When the pool has no platform configs, no platform ConfigMap is projected", func(t *testing.T) {
+		g := NewWithT(t)
+		p := testProjection(testUserConfigs)
+		g.Expect(refNames(p.rolloutRefs)).ToNot(ContainElement(platformConfigMapName("np-1")))
+	})
 }
 
 // TestUserConfigCopyName pins that copied user ConfigMaps live in their own naming domain, so a user
