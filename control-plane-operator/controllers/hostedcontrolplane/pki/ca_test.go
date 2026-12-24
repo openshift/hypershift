@@ -1,6 +1,7 @@
 package pki
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,6 +9,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,8 +18,11 @@ import (
 	"github.com/openshift/hypershift/support/certs"
 	"github.com/openshift/hypershift/support/config"
 
+	"github.com/openshift/library-go/pkg/crypto"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 func generateSelfSignedCA(cn string, notBefore, notAfter time.Time) ([]byte, error) {
@@ -121,6 +127,84 @@ func buildChain(parts ...[]byte) []byte {
 		chain = append(chain, p...)
 	}
 	return chain
+}
+
+// withoutTrailingNewline returns a copy of PEM data without its final newline.
+func withoutTrailingNewline(data []byte) []byte {
+	return bytes.TrimRight(append([]byte{}, data...), "\n")
+}
+
+// libraryGoServerChain returns a serving certificate chain (leaf followed by
+// its CA) and the CA alone, both generated and PEM encoded by library-go.
+func libraryGoServerChain(t *testing.T, caName, hostname string) (chainPEM, caPEM []byte) {
+	t.Helper()
+	caConfig, err := crypto.MakeSelfSignedCAConfigForDuration(caName, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("failed to generate library-go CA: %v", err)
+	}
+	ca := &crypto.CA{Config: caConfig, SerialGenerator: &crypto.RandomSerialGenerator{}}
+	serving, err := ca.MakeServerCert(sets.New(hostname), 24*time.Hour)
+	if err != nil {
+		t.Fatalf("failed to generate library-go serving certificate: %v", err)
+	}
+	if chainPEM, _, err = serving.GetPEMBytes(); err != nil {
+		t.Fatalf("failed to encode library-go serving chain: %v", err)
+	}
+	if caPEM, _, err = caConfig.GetPEMBytes(); err != nil {
+		t.Fatalf("failed to encode library-go CA: %v", err)
+	}
+	return chainPEM, caPEM
+}
+
+// requireCleanPEMBundle fails the test unless bundle consists solely of want
+// newline-terminated CERTIFICATE blocks, each with its BEGIN and END markers on
+// lines of their own, no headers and parseable DER.
+func requireCleanPEMBundle(t *testing.T, bundle string, want int) {
+	t.Helper()
+	if !strings.HasSuffix(bundle, "\n") {
+		t.Fatalf("bundle does not end with a newline: %q", bundle)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(bundle, "\n"), "\n") {
+		if strings.HasPrefix(line, "-----") && line != "-----BEGIN CERTIFICATE-----" && line != "-----END CERTIFICATE-----" {
+			t.Fatalf("bundle has a malformed PEM boundary line %q", line)
+		}
+	}
+	rest := []byte(bundle)
+	got := 0
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			t.Fatalf("bundle has an unexpected PEM block of type %q with headers %v", block.Type, block.Headers)
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			t.Fatalf("bundle has an unparsable certificate: %v", err)
+		}
+		got++
+	}
+	if len(bytes.TrimSpace(rest)) != 0 {
+		t.Fatalf("bundle has data after its last PEM block: %q", rest)
+	}
+	if got != want {
+		t.Fatalf("expected %d certificates in bundle, got %d", want, got)
+	}
+}
+
+// requireErrorContains fails the test unless err is non-nil and its message
+// contains every wanted substring.
+func requireErrorContains(t *testing.T, err error, want ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	for _, substring := range want {
+		if !strings.Contains(err.Error(), substring) {
+			t.Errorf("expected error to contain %q, got: %v", substring, err)
+		}
+	}
 }
 
 func TestFilterCACertificates(t *testing.T) {
@@ -285,84 +369,414 @@ func TestExtractCACertificatesFromChain(t *testing.T) {
 	}
 }
 
+func TestReconcileAggregateCA(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+
+	caA := mustGenerateCA(t, "ca-a", now.Add(-1*time.Hour), now.Add(24*time.Hour))
+	caB := mustGenerateCA(t, "ca-b", now.Add(-1*time.Hour), now.Add(24*time.Hour))
+	caC := mustGenerateCA(t, "ca-c", now.Add(-1*time.Hour), now.Add(24*time.Hour))
+	expiredCA := mustGenerateCA(t, "expired-ca", now.Add(-48*time.Hour), now.Add(-1*time.Hour))
+	leafPEM, _, _ := generateTestCert(t, "leaf.example.com", false, nil, nil)
+	keyBlock := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: []byte("not a key")})
+	corruptCertBlock := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not a certificate")})
+	crlfWithText := append([]byte("Subject: CN=ca-a\r\n"), bytes.ReplaceAll(caA, []byte("\n"), []byte("\r\n"))...)
+
+	source := func(name string, parts ...[]byte) *corev1.Secret {
+		secret := &corev1.Secret{Data: map[string][]byte{certs.CASignerCertMapKey: buildChain(parts...)}}
+		if name != "" {
+			secret.Namespace = "test-ns"
+			secret.Name = name
+		}
+		return secret
+	}
+
+	testCases := []struct {
+		name       string
+		sources    []*corev1.Secret
+		wantBundle []byte
+		wantCount  int
+		wantErr    []string
+	}{
+		{
+			name:       "When a source lacks a trailing newline, it should emit every certificate as a separate PEM block",
+			sources:    []*corev1.Secret{source("a", withoutTrailingNewline(caA)), source("b", caB), source("c", caC)},
+			wantBundle: buildChain(caA, caB, caC),
+			wantCount:  3,
+		},
+		{
+			name:       "When the same certificate appears in several sources, it should keep only its first appearance",
+			sources:    []*corev1.Secret{source("a", caA), source("b", caB, caA), source("c", caC, caB)},
+			wantBundle: buildChain(caA, caB, caC),
+			wantCount:  3,
+		},
+		{
+			name:       "When a source holds a non-CA or an expired certificate, it should keep both in source order",
+			sources:    []*corev1.Secret{source("root", caA), source("ingress", leafPEM), source("old", expiredCA)},
+			wantBundle: buildChain(caA, leafPEM, expiredCA),
+			wantCount:  3,
+		},
+		{
+			name:       "When a source has CRLF line endings and text around its block, it should re-encode it canonically",
+			sources:    []*corev1.Secret{source("a", crlfWithText), source("b", caB)},
+			wantBundle: buildChain(caA, caB),
+			wantCount:  2,
+		},
+		{
+			name:       "When a source holds non-certificate PEM blocks, it should leave them out",
+			sources:    []*corev1.Secret{source("a", caA, keyBlock)},
+			wantBundle: caA,
+			wantCount:  1,
+		},
+		{
+			name:       "When one source has no parseable certificate, it should skip it and keep the others",
+			sources:    []*corev1.Secret{source("bad", []byte("not a certificate")), nil, source("a", caA)},
+			wantBundle: caA,
+			wantCount:  1,
+		},
+		{
+			name:       "When a source holds an unparsable certificate block next to a valid one, it should keep the valid certificate",
+			sources:    []*corev1.Secret{source("partial", corruptCertBlock, caA), source("b", caB)},
+			wantBundle: buildChain(caA, caB),
+			wantCount:  2,
+		},
+		{
+			name:    "When no source has a parseable certificate, it should return an error naming the sources",
+			sources: []*corev1.Secret{source("empty"), source("bad", []byte("not a certificate")), source("")},
+			wantErr: []string{
+				"refusing to write empty CA bundle to ConfigMap test-ns/bundle",
+				"[test-ns/empty: no parseable certificate, test-ns/bad: no parseable certificate, source 3: no parseable certificate]",
+			},
+		},
+		{
+			name:    "When there are no sources, it should return an error",
+			wantErr: []string{"refusing to write empty CA bundle"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "bundle",
+					Namespace:   "test-ns",
+					Labels:      map[string]string{"app": "test"},
+					Annotations: map[string]string{"keep": "me"},
+				},
+				Data: map[string]string{
+					certs.CASignerCertMapKey: "previous",
+					"other":                  "value",
+				},
+			}
+			original := cm.DeepCopy()
+
+			err := reconcileAggregateCA(cm, newOwnerRef(), tc.sources...)
+			if len(tc.wantErr) > 0 {
+				requireErrorContains(t, err, tc.wantErr...)
+				if !reflect.DeepEqual(original, cm) {
+					t.Errorf("expected the ConfigMap to be left unchanged on error, got: %+v", cm)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			got := cm.Data[certs.CASignerCertMapKey]
+			if got != string(tc.wantBundle) {
+				t.Errorf("unexpected bundle:\ngot:  %q\nwant: %q", got, tc.wantBundle)
+			}
+			requireCleanPEMBundle(t, got, tc.wantCount)
+			if cm.Data["other"] != "value" {
+				t.Errorf("expected unrelated data to be preserved, got %q", cm.Data["other"])
+			}
+			if !reflect.DeepEqual(cm.Labels, original.Labels) || !reflect.DeepEqual(cm.Annotations, original.Annotations) {
+				t.Errorf("expected labels and annotations to be preserved, got labels %v annotations %v", cm.Labels, cm.Annotations)
+			}
+			if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != "test-uid" {
+				t.Errorf("expected the owner reference to be applied, got %v", cm.OwnerReferences)
+			}
+		})
+	}
+
+	t.Run("When production signers are aggregated by each generic caller, it should equal the concatenated signer certificates byte for byte", func(t *testing.T) {
+		t.Parallel()
+		aggregatorSigner := reconcileTestSigner(t, ReconcileAggregatorClientSigner)
+		kasToKubeletSigner := reconcileTestSigner(t, ReconcileKASToKubeletSigner)
+		csrSigner := reconcileTestSigner(t, ReconcileKubeCSRSigner)
+		etcdSigner := reconcileTestSigner(t, ReconcileEtcdSignerSecret)
+		etcdMetricsSigner := reconcileTestSigner(t, ReconcileEtcdMetricsSignerSecret)
+		konnectivitySigners := []*corev1.Secret{
+			reconcileTestSigner(t, ReconcileKonnectivitySignerSecret),
+			reconcileTestSigner(t, ReconcileKonnectivityServerServingSignerSecret),
+			reconcileTestSigner(t, ReconcileKonnectivityClusterServingSignerSecret),
+			reconcileTestSigner(t, ReconcileKonnectivityServerAuthSignerSecret),
+			reconcileTestSigner(t, ReconcileKonnectivityClientAuthSignerSecret),
+		}
+
+		callers := []struct {
+			name      string
+			sources   []*corev1.Secret
+			reconcile func(*corev1.ConfigMap) error
+		}{
+			{
+				name:    "ReconcileAggregatorClientCA",
+				sources: []*corev1.Secret{aggregatorSigner},
+				reconcile: func(cm *corev1.ConfigMap) error {
+					return ReconcileAggregatorClientCA(cm, config.OwnerRef{}, aggregatorSigner)
+				},
+			},
+			{
+				name:    "ReconcileKubeletClientCA",
+				sources: []*corev1.Secret{kasToKubeletSigner, csrSigner},
+				reconcile: func(cm *corev1.ConfigMap) error {
+					return ReconcileKubeletClientCA(cm, config.OwnerRef{}, kasToKubeletSigner, csrSigner)
+				},
+			},
+			{
+				name:    "ReconcileEtcdSignerConfigMap",
+				sources: []*corev1.Secret{etcdSigner},
+				reconcile: func(cm *corev1.ConfigMap) error {
+					return ReconcileEtcdSignerConfigMap(cm, config.OwnerRef{}, etcdSigner)
+				},
+			},
+			{
+				name:    "ReconcileEtcdMetricsSignerConfigMap",
+				sources: []*corev1.Secret{etcdMetricsSigner},
+				reconcile: func(cm *corev1.ConfigMap) error {
+					return ReconcileEtcdMetricsSignerConfigMap(cm, config.OwnerRef{}, etcdMetricsSigner)
+				},
+			},
+			{
+				name:    "ReconcileKonnectivityConfigMap",
+				sources: konnectivitySigners,
+				reconcile: func(cm *corev1.ConfigMap) error {
+					return ReconcileKonnectivityConfigMap(cm, config.OwnerRef{}, konnectivitySigners...)
+				},
+			},
+		}
+		for _, caller := range callers {
+			cm := &corev1.ConfigMap{}
+			if err := caller.reconcile(cm); err != nil {
+				t.Fatalf("%s failed: %v", caller.name, err)
+			}
+			var want []byte
+			for _, signer := range caller.sources {
+				want = append(want, signer.Data[certs.CASignerCertMapKey]...)
+			}
+			got := cm.Data[certs.CASignerCertMapKey]
+			if got != string(want) {
+				t.Errorf("%s: bundle differs from the concatenated signer certificates:\ngot:  %q\nwant: %q", caller.name, got, want)
+			}
+			requireCleanPEMBundle(t, got, len(caller.sources))
+		}
+	})
+
+	t.Run("When a library-go generated CA is the only source, it should return its bytes unchanged", func(t *testing.T) {
+		t.Parallel()
+		_, caPEM := libraryGoServerChain(t, "library-go-signer", "service.example.com")
+		cm := &corev1.ConfigMap{}
+		if err := reconcileAggregateCA(cm, config.OwnerRef{}, &corev1.Secret{Data: map[string][]byte{certs.CASignerCertMapKey: caPEM}}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := cm.Data[certs.CASignerCertMapKey]; got != string(caPEM) {
+			t.Errorf("unexpected bundle:\ngot:  %q\nwant: %q", got, caPEM)
+		}
+	})
+}
+
+func TestParseCASecrets(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	caA := mustGenerateCA(t, "ca-a", now.Add(-1*time.Hour), now.Add(24*time.Hour))
+	caB := mustGenerateCA(t, "ca-b", now.Add(-1*time.Hour), now.Add(24*time.Hour))
+	caC := mustGenerateCA(t, "ca-c", now.Add(-1*time.Hour), now.Add(24*time.Hour))
+
+	named := func(name string, data []byte) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "test-ns", Name: name},
+			Data:       map[string][]byte{certs.CASignerCertMapKey: data},
+		}
+	}
+
+	testCases := []struct {
+		name         string
+		sources      []*corev1.Secret
+		wantCNs      []string
+		wantUnparsed []string
+	}{
+		{
+			name:    "When sources hold valid certificates, it should return them in source order with duplicates",
+			sources: []*corev1.Secret{named("a", buildChain(caA, caB)), named("b", caA)},
+			wantCNs: []string{"ca-a", "ca-b", "ca-a"},
+		},
+		{
+			name:    "When a source lacks a trailing newline, it should not affect the certificates of the next source",
+			sources: []*corev1.Secret{named("a", withoutTrailingNewline(caA)), named("b", caB)},
+			wantCNs: []string{"ca-a", "ca-b"},
+		},
+		{
+			name: "When sources contribute no certificate, it should identify them by name or by position",
+			sources: []*corev1.Secret{
+				named("empty", nil),
+				named("bad", []byte("not a certificate")),
+				{Data: map[string][]byte{}},
+				nil,
+				named("a", caA),
+			},
+			wantCNs: []string{"ca-a"},
+			wantUnparsed: []string{
+				"test-ns/empty: no parseable certificate",
+				"test-ns/bad: no parseable certificate",
+				"source 3: no parseable certificate",
+				"source 4: no parseable certificate",
+			},
+		},
+		{
+			name: "When a source holds an unparsable certificate block next to valid ones, it should keep the valid certificates and report the source",
+			sources: []*corev1.Secret{
+				named("partial", buildChain(caA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not a certificate")}), caB)),
+			},
+			wantCNs:      []string{"ca-a", "ca-b"},
+			wantUnparsed: []string{"test-ns/partial: 1 of 3 certificates could not be parsed"},
+		},
+		{
+			name:         "When certificates inside one source are joined without a newline, it should report the certificates it cannot parse",
+			sources:      []*corev1.Secret{named("joined", buildChain(withoutTrailingNewline(caA), caB, caC))},
+			wantCNs:      []string{"ca-c"},
+			wantUnparsed: []string{"test-ns/joined: 2 of 3 certificates could not be parsed"},
+		},
+		{
+			name: "When a source holds non-certificate PEM blocks next to a certificate, it should not report the source",
+			sources: []*corev1.Secret{
+				named("with-key", buildChain(caA, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: []byte("not a key")}))),
+			},
+			wantCNs: []string{"ca-a"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			parsed, unparsed := parseCASecrets(tc.sources)
+			gotCNs := make([]string, 0, len(parsed))
+			for _, cert := range parsed {
+				gotCNs = append(gotCNs, cert.Subject.CommonName)
+			}
+			if !slices.Equal(gotCNs, tc.wantCNs) {
+				t.Errorf("unexpected certificates: got %v, want %v", gotCNs, tc.wantCNs)
+			}
+			if !slices.Equal(unparsed, tc.wantUnparsed) {
+				t.Errorf("unexpected unparsed sources: got %v, want %v", unparsed, tc.wantUnparsed)
+			}
+		})
+	}
+}
+
 func TestReconcileRootCAConfigMap(t *testing.T) {
+	t.Parallel()
+
+	rootCA := reconcileTestSigner(t, ReconcileRootCA)
+	rootCA.Namespace, rootCA.Name = "test", "root-ca"
+	rootPEM := rootCA.Data[certs.CASignerCertMapKey]
+	ingressChain, ingressCAPEM := libraryGoServerChain(t, "ingress-operator", "*.apps.example.com")
+	namedCA1, _, _ := generateTestCert(t, "external-ca-1", true, nil, nil)
+	namedCA2, _, _ := generateTestCert(t, "external-ca-2", true, nil, nil)
+
+	ingressCert := func(data []byte) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "observed-default-ingress-cert"},
+			Data:       map[string]string{certs.CASignerCertMapKey: string(data)},
+		}
+	}
+	namedCA := func(data []byte) *corev1.Secret {
+		return &corev1.Secret{Data: map[string][]byte{certs.CASignerCertMapKey: data}}
+	}
+
 	tests := []struct {
 		name        string
 		rootCA      *corev1.Secret
 		ingressCert *corev1.ConfigMap
 		namedCAs    []*corev1.Secret
-		expected    string
+		expected    []byte
+		wantErr     []string
 	}{
 		{
-			name: "When no named certs are configured, it should contain only root CA and ingress cert",
-			rootCA: &corev1.Secret{
-				Data: map[string][]byte{
-					certs.CASignerCertMapKey: []byte("root-ca-cert-pem"),
-				},
-			},
-			ingressCert: &corev1.ConfigMap{
-				Data: map[string]string{
-					certs.CASignerCertMapKey: "ingress-cert-pem",
-				},
-			},
-			namedCAs: nil,
-			expected: "root-ca-cert-pemingress-cert-pem",
+			name:        "When no named certs are configured, it should contain only root CA and ingress cert",
+			rootCA:      rootCA,
+			ingressCert: ingressCert(ingressChain),
+			expected:    buildChain(rootPEM, ingressChain),
 		},
 		{
-			name: "When ingress cert is nil, it should contain only root CA",
-			rootCA: &corev1.Secret{
-				Data: map[string][]byte{
-					certs.CASignerCertMapKey: []byte("root-ca-cert-pem"),
-				},
-			},
-			ingressCert: nil,
-			namedCAs:    nil,
-			expected:    "root-ca-cert-pem",
+			name:     "When ingress cert is nil, it should contain only root CA",
+			rootCA:   rootCA,
+			expected: rootPEM,
 		},
 		{
-			name: "When named cert CAs are provided, it should include them after root CA and ingress cert",
-			rootCA: &corev1.Secret{
-				Data: map[string][]byte{
-					certs.CASignerCertMapKey: []byte("root-ca-cert-pem"),
-				},
-			},
-			ingressCert: &corev1.ConfigMap{
-				Data: map[string]string{
-					certs.CASignerCertMapKey: "ingress-cert-pem",
-				},
-			},
-			namedCAs: []*corev1.Secret{
-				{Data: map[string][]byte{certs.CASignerCertMapKey: []byte("external-ca-1-pem")}},
-				{Data: map[string][]byte{certs.CASignerCertMapKey: []byte("external-ca-2-pem")}},
-			},
-			expected: "root-ca-cert-pemingress-cert-pemexternal-ca-1-pemexternal-ca-2-pem",
+			name:        "When named cert CAs are provided, it should include them after root CA and ingress cert",
+			rootCA:      rootCA,
+			ingressCert: ingressCert(ingressChain),
+			namedCAs:    []*corev1.Secret{namedCA(namedCA1), namedCA(namedCA2)},
+			expected:    buildChain(rootPEM, ingressChain, namedCA1, namedCA2),
 		},
 		{
-			name: "When ingress cert is nil and named cert CAs are provided, it should include root CA and named CAs",
-			rootCA: &corev1.Secret{
-				Data: map[string][]byte{
-					certs.CASignerCertMapKey: []byte("root-ca-cert-pem"),
-				},
+			name:     "When ingress cert is nil and named cert CAs are provided, it should include root CA and named CAs",
+			rootCA:   rootCA,
+			namedCAs: []*corev1.Secret{namedCA(namedCA1)},
+			expected: buildChain(rootPEM, namedCA1),
+		},
+		{
+			name:        "When the ingress cert lacks a trailing newline, it should keep every certificate in its own PEM block",
+			rootCA:      rootCA,
+			ingressCert: ingressCert(withoutTrailingNewline(ingressChain)),
+			namedCAs:    []*corev1.Secret{namedCA(namedCA1)},
+			expected:    buildChain(rootPEM, ingressChain, namedCA1),
+		},
+		{
+			name:        "When a named cert CA repeats an ingress chain certificate, it should keep only its first appearance",
+			rootCA:      rootCA,
+			ingressCert: ingressCert(ingressChain),
+			namedCAs:    []*corev1.Secret{namedCA(ingressCAPEM), namedCA(namedCA1)},
+			expected:    buildChain(rootPEM, ingressChain, namedCA1),
+		},
+		{
+			name:        "When the ingress cert has no parseable certificate, it should keep the root CA and named CAs",
+			rootCA:      rootCA,
+			ingressCert: ingressCert(nil),
+			namedCAs:    []*corev1.Secret{namedCA(namedCA1)},
+			expected:    buildChain(rootPEM, namedCA1),
+		},
+		{
+			name:        "When neither the root CA nor the ingress cert has a parseable certificate, it should return an error naming both",
+			rootCA:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "root-ca"}},
+			ingressCert: ingressCert([]byte("not a certificate")),
+			wantErr: []string{
+				"refusing to write empty CA bundle to ConfigMap test/root-ca",
+				"[test/root-ca: no parseable certificate, test/observed-default-ingress-cert: no parseable certificate]",
 			},
-			ingressCert: nil,
-			namedCAs: []*corev1.Secret{
-				{Data: map[string][]byte{certs.CASignerCertMapKey: []byte("external-ca-pem")}},
-			},
-			expected: "root-ca-cert-pemexternal-ca-pem",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: "test"}}
-			ownerRef := config.OwnerRef{}
+			original := cm.DeepCopy()
 
-			if err := ReconcileRootCAConfigMap(cm, ownerRef, tc.rootCA, tc.ingressCert, tc.namedCAs...); err != nil {
+			err := ReconcileRootCAConfigMap(cm, newOwnerRef(), tc.rootCA, tc.ingressCert, tc.namedCAs...)
+			if len(tc.wantErr) > 0 {
+				requireErrorContains(t, err, tc.wantErr...)
+				if !reflect.DeepEqual(original, cm) {
+					t.Errorf("expected the ConfigMap to be left unchanged on error, got: %+v", cm)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			got := cm.Data[certs.CASignerCertMapKey]
-			if got != tc.expected {
+			if got != string(tc.expected) {
 				t.Errorf("unexpected configmap data:\ngot:  %q\nwant: %q", got, tc.expected)
 			}
+			requireCleanPEMBundle(t, got, countCertsInPEM(string(tc.expected)))
 		})
 	}
 }
@@ -626,6 +1040,105 @@ func TestReconcileTotalClientCA_WithAdditionalConfigMaps(t *testing.T) {
 	if countCertsInPEM(bundle) != 3 {
 		t.Errorf("expected 3 certs in bundle, got %d: %v", countCertsInPEM(bundle), cns)
 	}
+
+	t.Run("When a signer or additional source lacks a trailing newline, it should keep every distinct certificate", func(t *testing.T) {
+		t.Parallel()
+		controlPlaneSigner := mustGenerateCA(t, "kube-control-plane-signer", now.Add(-1*time.Hour), now.Add(8760*time.Hour))
+		csrSigner := mustGenerateCA(t, "kube-csr-signer", now.Add(-1*time.Hour), now.Add(8760*time.Hour))
+		customerCA := mustGenerateCA(t, "customer-break-glass-signer", now.Add(-1*time.Hour), now.Add(8760*time.Hour))
+		sreCA := mustGenerateCA(t, "sre-break-glass-signer", now.Add(-1*time.Hour), now.Add(8760*time.Hour))
+
+		cm := &corev1.ConfigMap{}
+		signers := []*corev1.Secret{
+			{Data: map[string][]byte{certs.CASignerCertMapKey: withoutTrailingNewline(controlPlaneSigner)}},
+			{Data: map[string][]byte{certs.CASignerCertMapKey: csrSigner}},
+		}
+		additional := []*corev1.ConfigMap{
+			{Data: map[string]string{certs.OCPCASignerCertMapKey: string(withoutTrailingNewline(customerCA))}},
+			{Data: map[string]string{certs.OCPCASignerCertMapKey: string(sreCA)}},
+		}
+		if err := ReconcileTotalClientCA(cm, newOwnerRef(), additional, signers...); err != nil {
+			t.Fatalf("ReconcileTotalClientCA failed: %v", err)
+		}
+
+		bundle := cm.Data[certs.CASignerCertMapKey]
+		requireCleanPEMBundle(t, bundle, 4)
+		parsed := parsePEMCertificates([]byte(bundle))
+		for i := 1; i < len(parsed); i++ {
+			if bytes.Compare(parsed[i-1].Raw, parsed[i].Raw) > 0 {
+				t.Errorf("expected the bundle to be sorted by raw certificate bytes")
+			}
+		}
+		inBundle := sets.New[string]()
+		for _, cert := range parsed {
+			inBundle.Insert(certificateIdentity(cert))
+		}
+		for name, ca := range map[string][]byte{
+			"control plane signer": controlPlaneSigner,
+			"csr signer":           csrSigner,
+			"customer CA":          customerCA,
+			"sre CA":               sreCA,
+		} {
+			if !inBundle.Has(certificateIdentity(parsePEMCertificates(ca)[0])) {
+				t.Errorf("expected %s in bundle", name)
+			}
+		}
+		wantDirect := encodeCertificateIdentities(parsePEMCertificates(buildChain(controlPlaneSigner, csrSigner)))
+		if got := cm.Annotations[totalClientCADirectCertsAnnotation]; got != wantDirect {
+			t.Errorf("expected direct provenance for both signers only, got %q, want %q", got, wantDirect)
+		}
+		if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != "test-uid" {
+			t.Errorf("expected the owner reference to be applied, got %v", cm.OwnerReferences)
+		}
+	})
+
+	t.Run("When no signer yields a certificate but an additional source does, it should write the additional certificates", func(t *testing.T) {
+		t.Parallel()
+		additionalCA := mustGenerateCA(t, "ocp-additional-ca", now.Add(-1*time.Hour), now.Add(8760*time.Hour))
+		unrelatedCA := mustGenerateCA(t, "unrelated-ca", now.Add(-1*time.Hour), now.Add(8760*time.Hour))
+
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				totalClientCADirectCertsAnnotation: encodeCertificateIdentities(parsePEMCertificates(unrelatedCA)),
+			}},
+		}
+		signer := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test-ns", Name: "kube-csr-signer"}}
+		additional := []*corev1.ConfigMap{{Data: map[string]string{certs.OCPCASignerCertMapKey: string(additionalCA)}}}
+
+		if err := ReconcileTotalClientCA(cm, newOwnerRef(), additional, signer); err != nil {
+			t.Fatalf("ReconcileTotalClientCA failed: %v", err)
+		}
+		if got := cm.Data[certs.CASignerCertMapKey]; got != string(additionalCA) {
+			t.Errorf("expected only the additional CA in bundle, got: %v", certCNsInPEM(got))
+		}
+		if _, ok := cm.Annotations[totalClientCADirectCertsAnnotation]; ok {
+			t.Errorf("expected direct provenance annotation to be removed when there is no direct certificate")
+		}
+	})
+
+	t.Run("When no signer yields a certificate but provenance retains a previous direct CA, it should keep the retained CA", func(t *testing.T) {
+		t.Parallel()
+		previousDirectCA := mustGenerateCA(t, "kube-csr-signer", now.Add(-24*time.Hour), now.Add(8760*time.Hour))
+		previousIdentity := encodeCertificateIdentities(parsePEMCertificates(previousDirectCA))
+
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+				totalClientCADirectCertsAnnotation: previousIdentity,
+			}},
+			Data: map[string]string{certs.CASignerCertMapKey: string(previousDirectCA)},
+		}
+		signer := &corev1.Secret{Data: map[string][]byte{certs.CASignerCertMapKey: []byte("not a certificate")}}
+
+		if err := ReconcileTotalClientCA(cm, newOwnerRef(), nil, signer); err != nil {
+			t.Fatalf("ReconcileTotalClientCA failed: %v", err)
+		}
+		if got := cm.Data[certs.CASignerCertMapKey]; got != string(previousDirectCA) {
+			t.Errorf("expected only the retained direct CA in bundle, got: %v", certCNsInPEM(got))
+		}
+		if got := cm.Annotations[totalClientCADirectCertsAnnotation]; got != previousIdentity {
+			t.Errorf("expected retained direct provenance %q, got %q", previousIdentity, got)
+		}
+	})
 }
 
 func TestReconcileTotalClientCA_DoesNotRetainRemovedAdditionalCAs(t *testing.T) {
@@ -851,10 +1364,16 @@ func TestReconcileTotalClientCA_RefusesEmptyBundle(t *testing.T) {
 	expiredCA := mustGenerateCA(t, "kube-csr-signer-expired", now.Add(-48*time.Hour), now.Add(-1*time.Hour))
 
 	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels:      map[string]string{"app": "test"},
+			Annotations: map[string]string{"keep": "me"},
+		},
 		Data: map[string]string{
 			certs.CASignerCertMapKey: string(expiredCA),
+			"other":                  "value",
 		},
 	}
+	original := cm.DeepCopy()
 
 	signer := &corev1.Secret{
 		Data: map[string][]byte{
@@ -868,6 +1387,9 @@ func TestReconcileTotalClientCA_RefusesEmptyBundle(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "refusing to write empty CA bundle") {
 		t.Errorf("expected empty bundle error, got: %v", err)
+	}
+	if !reflect.DeepEqual(original, cm) {
+		t.Errorf("expected the ConfigMap to be left unchanged on error, got: %+v", cm)
 	}
 }
 

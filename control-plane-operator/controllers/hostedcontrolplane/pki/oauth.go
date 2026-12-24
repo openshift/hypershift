@@ -7,6 +7,7 @@ import (
 	"github.com/openshift/hypershift/support/config"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func ReconcileOAuthServerCert(secret, ca *corev1.Secret, ownerRef config.OwnerRef, externalOAuthAddress string) error {
@@ -30,6 +31,8 @@ func ReconcileOAuthMasterCABundle(caBundle *corev1.ConfigMap, ownerRef config.Ow
 			continue
 		}
 		sources = append(sources, &corev1.Secret{
+			// Carry the source identity so warnings name the source.
+			ObjectMeta: metav1.ObjectMeta{Namespace: cert.Namespace, Name: cert.Name},
 			Data: map[string][]byte{
 				certs.CASignerCertMapKey: cert.Data[corev1.TLSCertKey],
 			},
