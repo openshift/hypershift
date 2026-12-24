@@ -311,8 +311,15 @@ func (r *HostedClusterReconciler) SetupWithManager(mgr ctrl.Manager, createOrUpd
 		builder.WithPredicates(controlPlaneReleasePullSecretPredicate(pullsecret.SourceSecretKey(operatorNamespace, r.ControlPlaneReleasePullSecretName))),
 	)
 
-	// CPO-issued and externally managed PKI Secrets can lack the HostedCluster annotation.
+	// CPO-issued and externally managed PKI Secrets and the root-ca ConfigMap can lack the HostedCluster annotation.
 	bldr.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(enqueueHostedClusterForCAPIMetricsPKI(mgr.GetClient())))
+	bldr.Watches(
+		&corev1.ConfigMap{},
+		handler.EnqueueRequestsFromMapFunc(enqueueHostedClusterForCAPIMetricsPKI(mgr.GetClient())),
+		builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			return obj.GetName() == cpomanifests.RootCAConfigMap("").Name
+		})),
+	)
 
 	// Watch ControlPlaneComponents separately with a predicate that filters
 	// update events to only enqueue when Available or RolloutComplete conditions
@@ -4909,10 +4916,21 @@ func hostedControlPlaneMayApplyControlPlaneRelease(ctx context.Context, c client
 	return isControlPlaneReleasePinned(hc, hcp)
 }
 
+// enqueueHostedClusterForCAPIMetricsPKI maps changes to CAPI metrics PKI Secrets and the
+// root-ca ConfigMap back to the owning HostedCluster.
 func enqueueHostedClusterForCAPIMetricsPKI(c client.Client) handler.MapFunc {
 	return func(ctx context.Context, obj client.Object) []reconcile.Request {
-		switch obj.GetName() {
-		case cpomanifests.RootCASecret("").Name, cpomanifests.MetricsClientCertSecret("").Name, config.CAPIMetricsServingSecretName:
+		switch obj.(type) {
+		case *corev1.ConfigMap:
+			if obj.GetName() != cpomanifests.RootCAConfigMap("").Name {
+				return nil
+			}
+		case *corev1.Secret:
+			switch obj.GetName() {
+			case cpomanifests.RootCASecret("").Name, cpomanifests.MetricsClientCertSecret("").Name, config.CAPIMetricsServingSecretName:
+			default:
+				return nil
+			}
 		default:
 			return nil
 		}

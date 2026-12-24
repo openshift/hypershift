@@ -2,6 +2,7 @@ package controlplanecomponent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -226,11 +227,12 @@ func (c *controlPlaneWorkload[T]) Reconcile(cpContext ControlPlaneContext) error
 		return fmt.Errorf("failed checking for dependencies availability: %w", err)
 	}
 	var appliedRevision *workloadRevision
+	var deferred deferredManifests
 	var reconcilationError error
 	if len(unmetPreconditions) == 0 && len(unavailableDependencies) == 0 {
 		// reconcile only when all preconditions are satisfied and all dependencies are available,
 		// and don't return error immediately so it can be included in the status condition first.
-		reconcilationError = c.reconcileManifests(cpContext)
+		reconcilationError = c.reconcileManifests(cpContext, &deferred)
 		if reconcilationError == nil {
 			appliedRevision, reconcilationError = c.reconcileWorkload(cpContext)
 		}
@@ -243,7 +245,7 @@ func (c *controlPlaneWorkload[T]) Reconcile(cpContext ControlPlaneContext) error
 		},
 	}
 
-	if _, err := controllerutil.CreateOrPatch(cpContext, cpContext.Client, component, func() error {
+	_, statusErr := controllerutil.CreateOrPatch(cpContext, cpContext.Client, component, func() error {
 		// Propagate HostedClusterAnnotation from the HCP so that annotation-based
 		// scoping predicates can resolve the owning HostedCluster without listing HCPs.
 		if hcRef, ok := cpContext.HCP.Annotations[k8sutil.HostedClusterAnnotation]; ok {
@@ -252,9 +254,10 @@ func (c *controlPlaneWorkload[T]) Reconcile(cpContext ControlPlaneContext) error
 			}
 			component.Annotations[k8sutil.HostedClusterAnnotation] = hcRef
 		}
-		return c.reconcileComponentStatus(cpContext, component, appliedRevision, unmetPreconditions, unavailableDependencies, reconcilationError)
-	}); err != nil {
-		return err
+		return c.reconcileComponentStatus(cpContext, component, appliedRevision, unmetPreconditions, unavailableDependencies, reconcilationError, &deferred)
+	})
+	if deferred.err != nil || statusErr != nil {
+		return errors.Join(reconcilationError, deferred.err, statusErr)
 	}
 	return reconcilationError
 }
@@ -315,7 +318,31 @@ func (c *controlPlaneWorkload[T]) delete(cpContext ControlPlaneContext) error {
 	return err
 }
 
-func (c *controlPlaneWorkload[T]) reconcileManifests(cpContext ControlPlaneContext) error {
+// Deferred manifests belong to a single reconcile. Status must use the same readiness
+// decision even if a watched input changes before the status write.
+type deferredManifests struct {
+	names []string
+	err   error
+}
+
+// Record failed checks for retry without preventing the workload from reconciling.
+func (d *deferredManifests) shouldDefer(name string, adapter genericAdapter, ctx *ControlPlaneContext) bool {
+	if adapter.ready == nil {
+		return false
+	}
+	ready, err := adapter.ready(ctx.workloadContext())
+	if err != nil {
+		d.err = errors.Join(d.err, fmt.Errorf("checking readiness of %s: %w", name, err))
+	}
+	if ready && err == nil {
+		return false
+	}
+	d.names = append(d.names, name)
+	return true
+}
+
+// Reconcile supporting manifests before the workload, deferring optional resources independently.
+func (c *controlPlaneWorkload[T]) reconcileManifests(cpContext ControlPlaneContext, deferred *deferredManifests) error {
 	hcp := cpContext.HCP
 	ownerRef := config.OwnerRefFrom(hcp)
 	// reconcile resources such as ConfigMaps and Secrets first, as the deployment might depend on them.
@@ -342,6 +369,9 @@ func (c *controlPlaneWorkload[T]) reconcileManifests(cpContext ControlPlaneConte
 
 		adapter, exist := c.manifestsAdapters[manifestName]
 		if exist {
+			if deferred.shouldDefer(manifestName, adapter, &cpContext) {
+				return nil
+			}
 			return adapter.reconcile(cpContext, obj)
 		}
 

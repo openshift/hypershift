@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -83,6 +84,7 @@ func TestEnqueueHostedClustersForReferencedSecret(t *testing.T) {
 	}
 }
 
+// TestEnqueueHostedClusterForCAPIMetricsPKI checks routing of metrics PKI changes across cluster scopes.
 func TestEnqueueHostedClusterForCAPIMetricsPKI(t *testing.T) {
 	t.Setenv(reconcilerpolicy.EnableHostedClustersAnnotationScopingEnv, "true")
 	t.Setenv(reconcilerpolicy.HostedClustersScopeAnnotationEnv, "in-scope")
@@ -91,36 +93,52 @@ func TestEnqueueHostedClusterForCAPIMetricsPKI(t *testing.T) {
 	clusterKey := types.NamespacedName{Namespace: "clusters", Name: "example"}
 	testCases := []struct {
 		name         string
-		secret       string
+		obj          client.Object
 		clusterScope string
 		expected     []reconcile.Request
 	}{
 		{
-			name:         "When the control plane root CA changes, it should enqueue its in-scope HostedCluster",
-			secret:       "root-ca",
+			name:         "When the control plane root CA Secret changes, it should enqueue its in-scope HostedCluster",
+			obj:          &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: controlPlaneNamespace}},
+			clusterScope: "in-scope",
+			expected:     []reconcile.Request{{NamespacedName: clusterKey}},
+		},
+		{
+			name:         "When the control plane root CA ConfigMap changes, it should enqueue its in-scope HostedCluster",
+			obj:          &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: controlPlaneNamespace}},
 			clusterScope: "in-scope",
 			expected:     []reconcile.Request{{NamespacedName: clusterKey}},
 		},
 		{
 			name:         "When the metrics client Secret changes, it should enqueue its in-scope HostedCluster",
-			secret:       "metrics-client",
+			obj:          &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "metrics-client", Namespace: controlPlaneNamespace}},
 			clusterScope: "in-scope",
 			expected:     []reconcile.Request{{NamespacedName: clusterKey}},
 		},
 		{
 			name:         "When an external CAPI metrics TLS Secret appears, it should enqueue its in-scope HostedCluster",
-			secret:       "cluster-api-metrics-tls",
+			obj:          &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cluster-api-metrics-tls", Namespace: controlPlaneNamespace}},
 			clusterScope: "in-scope",
 			expected:     []reconcile.Request{{NamespacedName: clusterKey}},
 		},
 		{
 			name:         "When the Secret belongs to an out-of-scope HostedCluster, it should skip reconciliation",
-			secret:       "cluster-api-metrics-tls",
+			obj:          &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cluster-api-metrics-tls", Namespace: controlPlaneNamespace}},
+			clusterScope: "out-of-scope",
+		},
+		{
+			name:         "When the root CA ConfigMap belongs to an out-of-scope HostedCluster, it should skip reconciliation",
+			obj:          &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "root-ca", Namespace: controlPlaneNamespace}},
 			clusterScope: "out-of-scope",
 		},
 		{
 			name:         "When an unrelated Secret changes, it should skip reconciliation",
-			secret:       "unrelated",
+			obj:          &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: controlPlaneNamespace}},
+			clusterScope: "in-scope",
+		},
+		{
+			name:         "When an unrelated ConfigMap sharing a Secret name changes, it should skip reconciliation",
+			obj:          &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "metrics-client", Namespace: controlPlaneNamespace}},
 			clusterScope: "in-scope",
 		},
 	}
@@ -138,9 +156,8 @@ func TestEnqueueHostedClusterForCAPIMetricsPKI(t *testing.T) {
 				Annotations: map[string]string{k8sutil.HostedClusterAnnotation: "clusters/example"},
 			}}
 			c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hc, hcp).Build()
-			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tc.secret, Namespace: controlPlaneNamespace}}
 
-			g.Expect(enqueueHostedClusterForCAPIMetricsPKI(c)(t.Context(), secret)).To(Equal(tc.expected))
+			g.Expect(enqueueHostedClusterForCAPIMetricsPKI(c)(t.Context(), tc.obj)).To(Equal(tc.expected))
 		})
 	}
 }

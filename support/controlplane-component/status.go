@@ -3,6 +3,7 @@ package controlplanecomponent
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -203,8 +204,25 @@ func (c *controlPlaneWorkload[T]) checkPreconditions(cpContext ControlPlaneConte
 	return unmet, nil
 }
 
-func (c *controlPlaneWorkload[T]) reconcileComponentStatus(cpContext ControlPlaneContext, component *hyperv1.ControlPlaneComponent, appliedRevision *workloadRevision, unmetPreconditions []hyperv1.ConditionType, unavailableDependencies []string, reconcilationError error) error {
+// Keep the last known membership on a failed read so the rest of status can still advance.
+func (d *deferredManifests) present(ctx ControlPlaneContext, obj client.Object, previous []hyperv1.ComponentResource, resource hyperv1.ComponentResource) bool {
+	key := client.ObjectKeyFromObject(obj)
+	err := ctx.Client.Get(ctx, key, obj)
+	switch {
+	case err == nil:
+		return true
+	case apierrors.IsNotFound(err), meta.IsNoMatchError(err):
+		return false
+	default:
+		d.err = errors.Join(d.err, fmt.Errorf("reading deferred %s %s: %w", resource.Kind, key, err))
+		return slices.Contains(previous, resource)
+	}
+}
+
+// Report the workload rollout and keep deferred resources listed while they still exist.
+func (c *controlPlaneWorkload[T]) reconcileComponentStatus(cpContext ControlPlaneContext, component *hyperv1.ControlPlaneComponent, appliedRevision *workloadRevision, unmetPreconditions []hyperv1.ConditionType, unavailableDependencies []string, reconcilationError error, deferred *deferredManifests) error {
 	workloadContrext := cpContext.workloadContext()
+	previous := component.Status.Resources
 	component.Status.Resources = []hyperv1.ComponentResource{}
 	if err := assets.ForEachManifest(c.AssetDirName(), func(manifestName string) error {
 		adapter, exist := c.manifestsAdapters[manifestName]
@@ -217,11 +235,14 @@ func (c *controlPlaneWorkload[T]) reconcileComponentStatus(cpContext ControlPlan
 			return err
 		}
 
-		component.Status.Resources = append(component.Status.Resources, hyperv1.ComponentResource{
-			Kind:  gvk.Kind,
-			Group: gvk.Group,
-			Name:  obj.GetName(),
-		})
+		resource := hyperv1.ComponentResource{Kind: gvk.Kind, Group: gvk.Group, Name: obj.GetName()}
+		if slices.Contains(deferred.names, manifestName) {
+			obj.SetNamespace(cpContext.HCP.Namespace)
+			if !deferred.present(cpContext, obj, previous, resource) {
+				return nil
+			}
+		}
+		component.Status.Resources = append(component.Status.Resources, resource)
 
 		return nil
 	}); err != nil {

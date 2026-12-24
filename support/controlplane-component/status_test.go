@@ -372,7 +372,7 @@ func TestReconcileComponentStatus(t *testing.T) {
 			}
 
 			// Run reconcileComponentStatus
-			err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, tc.unmetPreconditions, tc.unavailableDependencies, tc.reconciliationError)
+			err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, tc.unmetPreconditions, tc.unavailableDependencies, tc.reconciliationError, &deferredManifests{})
 			g.Expect(err).NotTo(HaveOccurred())
 
 			// Check conditions
@@ -493,7 +493,7 @@ func TestReconcileComponentStatus(t *testing.T) {
 			},
 		}
 
-		err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, nil, nil, nil)
+		err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, nil, nil, nil, &deferredManifests{})
 		g.Expect(err).NotTo(HaveOccurred())
 
 		rollout := meta.FindStatusCondition(componentStatus.Status.Conditions, string(hyperv1.ControlPlaneComponentRolloutComplete))
@@ -615,7 +615,7 @@ func TestReconcileComponentStatus(t *testing.T) {
 			},
 		}
 
-		err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, nil, nil, nil)
+		err := workload.reconcileComponentStatus(cpContext, componentStatus, nil, nil, nil, nil, &deferredManifests{})
 		g.Expect(err).NotTo(HaveOccurred())
 
 		avail := meta.FindStatusCondition(componentStatus.Status.Conditions, string(hyperv1.ControlPlaneComponentAvailable))

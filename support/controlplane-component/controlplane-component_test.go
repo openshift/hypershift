@@ -5,6 +5,7 @@ import (
 	"crypto/x509/pkix"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -21,6 +22,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
@@ -93,7 +95,9 @@ type workloadResult struct {
 	replicas    int32
 }
 
+// TestReconcile exercises workload, manifest and component status reconciliation.
 func TestReconcile(t *testing.T) {
+	t.Run("When a supporting manifest is deferred, it should reconcile the workload independently", testDeferredManifest)
 	t.Run("When the cache still has the previous Ready provider Deployment, it should retain the last rolled out version", testCAPIProviderRollout)
 
 	tests := []struct {
@@ -344,6 +348,103 @@ func TestReconcile(t *testing.T) {
 			g.Expect(sa.ImagePullSecrets).To(HaveLen(1))
 			g.Expect(sa.ImagePullSecrets[0].Name).To(Equal("pull-secret"))
 			g.Expect(sa.Annotations).To(HaveKeyWithValue("hypershift.openshift.io/cluster", "test-cluster"))
+		})
+	}
+}
+
+// Verify that optional manifest failures neither block the workload nor erase known inventory.
+func testDeferredManifest(t *testing.T) {
+	dependencies, err := componentsFakeObjects()
+	NewWithT(t).Expect(err).NotTo(HaveOccurred())
+	readErr := fmt.Errorf("service account read failed")
+	readyErr := fmt.Errorf("readiness check failed")
+	statusErr := fmt.Errorf("component status unavailable")
+	testCases := []struct {
+		name       string
+		ready      bool
+		readyErr   error
+		readErr    error
+		statusErr  error
+		exists     bool
+		listed     bool
+		wantListed bool
+		wantErrors []error
+	}{
+		{name: "When ready, it should apply and report the resource", ready: true, wantListed: true},
+		{name: "When absent, it should remove a stale entry", listed: true},
+		{name: "When present, it should retain the resource", exists: true, wantListed: true},
+		{name: "When the API is absent, it should omit the resource without retrying", listed: true, readErr: &meta.NoKindMatchError{}},
+		{name: "When a read fails, it should preserve a listed resource and retry", listed: true, readErr: readErr, wantListed: true, wantErrors: []error{readErr}},
+		{name: "When a read fails, it should not invent a resource", readErr: readErr, wantErrors: []error{readErr}},
+		{name: "When readiness and inventory both fail, it should return both errors", readyErr: readyErr, readErr: readErr, wantErrors: []error{readyErr, readErr}},
+		{name: "When status also fails, it should retain the readiness error", readyErr: readyErr, statusErr: statusErr, wantErrors: []error{readyErr, statusErr}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := t.Context()
+			key := client.ObjectKey{Namespace: testComponentNamespace, Name: testComponentName}
+			resource := hyperv1.ComponentResource{Kind: "ServiceAccount", Name: key.Name}
+			cpc := &hyperv1.ControlPlaneComponent{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+			if tc.listed {
+				cpc.Status.Resources = []hyperv1.ComponentResource{resource}
+			}
+			server := fake.NewClientBuilder().WithScheme(api.Scheme).WithStatusSubresource(cpc).
+				WithObjects(dependencies...).WithObjects(cpc).Build()
+			account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+			if tc.exists {
+				g.Expect(server.Create(ctx, account)).To(Succeed())
+			}
+			originalVersion := account.ResourceVersion
+			cl := interceptor.NewClient(server, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj.(type) {
+					case *corev1.ServiceAccount:
+						if tc.readErr != nil {
+							return tc.readErr
+						}
+					case *hyperv1.ControlPlaneComponent:
+						if tc.statusErr != nil {
+							return tc.statusErr
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			component := NewDeploymentComponent(testComponentName, &testComponent{}).
+				WithManifestAdapter("serviceaccount.yaml", WithManifestReadiness(func(WorkloadContext) (bool, error) {
+					return tc.ready, tc.readyErr
+				})).Build()
+			err := component.Reconcile(ControlPlaneContext{
+				Context: ctx, Client: cl, ApplyProvider: upsert.NewApplyProvider(false),
+				HCP:                  &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Generation: 7}},
+				ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithImages(map[string]string{testComponentName: "test:1"})),
+			})
+			if len(tc.wantErrors) == 0 {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			for _, want := range tc.wantErrors {
+				g.Expect(err).To(MatchError(want))
+			}
+			g.Expect(server.Get(ctx, key, &appsv1.Deployment{})).To(Succeed())
+			saErr := server.Get(ctx, key, account)
+			switch {
+			case tc.ready:
+				g.Expect(saErr).NotTo(HaveOccurred())
+			case tc.exists:
+				g.Expect(saErr).NotTo(HaveOccurred())
+				g.Expect(account.ResourceVersion).To(Equal(originalVersion), "deferred resources must not be rewritten")
+			default:
+				g.Expect(apierrors.IsNotFound(saErr)).To(BeTrue())
+			}
+			if tc.statusErr != nil {
+				return
+			}
+			got := &hyperv1.ControlPlaneComponent{}
+			g.Expect(server.Get(ctx, key, got)).To(Succeed())
+			g.Expect(got.Status.ObservedGeneration).To(Equal(int64(7)))
+			g.Expect(meta.FindStatusCondition(got.Status.Conditions, string(hyperv1.ControlPlaneComponentRolloutComplete))).NotTo(BeNil())
+			g.Expect(slices.Contains(got.Status.Resources, resource)).To(Equal(tc.wantListed))
 		})
 	}
 }
