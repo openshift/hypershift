@@ -202,7 +202,7 @@ spec:
         name: configs
       - emptyDir: {}
         name: client-token
-      - name: ca-bundle
-        secret:
-          defaultMode: 416
-          secretName: root-ca
+      - configMap:
+          defaultMode: 420
+          name: root-ca
+        name: ca-bundle

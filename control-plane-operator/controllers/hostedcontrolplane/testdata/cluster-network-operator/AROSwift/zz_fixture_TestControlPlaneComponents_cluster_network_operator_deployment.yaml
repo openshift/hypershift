@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 0fd0f57367178ac6a1de87fafef8654db714a92eeba55562ddc5e2721224058e
+    hypershift.openshift.io/desired-state-hash: 1181bfe35b2afef079497ee765d02c4872e87525f812f97077cd82c58e9aafed
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-network-operator
@@ -27,7 +27,7 @@ spec:
     metadata:
       annotations:
         cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: configs,client-token,tmp-dir
-        component.hypershift.openshift.io/config-hash: 87ecf31a
+        component.hypershift.openshift.io/config-hash: ""
         hypershift.openshift.io/release-image: quay.io/openshift-release-dev/ocp-release:4.16.10-x86_64
         target.workload.openshift.io/management: '{"effect": "PreferredDuringScheduling"}'
       labels:
@@ -375,10 +375,10 @@ spec:
         name: configs
       - emptyDir: {}
         name: client-token
-      - name: ca-bundle
-        secret:
-          defaultMode: 416
-          secretName: root-ca
+      - configMap:
+          defaultMode: 420
+          name: root-ca
+        name: ca-bundle
       - name: konnectivity-proxy-cert
         secret:
           defaultMode: 416

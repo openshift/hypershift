@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 77cbb9f593ef13692b094d2acf6177216206913de284010025a37ac7ddeda537
+    hypershift.openshift.io/desired-state-hash: df8911ae8576f114655f8d4a0aae4955aeeac8487e5d751cc67c7624586e7431
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: cluster-image-registry-operator
@@ -27,7 +27,7 @@ spec:
     metadata:
       annotations:
         cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes: cloud-token,apiserver-token,tmp-dir
-        component.hypershift.openshift.io/config-hash: 7ab93c6087ecf31a
+        component.hypershift.openshift.io/config-hash: 7ab93c60
         hypershift.openshift.io/release-image: quay.io/openshift-release-dev/ocp-release:4.16.10-x86_64
       labels:
         app: cluster-image-registry-operator
@@ -245,10 +245,10 @@ spec:
         secret:
           defaultMode: 416
           secretName: service-network-admin-kubeconfig
-      - name: ca-bundle
-        secret:
-          defaultMode: 416
-          secretName: root-ca
+      - configMap:
+          defaultMode: 420
+          name: root-ca
+        name: ca-bundle
       - configMap:
           defaultMode: 420
           name: image-registry-controller-config
