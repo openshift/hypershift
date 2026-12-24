@@ -103,6 +103,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/docker/distribution"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/zapr"
 	"github.com/opencontainers/go-digest"
 	"github.com/prometheus/client_golang/prometheus"
@@ -583,6 +584,382 @@ func TestReconcileCPOV2(t *testing.T) {
 		g.Expect(err).To(MatchError(ContainSubstring("failed to reconcile etcd: failed to get etcd client cert external-etcd-credentials")))
 		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 	})
+
+	t.Run("When PKI reconciliation is disabled, it should leave the legacy machine config server cert Secret in place", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+		hcp := newEtcdTestHCP(hyperv1.Managed)
+		hcp.Annotations = map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"}
+		legacy := newLegacyMachineConfigServerCertSecret(hcp, *config.ControllerOwnerRef(hcp))
+		legacyKey := client.ObjectKeyFromObject(legacy)
+		legacyGets, legacyDeletes := 0, 0
+		// Stop after the PKI step to avoid reconciling unrelated components.
+		stopErr := fmt.Errorf("stop after PKI reconciliation")
+		metricsConfigKey := client.ObjectKeyFromObject(metrics.SREMetricsSetConfigurationConfigMap(hcp.Namespace))
+		store := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(legacy.DeepCopy()).Build()
+		r := &HostedControlPlaneReconciler{
+			MetricsSet: metrics.MetricsSetSRE,
+			Client: interceptor.NewClient(store, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.ConfigMap); ok && key == metricsConfigKey {
+						return stopErr
+					}
+					if _, ok := obj.(*corev1.Secret); ok && key == legacyKey {
+						legacyGets++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*corev1.Secret); ok && client.ObjectKeyFromObject(obj) == legacyKey {
+						legacyDeletes++
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}),
+		}
+		r.setup(upsert.New(false).CreateOrUpdate)
+
+		err := r.reconcileCPOV2(t.Context(), hcp, infra.InfrastructureStatus{}, nil, nil)
+		g.Expect(err).To(MatchError(stopErr))
+		// The PKI opt-out must skip the cleanup entirely, whatever the reconcile order.
+		g.Expect(legacyGets).To(BeZero())
+		g.Expect(legacyDeletes).To(BeZero())
+		got := &corev1.Secret{}
+		g.Expect(store.Get(t.Context(), legacyKey, got)).To(Succeed())
+		g.Expect(got.Data).To(Equal(legacy.Data))
+		g.Expect(got.OwnerReferences).To(Equal(legacy.OwnerReferences))
+	})
+}
+
+// newLegacyMachineConfigServerCertSecret returns the machine-config-server certificate Secret that
+// earlier versions minted, with the given owner references.
+func newLegacyMachineConfigServerCertSecret(hcp *hyperv1.HostedControlPlane, ownerRefs ...metav1.OwnerReference) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       hcp.Namespace,
+			Name:            legacyMachineConfigServerCertSecretName,
+			OwnerReferences: ownerRefs,
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:        []byte("legacy machine-config-server certificate"),
+			corev1.TLSPrivateKeyKey:  []byte("legacy machine-config-server key"),
+			certs.CASignerCertMapKey: []byte("legacy root CA"),
+		},
+	}
+}
+
+func TestHostedControlPlaneReconciler_CleanupStaleMachineConfigServerCert(t *testing.T) {
+	t.Parallel()
+
+	hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test", Name: "test", UID: "test-hcp-uid"}}
+	key := client.ObjectKey{Namespace: hcp.Namespace, Name: legacyMachineConfigServerCertSecretName}
+	controllerRef := *config.ControllerOwnerRef(hcp)
+	otherHCP := hcp.DeepCopy()
+	otherHCP.UID = "other-hcp-uid"
+	nonControllerRef := controllerRef
+	nonControllerRef.Controller = ptr.To(false)
+	getErr := errors.New("get failed")
+	deleteErr := errors.New("delete failed")
+
+	tests := []struct {
+		name               string
+		existing           *corev1.Secret
+		get                func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
+		deleteErr          error
+		expectErr          func(Gomega, error)
+		expectDeleteCalls  int
+		expectSecretExists bool
+	}{
+		{
+			name:              "When the legacy Secret is controlled by the HostedControlPlane, it should delete it",
+			existing:          newLegacyMachineConfigServerCertSecret(hcp, controllerRef),
+			expectDeleteCalls: 1,
+		},
+		{
+			name: "When the legacy Secret does not exist, it should return no error and create nothing",
+		},
+		{
+			name:               "When a same-name Secret has no owner, it should leave it in place",
+			existing:           newLegacyMachineConfigServerCertSecret(hcp),
+			expectSecretExists: true,
+		},
+		{
+			name:               "When a same-name Secret is controlled by another HostedControlPlane, it should leave it in place",
+			existing:           newLegacyMachineConfigServerCertSecret(hcp, *config.ControllerOwnerRef(otherHCP)),
+			expectSecretExists: true,
+		},
+		{
+			name:               "When a same-name Secret is owned but not controlled by the HostedControlPlane, it should leave it in place",
+			existing:           newLegacyMachineConfigServerCertSecret(hcp, nonControllerRef),
+			expectSecretExists: true,
+		},
+		{
+			name: "When the legacy Secret is already being deleted, it should not delete it again",
+			existing: func() *corev1.Secret {
+				s := newLegacyMachineConfigServerCertSecret(hcp, controllerRef)
+				s.DeletionTimestamp = ptr.To(metav1.Now())
+				s.Finalizers = []string{"hypershift.openshift.io/test-finalizer"}
+				return s
+			}(),
+			expectSecretExists: true,
+		},
+		{
+			name:     "When getting the legacy Secret fails, it should return the error",
+			existing: newLegacyMachineConfigServerCertSecret(hcp, controllerRef),
+			get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if k == key {
+					return getErr
+				}
+				return c.Get(ctx, k, obj, opts...)
+			},
+			expectErr:          func(g Gomega, err error) { g.Expect(err).To(MatchError(getErr)) },
+			expectSecretExists: true,
+		},
+		{
+			name:               "When deleting the legacy Secret fails, it should return the error and leave the Secret",
+			existing:           newLegacyMachineConfigServerCertSecret(hcp, controllerRef),
+			deleteErr:          deleteErr,
+			expectErr:          func(g Gomega, err error) { g.Expect(err).To(MatchError(deleteErr)) },
+			expectDeleteCalls:  1,
+			expectSecretExists: true,
+		},
+		{
+			name:     "When the legacy Secret changes after it is read, it should not delete it",
+			existing: newLegacyMachineConfigServerCertSecret(hcp, controllerRef),
+			get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, k, obj, opts...); err != nil {
+					return err
+				}
+				if k == key {
+					// Simulate a stale read: the stored object has a newer resourceVersion.
+					obj.SetResourceVersion("1")
+				}
+				return nil
+			},
+			expectErr: func(g Gomega, err error) {
+				g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict, got %v", err)
+			},
+			expectDeleteCalls:  1,
+			expectSecretExists: true,
+		},
+		{
+			name:              "When the legacy Secret is deleted concurrently, it should return no error",
+			existing:          newLegacyMachineConfigServerCertSecret(hcp, controllerRef),
+			deleteErr:         apierrors.NewNotFound(corev1.Resource("secrets"), legacyMachineConfigServerCertSecretName),
+			expectDeleteCalls: 1,
+			// The interceptor reports NotFound without deleting, so the stored object remains.
+			expectSecretExists: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewGomegaWithT(t)
+
+			deleteCalls := 0
+			builder := fake.NewClientBuilder().WithScheme(api.Scheme)
+			if tc.existing != nil {
+				builder = builder.WithObjects(tc.existing.DeepCopy())
+			}
+			store := builder.Build()
+			c := interceptor.NewClient(store, interceptor.Funcs{
+				Get: tc.get,
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					return fmt.Errorf("unexpected create of %T %s", obj, client.ObjectKeyFromObject(obj))
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if client.ObjectKeyFromObject(obj) == key {
+						deleteCalls++
+						if tc.deleteErr != nil {
+							return tc.deleteErr
+						}
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			r := &HostedControlPlaneReconciler{Client: c}
+
+			err := r.cleanupStaleMachineConfigServerCert(t.Context(), hcp)
+			if tc.expectErr != nil {
+				tc.expectErr(g, err)
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+			}
+			g.Expect(deleteCalls).To(Equal(tc.expectDeleteCalls))
+
+			// Read the store directly: the interceptors may fail or rewrite reads.
+			got := &corev1.Secret{}
+			storeErr := store.Get(t.Context(), key, got)
+			if !tc.expectSecretExists {
+				g.Expect(apierrors.IsNotFound(storeErr)).To(BeTrue(), "expected the Secret to be absent, got %v", storeErr)
+				return
+			}
+			g.Expect(storeErr).ToNot(HaveOccurred())
+			g.Expect(got.Data).To(Equal(tc.existing.Data))
+			g.Expect(got.OwnerReferences).To(Equal(tc.existing.OwnerReferences))
+		})
+	}
+}
+
+func TestHostedControlPlaneReconciler_ReconcilePKI(t *testing.T) {
+	t.Parallel()
+
+	deleteErr := errors.New("delete failed")
+	tests := []struct {
+		name               string
+		annotations        map[string]string
+		legacy             func(hcp *hyperv1.HostedControlPlane) *corev1.Secret
+		deleteErr          error
+		expectDeleteCalls  int
+		expectLegacyExists bool
+		expectIgnitionCert bool
+	}{
+		{
+			name: "When the HostedControlPlane controls the legacy machine config server cert Secret, it should delete it and not recreate it",
+			legacy: func(hcp *hyperv1.HostedControlPlane) *corev1.Secret {
+				return newLegacyMachineConfigServerCertSecret(hcp, *config.ControllerOwnerRef(hcp))
+			},
+			expectDeleteCalls:  1,
+			expectIgnitionCert: true,
+		},
+		{
+			name:               "When no legacy machine config server cert Secret exists, it should not create one",
+			expectIgnitionCert: true,
+		},
+		{
+			name: "When a same-name Secret is not controlled by the HostedControlPlane, it should leave it unchanged",
+			legacy: func(hcp *hyperv1.HostedControlPlane) *corev1.Secret {
+				return newLegacyMachineConfigServerCertSecret(hcp)
+			},
+			expectLegacyExists: true,
+			expectIgnitionCert: true,
+		},
+		{
+			name:        "When the ignition server is disabled, it should still delete the legacy Secret and not reconcile the ignition server cert",
+			annotations: map[string]string{hyperv1.DisableIgnitionServerAnnotation: "true"},
+			legacy: func(hcp *hyperv1.HostedControlPlane) *corev1.Secret {
+				return newLegacyMachineConfigServerCertSecret(hcp, *config.ControllerOwnerRef(hcp))
+			},
+			expectDeleteCalls: 1,
+		},
+		{
+			name: "When deleting the legacy Secret fails, it should keep reconciling PKI and return no error",
+			legacy: func(hcp *hyperv1.HostedControlPlane) *corev1.Secret {
+				return newLegacyMachineConfigServerCertSecret(hcp, *config.ControllerOwnerRef(hcp))
+			},
+			deleteErr: deleteErr,
+			// Each of the two reconciles retries the delete.
+			expectDeleteCalls:  2,
+			expectLegacyExists: true,
+			expectIgnitionCert: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewGomegaWithT(t)
+
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "clusters-test", Name: "test", UID: "test-hcp-uid", Annotations: tc.annotations},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.NonePlatform},
+					Networking: hyperv1.ClusterNetworking{
+						ServiceNetwork: []hyperv1.ServiceNetworkEntry{{CIDR: *ipnet.MustParseCIDR("172.30.0.0/16")}},
+						ClusterNetwork: []hyperv1.ClusterNetworkEntry{{CIDR: *ipnet.MustParseCIDR("10.132.0.0/14")}},
+					},
+					Etcd: hyperv1.EtcdSpec{ManagementType: hyperv1.Managed},
+				},
+			}
+			objects := []client.Object{hcp.DeepCopy()}
+			var legacy *corev1.Secret
+			if tc.legacy != nil {
+				legacy = tc.legacy(hcp)
+				objects = append(objects, legacy.DeepCopy())
+			}
+
+			legacyKey := client.ObjectKey{Namespace: hcp.Namespace, Name: legacyMachineConfigServerCertSecretName}
+			deleteCalls, legacyWrites := 0, 0
+			countLegacyWrite := func(obj client.Object) {
+				if _, ok := obj.(*corev1.Secret); ok && client.ObjectKeyFromObject(obj) == legacyKey {
+					legacyWrites++
+				}
+			}
+			c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					countLegacyWrite(obj)
+					return c.Create(ctx, obj, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					countLegacyWrite(obj)
+					return c.Update(ctx, obj, opts...)
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					countLegacyWrite(obj)
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*corev1.Secret); ok && client.ObjectKeyFromObject(obj) == legacyKey {
+						deleteCalls++
+						if tc.deleteErr != nil {
+							return tc.deleteErr
+						}
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			var logs []string
+			r := &HostedControlPlaneReconciler{
+				Client: c,
+				Log:    funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{}),
+			}
+			r.setup(upsert.New(false).CreateOrUpdate)
+			infraStatus := infra.InfrastructureStatus{
+				APIHost:          "api.test.hypershift.example.com",
+				OAuthHost:        "oauth.test.hypershift.example.com",
+				KonnectivityHost: "konnectivity.test.hypershift.example.com",
+			}
+
+			// Reconcile twice: the second pass shows that a removed or absent Secret stays absent.
+			for range 2 {
+				g.Expect(r.reconcilePKI(t.Context(), hcp, infraStatus, r.createOrUpdate(hcp))).To(Succeed())
+			}
+
+			g.Expect(deleteCalls).To(Equal(tc.expectDeleteCalls))
+			g.Expect(legacyWrites).To(BeZero(), "the legacy Secret must never be created or updated")
+			const cleanupFailureLog = "Failed to clean up stale machine config server cert secret"
+			if tc.deleteErr != nil {
+				g.Expect(logs).To(ContainElement(SatisfyAll(ContainSubstring(cleanupFailureLog), ContainSubstring(tc.deleteErr.Error()))))
+			} else {
+				g.Expect(logs).ToNot(ContainElement(ContainSubstring(cleanupFailureLog)))
+			}
+
+			got := &corev1.Secret{}
+			legacyErr := c.Get(t.Context(), legacyKey, got)
+			if tc.expectLegacyExists {
+				g.Expect(legacyErr).ToNot(HaveOccurred())
+				g.Expect(got.Data).To(Equal(legacy.Data))
+				g.Expect(got.OwnerReferences).To(Equal(legacy.OwnerReferences))
+			} else {
+				g.Expect(apierrors.IsNotFound(legacyErr)).To(BeTrue(), "expected the legacy Secret to be absent, got %v", legacyErr)
+			}
+
+			// Certificates in use are still reconciled, including those after the cleanup step.
+			rootCA := manifests.RootCASecret(hcp.Namespace)
+			g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(rootCA), rootCA)).To(Succeed())
+			g.Expect(rootCA.Data).To(HaveKey(certs.CASignerCertMapKey))
+			ignitionServerCert := manifests.IgnitionServerCertSecret(hcp.Namespace)
+			ignitionErr := c.Get(t.Context(), client.ObjectKeyFromObject(ignitionServerCert), ignitionServerCert)
+			if tc.expectIgnitionCert {
+				g.Expect(ignitionErr).ToNot(HaveOccurred())
+				g.Expect(ignitionServerCert.Data).To(HaveKey(corev1.TLSCertKey))
+				g.Expect(ignitionServerCert.OwnerReferences).To(ContainElement(*config.ControllerOwnerRef(hcp)))
+			} else {
+				g.Expect(apierrors.IsNotFound(ignitionErr)).To(BeTrue(), "expected no ignition server cert, got %v", ignitionErr)
+			}
+		})
+	}
 }
 
 func newEtcdTestHCP(managementType hyperv1.EtcdManagementType) *hyperv1.HostedControlPlane {
