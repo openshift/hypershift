@@ -1,6 +1,8 @@
 package globalconfig
 
 import (
+	corev1 "k8s.io/api/core/v1"
+
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -12,6 +14,15 @@ func ImageConfig() *configv1.Image {
 	return &configv1.Image{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "cluster",
+		},
+	}
+}
+
+func ObservedImageConfig(ns string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "observed-config-image",
+			Namespace: ns,
 		},
 	}
 }

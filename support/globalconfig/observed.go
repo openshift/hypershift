@@ -24,6 +24,7 @@ const (
 
 type ObservedConfig struct {
 	Build   *configv1.Build
+	Image   *configv1.Image
 	Project *configv1.Project
 }
 
@@ -50,17 +51,21 @@ func deserializeObservedConfig(cm *corev1.ConfigMap, config runtime.Object) erro
 func ReadObservedConfig(ctx context.Context, c client.Reader, observedConfig *ObservedConfig, namespace string) error {
 	log := ctrl.LoggerFrom(ctx)
 	var errs []error
-	configs := map[string]struct {
+	configs := []struct {
 		observed *corev1.ConfigMap
 		dest     runtime.Object
 	}{
-		"project": {
+		{
 			observed: ObservedProjectConfig(namespace),
 			dest:     ProjectConfig(),
 		},
-		"build": {
+		{
 			observed: ObservedBuildConfig(namespace),
 			dest:     BuildConfig(),
+		},
+		{
+			observed: ObservedImageConfig(namespace),
+			dest:     ImageConfig(),
 		},
 	}
 
@@ -79,8 +84,9 @@ func ReadObservedConfig(ctx context.Context, c client.Reader, observedConfig *Ob
 		}
 	}
 
-	observedConfig.Build = configs["build"].dest.(*configv1.Build)
-	observedConfig.Project = configs["project"].dest.(*configv1.Project)
+	observedConfig.Project = configs[0].dest.(*configv1.Project)
+	observedConfig.Build = configs[1].dest.(*configv1.Build)
+	observedConfig.Image = configs[2].dest.(*configv1.Image)
 
 	return utilerrors.NewAggregate(errs)
 }
