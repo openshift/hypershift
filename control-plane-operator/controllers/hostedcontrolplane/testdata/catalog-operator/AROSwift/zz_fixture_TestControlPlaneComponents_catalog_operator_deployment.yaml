@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 825ae26349315c2f1f18c6e8676d8a8b1cdfea3499181f59229877951a48a913
+    hypershift.openshift.io/desired-state-hash: 64fce0d5d90a7b907539a41ed26e9a82aa039eb70eaf805b5853fd784207fad7
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
   name: catalog-operator
@@ -190,6 +190,9 @@ spec:
       - name: profile-collector
         secret:
           defaultMode: 416
+          items:
+          - key: ca.crt
+            path: ca.crt
           secretName: metrics-client
       - name: kubeconfig
         secret:

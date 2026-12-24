@@ -81,6 +81,9 @@ spec:
       - name: metrics-client-ca
         secret:
           defaultMode: 420
+          items:
+          - key: ca.crt
+            path: ca.crt
           secretName: metrics-client
       - configMap:
           defaultMode: 420
