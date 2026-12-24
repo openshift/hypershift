@@ -26,10 +26,14 @@ func TestReconcileEtcdPeerSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to generate CA: %v", err)
 	}
+	caKeyPEM, err := certs.PrivateKeyToPem(caKey)
+	if err != nil {
+		t.Fatalf("failed to encode CA key: %v", err)
+	}
 	caSecret := &corev1.Secret{
 		Data: map[string][]byte{
 			certs.CASignerCertMapKey: certs.CertToPem(caCert),
-			certs.CASignerKeyMapKey:  certs.PrivateKeyToPem(caKey),
+			certs.CASignerKeyMapKey:  caKeyPEM,
 		},
 	}
 

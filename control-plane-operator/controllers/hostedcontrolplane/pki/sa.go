@@ -15,12 +15,15 @@ func ReconcileServiceAccountSigningKeySecret(secret *corev1.Secret, ownerRef con
 	}
 	ownerRef.ApplyTo(secret)
 	secret.Type = corev1.SecretTypeOpaque
-	key, err := certs.PrivateKey()
+	key, err := certs.GeneratePrivateKey(certs.KeyConfig{})
 	if err != nil {
 		return fmt.Errorf("failed generating a private key: %w", err)
 	}
-	keyBytes := certs.PrivateKeyToPem(key)
-	publicKeyBytes, err := certs.PublicKeyToPem(&key.PublicKey)
+	keyBytes, err := certs.PrivateKeyToPem(key)
+	if err != nil {
+		return fmt.Errorf("failed encoding private key to PEM: %w", err)
+	}
+	publicKeyBytes, err := certs.PublicKeyToPem(key.Public())
 	if err != nil {
 		return fmt.Errorf("failed to generate public key from private key: %w", err)
 	}

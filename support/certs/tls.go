@@ -6,11 +6,11 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -21,16 +21,12 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	"k8s.io/client-go/util/keyutil"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	"github.com/pkg/errors"
 )
 
 const (
-	keySize = 2048
-
 	ValidityOneDay   = 24 * time.Hour
 	ValidityOneYear  = 365 * ValidityOneDay
 	ValidityTenYears = 10 * ValidityOneYear
@@ -71,63 +67,72 @@ type CertCfg struct {
 	Subject      pkix.Name
 	Validity     time.Duration
 	IsCA         bool
+	KeyConfig    KeyConfig
 }
 
 // GenerateSelfSignedCertificate generates a key/cert pair defined by CertCfg.
-func GenerateSelfSignedCertificate(cfg *CertCfg) (*rsa.PrivateKey, *x509.Certificate, error) {
-	key, err := PrivateKey()
+func GenerateSelfSignedCertificate(cfg *CertCfg) (crypto.Signer, *x509.Certificate, error) {
+	if cfg == nil {
+		return nil, nil, errors.New("certificate configuration is nil")
+	}
+	key, err := GeneratePrivateKey(cfg.KeyConfig)
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "failed to generate private key")
+		return nil, nil, fmt.Errorf("failed to generate private key: %w", err)
 	}
 
 	crt, err := SelfSignedCertificate(cfg, key)
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "failed to create self-signed certificate")
+		return nil, nil, fmt.Errorf("failed to create self-signed certificate: %w", err)
 	}
 	return key, crt, nil
 }
 
-// GenerateSignedCertificate generate a key and cert defined by CertCfg and signed by CA.
+// GenerateSignedCertificate generates a key and cert defined by CertCfg and signed by CA.
 func GenerateSignedCertificate(caKey crypto.Signer, caCert *x509.Certificate,
-	cfg *CertCfg) (*rsa.PrivateKey, *x509.Certificate, error) {
+	cfg *CertCfg) (crypto.Signer, *x509.Certificate, error) {
+	if cfg == nil {
+		return nil, nil, errors.New("certificate configuration is nil")
+	}
+	if isNilSigner(caKey) {
+		return nil, nil, errors.New("CA private key is nil")
+	}
+	if caCert == nil {
+		return nil, nil, errors.New("CA certificate is nil")
+	}
 
 	// create a private key
-	key, err := PrivateKey()
+	key, err := GeneratePrivateKey(cfg.KeyConfig)
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "failed to generate private key")
+		return nil, nil, fmt.Errorf("failed to generate private key: %w", err)
 	}
 
 	// create a CSR
 	csrTmpl := x509.CertificateRequest{Subject: cfg.Subject, DNSNames: cfg.DNSNames, IPAddresses: cfg.IPAddresses}
 	csrBytes, err := x509.CreateCertificateRequest(Reader(), &csrTmpl, key)
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "failed to create certificate request")
+		return nil, nil, fmt.Errorf("failed to create certificate request: %w", err)
 	}
 	csr, err := x509.ParseCertificateRequest(csrBytes)
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "error parsing x509 certificate request")
+		return nil, nil, fmt.Errorf("error parsing x509 certificate request: %w", err)
 	}
 
 	// create a cert
 	cert, err := signedCertificate(cfg, csr, key, caCert, caKey)
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "failed to create a signed certificate")
+		return nil, nil, fmt.Errorf("failed to create a signed certificate: %w", err)
 	}
 	return key, cert, nil
 }
 
-// PrivateKey generates an RSA Private key and returns the value
-func PrivateKey() (*rsa.PrivateKey, error) {
-	rsaKey, err := rsa.GenerateKey(Reader(), keySize)
-	if err != nil {
-		return nil, errors.Wrap(err, "error generating RSA private key")
-	}
-
-	return rsaKey, nil
-}
-
 // SelfSignedCertificate creates a self-signed certificate
-func SelfSignedCertificate(cfg *CertCfg, key *rsa.PrivateKey) (*x509.Certificate, error) {
+func SelfSignedCertificate(cfg *CertCfg, key crypto.Signer) (*x509.Certificate, error) {
+	if cfg == nil {
+		return nil, errors.New("certificate configuration is nil")
+	}
+	if isNilSigner(key) {
+		return nil, errors.New("private key is nil")
+	}
 	serial, err := rand.Int(Reader(), new(big.Int).SetInt64(math.MaxInt64))
 	if err != nil {
 		return nil, err
@@ -147,17 +152,17 @@ func SelfSignedCertificate(cfg *CertCfg, key *rsa.PrivateKey) (*x509.Certificate
 	}
 	// verifies that the CN and/or OU for the cert is set
 	if len(cfg.Subject.CommonName) == 0 || len(cfg.Subject.OrganizationalUnit) == 0 {
-		return nil, errors.Errorf("certificate subject is not set, or invalid")
+		return nil, errors.New("certificate subject is not set, or invalid")
 	}
 
-	cert.SubjectKeyId, err = rsaPubKeySHA512Hash(&key.PublicKey)
+	cert.SubjectKeyId, err = subjectKeyID(key.Public())
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to set subject key identifier")
+		return nil, fmt.Errorf("failed to set subject key identifier: %w", err)
 	}
 
 	certBytes, err := x509.CreateCertificate(Reader(), &cert, &cert, key.Public(), key)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to create certificate")
+		return nil, fmt.Errorf("failed to create certificate: %w", err)
 	}
 	return x509.ParseCertificate(certBytes)
 }
@@ -166,7 +171,7 @@ func SelfSignedCertificate(cfg *CertCfg, key *rsa.PrivateKey) (*x509.Certificate
 func signedCertificate(
 	cfg *CertCfg,
 	csr *x509.CertificateRequest,
-	key *rsa.PrivateKey,
+	key crypto.Signer,
 	caCert *x509.Certificate,
 	caKey crypto.Signer,
 ) (*x509.Certificate, error) {
@@ -190,36 +195,16 @@ func signedCertificate(
 		BasicConstraintsValid: true,
 	}
 
-	certTmpl.SubjectKeyId, err = rsaPubKeySHA512Hash(&key.PublicKey)
+	certTmpl.SubjectKeyId, err = subjectKeyID(key.Public())
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to set subject key identifier")
+		return nil, fmt.Errorf("failed to set subject key identifier: %w", err)
 	}
 
 	certBytes, err := x509.CreateCertificate(Reader(), &certTmpl, caCert, key.Public(), caKey)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to create x509 certificate")
+		return nil, fmt.Errorf("failed to create x509 certificate: %w", err)
 	}
 	return x509.ParseCertificate(certBytes)
-}
-
-func rsaPubKeySHA512Hash(pub *rsa.PublicKey) ([]byte, error) {
-	hash := sha512.New()
-	if _, err := hash.Write(pub.N.Bytes()); err != nil {
-		return nil, err
-	}
-	return hash.Sum(nil), nil
-}
-
-// PrivateKeyToPem converts a rsa.PrivateKey object to pem string
-func PrivateKeyToPem(key *rsa.PrivateKey) []byte {
-	keyInBytes := x509.MarshalPKCS1PrivateKey(key)
-	keyinPem := pem.EncodeToMemory(
-		&pem.Block{
-			Type:  "RSA PRIVATE KEY",
-			Bytes: keyInBytes,
-		},
-	)
-	return keyinPem
 }
 
 // CertToPem converts an x509.Certificate object to a pem string
@@ -233,51 +218,11 @@ func CertToPem(cert *x509.Certificate) []byte {
 	return certInPem
 }
 
-// PublicKeyToPem converts a crypto.PublicKey to a PEM-encoded PKIX public key.
-//
-// RSA keys keep the legacy "RSA PUBLIC KEY" block type even though the payload is
-// PKIX, not PKCS#1. The output is persisted in the sa-signing-key Secret, and
-// HyperShift Operator releases before non-RSA support reject any other block type
-// when generating the OIDC JWKS document. Keeping the header also keeps the bytes
-// unchanged for existing clusters. kube-apiserver ignores the block type.
-// All other key types use the standard "PUBLIC KEY" block type.
-func PublicKeyToPem(key crypto.PublicKey) ([]byte, error) {
-	keyInBytes, err := x509.MarshalPKIXPublicKey(key)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to MarshalPKIXPublicKey")
-	}
-	blockType := "PUBLIC KEY"
-	if _, isRSA := key.(*rsa.PublicKey); isRSA {
-		blockType = "RSA PUBLIC KEY"
-	}
-	keyinPem := pem.EncodeToMemory(
-		&pem.Block{
-			Type:  blockType,
-			Bytes: keyInBytes,
-		},
-	)
-	return keyinPem, nil
-}
-
-// PemToPrivateKey parses a PEM-encoded private key. Supports RSA (PKCS#1),
-// ECDSA (SEC 1), and PKCS#8 encoded keys.
-func PemToPrivateKey(data []byte) (crypto.Signer, error) {
-	key, err := keyutil.ParsePrivateKeyPEM(data)
-	if err != nil {
-		return nil, err
-	}
-	signer, ok := key.(crypto.Signer)
-	if !ok {
-		return nil, fmt.Errorf("parsed key type %T does not implement crypto.Signer", key)
-	}
-	return signer, nil
-}
-
 // PemToCertificate converts a data block to x509.Certificate.
 func PemToCertificate(data []byte) (*x509.Certificate, error) {
 	block, _ := pem.Decode(data)
 	if block == nil {
-		return nil, errors.Errorf("could not find a PEM block in the certificate")
+		return nil, errors.New("could not find a PEM block in the certificate")
 	}
 	return x509.ParseCertificate(block.Bytes)
 }
@@ -287,7 +232,7 @@ func Base64(data []byte) string {
 }
 
 func parsePemKeypair(key, certificate []byte) (crypto.Signer, *x509.Certificate, error) {
-	privKey, err := PemToPrivateKey(key)
+	signer, err := PemToPrivateKey(key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -295,29 +240,26 @@ func parsePemKeypair(key, certificate []byte) (crypto.Signer, *x509.Certificate,
 	if err != nil {
 		return nil, nil, err
 	}
-
-	pubFromKey, err := x509.MarshalPKIXPublicKey(privKey.Public())
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to marshal public key from private key: %w", err)
-	}
-	pubFromCert, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to marshal public key from certificate: %w", err)
-	}
-	if !bytes.Equal(pubFromKey, pubFromCert) {
+	if !publicKeysEqual(signer.Public(), cert.PublicKey) {
 		return nil, nil, errors.New("private key does not match certificate")
 	}
 
-	return privKey, cert, nil
+	return signer, cert, nil
 }
 
 func ValidateKeyPair(pemKey, pemCertificate []byte, cfg *CertCfg, minimumRemainingValidity time.Duration) error {
+	if cfg == nil {
+		return errors.New("certificate configuration is nil")
+	}
 	_, cert, err := parsePemKeypair(pemKey, pemCertificate)
 	if err != nil {
 		return fmt.Errorf("failed to parse keypair: %w", err)
 	}
 
 	var errs []error
+	if err := validatePublicKeyConfig(cert.PublicKey, cfg.KeyConfig); err != nil {
+		errs = append(errs, err)
+	}
 	stringLessFN := func(a, b string) bool { return a < b }
 
 	dnsNamesDiff := cmp.Diff(cert.DNSNames, cfg.DNSNames, cmpopts.SortSlices(stringLessFN))
@@ -399,6 +341,9 @@ func ReconcileSignedCert(
 ) error {
 	opts := (&CAOpts{}).withDefaults().withOpts(o...)
 
+	if err := opts.KeyConfig.validate(); err != nil {
+		return fmt.Errorf("invalid key configuration for cert(cn=%s,o=%v): %w", cn, org, err)
+	}
 	if !validCA(ca, opts) {
 		return fmt.Errorf("invalid CA signer secret %s for cert(cn=%s,o=%v)", ca.Name, cn, org)
 	}
@@ -433,11 +378,12 @@ func ReconcileSignedCert(
 
 	cfg := &CertCfg{
 		Subject:      pkix.Name{CommonName: cn, Organization: org},
-		KeyUsages:    x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		KeyUsages:    keyUsagesForKeyConfig(opts.KeyConfig, false),
 		ExtKeyUsages: extUsages,
 		Validity:     certValidity,
 		DNSNames:     dnsNames,
 		IPAddresses:  ipAddresses,
+		KeyConfig:    opts.KeyConfig,
 	}
 
 	minimumRemainingValidity := 30 * ValidityOneDay
@@ -465,6 +411,7 @@ func ReconcileSignedCert(
 type CAOpts struct {
 	CASignerCertMapKey string
 	CASignerKeyMapKey  string
+	KeyConfig          KeyConfig
 }
 
 func (s *CAOpts) withDefaults() *CAOpts {
@@ -485,29 +432,81 @@ func (s *CAOpts) withOpts(opts ...func(*CAOpts)) *CAOpts {
 	return s
 }
 
-// ReconcileSelfSignedCA reconciles a CA secret. It is a oneshot function that will never regenerate the CA unless
-// the cert or key entry is missing from the secret.
+// ReconcileSelfSignedCA reconciles a CA secret. It is a oneshot function that
+// will never regenerate the CA unless the cert or key entry is missing or the
+// cert fails to parse. When the signing key survives, the CA certificate is
+// re-issued from the existing key instead of rotating it, so existing leaf
+// certificates keep verifying against the recovered CA.
 func ReconcileSelfSignedCA(secret *corev1.Secret, cn, ou string, o ...func(*CAOpts)) error {
 	opts := (&CAOpts{}).withDefaults().withOpts(o...)
-	if hasKeys(secret, opts.CASignerKeyMapKey, opts.CASignerKeyMapKey) {
-		return nil
+	if err := opts.KeyConfig.validate(); err != nil {
+		return fmt.Errorf("invalid key configuration for CA (cn=%s,ou=%s): %w", cn, ou, err)
+	}
+	certPEM := secret.Data[opts.CASignerCertMapKey]
+	keyPEM := secret.Data[opts.CASignerKeyMapKey]
+	if len(certPEM) > 0 && len(keyPEM) > 0 {
+		if _, err := PemToCertificate(certPEM); err == nil {
+			return nil
+		}
+		// The certificate is present but corrupt; recover below, preferring
+		// the existing signing key.
 	}
 	cfg := &CertCfg{
 		Subject:   pkix.Name{CommonName: cn, OrganizationalUnit: []string{ou}},
-		KeyUsages: x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		KeyUsages: keyUsagesForKeyConfig(opts.KeyConfig, true),
 		Validity:  ValidityTenYears,
 		IsCA:      true,
+		KeyConfig: opts.KeyConfig,
+	}
+	// If the signing key survived, re-issue the CA certificate from it instead
+	// of rotating the key: the subject key ID is derived from the public key,
+	// so leaves issued by the recovered CA keep their chain of trust. The key
+	// is preserved even when it does not match the configured algorithm — a
+	// healthy CA is never rotated on a config mismatch either; deliberate CA
+	// rotation is an explicit operator action (deleting the CA secret).
+	if len(keyPEM) > 0 {
+		if key, err := PemToPrivateKey(keyPEM); err == nil {
+			// Derive the key usages from the surviving key, not from the
+			// requested config: keyEncipherment is only valid for RSA keys
+			// (RFC 8813) and the surviving key may use a different algorithm.
+			reissueCfg := &CertCfg{
+				Subject:   cfg.Subject,
+				KeyUsages: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+				Validity:  cfg.Validity,
+				IsCA:      true,
+			}
+			if _, isRSA := key.(*rsa.PrivateKey); isRSA {
+				reissueCfg.KeyUsages |= x509.KeyUsageKeyEncipherment
+			}
+			crt, err := SelfSignedCertificate(reissueCfg, key)
+			if err != nil {
+				return fmt.Errorf("failed to re-issue CA certificate from existing key (cn=%s,ou=%s): %w", cn, ou, err)
+			}
+			if secret.Data == nil {
+				secret.Data = map[string][]byte{}
+			}
+			secret.Data[opts.CASignerCertMapKey] = CertToPem(crt)
+			secret.Data[TLSSignerCertMapKey] = secret.Data[opts.CASignerCertMapKey]
+			secret.Data[opts.CASignerKeyMapKey] = keyPEM
+			secret.Data[TLSSignerKeyMapKey] = keyPEM
+			return nil
+		}
+		// The stored key is unusable; generate a new CA below.
 	}
 	key, crt, err := GenerateSelfSignedCertificate(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to generate CA (cn=%s,ou=%s): %w", cn, ou, err)
+	}
+	keyBytes, err := PrivateKeyToPem(key)
+	if err != nil {
+		return fmt.Errorf("failed to encode CA private key (cn=%s,ou=%s): %w", cn, ou, err)
 	}
 	if secret.Data == nil {
 		secret.Data = map[string][]byte{}
 	}
 	secret.Data[opts.CASignerCertMapKey] = CertToPem(crt)
 	secret.Data[TLSSignerCertMapKey] = secret.Data[opts.CASignerCertMapKey]
-	secret.Data[opts.CASignerKeyMapKey] = PrivateKeyToPem(key)
+	secret.Data[opts.CASignerKeyMapKey] = keyBytes
 	secret.Data[TLSSignerKeyMapKey] = secret.Data[opts.CASignerKeyMapKey]
 	return nil
 }
@@ -525,7 +524,11 @@ func signCertificate(cfg *CertCfg, ca *corev1.Secret, opts *CAOpts) (crtBytes []
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to generate etcd client secret: %w", err)
 	}
-	return CertToPem(crt), PrivateKeyToPem(key), CertToPem(caCert), nil
+	keyPEM, err := PrivateKeyToPem(key)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to encode private key: %w", err)
+	}
+	return CertToPem(crt), keyPEM, CertToPem(caCert), nil
 }
 
 func HasCAHash(secret *corev1.Secret, ca *corev1.Secret, opts *CAOpts) bool {
