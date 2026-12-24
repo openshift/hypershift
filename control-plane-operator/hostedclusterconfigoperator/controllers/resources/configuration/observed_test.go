@@ -12,6 +12,8 @@ import (
 	"github.com/openshift/hypershift/support/config"
 	"github.com/openshift/hypershift/support/globalconfig"
 
+	configv1 "github.com/openshift/api/config/v1"
+
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -26,15 +28,15 @@ func TestReconcileObserved(t *testing.T) {
 		name    string
 		present bool
 	}{
-		{name: "When observed destination writes fail and the source is absent, it should retain both errors", present: false},
-		{name: "When observed destination writes fail and the source is present, it should retain both errors", present: true},
+		{name: "When observed destination writes fail and the source is absent, it should retain all errors", present: false},
+		{name: "When observed destination writes fail and the source is present, it should retain all errors", present: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert := NewWithT(t)
 			present := tc.present
 			var objects []client.Object
 			if present {
-				objects = []client.Object{globalconfig.BuildConfig(), globalconfig.ProjectConfig()}
+				objects = []client.Object{globalconfig.BuildConfig(), globalconfig.ProjectConfig(), globalconfig.ImageConfig()}
 			}
 			guest, _ := configurationClients(objects...)
 			failure := errors.New("destination failure")
@@ -46,7 +48,7 @@ func TestReconcileObserved(t *testing.T) {
 			var aggregate utilerrors.Aggregate
 			ok := errors.As(err, &aggregate)
 			assert.Expect(ok).To(BeTrue())
-			assert.Expect(aggregate.Errors()).To(HaveLen(2))
+			assert.Expect(aggregate.Errors()).To(HaveLen(3))
 			for _, err := range aggregate.Errors() {
 				assert.Expect(errors.Is(err, failure)).To(BeTrue())
 				if present {
@@ -60,8 +62,9 @@ func TestReconcileObserved(t *testing.T) {
 	t.Run("When observed configuration is created updated and removed, it should project ownership and delete only control plane copies", func(t *testing.T) {
 		assert := NewWithT(t)
 		hcp := configurationHCP()
-		build, project := globalconfig.BuildConfig(), globalconfig.ProjectConfig()
-		guest, controlPlane := configurationClients(build, project)
+		build, project, image := globalconfig.BuildConfig(), globalconfig.ProjectConfig(), globalconfig.ImageConfig()
+		image.Status.ImageStreamImportMode = configv1.ImportModePreserveOriginal
+		guest, controlPlane := configurationClients(build, project, image)
 		root := &configurationTestClients{client: guest, cpClient: controlPlane, CreateOrUpdateProvider: &simpleCreateOrUpdater{}}
 		for _, phase := range []string{"created", "updated"} {
 			assert.Expect(guest.Get(t.Context(), client.ObjectKeyFromObject(project), project)).To(Succeed())
@@ -71,7 +74,7 @@ func TestReconcileObserved(t *testing.T) {
 			for _, pair := range []struct {
 				source      client.Object
 				destination *corev1.ConfigMap
-			}{{build, globalconfig.ObservedBuildConfig(hcp.Namespace)}, {project, globalconfig.ObservedProjectConfig(hcp.Namespace)}} {
+			}{{build, globalconfig.ObservedBuildConfig(hcp.Namespace)}, {project, globalconfig.ObservedProjectConfig(hcp.Namespace)}, {image, globalconfig.ObservedImageConfig(hcp.Namespace)}} {
 				assert.Expect(guest.Get(t.Context(), client.ObjectKeyFromObject(pair.source), pair.source)).To(Succeed())
 				assert.Expect(controlPlane.Get(t.Context(), client.ObjectKeyFromObject(pair.destination), pair.destination)).To(Succeed())
 				expected := pair.destination.DeepCopy()
@@ -85,9 +88,10 @@ func TestReconcileObserved(t *testing.T) {
 		}
 		assert.Expect(guest.Delete(t.Context(), build)).To(Succeed())
 		assert.Expect(guest.Delete(t.Context(), project)).To(Succeed())
+		assert.Expect(guest.Delete(t.Context(), image)).To(Succeed())
 		assert.Expect(ReconcileObserved(t.Context(), root.hosted(), root.controlPlane(), ObservedConfigParams{Namespace: hcp.Namespace, OwnerRef: config.OwnerRefFrom(hcp)})).To(Succeed())
 		assert.Expect(ReconcileObserved(t.Context(), root.hosted(), root.controlPlane(), ObservedConfigParams{Namespace: hcp.Namespace, OwnerRef: config.OwnerRefFrom(hcp)})).To(Succeed())
-		for _, destination := range []*corev1.ConfigMap{globalconfig.ObservedBuildConfig(hcp.Namespace), globalconfig.ObservedProjectConfig(hcp.Namespace)} {
+		for _, destination := range []*corev1.ConfigMap{globalconfig.ObservedBuildConfig(hcp.Namespace), globalconfig.ObservedProjectConfig(hcp.Namespace), globalconfig.ObservedImageConfig(hcp.Namespace)} {
 			assert.Expect(apierrors.IsNotFound(controlPlane.Get(t.Context(), client.ObjectKeyFromObject(destination), destination))).To(BeTrue())
 		}
 	})
@@ -105,8 +109,8 @@ func TestReconcileObserved(t *testing.T) {
 		var aggregate utilerrors.Aggregate
 		ok := errors.As(err, &aggregate)
 		assert.Expect(ok).To(BeTrue())
-		assert.Expect(aggregate.Errors()).To(HaveLen(2))
-		assert.Expect(attempts).To(Equal([]string{"*v1.Build", "*v1.Project"}))
+		assert.Expect(aggregate.Errors()).To(HaveLen(3))
+		assert.Expect(attempts).To(Equal([]string{"*v1.Build", "*v1.Project", "*v1.Image"}))
 		for _, err := range aggregate.Errors() {
 			assert.Expect(errors.Is(err, failure)).To(BeTrue())
 			assert.Expect(err).To(MatchError("cannot get config (cluster): read failure"))

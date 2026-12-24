@@ -42,7 +42,7 @@ func adaptConfigMap(cpContext component.WorkloadContext, cm *corev1.ConfigMap) e
 	if err != nil {
 		return err
 	}
-	if err := adaptConfig(openshiftAPIServerConfig, cpContext.HCP, observedConfig.Project, featureGates); err != nil {
+	if err := adaptConfig(openshiftAPIServerConfig, cpContext.HCP, observedConfig.Project, observedConfig.Image, featureGates); err != nil {
 		return err
 	}
 	serializedConfig, err := k8sutil.SerializeResource(openshiftAPIServerConfig, api.Scheme)
@@ -53,7 +53,7 @@ func adaptConfigMap(cpContext component.WorkloadContext, cm *corev1.ConfigMap) e
 	return nil
 }
 
-func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.HostedControlPlane, projectConfig *configv1.Project, featureGates []string) error {
+func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.HostedControlPlane, projectConfig *configv1.Project, imageConfig *configv1.Image, featureGates []string) error {
 	if hcp.Spec.AuditWebhook != nil && len(hcp.Spec.AuditWebhook.Name) > 0 {
 		cfg.APIServerArguments["audit-webhook-config-file"] = []string{path.Join("/etc/kubernetes/auditwebhook", hyperv1.AuditWebhookKubeconfigKey)}
 		cfg.APIServerArguments["audit-webhook-mode"] = []string{"batch"}
@@ -76,6 +76,12 @@ func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.Hoste
 			})
 		}
 		cfg.ImagePolicyConfig.AllowedRegistriesForImport = allowedRegistries
+	}
+
+	if imageConfig != nil && imageStreamImportModeEnabled(featureGates) {
+		cfg.ImagePolicyConfig.ImageStreamImportMode = openshiftcpv1.ImportModeType(imageConfig.Status.ImageStreamImportMode)
+	} else {
+		cfg.ImagePolicyConfig.ImageStreamImportMode = ""
 	}
 
 	if !capabilities.IsImageRegistryCapabilityEnabled(hcp.Spec.Capabilities) {
@@ -115,4 +121,13 @@ func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.Hoste
 	cfg.APIServerArguments["feature-gates"] = filteredGates
 
 	return nil
+}
+
+func imageStreamImportModeEnabled(featureGates []string) bool {
+	for _, featureGate := range featureGates {
+		if featureGate == "ImageStreamImportMode=true" {
+			return true
+		}
+	}
+	return false
 }
