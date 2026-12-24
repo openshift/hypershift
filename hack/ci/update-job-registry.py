@@ -230,6 +230,7 @@ def build_categories(all_jobs: list[str], selected_versions: set[str]) -> list[C
                     jobs = grouped[key][v].get(framework, [])
                     if not jobs:
                         continue
+                    # Jobs are already sorted by name within each release.
                     all_platform_jobs.extend(jobs)
                     version_strs.append(v)
                 if not all_platform_jobs:
@@ -246,22 +247,22 @@ def build_categories(all_jobs: list[str], selected_versions: set[str]) -> list[C
                     platform=display_name,
                     ocp_versions=version_strs,
                     test_framework=framework,
-                    jobs=sorted(all_platform_jobs),
+                    jobs=all_platform_jobs,
                 )
                 if slack_handle:
                     category["slack_handle"] = slack_handle
                 categories.append(category)
 
-    # Keep the generated registry in the same order the report uses.
+    # Apply stable sorts from the name tie-break to the primary platform and framework keys.
+    categories.sort(key=lambda c: c["name"])
+    categories.sort(
+        key=lambda c: version_sort_key(c["ocp_versions"][0]),
+        reverse=True,
+    )
     categories.sort(key=lambda c: (
         c["platform"].casefold(),
         FRAMEWORK_SORT_ORDER[c["test_framework"]],
-        c["name"],
     ))
-    categories.sort(
-        key=lambda c: max(version_sort_key(v) for v in c["ocp_versions"]),
-        reverse=True,
-    )
 
     return categories
 
