@@ -25167,6 +25167,8 @@ The CPO checks two conditions:
 
 If both are met, an `etcd-init` init container is injected into the etcd StatefulSet spec. The container receives the snapshot URL via environment variable `RESTORE_URL_ETCD`.
 
+When the `HostedControlPlane` sets `spec.additionalTrustBundle` or `spec.configuration.proxy.trustedCA`, the CPO also mounts the `ca-bundle.crt` key of the `trusted-ca-bundle-managed` ConfigMap read-only into the `etcd-init` container only. That ConfigMap holds both bundles. The image CA bundle is not replaced.
+
 ### 4.2 Snapshot Download and Restore
 
 The `etcd-init` container runs the `etcd-init.sh` script, which executes the following steps:
@@ -25177,6 +25179,11 @@ The `etcd-init` container runs the `etcd-init.sh` script, which executes the fol
    └─ If no: proceed with restore
 
 2. Download snapshot from RESTORE_URL_ETCD via curl
+   └─ Only https:// URLs are downloaded; any other scheme, such as an
+      s3:// URL set directly on the HostedCluster, exits 1 before curl
+   └─ If the trusted CA bundle is mounted and not empty: trust it in
+      addition to the image CA bundle (exit 1 if no image CA bundle exists)
+   └─ Otherwise: use the image default CA bundle
 
 3. Validate the downloaded file
    └─ Check first 5 bytes for "<?xml" prefix
@@ -25259,6 +25266,9 @@ After the restore completes:
 | Presigned URL expired (>1h) | etcd-init exits with error, logs show XML error response | Create a new restore from the same backup (generates fresh presigned URL) |
 | Snapshot file corrupted | etcdctl snapshot restore fails | The upload uses S3 CRC32 integrity checks at transport level. If corruption still occurs, restore from a different backup |
 | S3 bucket not accessible | curl download fails | Verify BSL credentials and network connectivity |
+| `s3://` URL set directly on the HostedCluster | etcd-init exits with an error that the `s3` scheme is not supported | `restoreSnapshotURL` is immutable, so recreate the HostedCluster with a presigned `https://` URL; only the OADP plugin converts `s3://` URLs |
+| Snapshot endpoint uses a certificate signed by a private CA | curl fails with a certificate verification error | Set the CA in `spec.additionalTrustBundle` on the HostedCluster before creating or restoring it (`spec.configuration.proxy.trustedCA` is also honored). The hosted cluster and its nodes also trust this CA, and changing either field on an existing HostedCluster rolls out its NodePools. If you add the CA after the restore failed, delete the etcd pods stuck in `Init` (not their PVCs) so that they pick up the new mount, or recreate the HostedCluster with a fresh presigned URL |
+| Trusted CA bundle contains a malformed certificate | curl fails with an error adding trust anchors, also for public endpoints | Fix the `ca-bundle.crt` content of the `additionalTrustBundle` or `proxy.trustedCA` ConfigMap |
 | Existing data in etcd PVC | etcd-init skips restore | Delete the PVC to force a fresh restore, or verify the existing data is correct |
 | HostedCluster already exists with etcd data | etcd-init detects `/var/lib/data` is populated and skips restore | Delete the HostedCluster, NodePools, and etcd PVCs before restoring so the init container can write fresh data |
 | Missing `etcd-snapshot-url` annotation | RestoreSnapshotURL not injected, etcd starts empty | Verify the backup was created with `--use-etcd-snapshot` and completed successfully |
