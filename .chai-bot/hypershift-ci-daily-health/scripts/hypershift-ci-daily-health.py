@@ -350,6 +350,27 @@ PAYLOAD_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
 CANDIDATE_ID_RE = re.compile(r"^hci-[0-9a-f]{16}$")
 COLLECTION_ID_RE = re.compile(r"^hci-doc-[0-9a-f]{16}$")
 RELEASE_RE = re.compile(r"^[0-9]+\.[0-9]+$")
+PERIODIC_REGISTRY_PATH = Path(__file__).resolve().parents[2] / "ci-status-jobs.yaml"
+RELEASE_PERIODIC_RE = re.compile(
+    r"periodic-ci-openshift-hypershift-release-([0-9]+\.[0-9]+)-periodics-([A-Za-z0-9._-]+)"
+)
+MATRIX_GROUPS = (
+    ("ARO HCP (AKS)", "v1"),
+    ("Azure Self-Managed", "v1"),
+    ("Azure Self-Managed", "v2"),
+    ("AWS", "v2"),
+    ("KubeVirt", "v1"),
+)
+RELEASE_DETAIL_GROUPS = (("AWS", "v1"), ("MCE Agent", "v1"), ("MCE Agent", "v2"))
+COMPARISON_REGISTRY_SECTION = re.compile(
+    r'  - name: "[^\n]*"\n'
+    r'    description: "[^\n]*"\n'
+    r'    platform: "([^"\n]+)"\n'
+    r'    ocp_versions:\n((?:      - "[0-9]+\.[0-9]+"\n)+)'
+    r'    test_framework: "(v[12])"\n'
+    r'(?:    slack_handle: "[^\n]*"\n)?'
+    r'    jobs:\n([\s\S]+)'
+)
 BRANCH_RE = re.compile(r"^(?:main|release-[0-9]+\.[0-9]+)$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RFC3339_UTC_RE = re.compile(
@@ -759,6 +780,57 @@ def release_key(value: str) -> tuple[int, int]:
     if not match:
         raise ReportError(f"invalid release major/minor: {value!r}")
     return int(match.group(1)), int(match.group(2))
+
+
+def _periodic_history_link(job_id: str, url: Any) -> str:
+    """Use the public Prow job-history URL only when it names this exact job."""
+    if not isinstance(url, str):
+        return ""
+    link = url.rstrip("/")
+    for bucket in ("test-platform-results", PUBLIC_RESULTS_BUCKET):
+        if link == f"https://{PROW_HOST}/job-history/gs/{bucket}/logs/{job_id}":
+            return link
+    return ""
+
+
+def load_periodic_comparison(path: Path, history_urls: dict[str, Any]) -> dict[str, Any]:
+    """Read the generator's fixed YAML layout without adding a runtime dependency."""
+    with path.open(encoding="utf-8") as stream:
+        text = stream.read(MAX_CANDIDATE_DOCUMENT_BYTES + 1)
+    _, separator, body = text.partition("\ncategories:\n")
+    if not separator or len(text) > MAX_CANDIDATE_DOCUMENT_BYTES:
+        raise ReportError("unexpected generated periodic registry header or size")
+
+    jobs: list[dict[str, str]] = []
+    releases: set[str] = set()
+    seen: set[str] = set()
+    for block in re.split(r"\n\n(?=  - name: )", body.rstrip("\n")):
+        section = COMPARISON_REGISTRY_SECTION.fullmatch(block)
+        if not section:
+            raise ReportError("unexpected generated periodic registry section")
+        platform, version_lines, framework, job_lines = section.groups()
+        versions = set(re.findall(r'"([0-9]+\.[0-9]+)"', version_lines))
+        releases.update(versions)
+        for line in job_lines.splitlines():
+            job_id = line.removeprefix("      - ")
+            job = RELEASE_PERIODIC_RE.fullmatch(job_id)
+            if line == job_id or not job or job[1] not in versions or job_id in seen:
+                raise ReportError("invalid or duplicate generated periodic registry job")
+            seen.add(job_id)
+            if (platform, framework) in MATRIX_GROUPS + RELEASE_DETAIL_GROUPS:
+                jobs.append(
+                    {
+                        "job_id": job_id,
+                        "platform": platform,
+                        "framework": framework,
+                        "history_url": _periodic_history_link(job_id, history_urls.get(job_id)),
+                    }
+                )
+    jobs.sort(key=lambda job: job["job_id"])
+    comparison = {"releases": list(releases), "jobs": jobs}
+    _validate_periodic_comparison(comparison)
+    comparison["releases"].sort(key=release_key, reverse=True)
+    return comparison
 
 
 def atomic_write(path: Path, content: str) -> None:
@@ -1605,6 +1677,7 @@ class Collector:
         self.source_failures: list[str] = []
         self.coverage_uncertainties: list[str] = []
         self.html_report: str = ""
+        self.periodic_history_urls: dict[str, Any] = {}
         if deadline_seconds <= 0 or max_requests <= 0:
             raise ReportError("collection deadline and request budget must be positive")
         self.transport.configure_collection_limits(deadline_seconds, max_requests)
@@ -1860,6 +1933,19 @@ class Collector:
             "payload_blocking_status": payload_blocking_status,
         }
         document["at_a_glance"] = compute_at_a_glance(document)
+        # Comparison data is optional. Its inventory and limits must not affect triage.
+        try:
+            comparison = load_periodic_comparison(
+                PERIODIC_REGISTRY_PATH, self.periodic_history_urls
+            )
+        except (OSError, UnicodeError, ReportError):
+            comparison = None
+        document["periodic_comparison"] = comparison
+        if (
+            len(json.dumps(document, separators=(",", ":")).encode("utf-8"))
+            >= MAX_CANDIDATE_DOCUMENT_BYTES - 128  # Leave room for collection_id.
+        ):
+            del document["periodic_comparison"]
         document["collection_id"] = collection_id(document)
         self.html_report = render_html_report(document, None)
         try:
@@ -1910,6 +1996,11 @@ class Collector:
         a per-job Sippy failure degrades that row to Unknown with a coverage note.
         """
         jobs = self._fetch_job_registry()
+        self.periodic_history_urls = {
+            job["id"]: job.get("prow_job_history_url")
+            for job in jobs
+            if job.get("type") == "periodic"
+        }
         plan = self._select_plan(jobs)
         index = {
             job["id"]: job
@@ -3141,6 +3232,35 @@ def _validate_slo(slo: Any, label: str) -> None:
         raise ReportError(f"{label}.trend.classification is invalid")
 
 
+def _validate_periodic_comparison(comparison: Any) -> None:
+    if not isinstance(comparison, dict):
+        raise ReportError("periodic comparison must be an object")
+    releases = _validate_string_list(
+        comparison.get("releases"), "periodic comparison releases", 20, 16
+    )
+    if len(set(releases)) != len(releases) or any(
+        not RELEASE_RE.fullmatch(version) for version in releases
+    ):
+        raise ReportError("invalid or duplicate periodic comparison release")
+    jobs = comparison.get("jobs")
+    if not isinstance(jobs, list) or len(jobs) > MAX_SOURCE_JOBS:
+        raise ReportError("periodic comparison jobs must be a bounded list")
+    seen: set[str] = set()
+    for row in jobs:
+        if not isinstance(row, dict) or (row.get("platform"), row.get("framework")) not in (
+            MATRIX_GROUPS + RELEASE_DETAIL_GROUPS
+        ):
+            raise ReportError("invalid periodic comparison platform or framework")
+        job_id = _grammar_string(row.get("job_id"), "periodic comparison job", JOB_ID_RE)
+        job = RELEASE_PERIODIC_RE.fullmatch(job_id)
+        if not job or job[1] not in releases or job_id in seen:
+            raise ReportError("invalid or duplicate periodic comparison job")
+        seen.add(job_id)
+        url = row.get("history_url", "")
+        if url != _periodic_history_link(job_id, url):
+            raise ReportError("invalid periodic comparison job-history link")
+
+
 def validate_candidates_document(document: Any) -> dict[str, Any]:
     """Validate the deterministic data document collect() emits (chaibot consumes it).
 
@@ -3159,6 +3279,8 @@ def validate_candidates_document(document: Any) -> dict[str, Any]:
     validate_source_revision(document.get("source_revision"))
     parse_rfc3339(document.get("generated_at"))
     _grammar_string(document.get("collection_id"), "collection_id", COLLECTION_ID_RE)
+    if document.get("periodic_comparison") is not None:
+        _validate_periodic_comparison(document["periodic_comparison"])
 
     scope = document.get("scope")
     if not isinstance(scope, dict) or scope.get("state") not in {"complete", "unknown"}:
@@ -3593,6 +3715,141 @@ def _render_overview(document: dict[str, Any]) -> str:
     )
 
 
+def _comparison_rate(rate: Any) -> str:
+    if rate is None:
+        return '<span class="mut">Configured, no data</span>'
+    return _rate_bar(rate)
+
+
+def _comparison_history(job: dict[str, str], label: str) -> str:
+    job_id = html.escape(job["job_id"])
+    url = job.get("history_url")
+    if not url:
+        return ""
+    return f'<a href="{html.escape(url)}" title="{job_id}" aria-label="History for {job_id}">{label}</a>'
+
+
+def _render_periodic_matrix(
+    group: tuple[str, str],
+    releases: list[str],
+    jobs: list[tuple[str, str, dict[str, str]]],
+    rates: dict[tuple[str, str], Any],
+) -> str:
+    families: dict[str, dict[str, dict[str, str]]] = defaultdict(dict)
+    for release, suffix, job in jobs:
+        families[suffix][release] = job
+    title = html.escape(f"{group[0]} ({group[1]})")
+    headers = "".join(
+        f'<th scope="col">OCP {html.escape(release)}</th>' for release in releases
+    )
+    rows = []
+    for suffix, by_release in sorted(families.items()):
+        cells = []
+        for release in releases:
+            job = by_release.get(release)
+            if job is None:
+                cells.append('<td class="mut">Not configured</td>')
+                continue
+            job_id = job["job_id"]
+            rate = _comparison_rate(rates.get((release, job_id)))
+            link = _comparison_history(job, "Job history")
+            history = f"<br>{link}" if link else ""
+            cells.append(f'<td title="{html.escape(job_id)}">{rate}{history}</td>')
+        rows.append(
+            f'<tr><th scope="row"><code>{html.escape(suffix)}</code></th>{"".join(cells)}</tr>'
+        )
+    return (
+        f'<details open><summary>{title}</summary><div class="comparison-scroll">'
+        f'<table aria-label="{title} across releases"><thead><tr><th scope="col">Job family</th>'
+        f'{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div></details>'
+    )
+
+
+def _mce_job_family(suffix: str) -> str:
+    variant = suffix.removeprefix("mce-e2e-").removeprefix("v2-")
+    for prefix, label in (
+        ("agent-", "Agent"),
+        ("aws-", "AWS"),
+        ("ibmz-", "IBM Z"),
+        ("power-", "Power and mixed architecture"),
+        ("x86-power-", "Power and mixed architecture"),
+    ):
+        if variant.startswith(prefix):
+            return label
+    return "Other MCE Agent jobs"
+
+
+def _render_periodic_release_details(
+    group: tuple[str, str],
+    jobs: list[tuple[str, str, dict[str, str]]],
+    rates: dict[tuple[str, str], Any],
+) -> str:
+    by_release: dict[str, dict[str, list[tuple[str, dict[str, str]]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for release, suffix, job in jobs:
+        family = _mce_job_family(suffix) if group[0] == "MCE Agent" else ""
+        by_release[release][family].append((suffix, job))
+    title = html.escape(f"{group[0]} ({group[1]})")
+    blocks = [f'<details><summary>{title} by release</summary>']
+    for release in sorted(by_release, key=release_key, reverse=True):
+        blocks.append(f'<h3>OCP {html.escape(release)}</h3>')
+        for family, entries in sorted(by_release[release].items()):
+            if family:
+                blocks.append(f'<h4>{html.escape(family)}</h4>')
+            rows = []
+            for suffix, job in sorted(entries, key=lambda entry: entry[0]):
+                job_id = job["job_id"]
+                link = _comparison_history(job, html.escape(suffix)) or html.escape(suffix)
+                rate = _comparison_rate(rates.get((release, job_id)))
+                rows.append(
+                    f'<tr><th scope="row" title="{html.escape(job_id)}"><code>{link}</code></th>'
+                    f'<td>{rate}</td></tr>'
+                )
+            blocks.append(
+                '<table><thead><tr><th scope="col">Job</th><th scope="col">Pass rate</th>'
+                f'</tr></thead><tbody>{"".join(rows)}</tbody></table>'
+            )
+    return "".join(blocks) + "</details>"
+
+
+def _render_periodic_comparison(
+    comparison: dict[str, Any] | None, periodics: list[dict[str, Any]]
+) -> str:
+    heading = '<section id="periodic-comparison"><h2>Periodic jobs across releases</h2>'
+    if comparison is None:
+        return heading + '<p class="mut">The configured periodic registry is unavailable.</p></section>'
+    rates = {}
+    for periodic in periodics:
+        slo = periodic.get("slo") or {}
+        if (slo.get("trend") or {}).get("runs") != 0:
+            rates[(periodic["release"], periodic["job_id"])] = slo.get("rate")
+    groups: dict[tuple[str, str], list[tuple[str, str, dict[str, str]]]] = defaultdict(list)
+    for job in comparison["jobs"]:
+        match = RELEASE_PERIODIC_RE.fullmatch(job["job_id"])
+        assert match is not None  # Validated when the comparison snapshot was read.
+        release, suffix = match.groups()
+        groups[(job["platform"], job["framework"])].append((release, suffix, job))
+    releases = sorted(comparison["releases"], key=release_key, reverse=True)
+    sections = [
+        _render_periodic_matrix(group, releases, groups[group], rates)
+        for group in MATRIX_GROUPS
+        if group in groups
+    ]
+    sections += [
+        _render_periodic_release_details(group, groups[group], rates)
+        for group in RELEASE_DETAIL_GROUPS
+        if group in groups
+    ]
+    if not sections:
+        return heading + '<p class="mut">No jobs are configured for these comparisons.</p></section>'
+    return heading + (
+        '<p class="mut">Rows match the exact job suffix across releases. Pass rates use the '
+        'observations already collected for this report.</p>'
+        + "".join(sections) + "</section>"
+    )
+
+
 def render_html_report(
     document: dict[str, Any], annotations: dict[str, Any] | None = None
 ) -> str:
@@ -3778,6 +4035,9 @@ def render_html_report(
             "<table><thead><tr><th>Test</th><th>Failures</th><th>Jobs</th></tr></thead>"
             f"<tbody>{trs}</tbody></table></section>"
         )
+
+    if "periodic_comparison" in document:
+        parts.append(_render_periodic_comparison(document["periodic_comparison"], periodics))
 
     body = "\n".join(parts) if parts else "<section><p>No data.</p></section>"
     meta = (

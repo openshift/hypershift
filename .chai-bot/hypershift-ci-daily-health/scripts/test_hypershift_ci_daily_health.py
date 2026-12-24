@@ -506,6 +506,111 @@ def test_collect_and_report_cli_round_trip(tmp_path):
     assert "</html>" in report_html.read_text().lower()
 
 
+def _periodic_id(release, suffix):
+    return f"periodic-ci-openshift-hypershift-release-{release}-periodics-{suffix}"
+
+
+def _write_periodic_comparison_registry(path, categories):
+    lines = ["# Synthetic periodic registry", "", "categories:"]
+    for platform, framework, releases in categories:
+        lines += [
+            f'  - name: "{platform} ({framework})"',
+            '    description: "Synthetic jobs"',
+            f'    platform: "{platform}"',
+            "    ocp_versions:",
+            *(f'      - "{release}"' for release in releases),
+            f'    test_framework: "{framework}"',
+            "    jobs:",
+            *(
+                f"      - {_periodic_id(release, suffix)}"
+                for release, suffixes in releases.items()
+                for suffix in suffixes
+            ),
+            "",
+        ]
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def test_report_periodic_comparison_uses_exact_job_families_and_releases(tmp_path):
+    registry = tmp_path / "ci-status-jobs.yaml"
+    _write_periodic_comparison_registry(
+        registry,
+        [
+            ("ARO HCP (AKS)", "v1", {"5.9": ["e2e-aks", "e2e-aks-fips"], "5.10": ["e2e-aks"]}),
+            ("Azure Self-Managed", "v1", {"5.10": ["azure-perf-azure-self-managed-performance"]}),
+            ("Azure Self-Managed", "v2", {"5.9": ["e2e-v2-azure-self-managed"]}),
+            ("AWS", "v1", {"5.9": ["e2e-aws-conformance"], "5.10": ["e2e-aws-upgrade"]}),
+            ("AWS", "v2", {"5.10": ["e2e-v2-aws"]}),
+            ("KubeVirt", "v1", {"5.10": ["mce-e2e-kubevirt-metal-ovn"]}),
+            ("MCE Agent", "v1", {"5.9": ["mce-e2e-agent-critical"], "5.10": ["mce-e2e-ibmz-ovn"]}),
+            ("GKE", "v2", {"5.11": ["e2e-v2-gke"]}),
+        ],
+    )
+    stale, observed = _periodic_id("5.9", "e2e-aks"), _periodic_id("5.10", "e2e-aks")
+    history = f"https://prow.ci.openshift.org/job-history/gs/test-platform-results/logs/{observed}"
+    comparison = MODULE.load_periodic_comparison(registry, {observed: history, stale: history})
+    assert comparison["releases"] == ["5.11", "5.10", "5.9"]
+    links = {row["job_id"]: row["history_url"] for row in comparison["jobs"]}
+    assert links[observed] == history and not links[stale]
+    report = MODULE.render_html_report({
+        "periodic_comparison": comparison,
+        "periodics": [
+            {"job_id": observed, "release": "5.10", "slo": {"rate": 0.0}},
+            {"job_id": stale, "release": "5.10", "slo": {"rate": 98.0}},
+            {"job_id": stale, "release": "5.9", "slo": {"rate": 0.0, "trend": {"runs": 0}}},
+        ],
+    })
+    assert report.index("release payloads") < report.index("Periodic jobs across releases")
+    comparison_html = report.split('id="periodic-comparison"', 1)[1]
+    aro = comparison_html.split('aria-label="ARO HCP (AKS) (v1) across releases"', 1)[1]
+    aro = aro.split("</table>", 1)[0]
+    columns, shared, fips = aro.split("<tr>")[1:]
+    assert columns.index("OCP 5.11") < columns.index("OCP 5.10") < columns.index("OCP 5.9")
+    assert shared.index("Not configured") < shared.index("0%") < shared.index("Configured, no data")
+    assert f'href="{history}"' in shared and "98%" not in shared
+    assert "e2e-aks-fips" in fips and fips.count("Not configured") == 2
+    for platform in ("Azure Self-Managed (v1)", "Azure Self-Managed (v2)", "AWS (v2)", "KubeVirt (v1)"):
+        assert f'aria-label="{platform} across releases"' in comparison_html
+    assert '<details><summary>AWS (v1) by release</summary><h3>OCP 5.10</h3>' in comparison_html
+    mce = comparison_html.split("MCE Agent (v1) by release", 1)[1]
+    assert "<h3>OCP 5.10</h3><h4>IBM Z</h4>" in mce
+    assert "<h3>OCP 5.9</h3><h4>Agent</h4>" in mce
+    assert "mce-e2e-kubevirt-metal-ovn" not in mce
+    assert "e2e-v2-gke" not in comparison_html
+
+
+def test_collect_periodic_comparison_keeps_triage_and_replays_snapshot(tmp_path, monkeypatch):
+    registry = tmp_path / "ci-status-jobs.yaml"
+    monkeypatch.setattr(MODULE, "PERIODIC_REGISTRY_PATH", registry)
+    registry.write_text("# Unexpected registry layout\n", encoding="utf-8")
+    baseline = collect_fixture()
+    assert baseline["periodic_comparison"] is None
+    assert "periodic registry is unavailable" in MODULE.render_html_report(baseline)
+    _write_periodic_comparison_registry(
+        registry, [("AWS", "v1", {"5.1": ["e2e-perma-aws"], "5.0": ["e2e-ok-aws"]})]
+    )
+    data, html_out = tmp_path / "data.json", tmp_path / "report.html"
+    args = MODULE.build_parser().parse_args([
+        "collect", "--as-of", "2026-09-28T12:00:00Z", "--source-revision", SOURCE_REVISION,
+        "--data-out", str(data), "--fixture-dir", str(FIXTURES),
+    ])
+    assert MODULE.collect_command(args) == 0
+    document = json.loads(data.read_text())
+    assert document["periodic_comparison"] is not None
+    keys = set(baseline) - {"periodic_comparison", "collection_id"}
+    assert {k: baseline[k] for k in keys} == {k: document[k] for k in keys}
+
+    registry.unlink()
+    args = MODULE.build_parser().parse_args(["report", "--data", str(data), "--html-out", str(html_out)])
+    assert MODULE.report_command(args) == 0
+    report = html_out.read_text()
+    aws = report.split("AWS (v1) by release", 1)[1]
+    assert "e2e-perma-aws</a></code></th><td>" in aws and "0%" in aws
+    assert "e2e-ok-aws</a></code></th><td>" in aws and "100%" in aws
+    del baseline["periodic_comparison"]
+    assert "Periodic jobs across releases" not in MODULE.render_html_report(baseline)
+
+
 class _NoRegistryTransport(MODULE.FixtureTransport):
     def get_json(self, url):
         if url.rstrip("/").endswith("/api/job-registry"):
