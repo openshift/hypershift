@@ -32,6 +32,7 @@ spec:
   dns:
     baseDomain: fakeBaseDomain
     baseDomainPrefix: fakeBaseDomainPrefix
+    initialPrivateZoneID: fakePrivateZoneID
     privateZoneID: fakePrivateZoneID
     publicZoneID: fakePublicZoneID
   etcd:

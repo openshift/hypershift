@@ -1185,7 +1185,7 @@ github.com/openshift/cloud-credential-operator/pkg/apis/cloudcredential/v1
 github.com/openshift/cloud-credential-operator/pkg/cmd/provisioning
 github.com/openshift/cloud-credential-operator/pkg/cmd/provisioning/ibmcloud
 github.com/openshift/cloud-credential-operator/pkg/ibmcloud
-# github.com/openshift/cluster-api-provider-agent/api v0.0.0-20260120122324-898e638ec7d1 => ./pkg/capi/agent
+# github.com/openshift/cluster-api-provider-agent/api v0.0.0-00010101000000-000000000000 => ./pkg/capi/agent
 ## explicit; go 1.27.0
 github.com/openshift/cluster-api-provider-agent/api/capicore/api/core/v1beta1
 github.com/openshift/cluster-api-provider-agent/api/capicore/errors
