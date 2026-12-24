@@ -31,6 +31,17 @@ rules:
   - '*'
   verbs:
   - '*'
+# The Cluster Observability Operator authorizes monitoring.rhobs ServiceMonitor writes against
+# this virtual API group in addition to native RBAC. CPO creates, replaces and deletes its
+# ServiceMonitors only in its own namespace.
+- apiGroups:
+  - authorization.observability.openshift.io
+  resources:
+  - servicemonitors
+  verbs:
+  - create
+  - update
+  - delete
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:

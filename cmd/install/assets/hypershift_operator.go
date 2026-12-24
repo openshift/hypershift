@@ -1635,6 +1635,14 @@ func (o HyperShiftOperatorClusterRole) Build() *rbacv1.ClusterRole {
 				Resources: []string{"dnsendpoints"},
 				Verbs:     []string{"create", "get", "update", "delete"},
 			},
+			// This allows hypershift operator to grant the control-plane-operator the virtual
+			// permission that the Cluster Observability Operator requires, in addition to native RBAC,
+			// to create, update and delete monitoring.rhobs ServiceMonitors.
+			{
+				APIGroups: []string{"authorization.observability.openshift.io"},
+				Resources: []string{"servicemonitors"},
+				Verbs:     []string{"create", "update", "delete"},
+			},
 		},
 	}
 	if o.EnableCVOManagementClusterMetricsAccess || o.RHOBSMonitoring {

@@ -2,12 +2,14 @@ package assets
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	cpoassets "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/assets"
 	controlplaneoperatoroverrides "github.com/openshift/hypershift/hypershift-operator/controlplaneoperator-overrides"
 	"github.com/openshift/hypershift/support/config"
 	karpenterutil "github.com/openshift/hypershift/support/karpenter"
@@ -847,6 +849,76 @@ func TestHyperShiftOperatorClusterRole_WebhookRBAC(t *testing.T) {
 			Verbs:     []string{"create"},
 		})))
 	})
+
+	t.Run("When building the ClusterRole with any install option, it should hold only create, update and delete on COO virtual ServiceMonitors", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+		for _, options := range []HyperShiftOperatorClusterRole{
+			{},
+			{RHOBSMonitoring: true},
+			{EnableCVOManagementClusterMetricsAccess: true},
+			{ManagedService: hyperv1.AroHCP},
+			{EnableAuditLogPersistence: true},
+		} {
+			g.Expect(rulesForAPIGroup(options.Build().Rules, cooAuthorizationAPIGroup)).To(ConsistOf(Equal(rbacv1.PolicyRule{
+				APIGroups: []string{cooAuthorizationAPIGroup},
+				Resources: []string{"servicemonitors"},
+				Verbs:     []string{"create", "update", "delete"},
+			})), "ClusterRole options: %+v", options)
+		}
+	})
+
+	t.Run("When building the ClusterRole, it should cover every rule of the control-plane-operator Role asset so the operator can reconcile that Role", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+		obj, _, err := cpoassets.LoadManifest("control-plane-operator", "role.yaml")
+		g.Expect(err).ToNot(HaveOccurred())
+		cpoRole, ok := obj.(*rbacv1.Role)
+		g.Expect(ok).To(BeTrue(), "expected the control-plane-operator role.yaml to decode into a Role, got %T", obj)
+		g.Expect(cpoRole.Rules).ToNot(BeEmpty())
+		// Without escalate, the operator can only write Role rules it already holds.
+		for _, rule := range cpoRole.Rules {
+			for _, apiGroup := range rule.APIGroups {
+				for _, resource := range rule.Resources {
+					for _, verb := range rule.Verbs {
+						g.Expect(grantsVerb(clusterRole.Rules, apiGroup, resource, verb)).To(BeTrue(),
+							"ClusterRole does not grant %q on %q in API group %q held by the control-plane-operator Role", verb, resource, apiGroup)
+					}
+				}
+			}
+		}
+	})
+}
+
+// cooAuthorizationAPIGroup is the virtual API group that the Cluster Observability Operator
+// checks, in addition to native RBAC, when CR write authorization is enabled.
+const cooAuthorizationAPIGroup = "authorization.observability.openshift.io"
+
+// rulesForAPIGroup returns every rule that can grant permissions in apiGroup,
+// including rules that use the API group wildcard.
+func rulesForAPIGroup(rules []rbacv1.PolicyRule, apiGroup string) []rbacv1.PolicyRule {
+	var result []rbacv1.PolicyRule
+	for _, rule := range rules {
+		if slices.Contains(rule.APIGroups, apiGroup) || slices.Contains(rule.APIGroups, rbacv1.APIGroupAll) {
+			result = append(result, rule)
+		}
+	}
+	return result
+}
+
+// grantsVerb reports whether any rule grants verb on the resource in the API group for all object names.
+func grantsVerb(rules []rbacv1.PolicyRule, apiGroup, resource, verb string) bool {
+	for _, rule := range rules {
+		if len(rule.ResourceNames) > 0 {
+			continue
+		}
+		if (slices.Contains(rule.APIGroups, apiGroup) || slices.Contains(rule.APIGroups, rbacv1.APIGroupAll)) &&
+			(slices.Contains(rule.Resources, resource) || slices.Contains(rule.Resources, rbacv1.ResourceAll)) &&
+			(slices.Contains(rule.Verbs, verb) || slices.Contains(rule.Verbs, rbacv1.VerbAll)) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestHyperShiftOperatorPodDisruptionBudget_Build(t *testing.T) {
