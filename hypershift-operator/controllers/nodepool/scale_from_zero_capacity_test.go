@@ -72,6 +72,13 @@ func testScaleFromZeroCapacityTransitions(t *testing.T) {
 					WithStatusSubresource(&capiaws.AWSMachineTemplate{}, &capiazure.AzureMachineTemplate{}).Build()
 				patchClient := &schedulingMetadataClient{Client: storedClient}
 				capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{Client: patchClient, nodePool: nodePool, controlplaneNamespace: templateMetadata.Namespace}}}
+				hcluster := &hyperv1.HostedCluster{Spec: hyperv1.HostedClusterSpec{Platform: hyperv1.PlatformSpec{Type: platform}}}
+				switch platform {
+				case hyperv1.AWSPlatform:
+					hcluster.Spec.Platform.AWS = &hyperv1.AWSPlatformSpec{Region: "eu-central-1"}
+				case hyperv1.AzurePlatform:
+					hcluster.Spec.Platform.Azure = &hyperv1.AzurePlatformSpec{Location: "eastus"}
+				}
 				provider := &mockProvider{info: &instancetype.InstanceTypeInfo{VCPU: 4, MemoryMb: 16384, GPU: 1, CPUArchitecture: "arm64"}}
 				reconciler := &NodePoolReconciler{InstanceTypeProvider: provider, ScaleFromZeroPlatform: platform}
 				actual := object.DeepCopyObject().(client.Object)
@@ -143,7 +150,7 @@ func testScaleFromZeroCapacityTransitions(t *testing.T) {
 						before := actual.DeepCopyObject().(client.Object)
 						patchCount := len(patchClient.patches)
 						providerCalls := len(provider.instanceTypes)
-						err := reconciler.reconcileScaleFromZeroAnnotations(t.Context(), nodePool, capi)
+						err := reconciler.reconcileScaleFromZeroAnnotations(t.Context(), nodePool, hcluster, capi)
 						if expectedError != nil {
 							g.Expect(err).To(MatchError(ContainSubstring(expectedError.Error())))
 							g.Expect(errors.Is(err, expectedError)).To(BeTrue())
@@ -176,7 +183,7 @@ func testScaleFromZeroCapacityTransitions(t *testing.T) {
 						}
 						patchCount = len(patchClient.patches)
 						resourceVersion := actual.GetResourceVersion()
-						g.Expect(reconciler.reconcileScaleFromZeroAnnotations(t.Context(), nodePool, capi)).To(Succeed())
+						g.Expect(reconciler.reconcileScaleFromZeroAnnotations(t.Context(), nodePool, hcluster, capi)).To(Succeed())
 						g.Expect(patchClient.patches).To(HaveLen(patchCount))
 						g.Expect(storedClient.Get(t.Context(), client.ObjectKeyFromObject(object), actual)).To(Succeed())
 						g.Expect(actual.GetResourceVersion()).To(Equal(resourceVersion))

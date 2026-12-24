@@ -777,6 +777,19 @@ func setupNodePoolController(ctx context.Context, mgr ctrl.Manager, opts *StartO
 	if opts.ScaleFromZeroCreds != "" && opts.ScaleFromZeroProvider != "" {
 		switch strings.ToLower(opts.ScaleFromZeroProvider) {
 		case "aws":
+			// No region is set here: the actual region is resolved per-NodePool from its
+			// owning HostedCluster's spec.platform.aws.region and passed into each
+			// DescribeInstanceTypes call, so one EC2 client can correctly serve
+			// HostedClusters in different regions.
+			//
+			// This per-call override only covers the EC2 data-plane calls. If
+			// --scale-from-zero-creds points at a shared config/credentials file that
+			// uses an assume-role profile (role_arn/source_profile), the AWS SDK resolves
+			// those credentials with its own internal STS client built from this same
+			// session config before any DescribeInstanceTypes call is made. That internal
+			// STS AssumeRole call still needs a region, from either a "region" line in the
+			// credentials file's profile or the AWS_REGION/AWS_DEFAULT_REGION environment
+			// variables - it is not covered by the per-NodePool region override below.
 			awsSession := awsutil.NewSession(ctx, "hypershift-operator-scale-from-zero", opts.ScaleFromZeroCreds, "", "", "")
 			awsConfig := awsutil.NewConfig()
 			scaleFromZeroEC2Client := ec2.NewFromConfig(*awsSession, func(o *ec2.Options) {
