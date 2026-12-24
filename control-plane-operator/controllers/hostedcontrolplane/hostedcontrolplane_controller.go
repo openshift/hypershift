@@ -2340,13 +2340,10 @@ func (r *HostedControlPlaneReconciler) reconcilePKI(ctx context.Context, hcp *hy
 		}
 	}
 
-	if _, exists := hcp.Annotations[hyperv1.DisableIgnitionServerAnnotation]; !exists {
-		machineConfigServerCert := manifests.MachineConfigServerCert(hcp.Namespace)
-		if _, err := createOrUpdate(ctx, r, machineConfigServerCert, func() error {
-			return pki.ReconcileMachineConfigServerCert(machineConfigServerCert, rootCASecret, p.OwnerRef)
-		}); err != nil {
-			return fmt.Errorf("failed to reconcile machine config server cert secret: %w", err)
-		}
+	// Earlier versions minted a machine-config-server serving certificate that nothing consumes.
+	// Remove it best-effort: a failure here must not block reconciling the certificates in use.
+	if err := r.cleanupStaleMachineConfigServerCert(ctx, hcp); err != nil {
+		r.Log.Error(err, "Failed to clean up stale machine config server cert secret")
 	}
 
 	if err := r.reconcileOLMAndMiscCerts(ctx, hcp, p, createOrUpdate, rootCASecret); err != nil {
@@ -2503,6 +2500,35 @@ func (r *HostedControlPlaneReconciler) cleanupOldRedHatMarketplaceCatalogResourc
 		if _, err := k8sutil.DeleteIfNeeded(ctx, r.Client, resource); err != nil {
 			return fmt.Errorf("failed to delete %T %s: %w", resource, resource.GetName(), err)
 		}
+	}
+	return nil
+}
+
+// legacyMachineConfigServerCertSecretName is the root-ca signed machine-config-server serving
+// certificate Secret that earlier versions minted in the control plane namespace. Nothing consumes
+// it: the ignition server generates its own certificate for its local machine-config-server.
+// The cleanup of this Secret can be removed once no supported upgrade path starts from a release
+// that minted it.
+const legacyMachineConfigServerCertSecretName = "mcs-crt"
+
+// cleanupStaleMachineConfigServerCert deletes the legacy machine-config-server certificate Secret
+// when this HostedControlPlane controls it. A Secret with the same name that this
+// HostedControlPlane does not control is left alone, and the delete is guarded by UID and
+// resourceVersion preconditions so a Secret replaced or changed after it was read is not deleted.
+func (r *HostedControlPlaneReconciler) cleanupStaleMachineConfigServerCert(ctx context.Context, hcp *hyperv1.HostedControlPlane) error {
+	secret := &corev1.Secret{}
+	key := client.ObjectKey{Namespace: hcp.Namespace, Name: legacyMachineConfigServerCertSecretName}
+	if err := r.Get(ctx, key, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to get stale machine config server cert secret %s: %w", key, err)
+	}
+	if secret.DeletionTimestamp != nil || !metav1.IsControlledBy(secret, hcp) {
+		return nil
+	}
+	if err := r.Delete(ctx, secret, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete stale machine config server cert secret %s: %w", key, err)
 	}
 	return nil
 }

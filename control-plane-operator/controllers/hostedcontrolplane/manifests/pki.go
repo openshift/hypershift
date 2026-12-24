@@ -336,8 +336,6 @@ func IngressCert(ns string) *corev1.Secret { return secretFor(ns, "ingress-crt")
 
 func OpenShiftOAuthServerCert(ns string) *corev1.Secret { return secretFor(ns, "oauth-server-crt") }
 
-func MachineConfigServerCert(ns string) *corev1.Secret { return secretFor(ns, "mcs-crt") }
-
 func ClusterNodeTuningOperatorServingCertSecret(ns string) *corev1.Secret {
 	return secretFor(ns, "node-tuning-operator-tls")
 }
