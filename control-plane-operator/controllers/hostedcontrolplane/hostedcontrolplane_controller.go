@@ -170,6 +170,8 @@ const (
 
 	awsEndpointServiceDeletionRequeueInterval = 10 * time.Second
 
+	etcdPVCBindingGracePeriod = 10 * time.Minute
+
 	hcpReadyRequeueInterval    = 1 * time.Minute
 	hcpNotReadyRequeueInterval = 15 * time.Second
 
@@ -2971,8 +2973,11 @@ func (r *HostedControlPlaneReconciler) etcdStatefulSetCondition(ctx context.Cont
 	}
 
 	var message string
+	// fallbackMessage holds event details for the first unbound PVC that is not
+	// overdue. It is used only if no overdue pending PVC is found.
+	var fallbackMessage string
+	reason := hyperv1.EtcdWaitingForQuorumReason
 
-	// Check that any etcd PVCs have been provisioned
 	pvcList := &corev1.PersistentVolumeClaimList{}
 	if err := r.List(ctx, pvcList, &client.ListOptions{
 		Namespace:     sts.Namespace,
@@ -2984,24 +2989,50 @@ func (r *HostedControlPlaneReconciler) etcdStatefulSetCondition(ctx context.Cont
 	messageCollector := events.NewMessageCollector(ctx, r.Client)
 	for _, pvc := range pvcList.Items {
 		if pvc.Status.Phase != corev1.ClaimBound {
+			storageClassName := "<default>"
+			if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName != "" {
+				storageClassName = *pvc.Spec.StorageClassName
+			}
+
 			eventMessages, err := messageCollector.ErrorMessages(&pvc)
 			if err != nil {
 				return nil, err
 			}
-			if len(eventMessages) > 0 {
-				message = fmt.Sprintf("Etcd volume claim %s pending: %s", pvc.Name, strings.Join(eventMessages, "; "))
+
+			// Only claims that have never bound (Pending) get the age-based
+			// diagnosis. Other unbound phases, such as Lost, are not pending.
+			isPending := pvc.Status.Phase == corev1.ClaimPending
+			if isPending && time.Since(pvc.CreationTimestamp.Time) > etcdPVCBindingGracePeriod {
+				reason = hyperv1.EtcdPVCPendingReason
+				message = fmt.Sprintf("Etcd PVC %s has been pending for more than %s (StorageClass %q)",
+					pvc.Name, etcdPVCBindingGracePeriod, storageClassName)
+				if len(eventMessages) > 0 {
+					message += ": " + strings.Join(eventMessages, "; ")
+				}
 				break
+			}
+			if len(eventMessages) > 0 && fallbackMessage == "" {
+				if isPending {
+					fallbackMessage = fmt.Sprintf("Etcd PVC %s pending (StorageClass %q): %s",
+						pvc.Name, storageClassName, strings.Join(eventMessages, "; "))
+				} else {
+					fallbackMessage = fmt.Sprintf("Etcd PVC %s has phase %q (StorageClass %q): %s",
+						pvc.Name, pvc.Status.Phase, storageClassName, strings.Join(eventMessages, "; "))
+				}
 			}
 		}
 	}
 
+	if len(message) == 0 {
+		message = fallbackMessage
+	}
 	if len(message) == 0 {
 		message = "Waiting for etcd to reach quorum"
 	}
 	return &metav1.Condition{
 		Type:    string(hyperv1.EtcdAvailable),
 		Status:  metav1.ConditionFalse,
-		Reason:  hyperv1.EtcdWaitingForQuorumReason,
+		Reason:  reason,
 		Message: message,
 	}, nil
 }
