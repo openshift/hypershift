@@ -42,3 +42,21 @@ func ReconcileOpenShiftControllerManagerCertSecret(secret, ca *corev1.Secret, ow
 	}
 	return reconcileSignedCertWithAddresses(secret, ca, ownerRef, "openshift-controller-manager", []string{"openshift"}, X509UsageClientServerAuth, dnsNames, nil)
 }
+
+func ReconcileOpenShiftRouteControllerManagerCertSecret(secret, ca *corev1.Secret, ownerRef config.OwnerRef) error {
+	dnsNames := []string{
+		"openshift-route-controller-manager",
+		fmt.Sprintf("openshift-route-controller-manager.%s.svc", secret.Namespace),
+		fmt.Sprintf("openshift-route-controller-manager.%s.svc.cluster.local", secret.Namespace),
+	}
+	return reconcileSignedCertWithAddresses(secret, ca, ownerRef, "openshift-route-controller-manager", []string{"openshift"}, X509UsageClientServerAuth, dnsNames, nil)
+}
+
+func ReconcileClusterPolicyControllerCertSecret(secret, ca *corev1.Secret, ownerRef config.OwnerRef) error {
+	dnsNames := []string{
+		"cluster-policy-controller",
+		fmt.Sprintf("cluster-policy-controller.%s.svc", secret.Namespace),
+		fmt.Sprintf("cluster-policy-controller.%s.svc.cluster.local", secret.Namespace),
+	}
+	return reconcileSignedCertWithAddresses(secret, ca, ownerRef, "cluster-policy-controller", []string{"openshift"}, X509UsageClientServerAuth, dnsNames, nil)
+}

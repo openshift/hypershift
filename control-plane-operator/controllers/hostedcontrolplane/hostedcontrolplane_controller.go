@@ -1804,14 +1804,14 @@ func (r *HostedControlPlaneReconciler) reconcileOpenshiftCerts(ctx context.Conte
 
 	openshiftRouteControllerManagerCertSecret := manifests.OpenShiftRouteControllerManagerCertSecret(hcp.Namespace)
 	if _, err := createOrUpdate(ctx, r, openshiftRouteControllerManagerCertSecret, func() error {
-		return pki.ReconcileOpenShiftControllerManagerCertSecret(openshiftRouteControllerManagerCertSecret, rootCASecret, p.OwnerRef)
+		return pki.ReconcileOpenShiftRouteControllerManagerCertSecret(openshiftRouteControllerManagerCertSecret, rootCASecret, p.OwnerRef)
 	}); err != nil {
 		return fmt.Errorf("failed to reconcile openshift route controller manager cert: %w", err)
 	}
 
 	clusterPolicyControllerCertSecret := manifests.ClusterPolicyControllerCertSecret(hcp.Namespace)
 	if _, err := createOrUpdate(ctx, r, clusterPolicyControllerCertSecret, func() error {
-		return pki.ReconcileOpenShiftControllerManagerCertSecret(clusterPolicyControllerCertSecret, rootCASecret, p.OwnerRef)
+		return pki.ReconcileClusterPolicyControllerCertSecret(clusterPolicyControllerCertSecret, rootCASecret, p.OwnerRef)
 	}); err != nil {
 		return fmt.Errorf("failed to reconcile cluster policy controller cert: %w", err)
 	}

@@ -648,6 +648,142 @@ func newEtcdTestReconciler(hcp *hyperv1.HostedControlPlane, writeErr error, obje
 	return r, operations
 }
 
+func TestReconcileOpenshiftCerts(t *testing.T) {
+	t.Parallel()
+
+	const namespace = "clusters-test"
+	routeWriteErr := errors.New("route-controller-manager cert write failed")
+
+	testCases := []struct {
+		name          string
+		legacySecrets bool
+		oauthDisabled bool
+		routeWriteErr error
+	}{
+		{
+			name: "When no controller certificate Secrets exist, it should create them with distinct component identities",
+		},
+		{
+			name:          "When the route-controller-manager and cluster-policy-controller Secrets carry the legacy identity, it should re-sign them in place and leave openshift-controller-manager unchanged",
+			legacySecrets: true,
+		},
+		{
+			name:          "When writing the route-controller-manager Secret fails, it should return the wrapped error",
+			routeWriteErr: routeWriteErr,
+		},
+		{
+			name:          "When OAuth is disabled, it should issue the controller certificates without the OAuth API server certificate",
+			oauthDisabled: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewGomegaWithT(t)
+
+			hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "test", UID: "test-hcp-uid"}}
+			if tc.oauthDisabled {
+				hcp.Spec.Configuration = &hyperv1.ClusterConfiguration{
+					Authentication: &configv1.AuthenticationSpec{Type: configv1.AuthenticationTypeOIDC},
+				}
+			}
+			p := &pki.PKIParams{OwnerRef: config.OwnerRefFrom(hcp)}
+			rootCA := manifests.RootCASecret(namespace)
+			g.Expect(pki.ReconcileRootCA(rootCA, p.OwnerRef)).To(Succeed())
+
+			controllerCerts := []struct {
+				secret   *corev1.Secret
+				identity string
+			}{
+				{manifests.OpenShiftControllerManagerCertSecret(namespace), "openshift-controller-manager"},
+				{manifests.OpenShiftRouteControllerManagerCertSecret(namespace), "openshift-route-controller-manager"},
+				{manifests.ClusterPolicyControllerCertSecret(namespace), "cluster-policy-controller"},
+			}
+
+			// Earlier releases issued all three Secrets with the
+			// openshift-controller-manager identity.
+			var existing []client.Object
+			legacyData := map[string]map[string][]byte{}
+			if tc.legacySecrets {
+				for _, cc := range controllerCerts {
+					legacy := cc.secret.DeepCopy()
+					g.Expect(pki.ReconcileOpenShiftControllerManagerCertSecret(legacy, rootCA, p.OwnerRef)).To(Succeed())
+					legacyData[legacy.Name] = legacy.DeepCopy().Data
+					existing = append(existing, legacy)
+				}
+			}
+
+			routeKey := client.ObjectKeyFromObject(manifests.OpenShiftRouteControllerManagerCertSecret(namespace))
+			c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(existing...).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if tc.routeWriteErr != nil && client.ObjectKeyFromObject(obj) == routeKey {
+						return tc.routeWriteErr
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build()
+			r := &HostedControlPlaneReconciler{Client: c}
+			r.setup(upsert.New(false).CreateOrUpdate)
+
+			err := r.reconcileOpenshiftCerts(t.Context(), hcp, p, r.createOrUpdate(hcp), rootCA)
+			if tc.routeWriteErr != nil {
+				g.Expect(err).To(MatchError(tc.routeWriteErr), "it should preserve the underlying error")
+				g.Expect(err).To(MatchError(ContainSubstring("failed to reconcile openshift route controller manager cert")))
+				cpcSecret := manifests.ClusterPolicyControllerCertSecret(namespace)
+				g.Expect(apierrors.IsNotFound(r.Client.Get(t.Context(), client.ObjectKeyFromObject(cpcSecret), cpcSecret))).To(BeTrue())
+				return
+			}
+			g.Expect(err).ToNot(HaveOccurred())
+
+			for _, cc := range controllerCerts {
+				secret := &corev1.Secret{}
+				g.Expect(r.Client.Get(t.Context(), client.ObjectKeyFromObject(cc.secret), secret)).To(Succeed())
+				g.Expect(secret.OwnerReferences).To(Equal([]metav1.OwnerReference{*config.ControllerOwnerRef(hcp)}))
+				expectControllerServingCertIdentity(g, secret, rootCA, cc.identity)
+
+				if !tc.legacySecrets {
+					continue
+				}
+				if cc.identity == "openshift-controller-manager" {
+					g.Expect(secret.Data).To(Equal(legacyData[secret.Name]), "it should leave %s unchanged", secret.Name)
+				} else {
+					g.Expect(secret.Data[corev1.TLSCertKey]).ToNot(Equal(legacyData[secret.Name][corev1.TLSCertKey]), "it should re-sign %s", secret.Name)
+					g.Expect(secret.Data[corev1.TLSPrivateKeyKey]).ToNot(Equal(legacyData[secret.Name][corev1.TLSPrivateKeyKey]), "it should rotate the key of %s", secret.Name)
+				}
+			}
+
+			oauthAPIServerCert := manifests.OpenShiftOAuthAPIServerCertSecret(namespace)
+			err = r.Client.Get(t.Context(), client.ObjectKeyFromObject(oauthAPIServerCert), oauthAPIServerCert)
+			if tc.oauthDisabled {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "it should not create %s", oauthAPIServerCert.Name)
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+			}
+		})
+	}
+}
+
+// expectControllerServingCertIdentity asserts that secret holds a certificate
+// signed by rootCA with exactly the service identity of the given component.
+func expectControllerServingCertIdentity(g Gomega, secret, rootCA *corev1.Secret, identity string) {
+	cert, err := certs.PemToCertificate(secret.Data[corev1.TLSCertKey])
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(cert.Subject.CommonName).To(Equal(identity))
+	g.Expect(cert.Subject.Organization).To(Equal([]string{"openshift"}))
+	g.Expect(cert.DNSNames).To(ConsistOf(
+		identity,
+		identity+"."+secret.Namespace+".svc",
+		identity+"."+secret.Namespace+".svc.cluster.local",
+	))
+	g.Expect(cert.IPAddresses).To(BeEmpty())
+	g.Expect(cert.ExtKeyUsage).To(ConsistOf(x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth))
+
+	roots := x509.NewCertPool()
+	g.Expect(roots.AppendCertsFromPEM(rootCA.Data[certs.CASignerCertMapKey])).To(BeTrue())
+	_, err = cert.Verify(x509.VerifyOptions{Roots: roots, DNSName: identity, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+	g.Expect(err).ToNot(HaveOccurred())
+}
+
 func TestReconcileKubeadminPassword(t *testing.T) {
 	t.Parallel()
 	targetNamespace := "test"
