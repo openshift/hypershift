@@ -185,16 +185,26 @@ type NodePoolSpec struct {
 	Config []corev1.LocalObjectReference `json:"config,omitempty"`
 
 	// nodeDrainTimeout is the maximum amount of time that the controller will spend on retrying to drain a node until it succeeds.
-	// The default value is 0, meaning that the node can retry drain without any time limitations.
+	// When omitted or set to 0s, the node can retry drain without any time limitations.
+	// The value must be a valid duration with a unit suffix and must not exceed the maximum representable duration.
+	// Supported units are ns, us, µs, ms, s, m, and h.
+	// Examples: "30s", "5m", and "1h30m".
 	// Changing this field propagate inplace into existing Nodes.
 	// +optional
+	// +kubebuilder:validation:Type:=string
+	// +kubebuilder:validation:XValidation:rule="matches(self, '^[-+]?(([0-9]+(\\\\.[0-9]+)?|\\\\.[0-9]+)(ns|us|µs|ms|s|m|h))+$') && duration(self) >= duration('-2562047h47m16s') && duration(self) <= duration('2562047h47m16s')",message="nodeDrainTimeout must be a valid duration string with a unit suffix (e.g. 30s, 5m, 1h) within the representable range (max ~2562047h)"
 	NodeDrainTimeout *metav1.Duration `json:"nodeDrainTimeout,omitempty"`
 
 	// nodeVolumeDetachTimeout is the maximum amount of time that the controller will spend on detaching volumes from a node.
-	// The default value is 0, meaning that the volumes will be detached from the node without any time limitations.
+	// When omitted or set to 0s, the volumes will be detached from the node without any time limitations.
 	// After the timeout, any remaining attached volumes will be ignored and the removal of the machine will continue.
+	// The value must be a valid duration with a unit suffix and must not exceed the maximum representable duration.
+	// Supported units are ns, us, µs, ms, s, m, and h.
+	// Examples: "30s", "5m", and "1h30m".
 	// Changing this field propagate inplace into existing Nodes.
 	// +optional
+	// +kubebuilder:validation:Type:=string
+	// +kubebuilder:validation:XValidation:rule="matches(self, '^[-+]?(([0-9]+(\\\\.[0-9]+)?|\\\\.[0-9]+)(ns|us|µs|ms|s|m|h))+$') && duration(self) >= duration('-2562047h47m16s') && duration(self) <= duration('2562047h47m16s')",message="nodeVolumeDetachTimeout must be a valid duration string with a unit suffix (e.g. 30s, 5m, 1h) within the representable range (max ~2562047h)"
 	NodeVolumeDetachTimeout *metav1.Duration `json:"nodeVolumeDetachTimeout,omitempty"`
 
 	// nodeLabels propagates a list of labels to Nodes.
