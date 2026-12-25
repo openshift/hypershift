@@ -344,8 +344,8 @@ func ReconcileSignedCert(
 	if err := opts.KeyConfig.validate(); err != nil {
 		return fmt.Errorf("invalid key configuration for cert(cn=%s,o=%v): %w", cn, org, err)
 	}
-	if !validCA(ca, opts) {
-		return fmt.Errorf("invalid CA signer secret %s for cert(cn=%s,o=%v)", ca.Name, cn, org)
+	if _, _, err := decodeCA(ca, opts); err != nil {
+		return fmt.Errorf("invalid CA signer secret %s for cert(cn=%s,o=%v): %w", secretName(ca), cn, org, err)
 	}
 	var ipAddresses []net.IP
 	for _, ip := range ips {
@@ -433,24 +433,20 @@ func (s *CAOpts) withOpts(opts ...func(*CAOpts)) *CAOpts {
 }
 
 // ReconcileSelfSignedCA reconciles a CA secret. It is a oneshot function that
-// will never regenerate the CA unless the cert or key entry is missing or the
-// cert fails to parse. When the signing key survives, the CA certificate is
-// re-issued from the existing key instead of rotating it, so existing leaf
-// certificates keep verifying against the recovered CA.
+// will never regenerate the CA unless the cert or key entry is missing, fails
+// to parse, or does not form a matching keypair. When the signing key survives,
+// the CA certificate is re-issued from the existing key instead of rotating it,
+// so existing leaf certificates keep verifying against the recovered CA.
 func ReconcileSelfSignedCA(secret *corev1.Secret, cn, ou string, o ...func(*CAOpts)) error {
 	opts := (&CAOpts{}).withDefaults().withOpts(o...)
 	if err := opts.KeyConfig.validate(); err != nil {
 		return fmt.Errorf("invalid key configuration for CA (cn=%s,ou=%s): %w", cn, ou, err)
 	}
-	certPEM := secret.Data[opts.CASignerCertMapKey]
-	keyPEM := secret.Data[opts.CASignerKeyMapKey]
-	if len(certPEM) > 0 && len(keyPEM) > 0 {
-		if _, err := PemToCertificate(certPEM); err == nil {
-			return nil
-		}
-		// The certificate is present but corrupt; recover below, preferring
-		// the existing signing key.
+	if validCA(secret, opts) {
+		return nil
 	}
+	keyPEM := secret.Data[opts.CASignerKeyMapKey]
+
 	cfg := &CertCfg{
 		Subject:   pkix.Name{CommonName: cn, OrganizationalUnit: []string{ou}},
 		KeyUsages: keyUsagesForKeyConfig(opts.KeyConfig, true),
@@ -512,7 +508,8 @@ func ReconcileSelfSignedCA(secret *corev1.Secret, cn, ou string, o ...func(*CAOp
 }
 
 func validCA(secret *corev1.Secret, opts *CAOpts) bool {
-	return hasKeys(secret, opts.CASignerCertMapKey, opts.CASignerKeyMapKey)
+	_, _, err := decodeCA(secret, opts)
+	return err == nil
 }
 
 func signCertificate(cfg *CertCfg, ca *corev1.Secret, opts *CAOpts) (crtBytes []byte, keyBytes []byte, caBytes []byte, err error) {
@@ -556,22 +553,27 @@ func annotateWithCA(secret, ca *corev1.Secret, opts *CAOpts) {
 }
 
 func decodeCA(ca *corev1.Secret, opts *CAOpts) (*x509.Certificate, crypto.Signer, error) {
-	crt, err := PemToCertificate(ca.Data[opts.CASignerCertMapKey])
-	if err != nil {
-		return nil, nil, err
+	if ca == nil {
+		return nil, nil, errors.New("CA secret is nil")
 	}
-	key, err := PemToPrivateKey(ca.Data[opts.CASignerKeyMapKey])
+	certPEM := ca.Data[opts.CASignerCertMapKey]
+	if len(certPEM) == 0 {
+		return nil, nil, fmt.Errorf("missing CA certificate key %q", opts.CASignerCertMapKey)
+	}
+	keyPEM := ca.Data[opts.CASignerKeyMapKey]
+	if len(keyPEM) == 0 {
+		return nil, nil, fmt.Errorf("missing CA private key %q", opts.CASignerKeyMapKey)
+	}
+	key, crt, err := parsePemKeypair(keyPEM, certPEM)
 	if err != nil {
 		return nil, nil, err
 	}
 	return crt, key, nil
 }
 
-func hasKeys(secret *corev1.Secret, keys ...string) bool {
-	for _, key := range keys {
-		if value, hasKey := secret.Data[key]; !hasKey || string(value) == "" {
-			return false
-		}
+func secretName(secret *corev1.Secret) string {
+	if secret == nil {
+		return "<nil>"
 	}
-	return true
+	return secret.Name
 }
