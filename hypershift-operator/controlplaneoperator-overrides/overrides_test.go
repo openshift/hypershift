@@ -34,6 +34,30 @@ func TestCPOImage(t *testing.T) {
 			expected: "quay.io/hypershift/control-plane-operator-azure:4.17.9",
 		},
 		{
+			name:     "When a gcp override exists, it should match the platform case-insensitively and return the gcp image",
+			platform: "GCP",
+			version:  "4.17.9",
+			expected: "quay.io/hypershift/control-plane-operator-gcp:4.17.9",
+		},
+		{
+			name:     "When a gcp payload version carries a suffix and a matching glob exists, it should return the glob image",
+			platform: "gcp",
+			version:  "4.20.15-hotfix123",
+			expected: "quay.io/hypershift/control-plane-operator-gcp:4.20.15-suffixed",
+		},
+		{
+			name:     "When a gcp payload version has no suffix, it should not match a suffix glob",
+			platform: "gcp",
+			version:  "4.20.15",
+			expected: "",
+		},
+		{
+			name:     "When the gcp platform has no override for the version, it should return an empty image",
+			platform: "gcp",
+			version:  "4.13.9",
+			expected: "",
+		},
+		{
 			name:     "When no override exists for the version, it should return an empty image",
 			platform: "aws",
 			version:  "4.13.9",
@@ -121,6 +145,56 @@ func TestLatestOverrideTestReleases(t *testing.T) {
 	resultLatest, resultPrevious := overrideTestReleases("aws", fakeOverrides())
 	g.Expect(resultLatest).To(Equal("quay.io/openshift-release-dev/ocp-release:4.17.9-x86_64"))
 	g.Expect(resultPrevious).To(Equal("quay.io/openshift-release-dev/ocp-release:4.17.8-x86_64"))
+
+	resultLatest, resultPrevious = overrideTestReleases("GCP", fakeOverrides())
+	g.Expect(resultLatest).To(Equal("quay.io/openshift-release-dev/ocp-release:4.17.7-x86_64"))
+	g.Expect(resultPrevious).To(Equal("quay.io/openshift-release-dev/ocp-release:4.17.6-x86_64"))
+}
+
+func TestShouldRunOverrideTests(t *testing.T) {
+	tests := []struct {
+		name         string
+		platform     string
+		overrides    *CPOOverrides
+		expectedRuns bool
+	}{
+		{
+			name:         "When the platform's testing block enables tests, it should run them",
+			platform:     "gcp",
+			overrides:    fakeOverrides(),
+			expectedRuns: true,
+		},
+		{
+			name:         "When the platform's testing block disables tests, it should not run them",
+			platform:     "aws",
+			overrides:    fakeOverrides(),
+			expectedRuns: false,
+		},
+		{
+			name:     "When the platform has overrides but no testing block, it should not run tests",
+			platform: "gcp",
+			overrides: &CPOOverrides{Platforms: CPOPlatforms{
+				GCP: &CPOPlatformOverrides{Overrides: []CPOOverride{{Version: "4.17.9", CPOImage: "quay.io/hypershift/control-plane-operator-gcp:4.17.9"}}},
+			}},
+			expectedRuns: false,
+		},
+		{
+			name:     "When the platform has no section at all, it should not run tests",
+			platform: "foo",
+			overrides: &CPOOverrides{Platforms: CPOPlatforms{
+				GCP: &CPOPlatformOverrides{Testing: &CPOOverrideTestReleases{RunTests: true}},
+			}},
+			expectedRuns: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := NewWithT(t)
+			actual := shouldRunOverrideTests(test.platform, test.overrides)
+			g.Expect(actual).To(Equal(test.expectedRuns))
+		})
+	}
 }
 
 func TestLoadOverridesSample(t *testing.T) {
@@ -143,14 +217,32 @@ func TestLoadOverrides(t *testing.T) {
 		name        string
 		yamlContent []byte
 		expectedErr string
+		// expectLoaded lists the platforms the content must configure with at
+		// least one override; when empty, only a successful parse is checked.
+		expectLoaded []string
+		// expectEmpty lists the platforms the content must configure as a
+		// section without overrides, which every lookup must answer empty.
+		expectEmpty []string
 	}{
 		{
-			name:        "When the embedded overrides are loaded, it should return the configured overrides",
-			yamlContent: overridesYAML,
+			name:         "When the embedded overrides are loaded, it should return the configured overrides",
+			yamlContent:  overridesYAML,
+			expectLoaded: []string{"aws"},
 		},
 		{
-			name:        "When an override uses a glob pattern, it should load it",
-			yamlContent: []byte("platforms:\n  aws:\n    overrides:\n      - version: \"4.20.15-*\"\n        cpoImage: \"quay.io/hypershift/control-plane-operator-aws:4.20.15\"\n"),
+			name:         "When an override uses a glob pattern, it should load it",
+			yamlContent:  []byte("platforms:\n  aws:\n    overrides:\n      - version: \"4.20.15-*\"\n        cpoImage: \"quay.io/hypershift/control-plane-operator-aws:4.20.15\"\n"),
+			expectLoaded: []string{"aws"},
+		},
+		{
+			name:         "When a gcp override uses a glob pattern, it should load it like the other platforms",
+			yamlContent:  []byte("platforms:\n  gcp:\n    overrides:\n      - version: \"4.20.15-*\"\n        cpoImage: \"quay.io/hypershift/control-plane-operator-gcp:4.20.15\"\n"),
+			expectLoaded: []string{"gcp"},
+		},
+		{
+			name:        "When a gcp section has no overrides, it should load it and answer every lookup empty",
+			yamlContent: []byte("platforms:\n  gcp:\n    # Entries are added per fix.\n    overrides: []\n"),
+			expectEmpty: []string{"gcp"},
 		},
 		{
 			name:        "When an override has a malformed glob pattern, it should return an error",
@@ -158,8 +250,18 @@ func TestLoadOverrides(t *testing.T) {
 			expectedErr: "invalid version pattern",
 		},
 		{
+			name:        "When a gcp override has a malformed glob pattern, it should return an error",
+			yamlContent: []byte("platforms:\n  gcp:\n    overrides:\n      - version: \"4.20.15-[\"\n        cpoImage: \"quay.io/hypershift/control-plane-operator-gcp:4.20.15\"\n"),
+			expectedErr: "invalid version pattern",
+		},
+		{
 			name:        "When a glob is not scoped to a major.minor.patch- prefix, it should return an error",
 			yamlContent: []byte("platforms:\n  aws:\n    overrides:\n      - version: \"4.20.*\"\n        cpoImage: \"quay.io/hypershift/control-plane-operator-aws:4.20.15\"\n"),
+			expectedErr: "must start with a major.minor.patch- prefix",
+		},
+		{
+			name:        "When a gcp glob is not scoped to a major.minor.patch- prefix, it should return an error",
+			yamlContent: []byte("platforms:\n  gcp:\n    overrides:\n      - version: \"4.20.*\"\n        cpoImage: \"quay.io/hypershift/control-plane-operator-gcp:4.20.15\"\n"),
 			expectedErr: "must start with a major.minor.patch- prefix",
 		},
 	}
@@ -174,7 +276,22 @@ func TestLoadOverrides(t *testing.T) {
 			}
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(o).ToNot(BeNil())
-			g.Expect(o.Platforms.AWS.Overrides).ToNot(BeEmpty())
+			sections := map[string]*CPOPlatformOverrides{
+				"aws":   o.Platforms.AWS,
+				"azure": o.Platforms.Azure,
+				"gcp":   o.Platforms.GCP,
+			}
+			for _, platform := range test.expectLoaded {
+				g.Expect(sections[platform]).ToNot(BeNil())
+				g.Expect(sections[platform].Overrides).ToNot(BeEmpty())
+			}
+			for _, platform := range test.expectEmpty {
+				g.Expect(sections[platform]).ToNot(BeNil())
+				g.Expect(sections[platform].Overrides).To(BeEmpty())
+				byPlatform := getOverridesByPlatform(o)
+				g.Expect(getCPOImage(platform, "4.20.15", byPlatform)).To(BeEmpty())
+				g.Expect(getCPOImage(platform, "4.20.15-hotfix34123420", byPlatform)).To(BeEmpty())
+			}
 		})
 	}
 }
@@ -198,6 +315,13 @@ func fakeOverrides() *CPOOverrides {
 				Testing: &CPOOverrideTestReleases{
 					Latest:   "quay.io/openshift-release-dev/ocp-release:4.17.9-x86_64",
 					Previous: "quay.io/openshift-release-dev/ocp-release:4.17.8-x86_64",
+				},
+			},
+			GCP: &CPOPlatformOverrides{
+				Testing: &CPOOverrideTestReleases{
+					Latest:   "quay.io/openshift-release-dev/ocp-release:4.17.7-x86_64",
+					Previous: "quay.io/openshift-release-dev/ocp-release:4.17.6-x86_64",
+					RunTests: true,
 				},
 			},
 		},
@@ -250,6 +374,12 @@ func fakeOverrides() *CPOOverrides {
 		},
 	)
 	result.Platforms.Azure.Overrides = generateOverrides("azure")
+	result.Platforms.GCP.Overrides = append(generateOverrides("gcp"),
+		CPOOverride{
+			Version:  "4.20.15-*",
+			CPOImage: "quay.io/hypershift/control-plane-operator-gcp:4.20.15-suffixed",
+		},
+	)
 	return result
 }
 

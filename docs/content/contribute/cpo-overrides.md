@@ -39,6 +39,7 @@ The top-level `platforms` section contains platform-specific configurations. Cur
 
 - **`aws`**: Amazon Web Services
 - **`azure`**: Microsoft Azure
+- **`gcp`**: Google Cloud Platform
 
 Each platform section is optional. If a platform is not configured, the default CPO image from the OpenShift release will be used.
 
@@ -512,8 +513,17 @@ Prerequisites: `skopeo`, `gh`, relevant release branches fetched locally
     [GitHub Action](../how-to/ci/github-actions.md) runs this same
     validation automatically on PRs that touch `overrides.yaml`.
 
+A PR that leaves every override entry unchanged needs no contract. That covers
+comment edits, an empty platform section, or `testing` block changes. The
+validator loads `overrides.yaml` at the PR head and at its merge base with
+`hack/compare-cpo-overrides`, and skips the image checks only when every
+platform has the same entries in the same order. Both files are decoded
+strictly, so an unknown key such as a misspelled platform name makes the
+comparison fail, and the contract is then required.
+
 ## Security/Production Considerations
 
 - Only use trusted image registries for CPO overrides
 - Validate override images are signed and verified
 - If multiple architectures are supported in the data plane, ensure that override image references point to multi-arch repositories that have all architectures supported in the data plane.
+- Worker nodes may need to pull the override image too. When a HostedCluster's nodes reach its API server through an HTTPS proxy (`spec.configuration.proxy.httpsProxy`), they run a `kubernetes-default-proxy` static pod. If the HostedCluster does not pin `spec.controlPlaneRelease`, that pod runs the CPO image selected for the HostedCluster, including an override, so the nodes must be able to pull the override image.
