@@ -928,8 +928,11 @@ of clusters that do not set it.</p>
 inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
 hosted cluster administrator after seeding, and uses the openshift.io/
 prefix. The two planes hold independent policies.</p>
-<p>Nothing reads this field yet: no controller consumes it, so setting
-spec.pki has no effect. It establishes the API surface only.</p>
+<p>managementType is honored by the hypershift-operator and the control plane
+operator: setting managementType to Unmanaged disables HyperShift&rsquo;s PKI
+reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+annotation (either one is sufficient to disable it). managed.configuration
+is accepted by the API but is not yet consumed by any controller.</p>
 </td>
 </tr>
 <tr>
@@ -11224,8 +11227,11 @@ of clusters that do not set it.</p>
 inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
 hosted cluster administrator after seeding, and uses the openshift.io/
 prefix. The two planes hold independent policies.</p>
-<p>Nothing reads this field yet: no controller consumes it, so setting
-spec.pki has no effect. It establishes the API surface only.</p>
+<p>managementType is honored by the hypershift-operator and the control plane
+operator: setting managementType to Unmanaged disables HyperShift&rsquo;s PKI
+reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+annotation (either one is sufficient to disable it). managed.configuration
+is accepted by the API but is not yet consumed by any controller.</p>
 </td>
 </tr>
 <tr>
@@ -12077,8 +12083,11 @@ of clusters that do not set it.</p>
 inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
 hosted cluster administrator after seeding, and uses the openshift.io/
 prefix. The two planes hold independent policies.</p>
-<p>Nothing reads this field yet: no controller consumes it, so setting
-spec.pki has no effect. It establishes the API surface only.</p>
+<p>managementType is honored by the hypershift-operator and the control plane
+operator: setting managementType to Unmanaged disables HyperShift&rsquo;s PKI
+reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+annotation (either one is sufficient to disable it). managed.configuration
+is accepted by the API but is not yet consumed by any controller.</p>
 </td>
 </tr>
 <tr>
@@ -18216,8 +18225,11 @@ and the etcd signers). It is set by the service provider and will be reconciled
 by the control plane operator on the management cluster. It is unrelated to
 spec.configuration.pki, which seeds the PKI object inside the hosted cluster for
 the guest&rsquo;s own operators; the two planes hold independent policies and owners.</p>
-<p>Nothing reads this field yet: no controller consumes it, so setting spec.pki has
-no effect. It establishes the API surface only.</p>
+<p>managementType is honored by the hypershift-operator and the control plane
+operator: setting managementType to Unmanaged disables HyperShift&rsquo;s PKI
+reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+annotation (either one is sufficient to disable it). The managed configuration
+is accepted by the API but is not yet consumed by any controller.</p>
 </p>
 <table>
 <thead>

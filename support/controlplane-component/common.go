@@ -3,6 +3,7 @@ package controlplanecomponent
 import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/k8sutil"
+	supportpki "github.com/openshift/hypershift/support/pki"
 
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -60,6 +61,15 @@ func DisableIfAnnotationExist(annotation string) option {
 			return false
 		}
 		return true
+	})
+}
+
+// DisableIfControlPlanePKIUnmanaged is a helper predicate for disabling a resource when the hosted
+// control plane PKI is Unmanaged: either the legacy disable-pki-reconciliation annotation is present,
+// the adopted-mode record annotation records an Unmanaged mode, or spec.pki.managementType is Unmanaged.
+func DisableIfControlPlanePKIUnmanaged() option {
+	return WithPredicate(func(cpContext WorkloadContext) bool {
+		return !supportpki.IsControlPlanePKIUnmanaged(cpContext.HCP.Annotations, cpContext.HCP.Spec.PKI)
 	})
 }
 

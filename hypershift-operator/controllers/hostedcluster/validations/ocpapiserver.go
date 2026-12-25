@@ -37,7 +37,7 @@ func ValidateOCPAPIServerSANs(ctx context.Context, hc *hyperv1.HostedCluster, cl
 	)
 
 	// Only validate if PKI is being reconciled by Hypershift
-	if _, exists := hc.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; exists {
+	if supportpki.IsControlPlanePKIUnmanaged(hc.Annotations, hc.Spec.PKI) {
 		return errs
 	}
 

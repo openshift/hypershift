@@ -31,13 +31,13 @@ func NewComponent() component.ControlPlaneComponent {
 		WithManifestAdapter(
 			"ca-cert.yaml",
 			component.WithAdaptFunction(adaptCACertSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		WithManifestAdapter(
 			"serving-cert.yaml",
 			component.WithAdaptFunction(adaptServingCertSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		Build()

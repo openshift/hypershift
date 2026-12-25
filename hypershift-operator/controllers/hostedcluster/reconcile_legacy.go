@@ -26,6 +26,7 @@ import (
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/metrics"
 	"github.com/openshift/hypershift/support/netutil"
+	supportpki "github.com/openshift/hypershift/support/pki"
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/pullsecret"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
@@ -351,6 +352,12 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	pullSecretBytes, err := hyperutil.GetPullSecretBytes(ctx, r.Client, hcluster)
 	if err != nil {
 		log.Error(err, "failed to get pull secret")
+		// Record the adopted PKI management mode even on the recovery path so
+		// an Unmanaged cluster cannot silently flip to Managed if spec.pki is
+		// later pruned from the HostedCluster.
+		if recordErr := r.ensurePKIManagementTypeRecord(ctx, hcluster); recordErr != nil {
+			return ctrl.Result{}, fmt.Errorf("cannot record the adopted control plane PKI management mode: %w", recordErr)
+		}
 		// Ensure even with a bad pull secret we process pod placement decisions
 		// before returning the pull secret error for requeue.
 		hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace.Name, hcluster.Name)
@@ -736,6 +743,16 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 			meta.SetStatusCondition(&hcluster.Status.Conditions, computeAzurePLSCondition(azPLSList, hyperv1.AzureInternalLoadBalancerAvailable))
 			meta.SetStatusCondition(&hcluster.Status.Conditions, computeAzurePLSCondition(azPLSList, hyperv1.AzurePrivateEndpointAvailable))
 			meta.SetStatusCondition(&hcluster.Status.Conditions, computeAzurePLSCondition(azPLSList, hyperv1.AzurePrivateDNSAvailable))
+		}
+	}
+
+	// Adopt the control plane PKI management mode on first sight of spec.pki by
+	// recording it in an annotation the operator never overwrites. This keeps the
+	// adopted mode durable if the feature gate is later disabled and the API
+	// server prunes spec.pki.
+	{
+		if err := r.ensurePKIManagementTypeRecord(ctx, hcluster); err != nil {
+			return ctrl.Result{}, fmt.Errorf("cannot record the adopted control plane PKI management mode: %w", err)
 		}
 	}
 
@@ -1801,7 +1818,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile capi provider: %w", err)
 	}
 
-	if _, pkiDisabled := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; controlPlanePKIOperatorSignsCSRs && !pkiDisabled {
+	if !supportpki.IsControlPlanePKIUnmanaged(hcp.Annotations, hcp.Spec.PKI) && controlPlanePKIOperatorSignsCSRs {
 		// Reconcile the control plane PKI operator RBAC - the CPO does not have rights to do this itself
 		err = r.reconcileControlPlanePKIOperatorRBAC(ctx, createOrUpdate, hcluster)
 		if err != nil {

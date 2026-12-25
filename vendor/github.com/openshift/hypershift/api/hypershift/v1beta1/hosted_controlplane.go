@@ -233,8 +233,11 @@ type HostedControlPlaneSpec struct {
 	// hosted cluster administrator after seeding, and uses the openshift.io/
 	// prefix. The two planes hold independent policies.
 	//
-	// Nothing reads this field yet: no controller consumes it, so setting
-	// spec.pki has no effect. It establishes the API surface only.
+	// managementType is honored by the hypershift-operator and the control plane
+	// operator: setting managementType to Unmanaged disables HyperShift's PKI
+	// reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+	// annotation (either one is sufficient to disable it). managed.configuration
+	// is accepted by the API but is not yet consumed by any controller.
 	//
 	// +optional
 	// +openshift:enable:FeatureGate=ConfigurablePKI

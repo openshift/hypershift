@@ -3070,7 +3070,8 @@ Some important annotations you'll encounter (defined in `api/hypershift/v1beta1/
 | `hypershift.openshift.io/control-plane-operator-image` | Override CPO image (dev/e2e) |
 | `hypershift.openshift.io/restart-date` | Triggers rolling restart of all components |
 | `hypershift.openshift.io/force-upgrade-to` | Force upgrade even if CVO says not upgradeable |
-| `hypershift.openshift.io/disable-pki-reconciliation` | Stops PKI cert regeneration |
+| `hypershift.openshift.io/disable-pki-reconciliation` | Stops PKI cert regeneration (equivalent to `spec.pki.managementType: Unmanaged`) |
+| `hypershift.openshift.io/pki-management-type` | Records the adopted `spec.pki.managementType` on first sight; never overwritten |
 | `resource-request-override.hypershift.openshift.io/<deploy>.<container>` | Override resource requests per container |
 | `hypershift.openshift.io/topology` | `dedicated-request-serving-components` for dedicated nodes |
 | `hypershift.openshift.io/cleanup-cloud-resources` | Controls cloud resource cleanup on deletion |
@@ -35520,6 +35521,38 @@ This document describes how internal control plane certificates are managed in H
 
 The control-plane-operator (CPO) manages all internal PKI for the hosted control plane. These certificates secure communication between control plane components and are separate from break-glass credentials, which are managed by the control-plane-pki-operator.
 
+## Control-plane PKI management mode
+
+By default, HyperShift generates and rotates all control plane certificates. The optional `spec.pki` field of the HostedCluster (mirrored onto the HostedControlPlane) governs this. It is available only with the `ConfigurablePKI` feature gate (the TechPreviewNoUpgrade feature set).
+
+- `spec.pki.managementType` selects who reconciles the control plane PKI. `Managed` (the default) means HyperShift generates and rotates all control plane certificates; `Unmanaged` disables HyperShift's PKI reconciliation entirely, and certificate material must be supplied externally. The mode is immutable: it cannot change after creation, including by adopting `spec.pki` on an existing cluster.
+- `managementType: Unmanaged` is equivalent to the legacy `hypershift.openshift.io/disable-pki-reconciliation` annotation on the HostedCluster. Either one is sufficient to disable reconciliation. While the annotation is present, the cluster is Unmanaged regardless of `spec.pki`. A cluster created with both stays Unmanaged until the annotation is removed; the recorded mode then governs.
+- An existing cluster — one reconciled before `spec.pki` was set — may adopt `spec.pki` once, and only with the mode it already runs in: an annotated cluster may adopt `managementType: Unmanaged`; an unannotated cluster may adopt `Managed` (or the default). Any other adoption is rejected: the HostedCluster fails validation (`ValidHostedClusterConfiguration=False`) and reconciliation stops before the HostedControlPlane is updated. Clusters created with `spec.pki` adopt the mode they were created with.
+- The operator records the adopted mode in the `hypershift.openshift.io/pki-management-type` annotation on first sight of `spec.pki` and never overwrites it, unless the adoption fails validation (an adoption that would change the mode of an existing cluster is never recorded). The record keeps an Unmanaged cluster from silently becoming Managed if the feature gate is later disabled and the API server prunes `spec.pki`. If `spec.pki.managementType` conflicts with the recorded mode, the HostedCluster fails validation (`ValidHostedClusterConfiguration=False`) and reconciliation stops. To re-adopt, remove the `pki-management-type` annotation and remove and re-add `spec.pki`; the adoption is still subject to the rule above.
+- `spec.pki.managed.configuration` is accepted by the API but is not yet consumed by any controller.
+
+To adopt the field on a cluster that uses the legacy annotation, set `spec.pki.managementType: Unmanaged`; the annotation may then be removed (the mode is preserved). There is no supported way to switch an existing cluster between `Managed` and `Unmanaged` in either direction; recreate the HostedCluster with the desired mode. Per-name and per-category overrides under `managed.configuration` will be honored once controllers consume the field.
+
+Rolling back to an operator version before `spec.pki` was supported: add the legacy annotation to Unmanaged-by-field clusters before the rollback, otherwise the older operator reverts the cluster to Managed.
+
+## Switching to Unmanaged
+
+Adopting `managementType: Unmanaged` is not a graceful hand-off. When it takes effect, HyperShift stops managing the control plane PKI:
+
+- The control plane operator skips its central PKI reconciliation: the `root-ca` and signer Secrets remain in place but are no longer reconciled or rotated.
+- The `control-plane-pki-operator` Deployment and its resources are deleted.
+- The control plane's certificate manifest adapters delete the Secrets they own. The following HCP-owned Secrets are deleted when present (only Secrets that carry the HostedControlPlane ownerReference):
+  - `cluster-api-metrics-tls` (cluster-api)
+  - `endpoint-resolver-ca`, `endpoint-resolver-serving-cert` (endpoint-resolver)
+  - `external-oidc-webhook-ca`, `external-oidc-webhook-cert` (external-oidc-webhook)
+  - `ignition-server-ca-cert`, `ignition-server-serving-cert` (ignition-server)
+  - `ignition-payload-token-signing-key` (ignition-server generator)
+  - `metrics-proxy-ca-cert`, `metrics-proxy-serving-cert` (metrics-proxy)
+
+  Components that mount these Secrets (the ignition serving tier mounts the token-signing key) will not start if the Secret is gone and no replacement exists. Secrets without the HostedControlPlane ownerReference are left in place, so pre-provision replacement Secrets at the same names before switching. Alternatively, recreate the HostedCluster with `spec.pki.managementType: Unmanaged` from the start: a cluster created Unmanaged never creates these Secrets.
+
+The same applies when the legacy `disable-pki-reconciliation` annotation is added to an existing Managed cluster. Because an existing cluster cannot switch modes via `spec.pki` at all, these are the only ways to reach Unmanaged on a cluster that already ran Managed.
+
 ## Unmanaged etcd
 
 For unmanaged etcd, the external provider manages etcd certificates and their renewal. The CPO does not generate etcd signers, client, server, peer, or metrics certificates.
@@ -46160,8 +46193,11 @@ of clusters that do not set it.</p>
 inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
 hosted cluster administrator after seeding, and uses the openshift.io/
 prefix. The two planes hold independent policies.</p>
-<p>Nothing reads this field yet: no controller consumes it, so setting
-spec.pki has no effect. It establishes the API surface only.</p>
+<p>managementType is honored by the hypershift-operator and the control plane
+operator: setting managementType to Unmanaged disables HyperShift&rsquo;s PKI
+reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+annotation (either one is sufficient to disable it). managed.configuration
+is accepted by the API but is not yet consumed by any controller.</p>
 </td>
 </tr>
 <tr>
@@ -56456,8 +56492,11 @@ of clusters that do not set it.</p>
 inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
 hosted cluster administrator after seeding, and uses the openshift.io/
 prefix. The two planes hold independent policies.</p>
-<p>Nothing reads this field yet: no controller consumes it, so setting
-spec.pki has no effect. It establishes the API surface only.</p>
+<p>managementType is honored by the hypershift-operator and the control plane
+operator: setting managementType to Unmanaged disables HyperShift&rsquo;s PKI
+reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+annotation (either one is sufficient to disable it). managed.configuration
+is accepted by the API but is not yet consumed by any controller.</p>
 </td>
 </tr>
 <tr>
@@ -57309,8 +57348,11 @@ of clusters that do not set it.</p>
 inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
 hosted cluster administrator after seeding, and uses the openshift.io/
 prefix. The two planes hold independent policies.</p>
-<p>Nothing reads this field yet: no controller consumes it, so setting
-spec.pki has no effect. It establishes the API surface only.</p>
+<p>managementType is honored by the hypershift-operator and the control plane
+operator: setting managementType to Unmanaged disables HyperShift&rsquo;s PKI
+reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+annotation (either one is sufficient to disable it). managed.configuration
+is accepted by the API but is not yet consumed by any controller.</p>
 </td>
 </tr>
 <tr>
@@ -63448,8 +63490,11 @@ and the etcd signers). It is set by the service provider and will be reconciled
 by the control plane operator on the management cluster. It is unrelated to
 spec.configuration.pki, which seeds the PKI object inside the hosted cluster for
 the guest&rsquo;s own operators; the two planes hold independent policies and owners.</p>
-<p>Nothing reads this field yet: no controller consumes it, so setting spec.pki has
-no effect. It establishes the API surface only.</p>
+<p>managementType is honored by the hypershift-operator and the control plane
+operator: setting managementType to Unmanaged disables HyperShift&rsquo;s PKI
+reconciliation, equivalent to the hypershift.openshift.io/disable-pki-reconciliation
+annotation (either one is sufficient to disable it). The managed configuration
+is accepted by the API but is not yet consumed by any controller.</p>
 </p>
 <table>
 <thead>

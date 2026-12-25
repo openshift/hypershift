@@ -877,6 +877,8 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 	tests := []struct {
 		name          string
 		configuration *hyperv1.ClusterConfiguration
+		pki           *hyperv1.PKIManagementSpec
+		hcpPKI        *hyperv1.PKIManagementSpec
 	}{
 		{
 			name:          "When configuration is not specified it should leave HCP configuration nil",
@@ -898,13 +900,28 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "When spec.pki is set, it should copy it to HCP",
+			pki:  &hyperv1.PKIManagementSpec{ManagementType: hyperv1.ManagedPKI, Managed: hyperv1.ManagedPKISpec{}},
+		},
+		{
+			name:   "When spec.pki changes on the HC, it should update the HCP",
+			pki:    &hyperv1.PKIManagementSpec{ManagementType: hyperv1.UnmanagedPKI, Unmanaged: &hyperv1.UnmanagedPKISpec{}},
+			hcpPKI: &hyperv1.PKIManagementSpec{ManagementType: hyperv1.ManagedPKI, Managed: hyperv1.ManagedPKISpec{}},
+		},
+		{
+			name:   "When spec.pki is removed from the HC, it should clear the HCP",
+			hcpPKI: &hyperv1.PKIManagementSpec{ManagementType: hyperv1.ManagedPKI, Managed: hyperv1.ManagedPKISpec{}},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			hostedCluster := &hyperv1.HostedCluster{}
 			hostedCluster.Spec.Configuration = test.configuration
+			hostedCluster.Spec.PKI = test.pki
 			hostedControlPlane := &hyperv1.HostedControlPlane{}
+			hostedControlPlane.Spec.PKI = test.hcpPKI
 			g := NewGomegaWithT(t)
 
 			err := reconcileHostedControlPlane(hostedControlPlane, hostedCluster, true, true, func() (map[string]string, error) { return nil, nil })
@@ -912,6 +929,10 @@ func TestReconcileHostedControlPlaneConfiguration(t *testing.T) {
 
 			// DeepEqual to check that all ClusterConfiguration fields are deep copied to HostedControlPlane
 			g.Expect(hostedControlPlane.Spec.Configuration).To(BeEquivalentTo(test.configuration))
+			g.Expect(hostedControlPlane.Spec.PKI).To(BeEquivalentTo(test.pki))
+			if test.pki != nil {
+				g.Expect(hostedControlPlane.Spec.PKI).NotTo(BeIdenticalTo(test.pki))
+			}
 		})
 	}
 }
@@ -1031,6 +1052,7 @@ func TestReconcileHostedControlPlaneAnnotations(t *testing.T) {
 		name                              string
 		hcpAnnotations                    map[string]string
 		hcAnnotations                     map[string]string
+		hcSpecPKI                         *hyperv1.PKIManagementSpec
 		isAutoscalingNeeded               bool
 		isAWSNodeTerminationHandlerNeeded bool
 		certRenewalAnnotations            map[string]string
@@ -1294,6 +1316,81 @@ func TestReconcileHostedControlPlaneAnnotations(t *testing.T) {
 				hyperv1.DisableClusterAutoscalerAnnotation: "true",
 			},
 		},
+		{
+			name:           "When spec.pki is Unmanaged, the HCP should disable PKI reconciliation",
+			hcSpecPKI:      &hyperv1.PKIManagementSpec{ManagementType: hyperv1.UnmanagedPKI, Unmanaged: &hyperv1.UnmanagedPKISpec{}},
+			hcAnnotations:  map[string]string{},
+			hcpAnnotations: map[string]string{},
+			expectedAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation:                    hcKey,
+				hyperv1.DisablePKIReconciliationAnnotation:         "true",
+				hyperv1.DisableClusterAutoscalerAnnotation:         "true",
+				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
+			},
+		},
+		{
+			name:           "When spec.pki is Managed, the HCP should not disable PKI reconciliation",
+			hcSpecPKI:      &hyperv1.PKIManagementSpec{ManagementType: hyperv1.ManagedPKI},
+			hcAnnotations:  map[string]string{},
+			hcpAnnotations: map[string]string{},
+			expectedAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation:                    hcKey,
+				hyperv1.DisableClusterAutoscalerAnnotation:         "true",
+				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
+			},
+		},
+		{
+			name:      "When spec.pki is Unmanaged and the HC carries the disable annotation, the HCP should mirror its value",
+			hcSpecPKI: &hyperv1.PKIManagementSpec{ManagementType: hyperv1.UnmanagedPKI, Unmanaged: &hyperv1.UnmanagedPKISpec{}},
+			hcAnnotations: map[string]string{
+				hyperv1.DisablePKIReconciliationAnnotation: "false",
+			},
+			hcpAnnotations: map[string]string{},
+			expectedAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation:                    hcKey,
+				hyperv1.DisablePKIReconciliationAnnotation:         "false",
+				hyperv1.DisableClusterAutoscalerAnnotation:         "true",
+				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
+			},
+		},
+		{
+			name: "When spec.pki is unset but the HC disables PKI reconciliation, it should propagate the annotation",
+			hcAnnotations: map[string]string{
+				hyperv1.DisablePKIReconciliationAnnotation: "true",
+			},
+			hcpAnnotations: map[string]string{},
+			expectedAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation:                    hcKey,
+				hyperv1.DisablePKIReconciliationAnnotation:         "true",
+				hyperv1.DisableClusterAutoscalerAnnotation:         "true",
+				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
+			},
+		},
+		{
+			name: "When spec.pki is unset but the adoption record is Unmanaged, the HCP should carry the disable annotation",
+			hcAnnotations: map[string]string{
+				hyperv1.PKIManagementTypeRecordAnnotation: "Unmanaged",
+			},
+			hcpAnnotations: map[string]string{},
+			expectedAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation:                    hcKey,
+				hyperv1.DisablePKIReconciliationAnnotation:         "true",
+				hyperv1.DisableClusterAutoscalerAnnotation:         "true",
+				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
+			},
+		},
+		{
+			name: "When spec.pki is unset but the adoption record is Managed, the HCP should not carry the disable annotation",
+			hcAnnotations: map[string]string{
+				hyperv1.PKIManagementTypeRecordAnnotation: "Managed",
+			},
+			hcpAnnotations: map[string]string{},
+			expectedAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation:                    hcKey,
+				hyperv1.DisableClusterAutoscalerAnnotation:         "true",
+				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -1305,6 +1402,7 @@ func TestReconcileHostedControlPlaneAnnotations(t *testing.T) {
 			hcp := &hyperv1.HostedControlPlane{}
 			hcp.Annotations = tc.hcpAnnotations
 			hc.Annotations = tc.hcAnnotations
+			hc.Spec.PKI = tc.hcSpecPKI
 			err := reconcileHostedControlPlaneAnnotations(hcp, hc, tc.isAutoscalingNeeded, tc.isAWSNodeTerminationHandlerNeeded, func() (map[string]string, error) { return tc.certRenewalAnnotations, nil })
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(hcp.Annotations).To(Equal(tc.expectedAnnotations))
