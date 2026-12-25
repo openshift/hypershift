@@ -367,6 +367,7 @@ nodepools.hypershift.openshift.io:
   FeatureGates:
   - AWSEFA
   - GCPPlatform
+  - NodePoolScaleDown
   - OSStreams
   - OpenStack
   FilenameOperatorName: ""

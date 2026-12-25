@@ -125,6 +125,12 @@ const (
 	// owner: @cuppett
 	// alpha: v0.1.85
 	AWSEFA featuregate.Feature = "AWSEFA"
+
+	// NodePoolScaleDown enables spec.scaleDown on NodePools, which sets the deletion order of the NodePool's
+	// MachineSet or MachineDeployment.
+	// owner: @roiblum1
+	// alpha: v0.1.90
+	NodePoolScaleDown featuregate.Feature = "NodePoolScaleDown"
 )
 
 // Initialize new features here
@@ -146,6 +152,7 @@ var (
 	hostedClusterAutoscalerConfigurationFeature = featuregates.NewFeature(HostedClusterAutoscalerConfiguration, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	clusterWideCertRotationFeature              = featuregates.NewFeature(ClusterWideCertRotation, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 	awsEFAFeature                               = featuregates.NewFeature(AWSEFA, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	nodePoolScaleDownFeature                    = featuregates.NewFeature(NodePoolScaleDown, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -165,6 +172,7 @@ func init() {
 	allFeatures.AddFeature(hostedClusterAutoscalerConfigurationFeature)
 	allFeatures.AddFeature(clusterWideCertRotationFeature)
 	allFeatures.AddFeature(awsEFAFeature)
+	allFeatures.AddFeature(nodePoolScaleDownFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))
