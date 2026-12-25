@@ -265,7 +265,8 @@ const (
 
 	// ControlPlaneConnectionAvailable indicates whether data plane workloads have a successful
 	// network connection to the control plane components. This condition is computed using
-	// a 3-replica Deployment that tests the full data path (DNS resolution of kubernetes.default.svc
+	// a Deployment (3 replicas when InfrastructureAvailabilityPolicy is HighlyAvailable, 1 otherwise)
+	// that tests the full data path (DNS resolution of kubernetes.default.svc
 	// -> advertise address on lo -> apiserver proxy -> KAS on HCP) and reports results to a shared
 	// ConfigMap. The HCCO evaluates the staleness of the lastSucceeded timestamp in the ConfigMap.
 	// **True** means the data plane can successfully reach the control plane (a recent successful check was recorded).
