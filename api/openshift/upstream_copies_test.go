@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	hyperconfigv1alpha1 "github.com/openshift/hypershift/api/openshift/config/v1alpha1"
+	hyperpkiv1 "github.com/openshift/hypershift/api/openshift/pki/v1"
 
 	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
+	pkiv1 "github.com/openshift/api/pki/v1"
 )
 
 // upstreamCopies pairs each type that hack/ocp-api-gen copies from openshift/api
@@ -24,6 +26,19 @@ var upstreamCopies = []struct {
 	local, upstream reflect.Type
 }{
 	{name: "PKISpec", local: reflect.TypeFor[hyperconfigv1alpha1.PKISpec](), upstream: reflect.TypeFor[configv1alpha1.PKISpec]()},
+
+	{name: "CABundle", local: reflect.TypeFor[hyperpkiv1.CABundle](), upstream: reflect.TypeFor[pkiv1.CABundle]()},
+	{name: "CABundleList", local: reflect.TypeFor[hyperpkiv1.CABundleList](), upstream: reflect.TypeFor[pkiv1.CABundleList]()},
+	{name: "CABundleDefinition", local: reflect.TypeFor[hyperpkiv1.CABundleDefinition](), upstream: reflect.TypeFor[pkiv1.CABundleDefinition]()},
+	{name: "CABundleDefinitionList", local: reflect.TypeFor[hyperpkiv1.CABundleDefinitionList](), upstream: reflect.TypeFor[pkiv1.CABundleDefinitionList]()},
+	{name: "LeafCertificate", local: reflect.TypeFor[hyperpkiv1.LeafCertificate](), upstream: reflect.TypeFor[pkiv1.LeafCertificate]()},
+	{name: "LeafCertificateList", local: reflect.TypeFor[hyperpkiv1.LeafCertificateList](), upstream: reflect.TypeFor[pkiv1.LeafCertificateList]()},
+	{name: "LeafCertificateDefinition", local: reflect.TypeFor[hyperpkiv1.LeafCertificateDefinition](), upstream: reflect.TypeFor[pkiv1.LeafCertificateDefinition]()},
+	{name: "LeafCertificateDefinitionList", local: reflect.TypeFor[hyperpkiv1.LeafCertificateDefinitionList](), upstream: reflect.TypeFor[pkiv1.LeafCertificateDefinitionList]()},
+	{name: "SigningCertificate", local: reflect.TypeFor[hyperpkiv1.SigningCertificate](), upstream: reflect.TypeFor[pkiv1.SigningCertificate]()},
+	{name: "SigningCertificateList", local: reflect.TypeFor[hyperpkiv1.SigningCertificateList](), upstream: reflect.TypeFor[pkiv1.SigningCertificateList]()},
+	{name: "SigningCertificateDefinition", local: reflect.TypeFor[hyperpkiv1.SigningCertificateDefinition](), upstream: reflect.TypeFor[pkiv1.SigningCertificateDefinition]()},
+	{name: "SigningCertificateDefinitionList", local: reflect.TypeFor[hyperpkiv1.SigningCertificateDefinitionList](), upstream: reflect.TypeFor[pkiv1.SigningCertificateDefinitionList]()},
 }
 
 // TestUpstreamCopiesSerializeLikeUpstream checks that each copy has the fields,

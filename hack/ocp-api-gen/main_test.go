@@ -81,6 +81,83 @@ copies:
   roots: [WidgetSpec]
   patch: hack/widget_types.go.patch
 `
+
+	// testKindUpstream holds a standalone kind with the markers of an
+	// openshift/api resource, and a list without a root marker, as the pki
+	// kinds have.
+	testKindUpstream = `package v1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// +genclient
+// +genclient:nonNamespaced
+// +kubebuilder:object:root=true
+// +kubebuilder:resource:path=widgets,scope=Cluster
+// +kubebuilder:subresource:status
+// +openshift:api-approved.openshift.io=https://github.com/openshift/api/pull/1
+// +openshift:file-pattern=cvoRunLevel=0000_10,operatorName=widget-operator,operatorOrdering=01
+// +openshift:enable:FeatureGate=WidgetRotation
+// +openshift:compatibility-gen:level=1
+
+// Widget is the resource.
+type Widget struct {
+	metav1.TypeMeta ` + "`json:\",inline\"`" + `
+
+	// +optional
+	metav1.ObjectMeta ` + "`json:\"metadata,omitempty\"`" + `
+
+	// name is validated upstream.
+	// +kubebuilder:validation:XValidation:rule="upstream(self)"
+	Name string ` + "`json:\"name\"`" + `
+}
+
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// WidgetList is a collection of widgets.
+// +openshift:compatibility-gen:level=1
+type WidgetList struct {
+	metav1.TypeMeta ` + "`json:\",inline\"`" + `
+
+	// +optional
+	metav1.ListMeta ` + "`json:\"metadata,omitempty\"`" + `
+
+	// +required
+	Items []Widget ` + "`json:\"items\"`" + `
+}
+`
+
+	testKindPatch = `--- a/api/widget/v1/widget_types.go
++++ b/api/widget/v1/widget_types.go
+@@ -20,3 +20,3 @@
+ 	// name is validated upstream.
+-	// +kubebuilder:validation:XValidation:rule="upstream(self)"
++	// +kubebuilder:validation:XValidation:rule="hypershift(self)"
+ 	Name string ` + "`json:\"name\"`" + `
+`
+
+	testKindConfig = `vendorDir: vendor
+packages:
+- dir: api/widget/v1
+  group: widget.hypershift.openshift.io
+  version: v1
+copies:
+- output: api/widget/v1/widget_types.go
+  package: v1
+  source: example.com/api/widget/v1
+  roots: [Widget, WidgetList]
+  patch: hack/widget_types.go.patch
+  markers:
+    replace:
+    - from: "scope=Cluster"
+      to: "scope=Namespaced"
+    remove:
+    - "+genclient:nonNamespaced"
+    - "+openshift:api-approved"
+    - "+openshift:file-pattern"
+    - "+openshift:compatibility-gen"
+`
 )
 
 // newTestRepo lays out a repository with an upstream package, a patch and a
@@ -93,6 +170,22 @@ func newTestRepo(t *testing.T) string {
 	writeTestFile(t, root, "hack/widget_types.go.patch", testPatch)
 	writeTestFile(t, root, "config.yaml", testConfig)
 	writeTestFile(t, root, "api/doc.go", "package v1beta1\n")
+	if err := run(root, "config.yaml", modeGenerate); err != nil {
+		t.Fatalf("generating the copy: %v", err)
+	}
+	return root
+}
+
+// newKindTestRepo lays out a repository with an upstream kind, a patch and a
+// configuration with marker transforms and a served package, and generates
+// the copy and its register.go.
+func newKindTestRepo(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	writeTestFile(t, root, "vendor/example.com/api/widget/v1/types.go", testKindUpstream)
+	writeTestFile(t, root, "hack/widget_types.go.patch", testKindPatch)
+	writeTestFile(t, root, "config.yaml", testKindConfig)
+	writeTestFile(t, root, "api/widget/v1/doc.go", "// +kubebuilder:object:generate=true\npackage v1\n")
 	if err := run(root, "config.yaml", modeGenerate); err != nil {
 		t.Fatalf("generating the copy: %v", err)
 	}
@@ -204,6 +297,29 @@ func TestVerify(t *testing.T) {
 			g.Expect(err).To(MatchError(ContainSubstring(tt.wantError)))
 		})
 	}
+
+	// The packages that serve a group get a generated register.go, which
+	// verify checks like the copies themselves.
+	t.Run("When the register.go of a served package matches its copies, it should pass", func(t *testing.T) {
+		g := NewWithT(t)
+		root := newKindTestRepo(t)
+		cfg, err := loadConfig(filepath.Join(root, "config.yaml"))
+		g.Expect(err).ToNot(HaveOccurred())
+
+		g.Expect(verify(root, cfg)).To(Succeed())
+	})
+
+	t.Run("When the register.go of a served package is edited by hand, it should report it as out of sync", func(t *testing.T) {
+		g := NewWithT(t)
+		root := newKindTestRepo(t)
+		register := readTestFile(t, root, "api/widget/v1/register.go")
+		writeTestFile(t, root, "api/widget/v1/register.go", strings.Replace(register, "&Widget{},", "&Stale{},", 1))
+		cfg, err := loadConfig(filepath.Join(root, "config.yaml"))
+		g.Expect(err).ToNot(HaveOccurred())
+
+		err = verify(root, cfg)
+		g.Expect(err).To(MatchError(ContainSubstring("api/widget/v1/register.go is out of sync with the copies in it")))
+	})
 }
 
 func TestRun(t *testing.T) {
@@ -325,6 +441,189 @@ const (
 
 		g.Expect(run(root, "config.yaml", modeWriteUpstream)).To(Succeed())
 		g.Expect(readTestFile(t, root, "api/widget_types.go")).To(ContainSubstring(`rule="upstream(self)"`))
+	})
+
+	t.Run("When a copy has marker transforms, it should rewrite and drop its marker lines", func(t *testing.T) {
+		g := NewWithT(t)
+		root := newKindTestRepo(t)
+
+		copied := readTestFile(t, root, "api/widget/v1/widget_types.go")
+		g.Expect(copied).To(ContainSubstring("scope=Namespaced"))
+		g.Expect(copied).ToNot(ContainSubstring("scope=Cluster"))
+		g.Expect(copied).ToNot(ContainSubstring("+genclient:nonNamespaced"))
+		// The feature gate marker is kept as upstream names it.
+		g.Expect(copied).To(ContainSubstring("+openshift:enable:FeatureGate=WidgetRotation"))
+		g.Expect(copied).ToNot(ContainSubstring("+openshift:api-approved"))
+		g.Expect(copied).ToNot(ContainSubstring("+openshift:file-pattern"))
+		g.Expect(copied).ToNot(ContainSubstring("+openshift:compatibility-gen"))
+		// The patch still applies after the transforms.
+		g.Expect(copied).To(ContainSubstring(`rule="hypershift(self)"`))
+		// The markers of the fields stay.
+		g.Expect(copied).To(ContainSubstring("+kubebuilder:validation:XValidation"))
+	})
+
+	t.Run("When the copies of a package serve a group, it should generate a register.go registering their kinds", func(t *testing.T) {
+		g := NewWithT(t)
+		root := newKindTestRepo(t)
+
+		g.Expect(readTestFile(t, root, "api/widget/v1/register.go")).To(Equal(`// Code generated by hack/ocp-api-gen. DO NOT EDIT.
+//
+// This file registers the kinds that the tool copies into this package, which
+// serve widget.hypershift.openshift.io/v1. To change this file, see the documentation in
+// hack/ocp-api-gen/main.go.
+
+package v1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+)
+
+// GroupName is the API group this package serves.
+const GroupName = "widget.hypershift.openshift.io"
+
+// GroupVersion is the group version this package serves. The openshift
+// codegen pipeline discovers the group through it.
+var GroupVersion = schema.GroupVersion{Group: GroupName, Version: "v1"}
+
+// SchemeGroupVersion is group version used to register these objects.
+// Deprecated: use GroupVersion instead.
+var SchemeGroupVersion = GroupVersion
+
+// Kind takes an unqualified kind and returns back a Group qualified GroupKind.
+func Kind(kind string) schema.GroupKind {
+	return SchemeGroupVersion.WithKind(kind).GroupKind()
+}
+
+// Resource takes an unqualified resource and returns a Group qualified GroupResource.
+func Resource(resource string) schema.GroupResource {
+	return SchemeGroupVersion.WithResource(resource).GroupResource()
+}
+
+var (
+	SchemeBuilder = runtime.NewSchemeBuilder(addKnownTypes)
+	AddToScheme   = SchemeBuilder.AddToScheme
+)
+
+// Adds the list of known types to Scheme.
+func addKnownTypes(scheme *runtime.Scheme) error {
+	scheme.AddKnownTypes(SchemeGroupVersion,
+		&Widget{},
+		&WidgetList{},
+	)
+	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
+	return nil
+}
+`))
+	})
+
+	t.Run("When a served package has no root kind, it should fail without writing any file", func(t *testing.T) {
+		g := NewWithT(t)
+		root := t.TempDir()
+		writeTestFile(t, root, "vendor/example.com/api/widget/v1/types.go",
+			strings.Replace(testKindUpstream, "// +kubebuilder:object:root=true\n", "", 1))
+		writeTestFile(t, root, "hack/widget_types.go.patch", testKindPatch)
+		writeTestFile(t, root, "config.yaml", testKindConfig)
+		writeTestFile(t, root, "api/widget/v1/doc.go", "// +kubebuilder:object:generate=true\npackage v1\n")
+
+		err := run(root, "config.yaml", modeGenerate)
+		g.Expect(err).To(MatchError(ContainSubstring("api/widget/v1: none of the types copied into it is marked +kubebuilder:object:root=true")))
+		// The failure leaves the checked-in files as they were.
+		_, err = os.Stat(filepath.Join(root, "api", "widget", "v1", "widget_types.go"))
+		g.Expect(os.IsNotExist(err)).To(BeTrue())
+		_, err = os.Stat(filepath.Join(root, "api", "widget", "v1", "register.go"))
+		g.Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	t.Run("When write-upstream is set on a copy with marker transforms, it should keep the transforms and drop the patch", func(t *testing.T) {
+		g := NewWithT(t)
+		root := newKindTestRepo(t)
+
+		g.Expect(run(root, "config.yaml", modeWriteUpstream)).To(Succeed())
+		copied := readTestFile(t, root, "api/widget/v1/widget_types.go")
+		g.Expect(copied).To(ContainSubstring("scope=Namespaced"))
+		g.Expect(copied).To(ContainSubstring("+openshift:enable:FeatureGate=WidgetRotation"))
+		g.Expect(copied).To(ContainSubstring(`rule="upstream(self)"`))
+	})
+
+	t.Run("When a hand edit is recorded with update-patches on a copy with marker transforms, the patch should hold only the hand edit", func(t *testing.T) {
+		g := NewWithT(t)
+		root := newKindTestRepo(t)
+		edited := strings.Replace(readTestFile(t, root, "api/widget/v1/widget_types.go"),
+			"// Widget is the resource.", "// Widget is the resource.\n// +kubebuilder:validation:Enum=On", 1)
+		writeTestFile(t, root, "api/widget/v1/widget_types.go", edited)
+
+		g.Expect(run(root, "config.yaml", modeUpdatePatches)).To(Succeed())
+		patch := readTestFile(t, root, "hack/widget_types.go.patch")
+		g.Expect(patch).To(ContainSubstring("+// +kubebuilder:validation:Enum=On"))
+		g.Expect(patch).ToNot(ContainSubstring("scope="))
+		g.Expect(run(root, "config.yaml", modeGenerate)).To(Succeed())
+		g.Expect(readTestFile(t, root, "api/widget/v1/widget_types.go")).To(Equal(edited))
+	})
+}
+
+func TestTransformMarkers(t *testing.T) {
+	upstream := []byte(`package v1
+
+// +genclient
+// +genclient:nonNamespaced
+// +kubebuilder:resource:path=widgets,scope=Cluster
+
+// Widget is the resource.
+type Widget struct{}
+`)
+
+	t.Run("When every transform matches, it should rewrite and drop marker lines without warning", func(t *testing.T) {
+		g := NewWithT(t)
+		spec := copySpec{Output: "api/widget_types.go", Markers: markerTransforms{
+			Replace: []markerReplace{{From: "scope=Cluster", To: "scope=Namespaced"}},
+			Remove:  []string{"+genclient:nonNamespaced"},
+		}}
+
+		content, warnings, err := transformMarkers(spec, upstream)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(warnings).To(BeEmpty())
+		g.Expect(string(content)).To(And(
+			ContainSubstring("scope=Namespaced"),
+			ContainSubstring("// +genclient\n"),
+		))
+		g.Expect(string(content)).ToNot(ContainSubstring("nonNamespaced"))
+	})
+
+	t.Run("When a replace matches no marker line, it should warn and change nothing", func(t *testing.T) {
+		g := NewWithT(t)
+		spec := copySpec{Output: "api/widget_types.go", Markers: markerTransforms{
+			Replace: []markerReplace{{From: "scope=Cluster", To: "scope=Namespaced"}},
+		}}
+
+		content, warnings, err := transformMarkers(spec, []byte("package v1\n"))
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(string(content)).To(Equal("package v1\n"))
+		g.Expect(strings.Join(warnings, "\n")).To(ContainSubstring(`api/widget_types.go: no marker line holds "scope=Cluster"`))
+	})
+
+	t.Run("When a remove matches no marker line, it should fail", func(t *testing.T) {
+		g := NewWithT(t)
+		spec := copySpec{Output: "api/widget_types.go", Markers: markerTransforms{
+			Remove: []string{"+genclient:nonNamespaced"},
+		}}
+
+		_, _, err := transformMarkers(spec, []byte("package v1\n"))
+		g.Expect(err).To(MatchError(ContainSubstring(`api/widget_types.go: no marker line starts with "+genclient:nonNamespaced"`)))
+	})
+
+	t.Run("When a remove matches a field marker, it should drop that line too", func(t *testing.T) {
+		g := NewWithT(t)
+		spec := copySpec{Output: "api/widget_types.go", Markers: markerTransforms{
+			Remove: []string{"+kubebuilder:validation:XValidation"},
+		}}
+
+		content, warnings, err := transformMarkers(spec, []byte("package v1\ntype Widget struct {\n\t// +kubebuilder:validation:XValidation:rule=\"upstream(self)\"\n\tName string\n}\n"))
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(warnings).To(BeEmpty())
+		g.Expect(string(content)).ToNot(ContainSubstring("XValidation"))
+		g.Expect(string(content)).To(ContainSubstring("Name string"))
 	})
 }
 
@@ -539,6 +838,10 @@ func TestLoadConfig(t *testing.T) {
 			config: testConfig,
 		},
 		{
+			name:   "When the configuration lists a served package, it should load",
+			config: testKindConfig,
+		},
+		{
 			name:      "When a field is unknown, it should fail",
 			config:    testConfig + "  rename: {}\n",
 			wantError: "unknown field",
@@ -552,6 +855,70 @@ func TestLoadConfig(t *testing.T) {
 			name:      "When two copies have the same output, it should fail",
 			config:    testConfig + strings.SplitN(testConfig, "copies:\n", 2)[1],
 			wantError: "api/widget_types.go is generated more than once",
+		},
+		{
+			name:      "When a package has no group, it should fail",
+			config:    strings.Replace(testKindConfig, "  group: widget.hypershift.openshift.io\n", "", 1),
+			wantError: "packages[0]: dir, group and version are required",
+		},
+		{
+			name:      "When a copy output escapes the repository root, it should fail",
+			config:    strings.Replace(testKindConfig, "- output: api/widget/v1/widget_types.go", "- output: ../elsewhere/widget_types.go", 1),
+			wantError: "copies[0]: output ../elsewhere/widget_types.go escapes the repository root",
+		},
+		{
+			name: "When a package dir escapes the repository root, it should fail",
+			config: `vendorDir: vendor
+packages:
+- dir: ../api/widget/v1
+  group: widget.hypershift.openshift.io
+  version: v1
+copies: []
+`,
+			wantError: "packages[0]: dir ../api/widget/v1 escapes the repository root",
+		},
+		{
+			name:      "When a package dir is not named after its version, it should fail",
+			config:    strings.Replace(testKindConfig, "  version: v1", "  version: v2", 1),
+			wantError: "api/widget/v1 is not named after its version v2",
+		},
+		{
+			name: "When two packages share a dir, it should fail",
+			config: `vendorDir: vendor
+packages:
+- dir: api/widget/v1
+  group: widget.hypershift.openshift.io
+  version: v1
+- dir: api/widget/v1
+  group: other.hypershift.openshift.io
+  version: v1
+copies: []
+`,
+			wantError: "api/widget/v1 is listed more than once",
+		},
+		{
+			name: "When two copies differ only in the spelling of their output, it should fail",
+			config: testKindConfig + `- output: api/widget/./v1/widget_types.go
+  package: v1
+  source: example.com/api/widget/v1
+  roots: [Widget]
+`,
+			wantError: "api/widget/v1/widget_types.go is generated more than once",
+		},
+		{
+			name: "When a copy targets a package register.go by another spelling, it should fail",
+			config: strings.Replace(testKindConfig,
+				"- output: api/widget/v1/widget_types.go", "- output: api/widget/./v1/register.go", 1),
+			wantError: "api/widget/v1/register.go is generated by a copy",
+		},
+		{
+			name: "When register.go is generated by a copy, it should fail",
+			config: testKindConfig + `- output: api/widget/v1/register.go
+  package: v1
+  source: example.com/api/widget/v1
+  roots: [Widget]
+`,
+			wantError: "api/widget/v1/register.go is generated by a copy",
 		},
 	}
 	for _, tt := range tests {

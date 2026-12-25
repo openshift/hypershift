@@ -1,0 +1,138 @@
+cabundles.pki.hypershift.openshift.io:
+  Annotations: {}
+  ApprovedPRNumber: ""
+  CRDName: cabundles.pki.hypershift.openshift.io
+  Capability: ""
+  Category: ""
+  FeatureGates:
+  - ClusterWideCertRotation
+  FilenameOperatorName: ""
+  FilenameOperatorOrdering: ""
+  FilenameRunLevel: ""
+  GroupName: pki.hypershift.openshift.io
+  HasStatus: true
+  KindName: CABundle
+  Labels: {}
+  PluralName: cabundles
+  PrinterColumns: []
+  Scope: Namespaced
+  ShortNames: null
+  TopLevelFeatureGates:
+  - ClusterWideCertRotation
+  Version: v1
+
+cabundledefinitions.pki.hypershift.openshift.io:
+  Annotations: {}
+  ApprovedPRNumber: ""
+  CRDName: cabundledefinitions.pki.hypershift.openshift.io
+  Capability: ""
+  Category: ""
+  FeatureGates:
+  - ClusterWideCertRotation
+  FilenameOperatorName: ""
+  FilenameOperatorOrdering: ""
+  FilenameRunLevel: ""
+  GroupName: pki.hypershift.openshift.io
+  HasStatus: true
+  KindName: CABundleDefinition
+  Labels: {}
+  PluralName: cabundledefinitions
+  PrinterColumns: []
+  Scope: Namespaced
+  ShortNames: null
+  TopLevelFeatureGates:
+  - ClusterWideCertRotation
+  Version: v1
+
+leafcertificates.pki.hypershift.openshift.io:
+  Annotations: {}
+  ApprovedPRNumber: ""
+  CRDName: leafcertificates.pki.hypershift.openshift.io
+  Capability: ""
+  Category: ""
+  FeatureGates:
+  - ClusterWideCertRotation
+  FilenameOperatorName: ""
+  FilenameOperatorOrdering: ""
+  FilenameRunLevel: ""
+  GroupName: pki.hypershift.openshift.io
+  HasStatus: true
+  KindName: LeafCertificate
+  Labels: {}
+  PluralName: leafcertificates
+  PrinterColumns: []
+  Scope: Namespaced
+  ShortNames: null
+  TopLevelFeatureGates:
+  - ClusterWideCertRotation
+  Version: v1
+
+leafcertificatedefinitions.pki.hypershift.openshift.io:
+  Annotations: {}
+  ApprovedPRNumber: ""
+  CRDName: leafcertificatedefinitions.pki.hypershift.openshift.io
+  Capability: ""
+  Category: ""
+  FeatureGates:
+  - ClusterWideCertRotation
+  FilenameOperatorName: ""
+  FilenameOperatorOrdering: ""
+  FilenameRunLevel: ""
+  GroupName: pki.hypershift.openshift.io
+  HasStatus: true
+  KindName: LeafCertificateDefinition
+  Labels: {}
+  PluralName: leafcertificatedefinitions
+  PrinterColumns: []
+  Scope: Namespaced
+  ShortNames: null
+  TopLevelFeatureGates:
+  - ClusterWideCertRotation
+  Version: v1
+
+signingcertificates.pki.hypershift.openshift.io:
+  Annotations: {}
+  ApprovedPRNumber: ""
+  CRDName: signingcertificates.pki.hypershift.openshift.io
+  Capability: ""
+  Category: ""
+  FeatureGates:
+  - ClusterWideCertRotation
+  FilenameOperatorName: ""
+  FilenameOperatorOrdering: ""
+  FilenameRunLevel: ""
+  GroupName: pki.hypershift.openshift.io
+  HasStatus: true
+  KindName: SigningCertificate
+  Labels: {}
+  PluralName: signingcertificates
+  PrinterColumns: []
+  Scope: Namespaced
+  ShortNames: null
+  TopLevelFeatureGates:
+  - ClusterWideCertRotation
+  Version: v1
+
+signingcertificatedefinitions.pki.hypershift.openshift.io:
+  Annotations: {}
+  ApprovedPRNumber: ""
+  CRDName: signingcertificatedefinitions.pki.hypershift.openshift.io
+  Capability: ""
+  Category: ""
+  FeatureGates:
+  - ClusterWideCertRotation
+  FilenameOperatorName: ""
+  FilenameOperatorOrdering: ""
+  FilenameRunLevel: ""
+  GroupName: pki.hypershift.openshift.io
+  HasStatus: true
+  KindName: SigningCertificateDefinition
+  Labels: {}
+  PluralName: signingcertificatedefinitions
+  PrinterColumns: []
+  Scope: Namespaced
+  ShortNames: null
+  TopLevelFeatureGates:
+  - ClusterWideCertRotation
+  Version: v1
+

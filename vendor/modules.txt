@@ -1074,7 +1074,7 @@ github.com/opencontainers/image-spec/specs-go/v1
 ## explicit; go 1.19
 github.com/opencontainers/selinux/go-selinux
 github.com/opencontainers/selinux/pkg/pwalkdir
-# github.com/openshift/api v0.0.0-20261209011803-933acd433154
+# github.com/openshift/api v0.0.0-20261215204011-22fdc63c3a3e
 ## explicit; go 1.26.0
 github.com/openshift/api
 github.com/openshift/api/annotations
@@ -1138,6 +1138,8 @@ github.com/openshift/api/operatorcontrolplane/v1alpha1
 github.com/openshift/api/osin
 github.com/openshift/api/osin/v1
 github.com/openshift/api/pkg/serialization
+github.com/openshift/api/pki
+github.com/openshift/api/pki/v1
 github.com/openshift/api/project
 github.com/openshift/api/project/v1
 github.com/openshift/api/quota
@@ -1214,6 +1216,7 @@ github.com/openshift/hypershift/api/hypershift/v1beta1
 github.com/openshift/hypershift/api/ibmcapi
 github.com/openshift/hypershift/api/karpenter/v1
 github.com/openshift/hypershift/api/openshift/config/v1alpha1
+github.com/openshift/hypershift/api/openshift/pki/v1
 github.com/openshift/hypershift/api/scheduling
 github.com/openshift/hypershift/api/scheduling/v1alpha1
 github.com/openshift/hypershift/api/util/configrefs
