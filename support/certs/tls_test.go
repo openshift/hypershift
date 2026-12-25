@@ -738,6 +738,136 @@ func TestReconcileSignedCert(t *testing.T) {
 			t.Errorf("ReconcileSignedCert() mutated secret on invalid KeyConfig: data=%v annotations=%v", leaf.Data, leaf.Annotations)
 		}
 	})
+	t.Run("When CA secret is invalid, it should fail without mutating the leaf secret", func(t *testing.T) {
+		t.Parallel()
+		assertReconcileSignedCertRejectsInvalidCA(t)
+	})
+}
+
+func assertReconcileSignedCertRejectsInvalidCA(t *testing.T) {
+	t.Helper()
+
+	validCA := &corev1.Secret{}
+	if err := certs.ReconcileSelfSignedCA(validCA, "valid-ca", "openshift"); err != nil {
+		t.Fatalf("ReconcileSelfSignedCA(validCA) error = %v", err)
+	}
+	otherCA := &corev1.Secret{}
+	if err := certs.ReconcileSelfSignedCA(otherCA, "other-ca", "openshift"); err != nil {
+		t.Fatalf("ReconcileSelfSignedCA(otherCA) error = %v", err)
+	}
+
+	existingLeaf := &corev1.Secret{}
+	if err := certs.ReconcileSignedCert(
+		existingLeaf,
+		validCA,
+		"existing-leaf",
+		[]string{"openshift"},
+		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		corev1.TLSCertKey,
+		corev1.TLSPrivateKeyKey,
+		certs.CASignerCertMapKey,
+		[]string{"existing-leaf.svc.local"},
+		nil,
+	); err != nil {
+		t.Fatalf("initial ReconcileSignedCert() error = %v", err)
+	}
+
+	cases := []struct {
+		name string
+		ca   *corev1.Secret
+	}{
+		{
+			name: "missing CA cert",
+			ca: &corev1.Secret{
+				Data: map[string][]byte{
+					certs.CASignerKeyMapKey: append([]byte(nil), validCA.Data[certs.CASignerKeyMapKey]...),
+				},
+			},
+		},
+		{
+			name: "missing CA key",
+			ca: &corev1.Secret{
+				Data: map[string][]byte{
+					certs.CASignerCertMapKey: append([]byte(nil), validCA.Data[certs.CASignerCertMapKey]...),
+				},
+			},
+		},
+		{
+			name: "corrupt CA cert",
+			ca: &corev1.Secret{
+				Data: map[string][]byte{
+					certs.CASignerCertMapKey: []byte("corrupt-cert-data"),
+					certs.CASignerKeyMapKey:  append([]byte(nil), validCA.Data[certs.CASignerKeyMapKey]...),
+				},
+			},
+		},
+		{
+			name: "corrupt CA key",
+			ca: &corev1.Secret{
+				Data: map[string][]byte{
+					certs.CASignerCertMapKey: append([]byte(nil), validCA.Data[certs.CASignerCertMapKey]...),
+					certs.CASignerKeyMapKey:  []byte("corrupt-key-data"),
+				},
+			},
+		},
+		{
+			name: "mismatched CA cert and key",
+			ca: &corev1.Secret{
+				Data: map[string][]byte{
+					certs.CASignerCertMapKey: append([]byte(nil), validCA.Data[certs.CASignerCertMapKey]...),
+					certs.CASignerKeyMapKey:  append([]byte(nil), otherCA.Data[certs.CASignerKeyMapKey]...),
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Empty leaf secret should fail without mutation.
+			emptyLeaf := &corev1.Secret{}
+			err := certs.ReconcileSignedCert(
+				emptyLeaf,
+				tc.ca,
+				"existing-leaf",
+				[]string{"openshift"},
+				[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				corev1.TLSCertKey,
+				corev1.TLSPrivateKeyKey,
+				certs.CASignerCertMapKey,
+				[]string{"existing-leaf.svc.local"},
+				nil,
+			)
+			if err == nil || !strings.Contains(err.Error(), "invalid CA signer secret") {
+				t.Fatalf("expected invalid CA signer secret error for empty leaf, got: %v", err)
+			}
+			if len(emptyLeaf.Data) != 0 || len(emptyLeaf.Annotations) != 0 {
+				t.Errorf("ReconcileSignedCert() mutated empty leaf secret on invalid CA: data=%v annotations=%v", emptyLeaf.Data, emptyLeaf.Annotations)
+			}
+
+			// Pre-existing valid leaf secret should also fail without mutation.
+			preExisting := existingLeaf.DeepCopy()
+			err = certs.ReconcileSignedCert(
+				preExisting,
+				tc.ca,
+				"existing-leaf",
+				[]string{"openshift"},
+				[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				corev1.TLSCertKey,
+				corev1.TLSPrivateKeyKey,
+				certs.CASignerCertMapKey,
+				[]string{"existing-leaf.svc.local"},
+				nil,
+			)
+			if err == nil || !strings.Contains(err.Error(), "invalid CA signer secret") {
+				t.Fatalf("expected invalid CA signer secret error for existing leaf, got: %v", err)
+			}
+			if !reflect.DeepEqual(preExisting.Data, existingLeaf.Data) || !reflect.DeepEqual(preExisting.Annotations, existingLeaf.Annotations) {
+				t.Errorf("ReconcileSignedCert() mutated existing leaf secret on invalid CA")
+			}
+		})
+	}
 }
 
 func TestGenerateSignedCertificate(t *testing.T) {
