@@ -31,10 +31,12 @@ import (
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -634,6 +636,303 @@ func TestReconcileVersionResolution(t *testing.T) {
 
 	for name, tc := range nodeClassGVKTestCases {
 		t.Run(name, func(t *testing.T) {
+			statusRetryTestCases := []struct {
+				name string
+				// beforeRetry runs after the first reconcile recorded the config version
+				// but failed to update status.version.
+				beforeRetry        func(ctx context.Context, g Gomega, c client.Client, hcp *hyperv1.HostedControlPlane, recordedTokenKey client.ObjectKey)
+				expectUserDataKept bool
+			}{
+				{
+					name:               "When the version status update fails after the config version was recorded, it should keep the current user-data Secret on retry",
+					beforeRetry:        func(context.Context, Gomega, client.Client, *hyperv1.HostedControlPlane, client.ObjectKey) {},
+					expectUserDataKept: true,
+				},
+				{
+					name: "When management-side content changes before the status retry, it should keep the recorded user-data Secret",
+					beforeRetry: func(ctx context.Context, g Gomega, c client.Client, hcp *hyperv1.HostedControlPlane, _ client.ObjectKey) {
+						// The proxy NoProxy defaults include the machine network. They change the
+						// full config hash but not the rollout hash.
+						g.Expect(c.Get(ctx, client.ObjectKeyFromObject(hcp), hcp)).To(Succeed())
+						hcp.Spec.Networking.MachineNetwork = []hyperv1.MachineNetworkEntry{{CIDR: *ipnet.MustParseCIDR("10.1.0.0/16")}}
+						g.Expect(c.Update(ctx, hcp)).To(Succeed())
+					},
+					expectUserDataKept: true,
+				},
+				{
+					name: "When the recorded token Secret is for another version, it should treat the recorded target as outdated",
+					beforeRetry: func(ctx context.Context, g Gomega, c client.Client, _ *hyperv1.HostedControlPlane, recordedTokenKey client.ObjectKey) {
+						tokenSecret := &corev1.Secret{}
+						g.Expect(c.Get(ctx, recordedTokenKey, tokenSecret)).To(Succeed())
+						tokenSecret.Data["release-version"] = []byte("4.16.0")
+						g.Expect(c.Update(ctx, tokenSecret)).To(Succeed())
+					},
+					expectUserDataKept: false,
+				},
+				{
+					name: "When the recorded token Secret is missing, it should treat the recorded target as outdated without failing",
+					beforeRetry: func(ctx context.Context, g Gomega, c client.Client, _ *hyperv1.HostedControlPlane, recordedTokenKey client.ObjectKey) {
+						g.Expect(c.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: recordedTokenKey.Namespace, Name: recordedTokenKey.Name}})).To(Succeed())
+					},
+					expectUserDataKept: false,
+				},
+			}
+			for _, stc := range statusRetryTestCases {
+				t.Run(stc.name, func(t *testing.T) {
+					g := NewWithT(t)
+					const nodeClassName = "status-retry-test"
+
+					hcp := baseHCP()
+					hcp.Spec.Configuration = &hyperv1.ClusterConfiguration{
+						Proxy: &configv1.ProxySpec{HTTPProxy: "http://proxy.example.com:3128"},
+					}
+					hcp.Spec.Networking.MachineNetwork = []hyperv1.MachineNetworkEntry{{CIDR: *ipnet.MustParseCIDR("10.0.0.0/16")}}
+					mockedReleaseProvider := releaseinfo.NewMockProvider(gomock.NewController(t))
+					mockedReleaseProvider.EXPECT().Lookup(gomock.Any(), gomock.Any(), gomock.Any()).
+						Return(testutils.InitReleaseImageOrDie("4.17.0"), nil).AnyTimes()
+
+					nodeClass := newNodeClass(tc.gvk).object
+					nodeClass.SetName(nodeClassName)
+					nodeClass.Object["spec"] = map[string]interface{}{}
+					nodeClass.Object["status"] = map[string]interface{}{}
+
+					failStatusPatch := true
+					fakeManagementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseManagementObjects(hcp)...).Build()
+					fakeGuestClient := fake.NewClientBuilder().WithScheme(scheme).
+						WithObjects(nodeClass).
+						WithStatusSubresource(nodeClass).
+						WithInterceptorFuncs(interceptor.Funcs{
+							SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+								if failStatusPatch {
+									return fmt.Errorf("injected status patch failure")
+								}
+								return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+							},
+						}).
+						Build()
+
+					r := &KarpenterIgnitionReconciler{
+						ManagementClient:        fakeManagementClient,
+						GuestClient:             fakeGuestClient,
+						NodeClassGVK:            tc.gvk,
+						ReleaseProvider:         mockedReleaseProvider,
+						VersionResolver:         &fakeVersionResolver{},
+						ImageMetadataProvider:   fakeImageMetadataProvider,
+						HypershiftOperatorImage: "test-hypershift-operator-image",
+						IgnitionEndpoint:        testIgnitionEndpoint,
+						Namespace:               testNamespace,
+						CreateOrUpdateProvider:  upsert.New(false),
+					}
+					ctx := log.IntoContext(t.Context(), testr.New(t))
+					request := ctrl.Request{NamespacedName: client.ObjectKey{Name: nodeClassName}}
+
+					// The first reconcile records the config version but fails to update status.version.
+					_, err := r.Reconcile(ctx, request)
+					g.Expect(err).To(MatchError(ContainSubstring("injected status patch failure")))
+
+					updated := newNodeClass(tc.gvk)
+					g.Expect(fakeGuestClient.Get(ctx, client.ObjectKey{Name: nodeClassName}, updated.object)).To(Succeed())
+					configVersion := updated.object.GetAnnotations()[configVersionAnnotation]
+					g.Expect(configVersion).NotTo(BeEmpty())
+					statusVersion, err := updated.statusVersion()
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(statusVersion).To(BeEmpty())
+
+					// Mark the recorded user-data Secret so a delete and re-create is detectable.
+					nodePoolName := karpenterutil.KarpenterNodePoolName(nodeClass)
+					userData := &corev1.Secret{}
+					userDataKey := client.ObjectKey{Namespace: testNamespace, Name: "user-data-" + nodePoolName + "-" + configVersion}
+					g.Expect(fakeManagementClient.Get(ctx, userDataKey, userData)).To(Succeed())
+					userData.Annotations = map[string]string{"test.hypershift.openshift.io/marker": "original"}
+					g.Expect(fakeManagementClient.Update(ctx, userData)).To(Succeed())
+
+					recordedTokenKey := client.ObjectKey{Namespace: testNamespace, Name: "token-" + nodePoolName + "-" + configVersion}
+					stc.beforeRetry(ctx, g, fakeManagementClient, hcp, recordedTokenKey)
+
+					failStatusPatch = false
+					_, err = r.Reconcile(ctx, request)
+					g.Expect(err).NotTo(HaveOccurred())
+
+					g.Expect(fakeGuestClient.Get(ctx, client.ObjectKey{Name: nodeClassName}, updated.object)).To(Succeed())
+					g.Expect(updated.object.GetAnnotations()[configVersionAnnotation]).To(Equal(configVersion))
+					statusVersion, err = updated.statusVersion()
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(statusVersion).To(Equal("4.17.0"))
+
+					userDataErr := fakeManagementClient.Get(ctx, userDataKey, userData)
+					if stc.expectUserDataKept {
+						g.Expect(userDataErr).NotTo(HaveOccurred())
+						g.Expect(userData.Annotations).To(HaveKeyWithValue("test.hypershift.openshift.io/marker", "original"),
+							"the recorded user-data Secret should not be deleted and re-created")
+					} else if userDataErr == nil {
+						g.Expect(userData.Annotations).NotTo(HaveKey("test.hypershift.openshift.io/marker"),
+							"the recorded user-data Secret should be cleaned up as outdated")
+					}
+
+					secrets := &corev1.SecretList{}
+					g.Expect(fakeManagementClient.List(ctx, secrets, client.InNamespace(testNamespace))).To(Succeed())
+					var userDataSecrets []string
+					for _, secret := range secrets.Items {
+						if strings.HasPrefix(secret.Name, "user-data-"+nodePoolName+"-") {
+							userDataSecrets = append(userDataSecrets, secret.Name)
+						}
+					}
+					g.Expect(userDataSecrets).To(ConsistOf(userDataKey.Name), "only the recorded user-data Secret should remain")
+				})
+			}
+
+			versionPinRetryTestCases := []struct {
+				name string
+				// keepPin keeps spec.version set for the retry instead of removing it.
+				keepPin bool
+				// expectPinnedTarget expects the recorded pinned target to remain after the retry.
+				expectPinnedTarget  bool
+				expectStatusVersion string
+			}{
+				{
+					name:                "When a version pin is removed before the pinned version reached status, it should switch back to the cluster release",
+					expectStatusVersion: "4.17.5",
+				},
+				{
+					name:                "When a version pin stays set and the status write is retried, it should keep the pinned target",
+					keepPin:             true,
+					expectPinnedTarget:  true,
+					expectStatusVersion: "4.17.0",
+				},
+			}
+			for _, ptc := range versionPinRetryTestCases {
+				t.Run(ptc.name, func(t *testing.T) {
+					g := NewWithT(t)
+					const (
+						nodeClassName = "version-pin-retry-test"
+						clusterImage  = "quay.io/openshift-release-dev/ocp-release:4.17.5-x86_64"
+						pinnedImage   = "quay.io/openshift-release-dev/ocp-release:4.17.0-x86_64"
+					)
+
+					hcp := baseHCP()
+					hcp.Spec.ReleaseImage = clusterImage
+					hcp.Status.Version = "4.17.5"
+					hcp.Status.VersionStatus.Desired = configv1.Release{Version: "4.17.5", Image: clusterImage}
+					hcp.Status.VersionStatus.History = []configv1.UpdateHistory{{
+						State:          configv1.CompletedUpdate,
+						Version:        "4.17.5",
+						Image:          clusterImage,
+						CompletionTime: &metav1.Time{Time: time.Now()},
+					}}
+
+					mockedReleaseProvider := releaseinfo.NewMockProvider(gomock.NewController(t))
+					mockedReleaseProvider.EXPECT().Lookup(gomock.Any(), clusterImage, gomock.Any()).
+						Return(testutils.InitReleaseImageOrDie("4.17.5"), nil).AnyTimes()
+					mockedReleaseProvider.EXPECT().Lookup(gomock.Any(), pinnedImage, gomock.Any()).
+						Return(testutils.InitReleaseImageOrDie("4.17.0"), nil).AnyTimes()
+
+					nodeClass := newNodeClass(tc.gvk).object
+					nodeClass.SetName(nodeClassName)
+					nodeClass.Object["spec"] = map[string]interface{}{}
+					nodeClass.Object["status"] = map[string]interface{}{}
+
+					failStatusPatch := false
+					fakeManagementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(baseManagementObjects(hcp)...).Build()
+					fakeGuestClient := fake.NewClientBuilder().WithScheme(scheme).
+						WithObjects(nodeClass).
+						WithStatusSubresource(nodeClass).
+						WithInterceptorFuncs(interceptor.Funcs{
+							SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+								if failStatusPatch {
+									return fmt.Errorf("injected status patch failure")
+								}
+								return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+							},
+						}).
+						Build()
+
+					r := &KarpenterIgnitionReconciler{
+						ManagementClient:        fakeManagementClient,
+						GuestClient:             fakeGuestClient,
+						NodeClassGVK:            tc.gvk,
+						ReleaseProvider:         mockedReleaseProvider,
+						VersionResolver:         &fakeVersionResolver{image: pinnedImage},
+						ImageMetadataProvider:   fakeImageMetadataProvider,
+						HypershiftOperatorImage: "test-hypershift-operator-image",
+						IgnitionEndpoint:        testIgnitionEndpoint,
+						Namespace:               testNamespace,
+						CreateOrUpdateProvider:  upsert.New(false),
+					}
+					ctx := log.IntoContext(t.Context(), testr.New(t))
+					request := ctrl.Request{NamespacedName: client.ObjectKey{Name: nodeClassName}}
+					nodePoolName := karpenterutil.KarpenterNodePoolName(nodeClass)
+
+					setSpecVersion := func(version string) {
+						current := newNodeClass(tc.gvk)
+						g.Expect(fakeGuestClient.Get(ctx, client.ObjectKey{Name: nodeClassName}, current.object)).To(Succeed())
+						if version == "" {
+							unstructured.RemoveNestedField(current.object.Object, "spec", "version")
+						} else {
+							g.Expect(unstructured.SetNestedField(current.object.Object, version, "spec", "version")).To(Succeed())
+						}
+						g.Expect(fakeGuestClient.Update(ctx, current.object)).To(Succeed())
+					}
+					recorded := func() (configVersion, statusVersion string) {
+						current := newNodeClass(tc.gvk)
+						g.Expect(fakeGuestClient.Get(ctx, client.ObjectKey{Name: nodeClassName}, current.object)).To(Succeed())
+						statusVersion, err := current.statusVersion()
+						g.Expect(err).NotTo(HaveOccurred())
+						return current.object.GetAnnotations()[configVersionAnnotation], statusVersion
+					}
+
+					// The unpinned NodeClass runs the cluster release.
+					_, err := r.Reconcile(ctx, request)
+					g.Expect(err).NotTo(HaveOccurred())
+					clusterTarget, statusVersion := recorded()
+					g.Expect(statusVersion).To(Equal("4.17.5"))
+
+					// Pinning records the pinned target, but the status write fails.
+					setSpecVersion("4.17.0")
+					failStatusPatch = true
+					_, err = r.Reconcile(ctx, request)
+					g.Expect(err).To(MatchError(ContainSubstring("injected status patch failure")))
+					pinnedTarget, statusVersion := recorded()
+					g.Expect(pinnedTarget).NotTo(Equal(clusterTarget))
+					g.Expect(statusVersion).To(Equal("4.17.5"))
+
+					// Mark the pinned user-data Secret so a delete and re-create is detectable.
+					pinnedUserDataKey := client.ObjectKey{Namespace: testNamespace, Name: "user-data-" + nodePoolName + "-" + pinnedTarget}
+					pinnedUserData := &corev1.Secret{}
+					g.Expect(fakeManagementClient.Get(ctx, pinnedUserDataKey, pinnedUserData)).To(Succeed())
+					pinnedUserData.Annotations = map[string]string{"test.hypershift.openshift.io/marker": "original"}
+					g.Expect(fakeManagementClient.Update(ctx, pinnedUserData)).To(Succeed())
+
+					if !ptc.keepPin {
+						setSpecVersion("")
+					}
+					failStatusPatch = false
+					_, err = r.Reconcile(ctx, request)
+					g.Expect(err).NotTo(HaveOccurred())
+
+					configVersion, statusVersion := recorded()
+					g.Expect(statusVersion).To(Equal(ptc.expectStatusVersion))
+					secrets := &corev1.SecretList{}
+					g.Expect(fakeManagementClient.List(ctx, secrets, client.InNamespace(testNamespace))).To(Succeed())
+					var userDataSecrets []string
+					for _, secret := range secrets.Items {
+						if strings.HasPrefix(secret.Name, "user-data-"+nodePoolName+"-") {
+							userDataSecrets = append(userDataSecrets, secret.Name)
+						}
+					}
+
+					if ptc.expectPinnedTarget {
+						g.Expect(configVersion).To(Equal(pinnedTarget))
+						g.Expect(fakeManagementClient.Get(ctx, pinnedUserDataKey, pinnedUserData)).To(Succeed())
+						g.Expect(pinnedUserData.Annotations).To(HaveKeyWithValue("test.hypershift.openshift.io/marker", "original"),
+							"the pinned user-data Secret should not be deleted and re-created")
+						g.Expect(userDataSecrets).To(ConsistOf(pinnedUserDataKey.Name))
+					} else {
+						g.Expect(configVersion).To(Equal(clusterTarget), "the recorded target should return to the cluster release")
+						g.Expect(userDataSecrets).To(ConsistOf("user-data-" + nodePoolName + "-" + clusterTarget))
+					}
+				})
+			}
+
 			t.Run("When a control plane release is pinned and no version is specified, it should use the data plane release", func(t *testing.T) {
 				g := NewWithT(t)
 				const pinnedRelease = "quay.io/openshift-release-dev/ocp-release-private@sha256:1111111111111111111111111111111111111111111111111111111111111111"
@@ -1402,6 +1701,120 @@ func TestResolveVersion(t *testing.T) {
 	})
 }
 
+func TestKarpenterIgnitionReconciler_RecordedTokenReleaseVersion(t *testing.T) {
+	const (
+		nodePoolName = "a-karpenter"
+		configHash   = "100430b0"
+	)
+	tokenSecretNamed := func(name string, data map[string][]byte) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: name},
+			Data:       data,
+		}
+	}
+	tokenSecret := func(data map[string][]byte) *corev1.Secret {
+		return tokenSecretNamed("token-"+nodePoolName+"-"+configHash, data)
+	}
+	notFound := func(name string) error {
+		return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, name)
+	}
+
+	testCases := []struct {
+		name string
+		// objects are stored in the API server, which the uncached reader reads.
+		objects []client.Object
+		// configHash, when set, overrides the recorded config hash.
+		configHash string
+		// cachedGet, when set, overrides reads through the cached client.
+		cachedGet     func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error
+		withAPIReader bool
+		expected      string
+		expectedErr   string
+	}{
+		{
+			name:          "When the cached client finds the recorded token Secret, it should return its release version",
+			objects:       []client.Object{tokenSecret(map[string][]byte{"release-version": []byte("4.17.0")})},
+			withAPIReader: true,
+			expected:      "4.17.0",
+		},
+		{
+			name:    "When the cache has not observed the recorded token Secret yet, it should return the release version from the API server",
+			objects: []client.Object{tokenSecret(map[string][]byte{"release-version": []byte("4.17.0")})},
+			cachedGet: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+				return notFound(key.Name)
+			},
+			withAPIReader: true,
+			expected:      "4.17.0",
+		},
+		{
+			name:          "When the API server confirms the recorded token Secret does not exist, it should return an empty version",
+			withAPIReader: true,
+			expected:      "",
+		},
+		{
+			name:     "When no uncached reader is configured and the Secret is not found, it should return an empty version",
+			expected: "",
+		},
+		{
+			name:          "When the recorded token Secret has no release version, it should return an empty version",
+			objects:       []client.Object{tokenSecret(map[string][]byte{"token": []byte("abc")})},
+			withAPIReader: true,
+			expected:      "",
+		},
+		{
+			name: "When reading the recorded token Secret fails, it should return the error",
+			cachedGet: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return fmt.Errorf("injected read failure")
+			},
+			withAPIReader: true,
+			expectedErr:   "injected read failure",
+		},
+		{
+			name: "When the recorded config hash would name another NodeClass's token Secret, it should not read that Secret",
+			// NodeClass a-karpenter-x uses NodePool a-karpenter-x-karpenter, whose token name
+			// starts with the token name prefix of NodePool a-karpenter.
+			configHash: "x-karpenter-5f2c91d0",
+			objects: []client.Object{tokenSecretNamed("token-a-karpenter-x-karpenter-5f2c91d0",
+				map[string][]byte{"release-version": []byte("4.16.0")})},
+			withAPIReader: true,
+			expected:      "",
+		},
+		{
+			name:          "When the recorded config hash is not eight lowercase hexadecimal digits, it should not read a Secret",
+			configHash:    "1004",
+			objects:       []client.Object{tokenSecretNamed("token-a-karpenter-1004", map[string][]byte{"release-version": []byte("4.16.0")})},
+			withAPIReader: true,
+			expected:      "",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			apiServer := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(tc.objects...).Build()
+			var cached client.Client = apiServer
+			if tc.cachedGet != nil {
+				cached = interceptor.NewClient(apiServer, interceptor.Funcs{Get: tc.cachedGet})
+			}
+			r := &KarpenterIgnitionReconciler{ManagementClient: cached}
+			if tc.withAPIReader {
+				r.ManagementAPIReader = apiServer
+			}
+
+			hash := configHash
+			if tc.configHash != "" {
+				hash = tc.configHash
+			}
+			version, err := r.recordedTokenReleaseVersion(t.Context(), testNamespace, nodePoolName, hash)
+			if tc.expectedErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.expectedErr)))
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(version).To(Equal(tc.expected))
+		})
+	}
+}
+
 func TestUpdateVersionStatus(t *testing.T) {
 	scheme := api.Scheme
 
@@ -1599,6 +2012,71 @@ func TestUpdateVersionStatus(t *testing.T) {
 			versionSkewCondition(nc.GetGeneration(), nc.Spec.Version, skewErr))
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(statusPatches).To(Equal(1), "unchanged conditions should not trigger another status patch")
+	})
+
+	t.Run("When the NodeClass controller updated status after the NodeClass was read, it should keep the NodeClass controller conditions", func(t *testing.T) {
+		g := NewWithT(t)
+		nc := newNodeClass("stale", "")
+		guestClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(nc).WithStatusSubresource(nc).Build()
+		r := &KarpenterIgnitionReconciler{
+			GuestClient:  guestClient,
+			NodeClassGVK: nc.GroupVersionKind(),
+		}
+		ctx := log.IntoContext(t.Context(), testr.New(t))
+
+		// Read the NodeClass the way the controller would read it from its cache.
+		stale := toNodeClass(t, nc)
+
+		// The NodeClass controller then writes its conditions, which the stale copy does not have.
+		latest := &hyperkarpenterv1.OpenshiftEC2NodeClass{}
+		g.Expect(guestClient.Get(ctx, client.ObjectKeyFromObject(nc), latest)).To(Succeed())
+		latest.Status.Conditions = []metav1.Condition{
+			{Type: hyperkarpenterv1.ConditionTypeReady, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()},
+			{Type: "SubnetsReady", Status: metav1.ConditionTrue, Reason: "SubnetsReady", LastTransitionTime: metav1.Now()},
+		}
+		g.Expect(guestClient.Status().Update(ctx, latest)).To(Succeed())
+
+		hcpImage := "quay.io/openshift-release-dev/ocp-release:4.17.0-x86_64"
+		g.Expect(r.updateVersionStatus(ctx, stale, hcpImage, "4.17.0",
+			versionResolvedCondition(nc.GetGeneration(), nc.Spec.Version, hcpImage, nil),
+			versionSkewCondition(nc.GetGeneration(), nc.Spec.Version, nil))).To(Succeed())
+
+		updated := &hyperkarpenterv1.OpenshiftEC2NodeClass{}
+		g.Expect(guestClient.Get(ctx, client.ObjectKeyFromObject(nc), updated)).To(Succeed())
+		g.Expect(findCondition(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeReady)).NotTo(BeNil())
+		g.Expect(findCondition(updated.Status.Conditions, "SubnetsReady")).NotTo(BeNil())
+		g.Expect(findCondition(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeVersionResolved)).NotTo(BeNil())
+		g.Expect(findCondition(updated.Status.Conditions, hyperkarpenterv1.ConditionTypeSupportedVersionSkew)).NotTo(BeNil())
+		g.Expect(updated.Status.ReleaseImage).To(Equal(hcpImage))
+		g.Expect(updated.Status.Version).To(Equal("4.17.0"))
+	})
+
+	t.Run("When status patches keep conflicting, it should return a conflict error after retrying", func(t *testing.T) {
+		g := NewWithT(t)
+		nc := newNodeClass("conflict", "")
+		patchAttempts := 0
+		guestClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(nc).WithStatusSubresource(nc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					patchAttempts++
+					return apierrors.NewConflict(schema.GroupResource{Group: hyperkarpenterv1.SchemeGroupVersion.Group, Resource: "openshiftec2nodeclasses"},
+						obj.GetName(), fmt.Errorf("the object has been modified"))
+				},
+			}).
+			Build()
+		r := &KarpenterIgnitionReconciler{
+			GuestClient:  guestClient,
+			NodeClassGVK: nc.GroupVersionKind(),
+		}
+		ctx := log.IntoContext(t.Context(), testr.New(t))
+
+		hcpImage := "quay.io/openshift-release-dev/ocp-release:4.17.0-x86_64"
+		err := r.updateVersionStatus(ctx, toNodeClass(t, nc), hcpImage, "4.17.0",
+			versionResolvedCondition(nc.GetGeneration(), nc.Spec.Version, hcpImage, nil))
+		g.Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict error, got %v", err)
+		g.Expect(patchAttempts).To(Equal(retry.DefaultBackoff.Steps))
 	})
 }
 
