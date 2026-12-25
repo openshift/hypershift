@@ -3335,13 +3335,13 @@ func (r *HostedClusterReconciler) ensurePKIManagementTypeRecord(ctx context.Cont
 	if _, ok := hc.Annotations[hyperv1.PKIManagementTypeRecordAnnotation]; ok {
 		return nil
 	}
-	// Never record an invalid spec. Otherwise an adoption that fails validation
-	// (for example, a mode switch on an existing cluster) would be persisted
-	// here and could take effect later, such as after spec.pki is removed.
-	// The validation error is surfaced through ValidHostedClusterConfiguration
-	// by the caller of validateConfigAndClusterCapabilities.
 	if err := validatePKI(hc); err != nil {
-		return nil
+		// Never record an adoption that fails validation: it would be persisted
+		// here and could take effect later (for example after spec.pki is removed).
+		// The error is surfaced through ValidHostedClusterConfiguration by the
+		// caller of validateConfigAndClusterCapabilities, so swallowing it here
+		// is safe; recording is best-effort.
+		return nil //nolint:nilerr
 	}
 	original := hc.DeepCopy()
 	if hc.Annotations == nil {

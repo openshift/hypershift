@@ -1366,6 +1366,31 @@ func TestReconcileHostedControlPlaneAnnotations(t *testing.T) {
 				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
 			},
 		},
+		{
+			name: "When spec.pki is unset but the adoption record is Unmanaged, the HCP should carry the disable annotation",
+			hcAnnotations: map[string]string{
+				hyperv1.PKIManagementTypeRecordAnnotation: "Unmanaged",
+			},
+			hcpAnnotations: map[string]string{},
+			expectedAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation:                    hcKey,
+				hyperv1.DisablePKIReconciliationAnnotation:         "true",
+				hyperv1.DisableClusterAutoscalerAnnotation:         "true",
+				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
+			},
+		},
+		{
+			name: "When spec.pki is unset but the adoption record is Managed, the HCP should not carry the disable annotation",
+			hcAnnotations: map[string]string{
+				hyperv1.PKIManagementTypeRecordAnnotation: "Managed",
+			},
+			hcpAnnotations: map[string]string{},
+			expectedAnnotations: map[string]string{
+				k8sutil.HostedClusterAnnotation:                    hcKey,
+				hyperv1.DisableClusterAutoscalerAnnotation:         "true",
+				hyperv1.DisableAWSNodeTerminationHandlerAnnotation: "true",
+			},
+		},
 	}
 
 	for _, tc := range tests {
