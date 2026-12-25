@@ -16,6 +16,7 @@ import (
 	openshiftcpv1 "github.com/openshift/api/openshiftcontrolplane/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 )
 
 const (
@@ -42,7 +43,7 @@ func adaptConfigMap(cpContext component.WorkloadContext, cm *corev1.ConfigMap) e
 	if err != nil {
 		return err
 	}
-	if err := adaptConfig(openshiftAPIServerConfig, cpContext.HCP, observedConfig.Project, featureGates); err != nil {
+	if err := adaptConfig(openshiftAPIServerConfig, cpContext.HCP, observedConfig.Project, featureGates, observedConfig.Image); err != nil {
 		return err
 	}
 	serializedConfig, err := k8sutil.SerializeResource(openshiftAPIServerConfig, api.Scheme)
@@ -53,7 +54,7 @@ func adaptConfigMap(cpContext component.WorkloadContext, cm *corev1.ConfigMap) e
 	return nil
 }
 
-func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.HostedControlPlane, projectConfig *configv1.Project, featureGates []string) error {
+func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.HostedControlPlane, projectConfig *configv1.Project, featureGates []string, imageConfig *configv1.Image) error {
 	if hcp.Spec.AuditWebhook != nil && len(hcp.Spec.AuditWebhook.Name) > 0 {
 		cfg.APIServerArguments["audit-webhook-config-file"] = []string{path.Join("/etc/kubernetes/auditwebhook", hyperv1.AuditWebhookKubeconfigKey)}
 		cfg.APIServerArguments["audit-webhook-mode"] = []string{"batch"}
@@ -66,8 +67,9 @@ func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.Hoste
 		return err
 	}
 
+	var specImageHostnames []string
 	if configuration != nil && configuration.Image != nil {
-		cfg.ImagePolicyConfig.ExternalRegistryHostnames = configuration.Image.ExternalRegistryHostnames
+		specImageHostnames = configuration.Image.ExternalRegistryHostnames
 		var allowedRegistries openshiftcpv1.AllowedRegistries
 		for _, location := range configuration.Image.AllowedRegistriesForImport {
 			allowedRegistries = append(allowedRegistries, openshiftcpv1.RegistryLocation{
@@ -77,6 +79,11 @@ func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.Hoste
 		}
 		cfg.ImagePolicyConfig.AllowedRegistriesForImport = allowedRegistries
 	}
+	var statusImageHostnames []string
+	if imageConfig != nil {
+		statusImageHostnames = imageConfig.Status.ExternalRegistryHostnames
+	}
+	cfg.ImagePolicyConfig.ExternalRegistryHostnames = mergeHostnames(specImageHostnames, statusImageHostnames)
 
 	if !capabilities.IsImageRegistryCapabilityEnabled(hcp.Spec.Capabilities) {
 		cfg.ImagePolicyConfig.InternalRegistryHostname = ""
@@ -115,4 +122,22 @@ func adaptConfig(cfg *openshiftcpv1.OpenShiftAPIServerConfig, hcp *hyperv1.Hoste
 	cfg.APIServerArguments["feature-gates"] = filteredGates
 
 	return nil
+}
+
+func mergeHostnames(primary, secondary []string) []string {
+	seen := sets.New[string]()
+	var result []string
+	for _, h := range primary {
+		if !seen.Has(h) {
+			seen.Insert(h)
+			result = append(result, h)
+		}
+	}
+	for _, h := range secondary {
+		if !seen.Has(h) {
+			seen.Insert(h)
+			result = append(result, h)
+		}
+	}
+	return result
 }
