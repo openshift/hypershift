@@ -547,8 +547,6 @@ var legacyExceptions = sets.Set[string]{
 	"control-plane-operator/metrics-proxy/filter_test.go|TestFilter_Apply_ConcurrentAccess":                                                                                                                       {},
 	"control-plane-operator/metrics-proxy/filter_test.go|TestFilter_getOrCompile":                                                                                                                                 {},
 	"control-plane-operator/metrics-proxy/filter_test.go|TestFilter_getOrCompile_HandlesEmptyRegex":                                                                                                               {},
-	"control-plane-operator/metrics-proxy/filter_test.go|TestGetKeepRegexForComponent":                                                                                                                            {},
-	"control-plane-operator/metrics-proxy/filter_test.go|TestGetKeepRegexForComponent_ValidRegex":                                                                                                                 {},
 	"control-plane-pki-operator/certificaterevocationcontroller/certificaterevocationcontroller_test.go|TestCertificateRevocationController_processCertificateRevocationRequest":                                  {},
 	"control-plane-pki-operator/certificaterevocationcontroller/certificaterevocationcontroller_test.go|TestEnsureNewSignerCertificatePropagated_KASVerification":                                                 {},
 	"control-plane-pki-operator/certificaterevocationcontroller/certificaterevocationcontroller_test.go|TestEnsureOldSignerCertificateRevoked_KASVerification":                                                    {},
