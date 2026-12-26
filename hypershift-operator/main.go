@@ -93,6 +93,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/dynamic"
 	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -310,7 +311,7 @@ func run(ctx context.Context, opts *StartOptions, log logr.Logger) error {
 		return err
 	}
 
-	mgr, err := createManager(restConfig, webhookOptions, opts)
+	mgr, err := createManager(ctx, restConfig, webhookOptions, opts)
 	if err != nil {
 		return err
 	}
@@ -550,11 +551,14 @@ func configureWebhookOptions(ctx context.Context, restConfig *rest.Config, mgmtC
 	return webhookOptions, nil
 }
 
-func createManager(restConfig *rest.Config, webhookOptions webhook.Options, opts *StartOptions) (ctrl.Manager, error) {
+func createManager(ctx context.Context, restConfig *rest.Config, webhookOptions webhook.Options, opts *StartOptions) (ctrl.Manager, error) {
+	log := ctrl.Log.WithName("setup")
+
 	leaseDuration := time.Second * 60
 	renewDeadline := time.Second * 40
 	retryPeriod := time.Second * 15
-	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+
+	managerOptions := ctrl.Options{
 		Scheme: hyperapi.Scheme,
 		Metrics: metricsserver.Options{
 			BindAddress: opts.MetricsAddr,
@@ -574,7 +578,20 @@ func createManager(restConfig *rest.Config, webhookOptions webhook.Options, opts
 		RenewDeadline:                 &renewDeadline,
 		RetryPeriod:                   &retryPeriod,
 		HealthProbeBindAddress:        fmt.Sprintf(":%d", assets.HypershiftOperatorHealthProbePort),
-	})
+	}
+
+	// Make the cluster-wide NodePool informer resilient to individual NodePools
+	// with malformed duration fields. Without this, a single object with e.g.
+	// nodeDrainTimeout:"1" fails typed deserialization of the whole NodePoolList,
+	// the shared cache never syncs, and NodePool reconciliation stops for every
+	// hosted cluster on the management cluster (OCPBUGS-94252).
+	if dynClient, err := dynamic.NewForConfig(restConfig); err != nil {
+		log.Error(err, "Failed to create dynamic client; NodePool informer will not be resilient to malformed duration fields")
+	} else {
+		managerOptions.Cache.NewInformer = nodepool.NewTolerantNodePoolInformerFactory(ctx, dynClient, log)
+	}
+
+	mgr, err := ctrl.NewManager(restConfig, managerOptions)
 	if err != nil {
 		return nil, fmt.Errorf("unable to start manager: %w", err)
 	}
