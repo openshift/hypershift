@@ -51908,9 +51908,19 @@ NetworkType
 </td>
 <td>
 <em>(Optional)</em>
-<p>networkType specifies the SDN provider used for cluster networking.
-Defaults to OVNKubernetes.
-This field is required and immutable.</p>
+<p>networkType specifies the network provider used for cluster networking.
+Allowed values are &ldquo;OVNKubernetes&rdquo;, &ldquo;OpenShiftSDN&rdquo;, &ldquo;Calico&rdquo; and &ldquo;Other&rdquo;.
+&ldquo;OVNKubernetes&rdquo; and &ldquo;OpenShiftSDN&rdquo; are the built-in providers.
+OpenShiftSDN is deprecated: new clusters can use it only on the PowerVS platform, and
+clusters using it cannot be upgraded to a new minor version.
+&ldquo;Calico&rdquo; and &ldquo;Other&rdquo; name third-party CNIs that HyperShift does not deploy, and the cluster
+administrator is responsible for installing one. &ldquo;Other&rdquo; is currently required when
+allocateNodeCIDRs is &ldquo;Enabled&rdquo; or when
+spec.operatorConfiguration.clusterNetworkOperator.disableMultiNetwork is true.
+Setting networkType within spec.configuration.network has no effect.
+This field alone determines the network type of the cluster.
+When omitted, this defaults to &ldquo;OVNKubernetes&rdquo;.
+This field is immutable.</p>
 </td>
 </tr>
 <tr>
@@ -51940,11 +51950,11 @@ AllocateNodeCIDRsMode
 <td>
 <em>(Optional)</em>
 <p>allocateNodeCIDRs controls whether the kube-controller-manager manages node CIDR allocation.
-When using networkType=Other, it is recommended to set this field to &ldquo;Enabled&rdquo;
-if Flannel is used as the CNI, as it relies on this behavior.
+When networkType is &ldquo;Other&rdquo;, it is recommended to set this field to &ldquo;Enabled&rdquo; if Flannel is
+used as the CNI, as it relies on this behavior.
 Default is &ldquo;Disabled&rdquo;.
-This field can only be set to &ldquo;Enabled&rdquo; when NetworkType is &ldquo;Other&rdquo;. Setting it to &ldquo;Enabled&rdquo;
-with any other NetworkType will result in a validation error during cluster creation.</p>
+This field can only be set to &ldquo;Enabled&rdquo; when networkType is &ldquo;Other&rdquo;. Setting it to &ldquo;Enabled&rdquo;
+with any other networkType will result in a validation error during cluster creation.</p>
 </td>
 </tr>
 </tbody>
@@ -61407,7 +61417,10 @@ NetworkFilter
 <a href="#hypershift.openshift.io/v1beta1.ClusterNetworking">ClusterNetworking</a>)
 </p>
 <p>
-<p>NetworkType specifies the SDN provider used for cluster networking.</p>
+<p>NetworkType specifies the network provider used for cluster networking.
+OVNKubernetes and OpenShiftSDN are the built-in providers recognized by HyperShift.
+Calico and Other name third-party CNIs that HyperShift does not deploy; the cluster
+administrator is responsible for installing one.</p>
 </p>
 <table>
 <thead>
@@ -61417,16 +61430,21 @@ NetworkFilter
 </tr>
 </thead>
 <tbody><tr><td><p>&#34;Calico&#34;</p></td>
-<td><p>Calico specifies Calico as the SDN provider</p>
+<td><p>Calico specifies Calico as the network provider. Like &ldquo;Other&rdquo;, Calico is a third-party CNI
+that HyperShift does not deploy; the cluster administrator is responsible for installing it.
+Unlike &ldquo;Other&rdquo;, Calico is not accepted by the allocateNodeCIDRs or disableMultiNetwork rules,
+which require networkType to be exactly &ldquo;Other&rdquo;.</p>
 </td>
 </tr><tr><td><p>&#34;OVNKubernetes&#34;</p></td>
-<td><p>OVNKubernetes specifies OVN as the SDN provider</p>
+<td><p>OVNKubernetes specifies OVN as the network provider. This is the default built-in provider.</p>
 </td>
 </tr><tr><td><p>&#34;OpenShiftSDN&#34;</p></td>
-<td><p>OpenShiftSDN specifies OpenShiftSDN as the SDN provider</p>
+<td><p>OpenShiftSDN specifies OpenShiftSDN as the network provider.
+OpenShiftSDN is a deprecated built-in provider. New clusters can only use it on the PowerVS platform, and clusters using it cannot be upgraded to a new minor version.</p>
 </td>
 </tr><tr><td><p>&#34;Other&#34;</p></td>
-<td><p>Other specifies an undefined SDN provider</p>
+<td><p>Other specifies a third-party (bring-your-own) network provider. When set, HyperShift skips
+deploying a default CNI and the cluster administrator is responsible for installing one.</p>
 </td>
 </tr></tbody>
 </table>
