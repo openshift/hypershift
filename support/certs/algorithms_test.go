@@ -896,6 +896,148 @@ func TestReconcileSelfSignedCA(t *testing.T) {
 			t.Errorf("ReconcileSelfSignedCA() mutated secret data on error: %v", ca.Data)
 		}
 	})
+	t.Run("When CA secret has a valid cert and a corrupt key, it should regenerate a valid CA", func(t *testing.T) {
+		t.Parallel()
+
+		ca := &corev1.Secret{}
+		if err := certs.ReconcileSelfSignedCA(ca, "corrupt-key-ca", "openshift"); err != nil {
+			t.Fatalf("initial ReconcileSelfSignedCA() error = %v", err)
+		}
+		origCert := append([]byte(nil), ca.Data[certs.CASignerCertMapKey]...)
+		ca.Data[certs.CASignerKeyMapKey] = []byte("corrupt-key-data")
+		assertCARegeneratedAndUsable(t, ca, "corrupt-key-ca", origCert)
+	})
+
+	t.Run("When CA secret has both corrupt cert and corrupt key, it should regenerate a valid CA", func(t *testing.T) {
+		t.Parallel()
+
+		ca := &corev1.Secret{
+			Data: map[string][]byte{
+				certs.CASignerCertMapKey: []byte("corrupt-cert-data"),
+				certs.CASignerKeyMapKey:  []byte("corrupt-key-data"),
+			},
+		}
+		assertCARegeneratedAndUsable(t, ca, "both-corrupt-ca", []byte("corrupt-cert-data"))
+	})
+
+	t.Run("When CA secret has a mismatched cert and key, it should re-issue the cert from the existing key", func(t *testing.T) {
+		t.Parallel()
+
+		assertMismatchedCARecoversPreservingKey(t)
+	})
+}
+
+func assertCARegeneratedAndUsable(t *testing.T, ca *corev1.Secret, cn string, previousCert []byte) {
+	t.Helper()
+
+	if err := certs.ReconcileSelfSignedCA(ca, cn, "openshift"); err != nil {
+		t.Fatalf("ReconcileSelfSignedCA() error = %v", err)
+	}
+	if bytes.Equal(ca.Data[certs.CASignerCertMapKey], previousCert) {
+		t.Fatal("ReconcileSelfSignedCA() did not regenerate CA certificate")
+	}
+	if !bytes.Equal(ca.Data[certs.TLSSignerCertMapKey], ca.Data[certs.CASignerCertMapKey]) {
+		t.Error("tls.crt does not match ca.crt after regeneration")
+	}
+	if !bytes.Equal(ca.Data[certs.TLSSignerKeyMapKey], ca.Data[certs.CASignerKeyMapKey]) {
+		t.Error("tls.key does not match ca.key after regeneration")
+	}
+	assertCACanSignAndVerifyLeaf(t, ca)
+}
+
+func assertMismatchedCARecoversPreservingKey(t *testing.T) {
+	t.Helper()
+
+	ca := &corev1.Secret{}
+	if err := certs.ReconcileSelfSignedCA(ca, "mismatched-ca", "openshift"); err != nil {
+		t.Fatalf("initial ReconcileSelfSignedCA() error = %v", err)
+	}
+	origKey := append([]byte(nil), ca.Data[certs.CASignerKeyMapKey]...)
+	origCert, err := certs.PemToCertificate(ca.Data[certs.CASignerCertMapKey])
+	if err != nil {
+		t.Fatalf("PemToCertificate() error = %v", err)
+	}
+	origKeySigner, err := certs.PemToPrivateKey(origKey)
+	if err != nil {
+		t.Fatalf("PemToPrivateKey() error = %v", err)
+	}
+	_, existingLeaf, err := certs.GenerateSignedCertificate(origKeySigner, origCert, &certs.CertCfg{
+		Subject:      pkix.Name{CommonName: "existing-leaf", OrganizationalUnit: []string{"test"}},
+		KeyUsages:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		Validity:     certs.ValidityOneDay,
+		DNSNames:     []string{"existing-leaf.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("GenerateSignedCertificate() error = %v", err)
+	}
+
+	otherCA := &corev1.Secret{}
+	if err := certs.ReconcileSelfSignedCA(otherCA, "other-ca", "openshift"); err != nil {
+		t.Fatalf("other ReconcileSelfSignedCA() error = %v", err)
+	}
+	otherCertPEM := append([]byte(nil), otherCA.Data[certs.CASignerCertMapKey]...)
+	ca.Data[certs.CASignerCertMapKey] = otherCertPEM
+
+	if err := certs.ReconcileSelfSignedCA(ca, "mismatched-ca", "openshift"); err != nil {
+		t.Fatalf("recovery ReconcileSelfSignedCA() error = %v", err)
+	}
+	if bytes.Equal(ca.Data[certs.CASignerCertMapKey], otherCertPEM) {
+		t.Fatal("ReconcileSelfSignedCA() left mismatched CA certificate unchanged")
+	}
+	if !bytes.Equal(ca.Data[certs.CASignerKeyMapKey], origKey) {
+		t.Error("ReconcileSelfSignedCA() rotated the CA key during mismatch recovery")
+	}
+
+	recoveredCert, err := certs.PemToCertificate(ca.Data[certs.CASignerCertMapKey])
+	if err != nil {
+		t.Fatalf("PemToCertificate(recovered CA) error = %v", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(recoveredCert)
+	if _, err := existingLeaf.Verify(x509.VerifyOptions{
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		t.Errorf("existing leaf does not verify against recovered CA: %v", err)
+	}
+	assertCACanSignAndVerifyLeaf(t, ca)
+}
+
+func assertCACanSignAndVerifyLeaf(t *testing.T, ca *corev1.Secret) {
+	t.Helper()
+
+	leaf := &corev1.Secret{}
+	if err := certs.ReconcileSignedCert(
+		leaf,
+		ca,
+		"test-leaf",
+		[]string{"openshift"},
+		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		corev1.TLSCertKey,
+		corev1.TLSPrivateKeyKey,
+		certs.CASignerCertMapKey,
+		[]string{"test-leaf.svc.local"},
+		nil,
+	); err != nil {
+		t.Fatalf("ReconcileSignedCert() with recovered CA error = %v", err)
+	}
+	caCert, err := certs.PemToCertificate(ca.Data[certs.CASignerCertMapKey])
+	if err != nil {
+		t.Fatalf("PemToCertificate(CA) error = %v", err)
+	}
+	leafCert, err := certs.PemToCertificate(leaf.Data[corev1.TLSCertKey])
+	if err != nil {
+		t.Fatalf("PemToCertificate(leaf) error = %v", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	if _, err := leafCert.Verify(x509.VerifyOptions{
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		t.Errorf("newly signed leaf does not verify against recovered CA: %v", err)
+	}
 }
 
 // assertCARecoveryPreservesChain reconciles a CA secret with initialOpts,
