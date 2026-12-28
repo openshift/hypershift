@@ -21,6 +21,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -389,6 +390,12 @@ func TestAdaptCatalogDeployment(t *testing.T) {
 				Name:         rebuildCacheTmpVolumeName,
 				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 			}))
+
+			// rebuild-cache must reserve memory and node disk for a full cache rebuild (old and new
+			// cache coexist during the swap), and must not set limits that could OOMKill it.
+			g.Expect(rebuildCache.Resources.Requests.Memory().Cmp(resource.MustParse("600Mi"))).To(Equal(0))
+			g.Expect(rebuildCache.Resources.Requests.StorageEphemeral().Cmp(resource.MustParse("2Gi"))).To(Equal(0))
+			g.Expect(rebuildCache.Resources.Limits).To(BeEmpty())
 
 			// The override and existing-Deployment paths propagate the resolved image to the registry and
 			// extract-content containers too, so all opm containers run the same image. On the first

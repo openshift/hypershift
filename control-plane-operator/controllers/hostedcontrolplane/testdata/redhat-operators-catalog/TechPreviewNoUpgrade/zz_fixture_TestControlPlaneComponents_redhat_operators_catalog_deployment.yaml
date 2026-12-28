@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    hypershift.openshift.io/desired-state-hash: 59d9bc74c18db322945756ec740feb22b81081b9095512e346bad6f12ad0d895
+    hypershift.openshift.io/desired-state-hash: 6d11b2cef5782aea813c2b23547b7b26cd95ba42b14dcef025ad940ba69499d7
     image.openshift.io/triggers: '[{"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"extract-content\")].image"},{"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.containers[?(@.name==\"registry\")].image"},{"from":{"kind":"ImageStreamTag","name":"catalogs:redhat-operators"},"fieldPath":"spec.template.spec.initContainers[?(@.name==\"rebuild-cache\")].image"}]'
   labels:
     hypershift.openshift.io/managed-by: control-plane-operator
@@ -173,7 +173,8 @@ spec:
         resources:
           requests:
             cpu: 10m
-            memory: 420Mi
+            ephemeral-storage: 2Gi
+            memory: 600Mi
         securityContext:
           readOnlyRootFilesystem: true
         terminationMessagePath: /dev/termination-log
