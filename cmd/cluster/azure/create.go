@@ -741,6 +741,7 @@ func CreateInfraOptions(azureOpts *ValidatedCreateOptions, opts *core.CreateOpti
 		NetworkSecurityGroupID:      azureOpts.NetworkSecurityGroupID,
 		ResourceGroupTags:           azureOpts.ResourceGroupTags,
 		SubnetID:                    azureOpts.SubnetID,
+		EndpointAccess:              azureOpts.EndpointAccess,
 		DNSZoneRG:                   azureOpts.DNSZoneRGName,
 		ManagedIdentitiesFile:       azureOpts.ManagedIdentitiesFile,
 		DataPlaneIdentitiesFile:     azureOpts.DataPlaneIdentitiesFile,
