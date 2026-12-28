@@ -67,6 +67,43 @@ reviews:
       instructions: |
         Strictly enforce all standards documented in test/e2e/v2/AGENTS.md
         when reviewing changes to this file. Flag any violations.
+    - path: "hypershift-operator/controllers/nodepool/**/*.go"
+      instructions: |
+        Enforce hypershift-operator/controllers/nodepool/AGENTS.md. Flag any
+        change that can alter the effective machine template reference or
+        bootstrap rollout hash (RolloutHash / deployed bootstrap ref; ignore
+        management-side changes that alter full payload Hash() while preserving
+        RolloutHash() and the deployed bootstrap ref) of a NodePool whose spec
+        did not change as a result of a hypershift-operator upgrade or a
+        z-stream release upgrade, and any rollout that the PR description does
+        not list under "Rollout impact". A field that starts to apply when a
+        control plane minor upgrade crosses its documented version floor is
+        allowed when the PR lists it as an accepted consequence. For CAPI-backed
+        platform fields, also flag version checks that use the hosted cluster
+        (guest) version instead of confirmed control plane provider rollout
+        status (capi-provider ControlPlaneComponent RolloutComplete=True or
+        Completed status.controlPlaneVersion), code that newly sets or changes
+        a field while its minimum version is unmet or unconfirmed, and
+        exemptions based on provider image override annotations. Keeping a value
+        the existing template already has, while reporting the unmet floor in a
+        condition, is required, not a violation.
+    - path: "api/hypershift/v1beta1/nodepool_types.go"
+      instructions: |
+        For NodePool fields that are copied into a CAPI machine template, check
+        hypershift-operator/controllers/nodepool/AGENTS.md: the GoDoc must state
+        the rollout effect for RollingUpdate, OnDelete and InPlace, and any
+        minimum control plane version.
+    - path: "api/hypershift/v1beta1/aws.go"
+      instructions: |
+        For AWSNodePoolPlatform fields that are copied into the AWSMachineTemplate,
+        check hypershift-operator/controllers/nodepool/AGENTS.md: the GoDoc must
+        state the rollout effect for RollingUpdate, OnDelete and InPlace, and any
+        minimum control plane version.
+    - path: "cmd/nodepool/**/*.go"
+      instructions: |
+        Flags that set fields present only in the TechPreviewNoUpgrade NodePool
+        CRD must create the NodePool with strict field validation, as described
+        in hypershift-operator/controllers/nodepool/AGENTS.md.
   tools:
     golangci-lint:
       enabled: true
