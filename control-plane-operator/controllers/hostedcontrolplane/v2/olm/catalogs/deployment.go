@@ -127,14 +127,18 @@ func addRebuildCacheContainer(deployment *appsv1.Deployment) {
 		Image:   imageStreamPlaceholder,
 		Command: []string{"sh", "-c"},
 		Args:    []string{rebuildCacheScript},
-		// Rebuilding the opm cache is the most memory-intensive step in the pod; mirror the registry
-		// container's request. Init-container requests contribute to the pod request as
-		// max(max(init requests), sum(regular requests)), so matching registry's 420Mi/10m costs
-		// nothing extra at scheduling time while letting the node account for a rebuild.
+		// Rebuilding the opm cache is the most memory- and disk-intensive step in the pod. Requests
+		// are sized from an in-pod measurement of a full unfiltered redhat-operators rebuild
+		// (~540MiB peak RSS, ~1511MiB peak disk while old and new caches coexist). Init-container
+		// requests contribute to the pod request as max(max(init requests), sum(regular requests)),
+		// so the higher memory request raises the pod request above the registry container's 420Mi
+		// while letting the scheduler account for a rebuild. No limits: a limit could OOMKill a
+		// valid rebuild; eviction under node disk pressure is the intended backstop.
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
-				corev1.ResourceCPU:    resource.MustParse("10m"),
-				corev1.ResourceMemory: resource.MustParse("420Mi"),
+				corev1.ResourceCPU:              resource.MustParse("10m"),
+				corev1.ResourceMemory:           resource.MustParse("600Mi"),
+				corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
 			},
 		},
 		SecurityContext: &corev1.SecurityContext{
