@@ -30,10 +30,12 @@ type mockProvider struct {
 	info          *instancetype.InstanceTypeInfo
 	err           error
 	instanceTypes []string
+	regions       []string
 }
 
-func (m *mockProvider) GetInstanceTypeInfo(_ context.Context, instanceType string) (*instancetype.InstanceTypeInfo, error) {
+func (m *mockProvider) GetInstanceTypeInfo(_ context.Context, instanceType string, region string) (*instancetype.InstanceTypeInfo, error) {
 	m.instanceTypes = append(m.instanceTypes, instanceType)
+	m.regions = append(m.regions, region)
 	return m.info, m.err
 }
 
@@ -69,6 +71,7 @@ func (c *schedulingMetadataClient) Patch(ctx context.Context, obj client.Object,
 
 func TestReconcileScaleFromZeroAnnotations(t *testing.T) {
 	t.Run("When capacity sources change, it should persist compatible metadata without rolling out workers", testScaleFromZeroCapacityTransitions)
+	t.Run("When HostedClusters are in different regions, it should resolve the region from each one rather than a hardcoded or previously-used value", testScaleFromZeroRegionPerHostedCluster)
 	tests := []struct {
 		name             string
 		upgradeType      hyperv1.UpgradeType
@@ -138,8 +141,15 @@ func TestReconcileScaleFromZeroAnnotations(t *testing.T) {
 			capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{
 				Client: &schedulingMetadataClient{Client: c, getErr: tc.getErr, patchErr: tc.patchErr}, nodePool: np, controlplaneNamespace: metadata.Namespace,
 			}}}
+			hcluster := &hyperv1.HostedCluster{Spec: hyperv1.HostedClusterSpec{Platform: hyperv1.PlatformSpec{Type: tc.platform}}}
+			switch tc.platform {
+			case hyperv1.AWSPlatform:
+				hcluster.Spec.Platform.AWS = &hyperv1.AWSPlatformSpec{Region: "eu-central-1"}
+			case hyperv1.AzurePlatform:
+				hcluster.Spec.Platform.Azure = &hyperv1.AzurePlatformSpec{Location: "eastus"}
+			}
 			r := &NodePoolReconciler{InstanceTypeProvider: tc.provider, ScaleFromZeroPlatform: tc.providerPlatform}
-			err := r.reconcileScaleFromZeroAnnotations(t.Context(), np, capi)
+			err := r.reconcileScaleFromZeroAnnotations(t.Context(), np, hcluster, capi)
 			if tc.expectedError != "" {
 				g.Expect(err).To(MatchError(ContainSubstring(tc.expectedError)))
 			} else {
@@ -164,17 +174,69 @@ func TestReconcileScaleFromZeroAnnotations(t *testing.T) {
 				g.Expect(actual.Spec).To(Equal(object.(*capiv1.MachineSet).Spec))
 			}
 			resourceVersion := actual.GetResourceVersion()
-			g.Expect(r.reconcileScaleFromZeroAnnotations(t.Context(), np, capi)).To(Succeed())
+			g.Expect(r.reconcileScaleFromZeroAnnotations(t.Context(), np, hcluster, capi)).To(Succeed())
 			g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(object), actual)).To(Succeed())
 			g.Expect(actual.GetResourceVersion()).To(Equal(resourceVersion), "unchanged metadata must not cause another write")
 			np.Spec.NodeLabels = map[string]string{"updated": "true"}
 			np.Spec.Taints = nil
-			g.Expect(r.reconcileScaleFromZeroAnnotations(t.Context(), np, capi)).To(Succeed())
+			g.Expect(r.reconcileScaleFromZeroAnnotations(t.Context(), np, hcluster, capi)).To(Succeed())
 			g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(object), actual)).To(Succeed())
 			g.Expect(actual.GetAnnotations()).To(HaveKeyWithValue(labelsKey, "kubernetes.io/arch=arm64,updated=true"))
 			g.Expect(actual.GetAnnotations()).ToNot(HaveKey(taintsKey))
 		})
 	}
+}
+
+// testScaleFromZeroRegionPerHostedCluster guards against the region getting hardcoded or
+// cached from a previous reconcile: it reconciles two NodePools owned by HostedClusters in
+// different regions through the same NodePoolReconciler/provider and asserts the provider
+// saw each HostedCluster's own region.
+func testScaleFromZeroRegionPerHostedCluster(t *testing.T) {
+	g := NewWithT(t)
+	provider := &mockProvider{info: &instancetype.InstanceTypeInfo{VCPU: 4, MemoryMb: 16384}}
+	r := &NodePoolReconciler{InstanceTypeProvider: provider, ScaleFromZeroPlatform: hyperv1.AWSPlatform}
+
+	reconcileOnce := func(region, instanceType string) {
+		np := &hyperv1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Name: "workers", Namespace: "clusters"},
+			Spec: hyperv1.NodePoolSpec{
+				Arch:        "amd64",
+				Platform:    hyperv1.NodePoolPlatform{Type: hyperv1.AWSPlatform},
+				AutoScaling: &hyperv1.NodePoolAutoScaling{Min: ptr.To[int32](0), Max: 1},
+				Management:  hyperv1.NodePoolManagement{UpgradeType: hyperv1.UpgradeTypeReplace},
+			},
+		}
+		template := &infrav1.AWSMachineTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "workers-template", Namespace: "clusters-zone-check"},
+			Spec: infrav1.AWSMachineTemplateSpec{
+				Template: infrav1.AWSMachineTemplateResource{Spec: infrav1.AWSMachineSpec{InstanceType: instanceType}},
+			},
+		}
+		object := &capiv1.MachineDeployment{
+			ObjectMeta: metav1.ObjectMeta{Name: np.Name, Namespace: template.Namespace},
+			Spec: capiv1.MachineDeploymentSpec{
+				Template: capiv1.MachineTemplateSpec{Spec: capiv1.MachineSpec{
+					InfrastructureRef: capiv1.ContractVersionedObjectReference{Name: template.Name},
+					Bootstrap:         capiv1.Bootstrap{DataSecretName: ptr.To("workers-existing-user-data")},
+				}},
+				Replicas: ptr.To[int32](0),
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(object, template).Build()
+		capi := &CAPI{Token: &Token{ConfigGenerator: &ConfigGenerator{
+			Client: c, nodePool: np, controlplaneNamespace: template.Namespace,
+		}}}
+		hcluster := &hyperv1.HostedCluster{Spec: hyperv1.HostedClusterSpec{
+			Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform, AWS: &hyperv1.AWSPlatformSpec{Region: region}},
+		}}
+		g.Expect(r.reconcileScaleFromZeroAnnotations(t.Context(), np, hcluster, capi)).To(Succeed())
+	}
+
+	reconcileOnce("us-east-1", "m5.large")
+	reconcileOnce("ap-south-1", "m5.xlarge")
+
+	g.Expect(provider.regions).To(Equal([]string{"us-east-1", "ap-south-1"}),
+		"the region passed to the provider must come from each reconcile's own HostedCluster, not a hardcoded or previously-used value")
 }
 
 func TestTaintsToAnnotation(t *testing.T) {
@@ -579,7 +641,7 @@ func TestSetScaleFromZeroAnnotationsOnObject(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			g := NewGomegaWithT(t)
 			original := tt.object.DeepCopy()
-			err := setScaleFromZeroAnnotationsOnObject(t.Context(), tt.provider, tt.nodePool, tt.object, tt.machineTemplate)
+			err := setScaleFromZeroAnnotationsOnObject(t.Context(), tt.provider, tt.nodePool, tt.object, tt.machineTemplate, "us-east-1")
 			if tt.expectErr {
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(ContainSubstring(tt.errSubstring), "errors must identify the failed operation")
