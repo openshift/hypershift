@@ -58,7 +58,7 @@ func adaptRole(cpContext component.WorkloadContext, role *rbacv1.Role) error {
 				APIGroups: []string{
 					"kubevirt.io",
 				},
-				Resources: []string{"virtualmachines"},
+				Resources: []string{"virtualmachines", "virtualmachineinstances"},
 				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
