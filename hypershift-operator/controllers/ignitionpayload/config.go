@@ -12,6 +12,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/backwardcompat"
+	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 
 	configv1 "github.com/openshift/api/config/v1"
 	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
@@ -28,9 +29,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// configDataKey is the ConfigMap data key under which an ignition config-map
-// payload is stored. Matches the NodePool controller's TokenSecretConfigKey.
-const configDataKey = "config"
+// configDataKey is the ConfigMap data key the referenced config is read from.
+const configDataKey = payloadstore.ConfigDataKey
 
 // ResolvedConfig is the validated, deterministic output of reading a CR's ConfigMaps.
 type ResolvedConfig struct {
@@ -43,16 +43,13 @@ type ResolvedConfig struct {
 	ManagementManifests string
 }
 
-// resolveAndValidate reads the ConfigMaps named in the CR spec from the CR's namespace,
-// splits each into manifests, defaults+validates them, and returns the deterministic
-// rollout and mgmt manifest strings. On a validation failure it returns an error naming
-// the offending source ConfigMap.
+// resolveAndValidate reads the ConfigMaps the CR spec names, defaults and validates their
+// manifests, and returns the deterministic rollout and management manifest strings. A validation
+// failure is a validationError naming the offending ConfigMap.
 //
-// rolloutReader reads the rollout ConfigMaps and mgmtReader the management ConfigMaps. The rollout
-// ConfigMaps feed the rollout hash, so the caller passes an uncached reader for them: a lagging
-// informer could otherwise pair a new spec with stale contents and commit a rollout of that mix.
-// The management ConfigMaps only feed the payload identity, where a stale read costs at most an
-// extra in-place refresh, so they can come from the cache.
+// rolloutReader reads the rollout ConfigMaps and must be uncached (see "Committed-status reads" in
+// the package doc). mgmtReader reads the management ConfigMaps, which feed only the payload
+// identity, where a stale read costs at most an extra in-place refresh, so it can be the cache.
 func resolveAndValidate(ctx context.Context, rolloutReader, mgmtReader client.Reader, cr *hyperv1.IgnitionPayload) (ResolvedConfig, error) {
 	rolloutCMs, err := getConfigMaps(ctx, rolloutReader, cr.Namespace, cr.Spec.RolloutConfigMaps)
 	if err != nil {
@@ -63,11 +60,11 @@ func resolveAndValidate(ctx context.Context, rolloutReader, mgmtReader client.Re
 		return ResolvedConfig{}, err
 	}
 
-	rollout, err := parse(rolloutCMs)
+	rollout, err := parseConfigManifests(rolloutCMs)
 	if err != nil {
 		return ResolvedConfig{}, &validationError{err}
 	}
-	mgmt, err := parse(mgmtCMs)
+	mgmt, err := parseConfigManifests(mgmtCMs)
 	if err != nil {
 		return ResolvedConfig{}, &validationError{err}
 	}
@@ -95,9 +92,9 @@ func getConfigMaps(ctx context.Context, c client.Reader, ns string, refs []hyper
 	return out, nil
 }
 
-// parse loops over a slice of ConfigMaps and returns the concatenated content of their
+// parseConfigManifests loops over a slice of ConfigMaps and returns the concatenated content of their
 // MCO-consumable manifests, defaulted/validated and sorted for a deterministic hash input.
-func parse(configs []corev1.ConfigMap) (string, error) {
+func parseConfigManifests(configs []corev1.ConfigMap) (string, error) {
 	var errors []error
 	var allConfigPlainText []string
 
@@ -188,4 +185,15 @@ func defaultAndValidateConfigManifest(manifest []byte) ([]byte, error) {
 		return nil, fmt.Errorf("unsupported config type: %T", obj)
 	}
 	return manifest, err
+}
+
+func joinManifests(r ResolvedConfig) string {
+	parts := make([]string, 0, 2)
+	if r.RolloutManifests != "" {
+		parts = append(parts, r.RolloutManifests)
+	}
+	if r.ManagementManifests != "" {
+		parts = append(parts, r.ManagementManifests)
+	}
+	return strings.Join(parts, "\n---\n")
 }

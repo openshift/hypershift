@@ -2211,6 +2211,7 @@ These are lightweight checks that run in ~10-30 seconds during the `pre-commit` 
 - **cpo-containerfiles-in-sync** — ensures CPO container files stay in sync
 - **api-lint-fix** — auto-fixes import ordering in `api/` Go files
 - **main-lint-fix** — auto-fixes import ordering in root module Go files
+- **verify-linter-baselines** — fails when the `testfuncstructure` baseline names a removed test or the `e2eutilallowlist` allowlist names a removed file
 
 - **run-gitlint** — validates commit messages follow conventional commit format
 
@@ -8443,7 +8444,190 @@ The `scaleDown` field is only valid when `scaling` is set to `ScaleUpAndScaleDow
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `balancingIgnoredLabels` | []string | [] | Labels the autoscaler should ignore when comparing node groups for balancing. Platform-specific labels are added automatically. |
-| `maxFreeDifferenceRatioPercent` | int | 10 | Maximum allowed difference in free resources between node groups to be considered similar for balancing. 0 = exact match required; 100 = any difference allowed. |
+| `maxFreeDifferenceRatioPercent` | int | 10 | Maximum allowed difference in free resources between node groups to be considered similar for balancing. 0 = exact match required; 100 = any difference allowed. Sets `--max-free-difference-ratio`. |
+
+#### Node Behavior (Tech Preview)
+
+!!! note
+    These fields require the management cluster to be installed with the `HostedClusterAutoscalerConfiguration` feature gate, part of the `TechPreviewNoUpgrade` feature set (`hypershift install --tech-preview-no-upgrade`). They are omitted from the Default HostedCluster/HostedControlPlane CRD schemas. Setting `HostedCluster.spec.configuration.featureGate` (the guest cluster's feature gates) does not enable these fields — the gate is a management-cluster-level setting. On a management cluster using the Default feature set, the API server may prune these fields instead of rejecting the request, so read the HostedCluster back after applying it and check the live autoscaler Deployment arguments (see Monitoring).
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `scaleDown.nodesWithLocalStoragePolicy` | string | `Delete` | `Skip` protects nodes running pods with disk-backed local storage (`emptyDir` volumes without `medium: Memory` or `hostPath` volumes). `Delete` allows such nodes to be removed like any other node, and any data held in that local storage is lost. Sets `--skip-nodes-with-local-storage`. |
+| `scaleDown.daemonSetUtilization` | string | unset (autoscaler default applies) | `Include` or `Exclude`. Controls whether DaemonSet pod resource requests count toward node utilization for scale-down eligibility. When omitted, no flag is rendered and the autoscaler's own default (include) applies. Sets `--ignore-daemonsets-utilization`. |
+| `scaleUp.similarNodePoolsBalancing` | string | `Balance` | `Balance` or `DoNotBalance`. Controls whether the autoscaler tries to keep NodePools with matching instance type and labels at similar sizes during scale-up. Balancing is applied only when scaling up; NodePools that become unbalanced through scale-down are not rebalanced. Sets `--balance-similar-node-groups`. |
+
+`scaleDown.nodesWithLocalStoragePolicy` and `scaleDown.daemonSetUtilization` are part of `scaleDown`, so like the rest of `scaleDown` they can only be set when `scaling` is `ScaleUpAndScaleDown`. `scaleUp.similarNodePoolsBalancing` can be set with either scaling mode.
+
+!!! note
+    HyperShift intentionally preserves its own historical defaults for these two behaviors, which differ from the upstream cluster autoscaler and standalone OpenShift:
+
+    | Behavior | Upstream cluster autoscaler / standalone OCP | HyperShift (when the field is omitted) |
+    |----------|----------------------------------------------|----------------------------------------|
+    | Balance similar node groups | `false` | `true` (`similarNodePoolsBalancing: Balance`) |
+    | Skip nodes with local storage | `true` | `false` (`nodesWithLocalStoragePolicy: Delete`) |
+
+```bash
+oc patch hostedcluster -n <HOSTED_CLUSTER_NAMESPACE> <HOSTED_CLUSTER_NAME> --type merge -p '{
+  "spec": {
+    "autoscaling": {
+      "scaleDown": {
+        "nodesWithLocalStoragePolicy": "Skip",
+        "daemonSetUtilization": "Exclude"
+      },
+      "scaleUp": {
+        "similarNodePoolsBalancing": "DoNotBalance"
+      }
+    }
+  }
+}'
+```
+
+#### Resource Limits (Tech Preview)
+
+!!! note
+    These fields require the management cluster to be installed with the `HostedClusterAutoscalerConfiguration` feature gate, part of the `TechPreviewNoUpgrade` feature set (`hypershift install --tech-preview-no-upgrade`). They are omitted from the Default HostedCluster/HostedControlPlane CRD schemas. Setting `HostedCluster.spec.configuration.featureGate` (the guest cluster's feature gates) does not enable these fields — the gate is a management-cluster-level setting. On a management cluster using the Default feature set, the API server may prune these fields instead of rejecting the request, so read the HostedCluster back after applying it and check the live autoscaler Deployment arguments (see Monitoring).
+
+`spec.autoscaling.resourceLimits` bounds the aggregate CPU, memory, and GPU resources across
+**all** guest-cluster nodes, read by the autoscaler through its guest kubeconfig. These are
+cluster-wide ceilings that apply in addition to, not instead of, `maxNodesTotal` and each
+NodePool's own `autoScaling.max`. At least one of `cores`, `memory`, or `gpus` must be set;
+an empty `resourceLimits: {}` is rejected.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `cores.min` / `cores.max` | int | unset (autoscaler default `0:320000`) | Minimum and maximum total CPU cores, in whole cores, across all guest-cluster nodes. `min` may be `0`; `max` must be at least `1`. Sets `--cores-total=<min>:<max>`. |
+| `memory.min` / `memory.max` | int | unset (autoscaler default `0:6400000`) | Minimum and maximum total memory, in whole GiB, across all guest-cluster nodes. `min` may be `0`; `max` must be at least `1`. Sets `--memory-total=<min>:<max>`. |
+| `gpus` | []object | unset (no GPU limits) | 1–64 unique `{type, min, max}` entries bounding the number of GPU devices of each `type` across all guest-cluster nodes. `min` and `max` may both be `0` (a `max: 0` entry blocks scale-up of that type). `type` must match the `cluster-api/accelerator` label on the GPU-capable NodePool's guest Nodes, and cannot be `cpu` or `memory` (reserved). Sets one `--gpu-total=<type>:<min>:<max>` per entry. |
+
+A configured minimum only constrains scale-down (it prevents aggregate capacity from dropping
+below the floor) and never triggers scale-up on its own. A configured maximum only constrains
+scale-up. The core or memory budget is shared across all NodePools — it is not a separate
+allowance granted to each NodePool.
+
+!!! note
+    When `scaling` is `ScaleUpAndScaleDown` (the default) and any `resourceLimits` minimum
+    (`cores.min`, `memory.min`, or a `gpus[].min`) is greater than `0`,
+    `scaleDown.delayAfterDeleteSeconds` must be explicitly set to at least `60`
+    seconds. This requirement does not apply when `scaling` is `ScaleUpOnly`, because scale-down
+    is disabled in that mode and `scaleDown` must not be set. With a shorter delay (or omitted, which defaults to `0`), the autoscaler can resume
+    scale-down evaluation before a prior node deletion is fully accounted for by Cluster API,
+    letting it delete a second node whose removal would drop aggregate capacity below the
+    configured floor. This is enforced at admission time. The `60`-second floor is a value
+    confirmed sufficient by live testing, not a provable bound on Cluster API's node-deletion
+    convergence time: a sufficiently slow or degraded cloud-provider deletion could still exceed
+    it. Closing this race fully requires the autoscaler itself to account for in-flight
+    deletions, which is tracked as future work and not delivered by this feature.
+
+!!! warning
+    A GPU limit depends on the GPU-capable NodePool's guest Nodes carrying the
+    `cluster-api/accelerator` label matching the configured `type`, which HyperShift does not
+    yet propagate automatically through the scale-from-zero path. Until that propagation lands,
+    verify the label is present on real guest Nodes before relying on a `gpus` limit for
+    enforcement.
+
+```bash
+oc patch hostedcluster -n <HOSTED_CLUSTER_NAMESPACE> <HOSTED_CLUSTER_NAME> --type merge -p '{
+  "spec": {
+    "autoscaling": {
+      "resourceLimits": {
+        "cores": {"min": 0, "max": 128},
+        "memory": {"min": 0, "max": 512},
+        "gpus": [
+          {"type": "nvidia-tesla-t4", "min": 0, "max": 8}
+        ]
+      }
+    }
+  }
+}'
+```
+
+#### Node Termination Policy (Tech Preview)
+
+!!! note
+    This field requires the management cluster to be installed with the `HostedClusterAutoscalerConfiguration` feature gate, part of the `TechPreviewNoUpgrade` feature set (`hypershift install --tech-preview-no-upgrade`). It is omitted from the Default HostedCluster/HostedControlPlane CRD schemas. Setting `HostedCluster.spec.configuration.featureGate` (the guest cluster's feature gates) does not enable this field — the gate is a management-cluster-level setting. On a management cluster using the Default feature set, the API server may prune this field instead of rejecting the request, so read the HostedCluster back after applying it and check the live autoscaler Deployment arguments (see Monitoring).
+
+`spec.autoscaling.scaleDown.nodeTerminationPolicy` is nested under `scaleDown`, so it is
+only valid when `scaling` is `ScaleUpAndScaleDown`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `nodeTerminationPolicy` | string | unset (autoscaler default, currently cordons) | `Cordon` or `DoNotCordon`. Controls whether the autoscaler cordons a guest-cluster node (marks it unschedulable) before draining and terminating it during scale-down. When omitted, HyperShift does not set `--cordon-node-before-terminating`, so the autoscaler's built-in default applies (currently cordoning), as in standalone OpenShift. Set `DoNotCordon` to stop cordoning. Sets `--cordon-node-before-terminating`. |
+
+The cordon is applied to the guest-cluster Node object through the autoscaler's guest kubeconfig.
+The backing management-cluster Machine is deleted separately through Cluster API, after the node
+has drained; cordoning does not change that deletion ordering, only whether the node is marked
+unschedulable beforehand.
+
+```bash
+oc patch hostedcluster -n <HOSTED_CLUSTER_NAMESPACE> <HOSTED_CLUSTER_NAME> --type merge -p '{
+  "spec": {
+    "autoscaling": {
+      "scaling": "ScaleUpAndScaleDown",
+      "scaleDown": {
+        "nodeTerminationPolicy": "Cordon"
+      }
+    }
+  }
+}'
+```
+
+#### New Pod Scale-Up Delay (Tech Preview)
+
+!!! note
+    This field requires the management cluster to be installed with the `HostedClusterAutoscalerConfiguration` feature gate, part of the `TechPreviewNoUpgrade` feature set (`hypershift install --tech-preview-no-upgrade`). It is omitted from the Default HostedCluster/HostedControlPlane CRD schemas. Setting `HostedCluster.spec.configuration.featureGate` (the guest cluster's feature gates) does not enable this field — the gate is a management-cluster-level setting. On a management cluster using the Default feature set, the API server may prune this field instead of rejecting the request, so read the HostedCluster back after applying it and check the live autoscaler Deployment arguments (see Monitoring).
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `scaleUp.newPodScaleUpDelaySeconds` | int | unset (autoscaler default of no delay applies) | Delays scale-up evaluation for pods younger than this many seconds, measured from the pod's creation timestamp. Must be between `0` and `3600` (1 hour). Sets `--new-pod-scale-up-delay`. |
+
+`newPodScaleUpDelaySeconds` is useful for short-lived, bursty, or batch workloads that should not
+trigger scale-up before they have a chance to schedule on existing capacity. The delay is
+measured from the pod's `metadata.creationTimestamp`, not from when it first becomes
+unschedulable: a pod already older than the effective delay can be considered for scale-up on the
+next autoscaler scan. The per-pod
+`cluster-autoscaler.kubernetes.io/pod-scale-up-delay` annotation can only extend this delay for an
+individual pod; if the annotation specifies a shorter delay than the global setting, the
+autoscaler ignores the shorter value and keeps the longer, global delay.
+
+```bash
+oc patch hostedcluster -n <HOSTED_CLUSTER_NAMESPACE> <HOSTED_CLUSTER_NAME> --type merge -p '{
+  "spec": {
+    "autoscaling": {
+      "scaleUp": {
+        "newPodScaleUpDelaySeconds": 30
+      }
+    }
+  }
+}'
+```
+
+#### Log Level (Tech Preview)
+
+!!! note
+    This field requires the management cluster to be installed with the `HostedClusterAutoscalerConfiguration` feature gate, part of the `TechPreviewNoUpgrade` feature set (`hypershift install --tech-preview-no-upgrade`). It is omitted from the Default HostedCluster/HostedControlPlane CRD schemas. Setting `HostedCluster.spec.configuration.featureGate` (the guest cluster's feature gates) does not enable this field — the gate is a management-cluster-level setting. On a management cluster using the Default feature set, the API server may prune this field instead of rejecting the request, so read the HostedCluster back after applying it and check the live autoscaler Deployment arguments (see Monitoring).
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `logLevel` | string | `Debug` | `Normal`, `Debug`, `Trace` or `TraceAll`. Sets the hosted cluster autoscaler's log level, which maps to klog verbosity `2`, `4`, `6` and `8` respectively. Sets `--v`. |
+
+`logLevel` is a top-level `autoscaling` field, independent of `scaling`, `scaleDown`, and
+`scaleUp`: it changes only the management-cluster autoscaler container's own log output, not
+scaling policy, the control plane operator's logs, or guest control-plane logs. It uses the same
+`LogLevel` enum as the rest of the HyperShift API. When omitted, this defaults to `Debug`
+(`--v=4`), preserving HyperShift's current behavior. Higher levels increase log volume and can
+add processing overhead — remove the field to restore the default `Debug` and normal log volume
+after a diagnostic session.
+
+```bash
+oc patch hostedcluster -n <HOSTED_CLUSTER_NAMESPACE> <HOSTED_CLUSTER_NAME> --type merge -p '{
+  "spec": {
+    "autoscaling": {
+      "logLevel": "Trace"
+    }
+  }
+}'
+```
 
 ## How It Works
 
@@ -8462,6 +8646,10 @@ oc get nodepools -n <HOSTED_CLUSTER_NAMESPACE> -o wide
 
 # Check autoscaler deployment in the control plane namespace
 oc get deployment cluster-autoscaler -n <HOSTED_CLUSTER_NAMESPACE>-<HOSTED_CLUSTER_NAME>
+
+# View the arguments the autoscaler is actually running with
+oc get deployment cluster-autoscaler -n <HOSTED_CLUSTER_NAMESPACE>-<HOSTED_CLUSTER_NAME> \
+  -o jsonpath='{.spec.template.spec.containers[?(@.name=="cluster-autoscaler")].args}'
 
 # View autoscaler logs
 oc logs deployment/cluster-autoscaler -n <HOSTED_CLUSTER_NAMESPACE>-<HOSTED_CLUSTER_NAME>
@@ -9423,6 +9611,297 @@ title: Disaster Recovery (Moved)
     - **Troubleshooting** — Common DR issues and fixes.
 
     The migration helper script is maintained at contrib/migration/migrate-hcp.sh.
+
+
+---
+
+## Source: docs/content/how-to/aws/efa-nodepools.md
+
+---
+title: AWS Elastic Fabric Adapter (EFA) NodePools
+---
+
+# AWS Elastic Fabric Adapter (EFA) NodePools
+
+AWS Elastic Fabric Adapter (EFA) is a network interface for Amazon EC2 instances
+that enables OS-bypass communication via the Scalable Reliable Datagram (SRD)
+protocol. EFA provides low-latency, high-throughput inter-node networking for
+distributed AI/ML training (NCCL) and HPC (MPI) workloads.
+
+You can enable EFA on the primary network interface of AWS NodePool worker
+instances by setting `spec.platform.aws.networkInterfaceType: EFA` on a
+`NodePool`.
+
+!!! important "Tech Preview"
+
+    AWS EFA NodePool support is gated by the `AWSEFA` feature gate, which is
+    part of the `TechPreviewNoUpgrade` feature set. The HyperShift Operator (HO)
+    must be installed with `--tech-preview-no-upgrade` for
+    `spec.platform.aws.networkInterfaceType` to be present in the `NodePool` CRD
+    and reconciled by the operator. See Feature Gates.
+
+    Production ROSA HCP installations do not enable `--tech-preview-no-upgrade`,
+    so this field is not available on production ROSA HCP management clusters
+    until the `AWSEFA` feature gate is promoted to the `Default` feature set.
+
+## Prerequisites and Requirements
+
+### Hosted Control Plane Version
+
+`spec.platform.aws.networkInterfaceType` requires a HostedCluster control plane
+running **OpenShift 4.19 or later**, because downstream
+`cluster-api-provider-aws` (CAPA) added `AWSMachineSpec.NetworkInterfaceType`
+support in OpenShift 4.19.
+
+For AWS clusters running payload 4.12 or later, CAPA comes from the HostedCluster
+control plane release: `spec.controlPlaneRelease` when it is set, and
+`spec.release` otherwise. The version check uses that release, not the hosted
+cluster (guest) release.
+
+If `networkInterfaceType` is set while the control plane runs 4.14–4.18, the
+NodePool reports `ValidPlatformConfig=False` with a message naming the field and
+the 4.19 requirement. The controller does not apply the field to the rendered
+`AWSMachineTemplate`, so existing instances are not replaced and new instances
+launch with the interface type already in use (ENA by default). Once the control
+plane has rolled out 4.19 or later, the field is applied, and the NodePool's
+instances are replaced according to its upgrade strategy (see
+Day-2 Rollout Behavior).
+
+A control plane update from 4.19 to 4.20 does not by itself hold an interface
+change: both releases support it. A rollback to 4.18 does hold the change,
+including when clearing `spec.controlPlaneRelease` selects the older release.
+If the controller cannot establish that the running and target providers support
+the field on an installed cluster, it leaves the machine template's current
+interface type unchanged and reports `ValidPlatformConfig=False`. A new cluster
+with no previous provider rollout can use its initial control plane release.
+
+The `hypershift.openshift.io/capi-provider-aws-image` annotation does not change
+this check: a CAPA image override on an older control plane does not enable
+`networkInterfaceType`.
+
+### EFA-Capable EC2 Instance Types
+
+You must select an EC2 instance type that supports EFA in your target region and
+availability zone (for example, `c5n.9xlarge`, `c5n.18xlarge`, `hpc7g.4xlarge`,
+`g5.8xlarge`, `p4d.24xlarge`, `p5.48xlarge`, `trn1.32xlarge`, or
+`trn2.48xlarge`). Verify EFA support in your region with:
+
+```bash
+aws ec2 describe-instance-types \
+  --region us-east-2 \
+  --filters "Name=network-info.efa-supported,Values=true" \
+  --query 'InstanceTypes[].InstanceType' \
+  --output table
+```
+
+HyperShift does not check the instance type against EFA support. If the instance
+type does not support EFA, EC2 rejects the launch (for example,
+`UnsupportedOperation: EFA interfaces are not supported on t3.micro`), and the
+error is reported only in the NodePool `AllMachinesReady` condition. See the
+AWS EFA documentation
+for the supported instance types.
+
+### Self-Referencing EFA Security Group
+
+AWS EFA SRD traffic requires a security group attached to the EFA network
+interface that allows **all inbound and outbound traffic (`IpProtocol: -1`) from
+and to itself**. HyperShift's default worker security group intentionally allows
+only required cluster ports and does not include this rule.
+
+Create a dedicated security group in the HostedCluster VPC and pass its ID via
+`spec.platform.aws.securityGroups`:
+
+```bash
+EFA_SG_ID=$(aws ec2 create-security-group \
+  --region "$REGION" \
+  --vpc-id "$VPC_ID" \
+  --group-name "${CLUSTER_NAME}-efa-sg" \
+  --description "Self-referencing all-traffic SG for AWS EFA SRD" \
+  --query GroupId --output text)
+
+aws ec2 authorize-security-group-ingress \
+  --region "$REGION" \
+  --group-id "$EFA_SG_ID" \
+  --ip-permissions "[{\"IpProtocol\":\"-1\",\"UserIdGroupPairs\":[{\"GroupId\":\"$EFA_SG_ID\"}]}]"
+
+aws ec2 authorize-security-group-egress \
+  --region "$REGION" \
+  --group-id "$EFA_SG_ID" \
+  --ip-permissions "[{\"IpProtocol\":\"-1\",\"UserIdGroupPairs\":[{\"GroupId\":\"$EFA_SG_ID\"}]}]"
+
+# Remove the allow-all egress rule(s) that EC2 adds to every new security group.
+aws ec2 revoke-security-group-egress \
+  --region "$REGION" \
+  --group-id "$EFA_SG_ID" \
+  --ip-permissions '[{"IpProtocol":"-1","IpRanges":[{"CidrIp":"0.0.0.0/0"}]}]'
+
+# If your VPC is IPv6-enabled, EC2 also adds an outbound ::/0 rule; revoke it too:
+# aws ec2 revoke-security-group-egress \
+#   --region "$REGION" \
+#   --group-id "$EFA_SG_ID" \
+#   --ip-permissions '[{"IpProtocol":"-1","Ipv6Ranges":[{"CidrIpv6":"::/0"}]}]'
+```
+
+EC2 gives every new security group an outbound rule that allows all traffic to
+`0.0.0.0/0` (and `::/0` in IPv6-enabled VPCs). Remove those default rules as
+shown, so that the group allows only the self-referencing traffic EFA needs. AWS
+combines the rules of all security groups attached to an interface, so leaving
+any default rule in place would widen outbound access on workers whose other
+security groups are more restrictive.
+
+HyperShift automatically preserves the cluster's default worker security group
+alongside any user-supplied security groups in `spec.platform.aws.securityGroups`.
+
+## Creating an EFA NodePool
+
+### Using the HyperShift CLI
+
+```bash
+hypershift create nodepool aws \
+  --cluster-name "$CLUSTER_NAME" \
+  --namespace clusters \
+  --name efa-workers \
+  --replicas 2 \
+  --instance-type c5n.9xlarge \
+  --subnet-id "$SUBNET_ID" \
+  --securitygroup-id "$EFA_SG_ID" \
+  --network-interface-type EFA
+```
+
+### Using a NodePool Manifest
+
+Look up the HostedCluster's worker IAM instance profile name (`<infraID>-worker`):
+
+```sh
+INFRA_ID=$(oc get hostedcluster my-cluster -n clusters -o jsonpath='{.spec.infraID}')
+echo "${INFRA_ID}-worker"
+```
+
+```yaml
+apiVersion: hypershift.openshift.io/v1beta1
+kind: NodePool
+metadata:
+  name: efa-workers
+  namespace: clusters
+spec:
+  arch: amd64
+  clusterName: my-cluster
+  management:
+    autoRepair: false
+    upgradeType: Replace
+  platform:
+    type: AWS
+    aws:
+      instanceProfile: <infraID>-worker
+      instanceType: c5n.9xlarge
+      networkInterfaceType: EFA
+      rootVolume:
+        size: 120
+        type: gp3
+      securityGroups:
+        - id: sg-0123456789abcdef0
+      subnet:
+        id: subnet-0123456789abcdef0
+  release:
+    image: quay.io/openshift-release-dev/ocp-release:4.22.0-x86_64
+  replicas: 2
+```
+
+Valid values for `networkInterfaceType` are `EFA`, `ENA`, or omitted. Leaving
+`networkInterfaceType` omitted on a NodePool that has never set it preserves
+default AWS ENA behavior without changing its existing `AWSMachineTemplate`
+hash. Removing `networkInterfaceType: EFA` from a NodePool that already uses it
+changes the rendered `AWSMachineTemplate`, which replaces EFA workers with ENA
+workers under `Replace/RollingUpdate`.
+
+## Day-2 Rollout Behavior
+
+AWS cannot convert an existing EC2 network interface between ENA and EFA in
+place. Changing `networkInterfaceType`, or the field taking effect once the
+control plane reaches 4.19, changes the `AWSMachineTemplate`. What happens to the
+existing instances depends on the NodePool's upgrade type and strategy:
+
+- **`Replace` upgrade type with the `RollingUpdate` strategy (the default):**
+  existing instances are replaced automatically with instances that use the new
+  interface type, following the NodePool's `maxUnavailable` and `maxSurge`
+  settings.
+- **`Replace` upgrade type with the `OnDelete` strategy:** existing instances keep
+  their current interface type. Each one is replaced with the new interface type
+  only when you delete its Machine.
+- **`InPlace` upgrade type:** existing instances keep their current interface
+  type. Only instances created afterwards (for example, on scale-up or repair)
+  use the new interface type.
+
+Disabling the `AWSEFA` feature gate after a NodePool has used
+`networkInterfaceType` also changes the `AWSMachineTemplate`, with the same
+effect on existing instances.
+
+## Running EFA Workloads on OpenShift
+
+### Kernel Drivers
+
+RHCOS 9.x worker nodes ship Red Hat-signed in-tree `efa` and `ib_uverbs` kernel
+modules. When an EC2 instance boots with an EFA primary interface, the node
+automatically binds the Amazon EFA PCI device (`1d0f:efa0`–`1d0f:efa3`,
+depending on Nitro generation) and exposes `/dev/infiniband/uverbs0` and a
+sysfs device under `/sys/class/infiniband/` (`efa_0` or a udev persistent RDMA
+name such as `rdmap0s*`) without requiring
+Kernel Module Management (KMM) or custom `MachineConfig` kernel modules.
+
+### Device Plugin
+
+HyperShift does **not** install or manage the Kubernetes EFA device plugin
+(`aws-efa-k8s-device-plugin`). To schedule pods using `vpc.amazonaws.com/efa`
+extended resources, deploy the device plugin on the hosted cluster in a
+privileged namespace with the `privileged` SCC. Workloads that request
+`vpc.amazonaws.com/efa` through the plugin do not need to be privileged
+themselves (see below).
+
+The HyperShift `e2e-v2` EFA test mounts `/dev/infiniband` directly instead of
+installing the device plugin, so its short-lived traffic pods run privileged
+with host networking (needed to read the EFA hardware counters). That
+configuration is a test shortcut, not a pattern for production workloads.
+
+### Memory Locking (`RLIMIT_MEMLOCK` and `CAP_IPC_LOCK`)
+
+EFA SRD (`FI_EP_RDM`) pins DMA memory regions via `ibv_reg_mr()` / `fi_mr_reg()`.
+OpenShift's default CRI-O `RLIMIT_MEMLOCK` is `8192` KiB, which causes
+`fi_mr_reg()` to fail with `ENOMEM (-12)` under a non-root UID even when
+`CAP_IPC_LOCK` is granted.
+
+The configuration that has been verified on EFA workers is a root,
+non-privileged workload container: `runAsUser: 0`,
+`allowPrivilegeEscalation: false`, and
+`capabilities: { drop: ["ALL"], add: ["IPC_LOCK"] }`, under a custom
+`SecurityContextConstraints` that allows them. `CAP_IPC_LOCK` exempts RDMA memory
+registration (`ibv_reg_mr()` / `fi_mr_reg()`) from the container's
+`RLIMIT_MEMLOCK` limit directly; the container does not need to raise the limit
+with `ulimit` (raising a finite hard limit requires `CAP_SYS_RESOURCE`, which
+this configuration drops).
+
+A configuration for non-root EFA workloads, which would raise the CRI-O default
+memory-lock limit on the EFA NodePool, has not been verified yet.
+`ContainerRuntimeConfig` cannot set it, because it has no field for container
+ulimits.
+
+## Known Limitations
+
+- **Single primary EFA interface only:** CAPA currently supports setting
+  `networkInterfaceType: efa` on the primary network interface only (1 EFA+ENA
+  interface per node). Multi-NIC / secondary `efa-only` interfaces used by
+  multi-card GPU and Trainium instances (such as `p4d`, `p5`, `trn1.32xlarge`,
+  or `trn2.48xlarge`) are not supported through `AWSNodePoolPlatform`.
+- **AZ and VPC locality:** AWS EFA SRD traffic is local to a single VPC and
+  availability zone (instances in different subnets of the same AZ can
+  communicate over EFA when their security groups allow it). Place EFA worker
+  nodes that communicate over EFA in
+  the same availability zone and attach the same self-referencing EFA security
+  group.
+- **Cluster Placement Groups:** `AWSNodePoolPlatform.placement` does not yet
+  expose EC2 placement group fields (`PlacementGroupName` /
+  `PlacementGroupPartition`). EFA functions without a placement group, though
+  cluster placement groups are recommended for large multi-node HPC/AI runs
+  (tracked in OCPSTRAT-4141).
 
 
 ---
@@ -18260,6 +18739,71 @@ match what that controller expects.
     exact class claims it. Otherwise omit `loadBalancerClass` and let the default controller
     provision the Service, unless your provider requires a class (for example GKE's
     backend-service-based controller).
+
+#### Cilium: Agent registration through a host-networked router
+
+When the management cluster uses Cilium and the OpenShift ingress router runs on the host network,
+Agent workers can boot the discovery ISO but fail to register with Assisted Installer. If the
+router and the `assisted-service` backend are on different nodes, Cilium sees the connection from
+the router as `remote-node`. An ingress rule that selects pods in the ingress namespace does not
+match that identity. Router backend connection errors for the `assisted-service` Route are a symptom
+of this problem. ISO delivery, guest Ignition, and kube-apiserver address allocation use separate
+paths.
+
+If this applies to your management cluster, apply the following additive policy after creating
+the `AgentServiceConfig` and before booting the workers. Set `MANAGEMENT_KUBECONFIG` to the path to
+your management cluster kubeconfig. Confirm that the Route targets the `app: assisted-service` pods
+on TCP 8090. The policy selects that destination and port only. The `remote-node` entity includes
+other remote nodes and is not limited to the router process.
+
+```bash
+export MANAGEMENT_KUBECONFIG=/path/to/management-cluster/kubeconfig
+oc --kubeconfig "${MANAGEMENT_KUBECONFIG:?Set the management cluster kubeconfig path}" apply -f - <<'EOF'
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: assisted-service-from-remote-nodes
+  namespace: multicluster-engine
+spec:
+  endpointSelector:
+    matchLabels:
+      app: assisted-service
+  enableDefaultDeny:
+    ingress: false
+  ingress:
+  - fromEntities:
+    - remote-node
+    toPorts:
+    - ports:
+      - port: "8090"
+        protocol: TCP
+EOF
+```
+
+After booting the workers, check that an `Agent` object exists for each worker. Set `AGENT_NAMESPACE`
+to the namespace of the `InfraEnv`:
+
+```bash
+oc --kubeconfig "${MANAGEMENT_KUBECONFIG:?Set the management cluster kubeconfig path}" \
+  -n "${AGENT_NAMESPACE:?Set the InfraEnv namespace}" get agents.agent-install.openshift.io
+```
+
+Then verify address assignment on the management cluster Service. To
+check reachability, set `GUEST_KUBECONFIG` to the path to the HostedCluster's kubeconfig and check its
+server URL:
+
+```bash
+export GUEST_KUBECONFIG=/path/to/hosted-cluster/kubeconfig
+oc --kubeconfig "${GUEST_KUBECONFIG:?Set the hosted cluster kubeconfig path}" config view --minify \
+  -o jsonpath='{.clusters[0].cluster.server}{"\n"}'
+```
+
+Once the server URL shows the requested IPv4 address, send an authenticated API request from a
+client that can reach that address:
+
+```bash
+oc --kubeconfig "${GUEST_KUBECONFIG:?Set the hosted cluster kubeconfig path}" get namespace kube-system
+```
 
 ### Which Service receives the values
 
@@ -30801,11 +31345,11 @@ places the cli tool within the /usr/local/bin directory.
 
     The command below is the same if you use docker. The container image tag
     matches the Go version required by the repository's `go.mod` at the time of
-    writing; replace `1.26.3` if the required version has changed.
+    writing; replace `1.27.5` if the required version has changed.
 
 ```shell
 podman run --rm --privileged -it -v \
-$PWD:/output docker.io/library/golang:1.26.3 /bin/bash -c \
+$PWD:/output docker.io/library/golang:1.27.5 /bin/bash -c \
 'git clone https://github.com/openshift/hypershift.git && \
 cd hypershift/ && \
 make hypershift product-cli && \
@@ -36711,6 +37255,32 @@ The CVO also applies the payload for the `CLUSTER_PROFILE": "ibm-cloud-managed` 
 Traditionally, in standalone OCP, the CVO has been the sole source of truth for upgrades. In HyperShift, the responsibility is currently split between CPO and CVO. This enabled the flexibility and speed the HyperShift project needed for the CPO to support the management/guest cluster topology and the multiple customizations needed for manifests that otherwise would have needed to be segregated in the payload.
 
 HyperShift exposes available upgrades in HostedCluster.Status by bubbling up the status of the ClusterVersion resource inside a hosted cluster. This info is purely informational and doesn't determine upgradability, which is dictated by the `.spec.release` input in practice. This does result in the loss of some of the builtin features and guardrails from CVO like recommendations, allowed upgrade paths, risks, etc. However, this information is still available in the HostedCluster.Status field for consumers to read.
+
+### HAProxy 3.4 ingress prerequisites with split payloads
+
+For hosted ingress, the guest payload selected by `HostedCluster.spec.release.image`
+must provide a nonempty `haproxy-router-haproxy34` image reference, even when a
+separate control-plane payload is used. The running ingress operator comes from
+the control-plane payload's `cluster-ingress-operator` image and must support
+selecting HAProxy 3.4. The guest payload's ingress-operator image supplies the
+canary image, not the running operator, in this split-payload configuration.
+A HAProxy 3.4 image present only in the control-plane payload is not a fallback.
+
+The running Control Plane Operator (CPO) must also include the conditional HAProxy
+3.4 image wiring. Normally, the CPO is selected from the `hypershift` image in
+`spec.controlPlaneRelease.image`, or `spec.release.image` when no separate
+control-plane release is specified. If the control-plane payload is pinned to a
+CPO without this wiring, updating only the guest payload does not enable HAProxy
+3.4; select a compatible control-plane payload containing the updated CPO as well.
+If a CPO image override is configured, verify that the effective image contains
+the wiring rather than relying only on the payload reference.
+
+When the guest image reference is absent or empty, the CPO omits both the optional
+environment variable and command mapping. HAProxy 3.2 remains the default; image
+availability alone does not opt an IngressController into 3.4. Source support does
+not identify the first published payload containing all prerequisites. Verify the
+selected payloads and running components before opting in, and validate the
+effective version, running router image and Route traffic on a hosted cluster.
 
 ## NodePools
 `.spec.release` dictates the version of any particular NodePool.
@@ -43085,7 +43655,7 @@ The metrics-proxy dynamically discovers all ServiceMonitors and PodMonitors in t
 
 | Component | Metrics port |
 |---|---|
-| cluster-api | 8080 |
+| cluster-api | 8444 |
 | cluster-autoscaler | 8085 |
 | control-plane-operator | 8080 |
 | hosted-cluster-config-operator | 8080 |
@@ -43094,6 +43664,14 @@ The metrics-proxy dynamically discovers all ServiceMonitors and PodMonitors in t
 | karpenter | 8080 |
 | karpenter-operator | 8080 |
 | cluster-image-registry-operator | 60000 |
+
+When you disable internal PKI reconciliation, provide the CAPI metrics serving
+certificate in a `cluster-api-metrics-tls` Secret in the hosted control plane
+namespace. Use `tls.crt` and `tls.key`, and sign the certificate for the
+`cluster-api` DNS name with the hosted control plane root CA. Keep the Secret
+externally managed by omitting a HostedControlPlane owner reference. The
+`metrics-client` Secret supplies the client's CA and credentials. The CAPI
+manager runs while these metrics credentials are missing.
 
 ### Controlling which metrics are forwarded
 
@@ -45553,6 +46131,41 @@ control plane.</p>
 </tr>
 <tr>
 <td>
+<code>pki</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">
+PKIManagementSpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>pki specifies the PKI policy for the hosted control plane: the certificates
+the control plane operator generates and rotates (such as root-ca and the API
+server and etcd signers). It is set by the service provider and will be
+reconciled by the control plane operator on the management cluster. The
+named entries of managed.configuration use the hypershift.openshift.io/
+prefix.</p>
+<p>managementType determines who will reconcile the control plane PKI:
+Managed (the default) has HyperShift generate and rotate all control plane
+certificates; Unmanaged disables HyperShift&rsquo;s PKI reconciliation and
+certificate material must be supplied externally. managementType is
+immutable. Once the control plane operator consumes spec.pki, changing
+managed.configuration will re-issue affected certificates at the next
+rotation.</p>
+<p>Requires the ConfigurablePKI feature gate. When pki is omitted, HyperShift
+generates certificates with its built-in defaults, matching the behavior
+of clusters that do not set it.</p>
+<p>This is distinct from spec.configuration.pki: that field seeds the PKI object
+inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
+hosted cluster administrator after seeding, and uses the openshift.io/
+prefix. The two planes hold independent policies.</p>
+<p>Nothing reads this field yet: no controller consumes it, so setting
+spec.pki has no effect. It establishes the API surface only.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>fips</code></br>
 <em>
 bool
@@ -46781,6 +47394,31 @@ delegation and certificate management.</p>
 </tr>
 </tbody>
 </table>
+###AWSNetworkInterfaceType { #hypershift.openshift.io/v1beta1.AWSNetworkInterfaceType }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.AWSNodePoolPlatform">AWSNodePoolPlatform</a>)
+</p>
+<p>
+<p>AWSNetworkInterfaceType specifies the type of primary network interface for EC2 instances.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;EFA&#34;</p></td>
+<td><p>AWSNetworkInterfaceTypeEFA selects the Elastic Fabric Adapter with Elastic Network Adapter
+(AWS &ldquo;efa&rdquo;) network interface type.</p>
+</td>
+</tr><tr><td><p>&#34;ENA&#34;</p></td>
+<td><p>AWSNetworkInterfaceTypeENA selects the standard Elastic Network Adapter (AWS &ldquo;interface&rdquo;)
+network interface type.</p>
+</td>
+</tr></tbody>
+</table>
 ###AWSNodePoolPlatform { #hypershift.openshift.io/v1beta1.AWSNodePoolPlatform }
 <p>
 (<em>Appears on:</em>
@@ -46955,6 +47593,51 @@ Supported on C8i, M8i, and R8i instance families.
 When omitted, AWS defaults are used (nested virtualization is not enabled).
 To revert to default behavior after setting cpuOptions, remove the entire
 cpuOptions field rather than clearing individual sub-fields.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>networkInterfaceType</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.AWSNetworkInterfaceType">
+AWSNetworkInterfaceType
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>networkInterfaceType specifies the type of network interface to be used for the primary
+network interface on EC2 instances in the NodePool.
+Valid values are &ldquo;ENA&rdquo;, &ldquo;EFA&rdquo;, or omitted.
+When omitted, this means no opinion and the platform chooses a reasonable default,
+which is subject to change over time. The current default is &ldquo;ENA&rdquo;.
+Set this to &ldquo;ENA&rdquo; to explicitly select the standard Elastic Network Adapter interface.
+Set this to &ldquo;EFA&rdquo; to attach an Elastic Fabric Adapter (with Elastic Network Adapter) for
+low-latency, high-throughput inter-node networking, such as distributed AI/ML or HPC
+workloads.
+EFA requires an EC2 instance type that supports it. See
+<a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html">https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html</a> for the supported instance
+types. The instance type is not checked against EFA support: EC2 rejects the launch, and the
+error is reported only in the NodePool AllMachinesReady condition.
+EFA also requires a security group that allows all inbound and outbound traffic to and from
+itself. Add that security group to securityGroups.
+This field requires a HostedCluster control plane release of OpenShift 4.19 or later. The
+control plane release is spec.controlPlaneRelease when set, and spec.release otherwise; it
+supplies the CAPI provider that applies this field. When upgrading from an older release,
+changes to this field take effect only after the 4.19 or later provider has rolled out.
+An upgrade between supported releases does not by itself delay changes. If the running
+or target provider release is below 4.19, or support cannot be confirmed, the NodePool
+reports ValidPlatformConfig=False and keeps the current interface type (ENA by default).
+A provider image override does not change this requirement.
+Changing this value, or the field taking effect, requires new EC2 instances. With the Replace
+upgrade type and the RollingUpdate strategy, existing instances are replaced automatically.
+With the Replace upgrade type and the OnDelete strategy, existing instances keep their
+current interface type until their Machine is deleted. With the InPlace upgrade type, only
+instances created after the change use the new interface type.
+This field is gated by the AWSEFA feature gate (TechPreviewNoUpgrade). Disabling the gate
+while a NodePool sets this field removes it from the rendered AWSMachineTemplate, which
+replaces existing instances back to the default interface type (ENA) according to the
+NodePool&rsquo;s upgrade type and strategy.</p>
 </td>
 </tr>
 </tbody>
@@ -49332,6 +50015,10 @@ other than the one specified in ResourceGroupName, but it must exist under the s
 SubscriptionID.</p>
 <p>In ARO HCP, this will be the ID of the customer provided VNET.</p>
 <p>Example: /subscriptions/<subscriptionID>/resourceGroups/<resourceGroupName>/providers/Microsoft.Network/virtualNetworks/<vnetName></p>
+<p>The length limit accounts for 76 fixed ARM path characters, 38 for a braced subscription UUID,
+90 for the resource group name, and 64 for the virtual network name.
+See <a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork">https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork</a>.
+The API enforces the length of this ID without validating its format.</p>
 </td>
 </tr>
 <tr>
@@ -49375,6 +50062,10 @@ string
 <p>securityGroupID is the ID of an existing security group on the SubnetID. This field is provided as part of the
 configuration for the Azure cloud provider, aka Azure cloud controller manager (CCM). This security group is
 expected to exist under the same subscription as SubscriptionID.</p>
+<p>The length limit accounts for 82 fixed ARM path characters, 38 for a braced subscription UUID,
+90 for the resource group name, and 80 for the network security group name.
+See <a href="https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork">https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork</a>.
+The API enforces the length of this ID without validating its format.</p>
 </td>
 </tr>
 <tr>
@@ -50774,6 +51465,69 @@ Valid values are 1 through 2000.
 When omitted, HyperShift sets the flag to 300. An explicit value overrides this default.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>resourceLimits,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceLimits">
+ResourceLimits
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>resourceLimits bounds the aggregate CPU, memory, and GPU resources across all
+guest-cluster nodes. Each limit has both a maximum and a minimum, so this field
+affects both scale-up and scale-down: the autoscaler blocks scale-up of any NodePool
+once a configured maximum would be exceeded, and it does not scale down below a
+configured minimum. maxNodesTotal and each configured resourceLimits maximum are
+independent, cluster-wide ceilings that apply in addition to each NodePool&rsquo;s own
+autoScaling.max; the core or memory budget is shared across NodePools, not a
+separate allowance for each one.</p>
+<p>When scaling is ScaleUpAndScaleDown and any minimum here is greater than 0,
+scaleDown.delayAfterDeleteSeconds must be explicitly set to at least 60 seconds.</p>
+<p>When omitted, no additional resource limits are applied beyond maxNodesTotal and
+NodePool bounds.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>scaleUp,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleUpConfig">
+ScaleUpConfig
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>scaleUp configures the behavior of the Cluster Autoscaler scale up operation.
+At least one field must be set when scaleUp is specified.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>logLevel</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.LogLevel">
+LogLevel
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>logLevel sets the log verbosity of the hosted cluster&rsquo;s autoscaler. This is a top-level field,
+independent of scaling, scaleDown, and scaleUp: it changes only the autoscaler container&rsquo;s own log
+output, not scaling policy, the control plane operator&rsquo;s logs, or guest control-plane logs.
+Valid values are Normal, Debug, Trace and TraceAll.
+When set to Normal, standard operational log messages are produced for auditing and common operations.
+When set to Debug, more verbose logging is enabled for diagnosing problems.
+When set to Trace, very verbose logging is enabled including function-level tracing.
+When set to TraceAll, the most verbose logging is used, which can cause significant performance
+impact and produce large volumes of logs.
+When omitted, this defaults to Debug.</p>
+</td>
+</tr>
 </tbody>
 </table>
 ###ClusterConfiguration { #hypershift.openshift.io/v1beta1.ClusterConfiguration }
@@ -50958,6 +51712,19 @@ This affects traffic flowing from the hosted cluster data plane.
 The controllers will generate a machineConfig with the proxy config for the cluster.
 This MachineConfig will be part of every payload generated by the controllers for any NodePool of the HostedCluster.
 Changing this value will trigger a rollout for all existing NodePools in the cluster.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>pki</code></br>
+<em>
+github.com/openshift/hypershift/api/openshift/config/v1alpha1.PKISpec
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>pki specifies the cluster&rsquo;s PKI policy for internally-generated certificates.
+When omitted, each operator&rsquo;s built-in defaults apply.</p>
 </td>
 </tr>
 </tbody>
@@ -52488,6 +53255,30 @@ string
 </td>
 </tr>
 </tbody>
+</table>
+###DaemonSetUtilizationPolicy { #hypershift.openshift.io/v1beta1.DaemonSetUtilizationPolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleDownConfig">ScaleDownConfig</a>)
+</p>
+<p>
+<p>DaemonSetUtilizationPolicy controls whether DaemonSet pod resource requests count toward
+node utilization when evaluating scale-down.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Exclude&#34;</p></td>
+<td><p>DaemonSetUtilizationExclude leaves DaemonSet pod resource requests out of node utilization.</p>
+</td>
+</tr><tr><td><p>&#34;Include&#34;</p></td>
+<td><p>DaemonSetUtilizationInclude counts DaemonSet pod resource requests toward node utilization.</p>
+</td>
+</tr></tbody>
 </table>
 ###DataPlaneManagedIdentities { #hypershift.openshift.io/v1beta1.DataPlaneManagedIdentities }
 <p>
@@ -54482,6 +55273,72 @@ This follows the AWS pattern of having different roles for different purposes.</
 </tr>
 </tbody>
 </table>
+###GPULimit { #hypershift.openshift.io/v1beta1.GPULimit }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceLimits">ResourceLimits</a>)
+</p>
+<p>
+<p>GPULimit specifies a minimum and maximum bound on the number of GPU devices of a given
+accelerator type across all guest-cluster nodes. min must not be greater than max.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>type</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<p>type identifies the GPU accelerator type this limit applies to, matching the value of
+the &ldquo;cluster-api/accelerator&rdquo; label on the guest Nodes it applies to. It is a label
+value, not a resource name.
+The value must be between 1 and 63 characters, must consist of alphanumeric characters,
+&lsquo;-&rsquo;, &lsquo;_&rsquo; or &lsquo;.&rsquo;, and must start and end with an alphanumeric character.
+The values &ldquo;cpu&rdquo; and &ldquo;memory&rdquo; are reserved and are rejected, because the autoscaler
+tracks CPU, memory and GPU limits under the same set of names, so a GPU entry using
+either name would overwrite the corresponding CPU or memory limit.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>min</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<p>min is the minimum number of GPU devices of this type that scale-down must preserve
+across all guest-cluster nodes. A configured minimum prevents scale-down from
+reducing aggregate capacity below this floor; it does not trigger scale-up to reach
+it.
+The value must be between 0 and 2147483647 (inclusive) and must not be greater than max.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>max</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<p>max is the maximum number of GPU devices of this type allowed across all
+guest-cluster nodes. The autoscaler will not scale up beyond this ceiling.
+The value must be between 0 and 2147483647 (inclusive) and must not be less than min.
+When set to 0, all scale-up of this GPU type is blocked.</p>
+</td>
+</tr>
+</tbody>
+</table>
 ###HCPEtcdBackupAzureBlob { #hypershift.openshift.io/v1beta1.HCPEtcdBackupAzureBlob }
 <p>
 (<em>Appears on:</em>
@@ -55570,6 +56427,41 @@ control plane.</p>
 </tr>
 <tr>
 <td>
+<code>pki</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">
+PKIManagementSpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>pki specifies the PKI policy for the hosted control plane: the certificates
+the control plane operator generates and rotates (such as root-ca and the API
+server and etcd signers). It is set by the service provider and will be
+reconciled by the control plane operator on the management cluster. The
+named entries of managed.configuration use the hypershift.openshift.io/
+prefix.</p>
+<p>managementType determines who will reconcile the control plane PKI:
+Managed (the default) has HyperShift generate and rotate all control plane
+certificates; Unmanaged disables HyperShift&rsquo;s PKI reconciliation and
+certificate material must be supplied externally. managementType is
+immutable. Once the control plane operator consumes spec.pki, changing
+managed.configuration will re-issue affected certificates at the next
+rotation.</p>
+<p>Requires the ConfigurablePKI feature gate. When pki is omitted, HyperShift
+generates certificates with its built-in defaults, matching the behavior
+of clusters that do not set it.</p>
+<p>This is distinct from spec.configuration.pki: that field seeds the PKI object
+inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
+hosted cluster administrator after seeding, and uses the openshift.io/
+prefix. The two planes hold independent policies.</p>
+<p>Nothing reads this field yet: no controller consumes it, so setting
+spec.pki has no effect. It establishes the API surface only.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>fips</code></br>
 <em>
 bool
@@ -56388,6 +57280,41 @@ cluster when applicable.</p>
 </tr>
 <tr>
 <td>
+<code>pki</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">
+PKIManagementSpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>pki specifies the PKI policy for the hosted control plane: the certificates
+the control plane operator generates and rotates (such as root-ca and the API
+server and etcd signers). It is set by the service provider and will be
+reconciled by the control plane operator on the management cluster. The
+named entries of managed.configuration use the hypershift.openshift.io/
+prefix.</p>
+<p>managementType determines who will reconcile the control plane PKI:
+Managed (the default) has HyperShift generate and rotate all control plane
+certificates; Unmanaged disables HyperShift&rsquo;s PKI reconciliation and
+certificate material must be supplied externally. managementType is
+immutable. Once the control plane operator consumes spec.pki, changing
+managed.configuration will re-issue affected certificates at the next
+rotation.</p>
+<p>Requires the ConfigurablePKI feature gate. When pki is omitted, HyperShift
+generates certificates with its built-in defaults, matching the behavior
+of clusters that do not set it.</p>
+<p>This is distinct from spec.configuration.pki: that field seeds the PKI object
+inside the hosted cluster for the guest&rsquo;s own operators, is owned by the
+hosted cluster administrator after seeding, and uses the openshift.io/
+prefix. The two planes hold independent policies.</p>
+<p>Nothing reads this field yet: no controller consumes it, so setting
+spec.pki has no effect. It establishes the API surface only.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>pausedUntil</code></br>
 <em>
 string
@@ -57183,6 +58110,30 @@ IgnitionPayloadStatus
 </tr>
 </tbody>
 </table>
+###IgnitionPayloadReconciliation { #hypershift.openshift.io/v1beta1.IgnitionPayloadReconciliation }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.IgnitionPayloadSpec">IgnitionPayloadSpec</a>)
+</p>
+<p>
+<p>IgnitionPayloadReconciliation tells the generator which reconciliation work to hold.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Active&#34;</p></td>
+<td><p>IgnitionPayloadReconciliationActive reconciles normally: changed rollout inputs are rolled out.</p>
+</td>
+</tr><tr><td><p>&#34;RolloutsPaused&#34;</p></td>
+<td><p>IgnitionPayloadReconciliationRolloutsPaused holds rollouts while the consumer updates its
+inputs.</p>
+</td>
+</tr></tbody>
+</table>
 ###IgnitionPayloadSpec { #hypershift.openshift.io/v1beta1.IgnitionPayloadSpec }
 <p>
 (<em>Appears on:</em>
@@ -57341,11 +58292,39 @@ int64
 </td>
 <td>
 <em>(Optional)</em>
-<p>retiredRolloutGeneration releases the previous payload early. At most two payloads
-are retained — current and previous — and a new rollout always evicts the old
-previous regardless of this field. Set it to the highest rolloutGeneration whose
-nodes have all been replaced to free previous before the next rollout; the current
-payload is always kept. It only ever increases. Minimum 1.</p>
+<p>retiredRolloutGeneration is the consumer&rsquo;s retention watermark: the consumer asserts that
+none of its machines (running, provisioning, or referenced by a machine template) uses any
+rolloutGeneration at or below this value. The generator retains every generation above it,
+up to a cap counted from status.current (currently 5 generations, current included, subject
+to change), and frees generations at or below it. The current generation is always retained,
+whatever this value. Consumers should set it: without it, retention falls back to the cap
+alone, and RetentionLimitExceeded reports True once more generations than the cap exist.
+Once set, it cannot be decreased or removed. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>reconciliation</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.IgnitionPayloadReconciliation">
+IgnitionPayloadReconciliation
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>reconciliation tells the generator which work to hold. Active, the default when omitted,
+reconciles normally: a change to the rollout inputs is validated, built into a new payload,
+and rolled out as a new rolloutGeneration. RolloutsPaused holds rollouts: the generator does
+not advance rolloutGeneration and does not build a payload from changed rollout inputs, and
+it reports PayloadGenerated=False with reason Paused until reconciliation is Active again.
+Everything else continues while rollouts are paused: input validation still runs, so an
+invalid input is reported as InvalidConfig; bootstrap tokens of the retained generations are
+still re-issued; and while the rollout inputs are unchanged, the current payload is still
+refreshed for management-side and credential changes. A consumer sets RolloutsPaused before
+writing this spec and the ConfigMaps it references, and back to Active once every write has
+landed, so the generator never derives a new rolloutGeneration from a partially written set
+of inputs. Valid values are Active and RolloutsPaused.</p>
 </td>
 </tr>
 </tbody>
@@ -57357,9 +58336,10 @@ payload is always kept. It only ever increases. Minimum 1.</p>
 </p>
 <p>
 <p>IgnitionPayloadStatus has two writers. The PayloadController owns current,
-previous, and the PayloadGenerated condition, and resets IgnitionReached to False
-when rolloutGeneration advances; the serving tier sets IgnitionReached to True
-(field-scoped patch) once a node fetches the current payload.</p>
+oldestRetainedRolloutGeneration, and the PayloadGenerated and RetentionLimitExceeded
+conditions, and resets IgnitionReached to False when rolloutGeneration advances; the
+serving tier sets IgnitionReached to True (field-scoped patch) once a node fetches the
+current payload.</p>
 </p>
 <table>
 <thead>
@@ -57381,11 +58361,18 @@ when rolloutGeneration advances; the serving tier sets IgnitionReached to True
 <td>
 <em>(Optional)</em>
 <p>conditions reports generation and rollout progress. Known condition types are
-PayloadGenerated and IgnitionReached. PayloadGenerated is True when the payload for
-the current spec has been generated; its observedGeneration is the metadata.generation
-last processed, so it shows whether current reflects the latest spec. IgnitionReached
-is False after each new rollout until a node has fetched the current payload, then
-True. At least 1 and at most 100 entries.</p>
+PayloadGenerated, IgnitionReached, and RetentionLimitExceeded. PayloadGenerated is True
+(reason AsExpected) when the payload for the current spec has been generated, and False
+when it has not: reason Paused while spec.reconciliation is RolloutsPaused and the rollout
+inputs changed (a normal step of a consumer write pass), or InvalidConfig, InputsUnavailable,
+RenderFailed, or UserDataUnavailable when generation failed. In every case its
+observedGeneration is the metadata.generation last processed, so it shows whether the
+generator has seen the latest
+spec. IgnitionReached is False (reason NewGeneration) after each new rollout until a node
+has fetched the current payload, then True (reason Served). RetentionLimitExceeded is True
+(reason RetentionCapExceeded) when the retention cap has excluded a generation above
+spec.retiredRolloutGeneration from retention; that generation is no longer served, and its
+payload and userData Secret are freed by the generator. At least 1 and at most 100 entries.</p>
 </td>
 </tr>
 <tr>
@@ -57405,19 +58392,20 @@ absent until the first payload has been generated.</p>
 </tr>
 <tr>
 <td>
-<code>previous,omitzero</code></br>
+<code>oldestRetainedRolloutGeneration</code></br>
 <em>
-<a href="#hypershift.openshift.io/v1beta1.PayloadReference">
-PayloadReference
-</a>
+int64
 </em>
 </td>
 <td>
 <em>(Optional)</em>
-<p>previous describes the immediately prior payload, retained during a rollout so
-in-flight boots on the previous generation are served until they drain. It is absent when
-there is no prior payload (e.g. the first generation) or once the prior payload
-has fully drained.</p>
+<p>oldestRetainedRolloutGeneration is the lowest rolloutGeneration whose payload and userData
+Secret the generator still retains. Every generation from it through current.rolloutGeneration
+is retained and served, so machines still booting from an earlier rollout keep working until
+the consumer&rsquo;s retiredRolloutGeneration watermark passes them or the retention cap is
+exceeded. A generation below it is no longer served, and the generator frees it. It is
+absent until the first payload has been generated. It never decreases and never exceeds
+current.rolloutGeneration. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 <tr>
@@ -57433,7 +58421,7 @@ int64
 current.rolloutHash. It is absent until the first payload has been generated. When a
 newer formula is adopted, current.rolloutHash is recomputed and this field is updated
 without advancing rolloutGeneration, so a formula change does not trigger a node
-rollout. When present, it must be at least 1.</p>
+rollout. When present, it must be at least 1 and at most 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 </tbody>
@@ -59458,6 +60446,7 @@ Minimum 1, maximum 10 annotations per service.</p>
 ###LogLevel { #hypershift.openshift.io/v1beta1.LogLevel }
 <p>
 (<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ClusterAutoscaling">ClusterAutoscaling</a>,
 <a href="#hypershift.openshift.io/v1beta1.ClusterVersionOperatorSpec">ClusterVersionOperatorSpec</a>,
 <a href="#hypershift.openshift.io/v1beta1.ComponentLogLevelSpec">ComponentLogLevelSpec</a>)
 </p>
@@ -59988,6 +60977,44 @@ ClientSecret, AuthenticationEndpoint, NotBefore, and NotAfter, and TenantId.</p>
 <p>More info on this struct can be found here - <a href="https://github.com/Azure/msi-dataplane/blob/63fb37d3a1aaac130120624674df795d2e088083/pkg/dataplane/internal/generated_client.go#L156">https://github.com/Azure/msi-dataplane/blob/63fb37d3a1aaac130120624674df795d2e088083/pkg/dataplane/internal/generated_client.go#L156</a>.</p>
 <p>credentialsSecretName must be between 1 and 127 characters and use only alphanumeric characters and hyphens.
 credentialsSecretName must also be unique within the Azure Key Vault. See more details here - <a href="https://azure.github.io/PSRule.Rules.Azure/en/rules/Azure.KeyVault.SecretName/">https://azure.github.io/PSRule.Rules.Azure/en/rules/Azure.KeyVault.SecretName/</a>.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###ManagedPKISpec { #hypershift.openshift.io/v1beta1.ManagedPKISpec }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">PKIManagementSpec</a>)
+</p>
+<p>
+<p>ManagedPKISpec will hold the control plane PKI policy HyperShift applies when
+it manages the control plane PKI.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>configuration</code></br>
+<em>
+github.com/openshift/hypershift/api/openshift/config/v1alpha1.PKISpec
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>configuration is the PKI policy the control plane operator applies when
+generating control plane certificates. Named entries for
+HyperShift-generated certificates use the hypershift.openshift.io/ prefix
+(for example hypershift.openshift.io/root-ca). The guest copy of the policy
+(spec.configuration.pki) uses the openshift.io/ prefix; each side ignores
+names it does not own.</p>
+<p>This field may be changed after creation: the control plane operator
+re-issues affected certificates at the next rotation.</p>
 </td>
 </tr>
 </tbody>
@@ -61284,6 +62311,32 @@ If omitted, the port is dynamically assigned when the service is created.</p>
 </tr>
 </tbody>
 </table>
+###NodeTerminationPolicy { #hypershift.openshift.io/v1beta1.NodeTerminationPolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleDownConfig">ScaleDownConfig</a>)
+</p>
+<p>
+<p>NodeTerminationPolicy controls whether the autoscaler marks a node unschedulable before
+draining and terminating it during scale-down.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Cordon&#34;</p></td>
+<td><p>NodeTerminationPolicyCordon directs the autoscaler to mark a node unschedulable before
+draining and terminating it during scale-down.</p>
+</td>
+</tr><tr><td><p>&#34;DoNotCordon&#34;</p></td>
+<td><p>NodeTerminationPolicyDoNotCordon directs the autoscaler to drain and terminate a node
+during scale-down without first marking it unschedulable.</p>
+</td>
+</tr></tbody>
+</table>
 ###NodeVersion { #hypershift.openshift.io/v1beta1.NodeVersion }
 <p>
 (<em>Appears on:</em>
@@ -61350,6 +62403,31 @@ progress and detecting stuck nodes.</p>
 </td>
 </tr>
 </tbody>
+</table>
+###NodesWithLocalStoragePolicy { #hypershift.openshift.io/v1beta1.NodesWithLocalStoragePolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleDownConfig">ScaleDownConfig</a>)
+</p>
+<p>
+<p>NodesWithLocalStoragePolicy controls whether nodes running pods with local storage are
+eligible for scale-down.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Delete&#34;</p></td>
+<td><p>NodesWithLocalStorageDelete allows nodes running pods with local storage to be
+scaled down like any other node.</p>
+</td>
+</tr><tr><td><p>&#34;Skip&#34;</p></td>
+<td><p>NodesWithLocalStorageSkip protects nodes running pods with local storage from scale-down.</p>
+</td>
+</tr></tbody>
 </table>
 ###OAuthServerOperatorSpec { #hypershift.openshift.io/v1beta1.OAuthServerOperatorSpec }
 <p>
@@ -62357,6 +63435,110 @@ Settings are grouped by platform.</p>
 <td></td>
 </tr></tbody>
 </table>
+###PKIManagementSpec { #hypershift.openshift.io/v1beta1.PKIManagementSpec }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.HostedClusterSpec">HostedClusterSpec</a>,
+<a href="#hypershift.openshift.io/v1beta1.HostedControlPlaneSpec">HostedControlPlaneSpec</a>)
+</p>
+<p>
+<p>PKIManagementSpec governs the PKI of the hosted control plane (the certificates
+generated by the control plane operator, such as root-ca, the API server signers
+and the etcd signers). It is set by the service provider and will be reconciled
+by the control plane operator on the management cluster. It is unrelated to
+spec.configuration.pki, which seeds the PKI object inside the hosted cluster for
+the guest&rsquo;s own operators; the two planes hold independent policies and owners.</p>
+<p>Nothing reads this field yet: no controller consumes it, so setting spec.pki has
+no effect. It establishes the API surface only.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>managementType</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementType">
+PKIManagementType
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>managementType determines who reconciles the control plane PKI.</p>
+<p>Managed (the default): HyperShift generates and rotates all control plane
+certificates. Unmanaged: HyperShift&rsquo;s PKI reconciliation is disabled entirely
+and certificate material must be supplied externally, matching the
+hypershift.openshift.io/disable-pki-reconciliation annotation on the
+HostedCluster.</p>
+<p>Switching modes after creation is not supported: changing it silently could
+clobber externally supplied certificate material or strand components
+mid-rotation. This field is immutable. It may be set once on a cluster that
+never set spec.pki, so existing clusters can adopt it.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>managed,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ManagedPKISpec">
+ManagedPKISpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>managed holds the PKI policy HyperShift applies when it manages the control
+plane PKI. When omitted, HyperShift&rsquo;s built-in defaults apply.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>unmanaged</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.UnmanagedPKISpec">
+UnmanagedPKISpec
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>unmanaged is an empty marker; certificate material must be supplied
+externally.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###PKIManagementType { #hypershift.openshift.io/v1beta1.PKIManagementType }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">PKIManagementSpec</a>)
+</p>
+<p>
+<p>PKIManagementType determines who reconciles the PKI of the hosted control plane.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Managed&#34;</p></td>
+<td><p>ManagedPKI means HyperShift generates and rotates all control plane
+certificates.</p>
+</td>
+</tr><tr><td><p>&#34;Unmanaged&#34;</p></td>
+<td><p>UnmanagedPKI means HyperShift&rsquo;s PKI reconciliation is disabled entirely and
+certificate material must be supplied externally.</p>
+</td>
+</tr></tbody>
+</table>
 ###PayloadArchType { #hypershift.openshift.io/v1beta1.PayloadArchType }
 <p>
 (<em>Appears on:</em>
@@ -62458,7 +63640,7 @@ not advance it); each advance mints a new token, while a refresh re-issues the t
 fresh expiry under the same rollout identity. It is also the serving/storage identity: the
 PayloadStore entry, the userDataSecret, and the node&rsquo;s rollout-generation header are all
 keyed on it, so a rolloutHash formula rebaseline — which rewrites rolloutHash without advancing
-this counter — never moves serving identity. Minimum 1.</p>
+this counter — never moves serving identity. Minimum 1, maximum 9007199254740991 (2^53 - 1).</p>
 </td>
 </tr>
 </tbody>
@@ -63730,6 +64912,135 @@ creating new nodes and deleting the old ones.</p>
 </tr>
 </tbody>
 </table>
+###ResourceLimits { #hypershift.openshift.io/v1beta1.ResourceLimits }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ClusterAutoscaling">ClusterAutoscaling</a>)
+</p>
+<p>
+<p>ResourceLimits specifies cluster-wide bounds on aggregate guest-cluster node resources,
+across all NodePools. Maximums cap scale-up and minimums are floors that scale-down must
+preserve.
+At least one of cores, memory or gpus must be set.</p>
+<p>When scaling is ScaleUpAndScaleDown and any minimum here is greater than 0,
+ClusterAutoscaling.scaleDown.delayAfterDeleteSeconds must be explicitly set to at least
+60 seconds. This does not apply when scaling is ScaleUpOnly,
+since scale-down is disabled in that mode.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>cores,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceRange">
+ResourceRange
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>cores bounds the total CPU cores, in whole cores, across all guest-cluster nodes.
+Its maximum caps scale-up and its minimum is a floor that scale-down must preserve.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is a minimum of 0 and a maximum
+of 320000 cores.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>memory,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceRange">
+ResourceRange
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>memory bounds the total memory, in whole GiB, across all guest-cluster nodes.
+Its maximum caps scale-up and its minimum is a floor that scale-down must preserve.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is a minimum of 0 and a maximum
+of 6400000 GiB.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>gpus</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.GPULimit">
+[]GPULimit
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>gpus bounds the total number of GPU devices of each listed type across all
+guest-cluster nodes. Each entry&rsquo;s maximum caps scale-up and its minimum is a floor
+that scale-down must preserve. Each entry&rsquo;s type must match the value of the
+&ldquo;cluster-api/accelerator&rdquo; label that administrators set on the GPU-capable NodePool
+and that is applied to its guest Nodes.
+At most one entry may be listed per GPU type, and between 1 and 64 entries may be
+listed in total.
+When omitted, no GPU limits are applied.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###ResourceRange { #hypershift.openshift.io/v1beta1.ResourceRange }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ResourceLimits">ResourceLimits</a>)
+</p>
+<p>
+<p>ResourceRange specifies a minimum and maximum bound, in whole units, for a cluster-wide
+CPU or memory resource limit. Both bounds are required, so a minimum of zero must be stated
+explicitly rather than inferred from an omitted field. min must not be greater than max.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>min</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<p>min is the minimum amount of this resource that scale-down must preserve across all
+guest-cluster nodes. A configured minimum prevents scale-down from reducing aggregate
+capacity below this floor; it does not trigger scale-up to reach it.
+The value must be between 0 and 2147483647 (inclusive) and must not be greater than max.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>max</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<p>max is the maximum amount of this resource allowed across all guest-cluster nodes.
+The autoscaler will not scale up beyond this ceiling.
+The value must be between 1 and 2147483647 (inclusive) and must not be less than min.</p>
+</td>
+</tr>
+</tbody>
+</table>
 ###RetentionPolicy { #hypershift.openshift.io/v1beta1.RetentionPolicy }
 <p>
 <p>RetentionPolicy defines the policy for handling resources associated with a cluster when the cluster is deleted.</p>
@@ -64010,6 +65321,9 @@ int32
 It must be between 0 and 86400 (24 hours).
 When set to 0, this means scale down evaluation will resume immediately after node deletion, without any delay.
 When omitted, the autoscaler defaults to 0s.</p>
+<p>When scaling is set to ScaleUpAndScaleDown and resourceLimits configures a minimum greater than 0
+for any resource type, this field must be explicitly set to at least 60 seconds.
+This requirement does not apply when scaling is ScaleUpOnly.</p>
 </td>
 </tr>
 <tr>
@@ -64056,6 +65370,131 @@ When set to 0, this means nodes will only be considered for scale down if they a
 When set to 100, this means nodes will be considered for scale down regardless of their utilization level.
 A value between 0 and 100 represents the utilization threshold below which a node can be considered for scale down.
 When omitted, the autoscaler defaults to 50%.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>nodeTerminationPolicy</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.NodeTerminationPolicy">
+NodeTerminationPolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>nodeTerminationPolicy controls whether the autoscaler marks a node unschedulable before
+draining and terminating it during scale-down.
+Valid values are Cordon and DoNotCordon.
+When set to Cordon, the node is marked unschedulable before it is drained and terminated,
+so no new pods are scheduled onto a node that is about to go away.
+When set to DoNotCordon, the node is drained and terminated without first being marked
+unschedulable.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is Cordon.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>nodesWithLocalStoragePolicy</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.NodesWithLocalStoragePolicy">
+NodesWithLocalStoragePolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>nodesWithLocalStoragePolicy controls whether nodes running pods with local storage, such as
+EmptyDir or HostPath volumes, are eligible for scale-down.
+Valid values are Delete and Skip.
+When set to Delete, the autoscaler may remove such nodes like any other node, and any data
+held in the local storage of the pods running on them is lost.
+When set to Skip, such nodes are protected from scale-down.
+When omitted, this defaults to Delete, so local storage data may be lost during scale-down.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>daemonSetUtilization</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.DaemonSetUtilizationPolicy">
+DaemonSetUtilizationPolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>daemonSetUtilization controls whether DaemonSet pod resource requests count toward node
+utilization when the autoscaler decides whether a node is underutilized enough to scale down.
+Valid values are Include and Exclude.
+When set to Include, DaemonSet pod requests count toward node utilization, so a node running
+only DaemonSet pods may still look utilized and be kept.
+When set to Exclude, DaemonSet pod requests are left out of node utilization, so a node running
+only DaemonSet pods looks idle and becomes eligible for scale-down.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is Include.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###ScaleUpConfig { #hypershift.openshift.io/v1beta1.ScaleUpConfig }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ClusterAutoscaling">ClusterAutoscaling</a>)
+</p>
+<p>
+<p>ScaleUpConfig configures the behavior of the Cluster Autoscaler scale up operation.
+At least one field must be set.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>newPodScaleUpDelaySeconds</code></br>
+<em>
+int32
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>newPodScaleUpDelaySeconds delays scale-up evaluation for pods younger than this many seconds,
+measured from the pod&rsquo;s creation timestamp on the guest cluster. This is useful for short-lived,
+bursty, or batch workloads that should not trigger scale-up before they have a chance to be
+scheduled on existing capacity.
+The value must be between 0 and 3600 (1 hour).
+When set to 0, pods are considered for scale-up as soon as they are created, without any delay.
+When omitted, this means no opinion, and the platform is left to choose a reasonable default,
+which is subject to change over time. The current default is 0 seconds.</p>
+<p>A shorter per-pod &ldquo;cluster-autoscaler.kubernetes.io/pod-scale-up-delay&rdquo; annotation on an
+individual pod cannot override this value; the autoscaler keeps the longer of the two delays.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>similarNodePoolsBalancing</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.SimilarNodePoolsBalancingPolicy">
+SimilarNodePoolsBalancingPolicy
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>similarNodePoolsBalancing controls whether the autoscaler tries to keep similar NodePools,
+meaning NodePools with the same instance type and labels, at similar sizes when scaling up.
+Valid values are Balance and DoNotBalance.
+When set to Balance, the autoscaler spreads scale-up across similar NodePools to keep them at
+similar sizes. Balancing is applied only when scaling up; NodePools that become unbalanced
+through scale-down are not rebalanced.
+When set to DoNotBalance, each scale-up is placed without regard to the size of similar NodePools.
+When omitted, this defaults to Balance.</p>
 </td>
 </tr>
 </tbody>
@@ -64549,6 +65988,32 @@ ServicePublishingStrategy
 <p>ServiceType defines what control plane services can be exposed from the
 management control plane.</p>
 </p>
+###SimilarNodePoolsBalancingPolicy { #hypershift.openshift.io/v1beta1.SimilarNodePoolsBalancingPolicy }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.ScaleUpConfig">ScaleUpConfig</a>)
+</p>
+<p>
+<p>SimilarNodePoolsBalancingPolicy controls whether the autoscaler balances scale-up across
+similar NodePools.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;Balance&#34;</p></td>
+<td><p>SimilarNodePoolsBalancingBalance directs the autoscaler to automatically identify similar
+NodePools and keep them at similar sizes when scaling up.</p>
+</td>
+</tr><tr><td><p>&#34;DoNotBalance&#34;</p></td>
+<td><p>SimilarNodePoolsBalancingDoNotBalance disables balancing across NodePools: each scale-up is
+placed without regard to the size of similar NodePools.</p>
+</td>
+</tr></tbody>
+</table>
 ###SpotOptions { #hypershift.openshift.io/v1beta1.SpotOptions }
 <p>
 (<em>Appears on:</em>
@@ -65001,6 +66466,15 @@ or reordered.</p>
 </tr>
 </tbody>
 </table>
+###UnmanagedPKISpec { #hypershift.openshift.io/v1beta1.UnmanagedPKISpec }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.PKIManagementSpec">PKIManagementSpec</a>)
+</p>
+<p>
+<p>UnmanagedPKISpec is an empty marker; certificate material must be supplied
+externally.</p>
+</p>
 ###UpgradeStrategy { #hypershift.openshift.io/v1beta1.UpgradeStrategy }
 <p>
 (<em>Appears on:</em>

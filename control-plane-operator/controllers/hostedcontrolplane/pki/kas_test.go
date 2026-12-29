@@ -75,10 +75,15 @@ func TestReconcileServiceAccountKubeconfigWithURL(t *testing.T) {
 		t.Fatalf("failed to generate CA: %v", err)
 	}
 
+	caKeyPEM, err := certs.PrivateKeyToPem(caKey)
+	if err != nil {
+		t.Fatalf("failed to encode CA key: %v", err)
+	}
+
 	csrSigner := &corev1.Secret{
 		Data: map[string][]byte{
 			certs.CASignerCertMapKey: certs.CertToPem(caCert),
-			certs.CASignerKeyMapKey:  certs.PrivateKeyToPem(caKey),
+			certs.CASignerKeyMapKey:  caKeyPEM,
 		},
 	}
 	caConfigMap := &corev1.ConfigMap{

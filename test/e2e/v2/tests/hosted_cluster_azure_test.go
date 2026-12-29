@@ -55,7 +55,7 @@ func AzurePublicClusterTest(getTestCtx internal.TestContextGetter) {
 			testCtx.SkipIfNotPlatform(hyperv1.AzurePlatform)
 		})
 
-		It("should mutate pods with workload identity federated credentials", func() {
+		It("should mutate pods with workload identity federated credentials", Label("azure-workload-identity"), func() {
 			testCtx := getTestCtx()
 			hc, err := testCtx.GetHostedCluster()
 			Expect(err).NotTo(HaveOccurred())

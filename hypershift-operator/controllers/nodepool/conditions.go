@@ -1306,7 +1306,7 @@ func (r NodePoolReconciler) createValidGeneratedPayloadCondition(ctx context.Con
 }
 
 // validPlatformConfigCondition validates spec.platform config and sets 'ValidPlatformConfig' condition on the NodePool accordingly.
-func (r NodePoolReconciler) validPlatformConfigCondition(ctx context.Context, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster) (*ctrl.Result, error) {
+func (r NodePoolReconciler) validPlatformConfigCondition(ctx context.Context, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, awsNICCheck *awsNetworkInterfaceTypeCheck) (*ctrl.Result, error) {
 	condition := &hyperv1.NodePoolCondition{
 		Type:               hyperv1.NodePoolValidPlatformConfigConditionType,
 		Status:             corev1.ConditionTrue,
@@ -1319,7 +1319,7 @@ func (r NodePoolReconciler) validPlatformConfigCondition(ctx context.Context, no
 	// TODO: add validation for other platforms
 	switch nodePool.Spec.Platform.Type {
 	case hyperv1.AWSPlatform:
-		err := r.validateAWSPlatformConfig(ctx, nodePool, hc, oldCondition)
+		err := r.validateAWSPlatformConfigWithNetworkInterfaceTypeCheck(ctx, nodePool, hc, oldCondition, awsNICCheck)
 		if err != nil {
 			condition.Status = corev1.ConditionFalse
 			condition.Reason = hyperv1.AWSErrorReason

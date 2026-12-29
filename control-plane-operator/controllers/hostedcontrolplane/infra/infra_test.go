@@ -1629,6 +1629,34 @@ func TestReconcileAPIServerService(t *testing.T) {
 	}
 
 	t.Run("When deterministic LB IP fields are set, it should wire them to the right Services", testReconcileAPIServerServiceDeterministicLBIPWiring)
+	t.Run("When Azure has public and private endpoints, it should annotate only the public KAS Service", func(t *testing.T) {
+		t.Parallel()
+		g := NewGomegaWithT(t)
+		const annotation = "service.beta.kubernetes.io/azure-load-balancer-ipv4"
+		const address = "192.0.2.42"
+		hcp := withServices(
+			withAzureTopology(baseAzureHCP(), hyperv1.AzureTopologyPublicAndPrivate),
+			kasLoadBalancerWithDeterministicIP(map[string]string{annotation: address}, ""),
+		)
+		fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
+		r := NewReconciler(fakeClient, testIngressDomain)
+		g.Expect(r.reconcileAPIServerService(t.Context(), hcp, upsert.New(false).CreateOrUpdate)).To(Succeed())
+
+		publicSvc := cpomanifests.KubeAPIServerServiceAzureLB(hcp.Namespace)
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKeyFromObject(publicSvc), publicSvc)).To(Succeed())
+		g.Expect(publicSvc.Spec.Type).To(Equal(corev1.ServiceTypeLoadBalancer))
+		g.Expect(publicSvc.Annotations).To(HaveKeyWithValue(annotation, address))
+
+		clusterIPSvc := cpomanifests.KubeAPIServerService(hcp.Namespace)
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKeyFromObject(clusterIPSvc), clusterIPSvc)).To(Succeed())
+		g.Expect(clusterIPSvc.Spec.Type).To(Equal(corev1.ServiceTypeClusterIP))
+		g.Expect(clusterIPSvc.Annotations).NotTo(HaveKey(annotation))
+
+		privateSvc := manifests.KubeAPIServerPrivateService(hcp.Namespace)
+		g.Expect(fakeClient.Get(t.Context(), client.ObjectKeyFromObject(privateSvc), privateSvc)).To(Succeed())
+		g.Expect(privateSvc.Spec.Type).To(Equal(corev1.ServiceTypeLoadBalancer))
+		g.Expect(privateSvc.Annotations).NotTo(HaveKey(annotation))
+	})
 	t.Run("When a private cluster gains a public endpoint, it should move the address to the public Service", testReconcileAPIServerServiceWhenAPrivateClusterGainsAPublicEndpointItShouldMoveTheAddressToThePublicService)
 }
 

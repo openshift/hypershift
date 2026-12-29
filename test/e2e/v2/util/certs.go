@@ -44,7 +44,10 @@ func GenerateCASignedCertificate(dnsNames []string, validity time.Duration) (caP
 	caPEM = certs.CertToPem(caCert)
 	leafPEM := certs.CertToPem(leafCert)
 	leafChainPEM = append(leafPEM, caPEM...)
-	leafKeyPEM = certs.PrivateKeyToPem(leafKey)
+	leafKeyPEM, err = certs.PrivateKeyToPem(leafKey)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("failed to encode leaf private key: %w", err)
+	}
 	return caPEM, leafChainPEM, leafKeyPEM, nil
 }
 
@@ -68,5 +71,10 @@ func GenerateCustomCertificate(dnsNames []string, validity time.Duration) ([]byt
 		return nil, nil, fmt.Errorf("failed to generate self-signed certificate: %w", err)
 	}
 
-	return certs.CertToPem(crt), certs.PrivateKeyToPem(key), nil
+	keyPEM, err := certs.PrivateKeyToPem(key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to encode private key: %w", err)
+	}
+
+	return certs.CertToPem(crt), keyPEM, nil
 }

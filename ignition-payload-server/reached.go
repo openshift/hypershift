@@ -16,14 +16,15 @@ import (
 )
 
 // fieldManager scopes the serving tier's status writes so Server-Side Apply only ever owns the
-// IgnitionReached condition, never the generator-owned current/previous/PayloadGenerated fields.
+// IgnitionReached condition, never the generator-owned fields (current,
+// oldestRetainedRolloutGeneration, PayloadGenerated).
 const fieldManager = "ignition-payload-server"
 
 // SetIgnitionReached sets the IgnitionReached condition to True on the owning IgnitionPayload CR, but
 // ONLY when the generation the node presented matches status.current.rolloutGeneration (so a serve on
-// the draining previous generation does not flip it) and it is not already True. It writes a
+// an older retained, draining generation does not flip it) and it is not already True. It writes a
 // field-scoped Server-Side Apply under its own field manager, so it never clobbers the generator-owned
-// status.current/previous/PayloadGenerated.
+// status.current/oldestRetainedRolloutGeneration/PayloadGenerated.
 //
 // It first consults the cache: once the condition is observed True for the generation being served,
 // every subsequent node serve is satisfied from the informer cache, so a large rollout (hundreds of
@@ -71,7 +72,7 @@ func SetIgnitionReached(ctx context.Context, c client.Client, apiReader client.R
 				WithConditions(metav1ac.Condition().
 					WithType(hyperv1.IgnitionPayloadIgnitionReachedCondition).
 					WithStatus(metav1.ConditionTrue).
-					WithReason("Served").
+					WithReason(hyperv1.IgnitionPayloadServedReason).
 					WithMessage("ignition payload served to a node").
 					WithLastTransitionTime(metav1.Now()).
 					WithObservedGeneration(cr.Generation)))

@@ -47,6 +47,74 @@ func TestHCPEtcdBackupFeatureGate(t *testing.T) {
 	}
 }
 
+//nolint:hypershiftlinter // testfuncstructure: behavioral test of the ConfigurablePKI gate wiring across ConfigureFeatureSet/Gate, not one production function
+func TestConfigurablePKIFeatureGate(t *testing.T) {
+	testCases := []struct {
+		name       string
+		featureSet configv1.FeatureSet
+		expected   bool
+	}{
+		{
+			name:       "When the feature set is Default, it should disable ConfigurablePKI",
+			featureSet: configv1.Default,
+			expected:   false,
+		},
+		{
+			name:       "When the feature set is TechPreviewNoUpgrade, it should enable ConfigurablePKI",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			expected:   true,
+		},
+		{
+			name:       "When the feature set is DevPreviewNoUpgrade, it should disable ConfigurablePKI",
+			featureSet: configv1.DevPreviewNoUpgrade,
+			expected:   false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregate.ConfigureFeatureSet(string(tc.featureSet))
+			actual := featuregate.Gate().Enabled(featuregate.ConfigurablePKI)
+			assert.Equal(t, tc.expected, actual,
+				"ConfigurablePKI feature gate enabled state should match expected value for feature set %s", tc.featureSet)
+		})
+	}
+}
+
+//nolint:hypershiftlinter // testfuncstructure: behavioral test of the ClusterWideCertRotation gate wiring across ConfigureFeatureSet/Gate, not one production function
+func TestClusterWideCertRotationFeatureGate(t *testing.T) {
+	testCases := []struct {
+		name       string
+		featureSet configv1.FeatureSet
+		expected   bool
+	}{
+		{
+			name:       "When the feature set is Default, it should disable ClusterWideCertRotation",
+			featureSet: configv1.Default,
+			expected:   false,
+		},
+		{
+			name:       "When the feature set is TechPreviewNoUpgrade, it should enable ClusterWideCertRotation",
+			featureSet: configv1.TechPreviewNoUpgrade,
+			expected:   true,
+		},
+		{
+			name:       "When the feature set is DevPreviewNoUpgrade, it should disable ClusterWideCertRotation",
+			featureSet: configv1.DevPreviewNoUpgrade,
+			expected:   false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregate.ConfigureFeatureSet(string(tc.featureSet))
+			actual := featuregate.Gate().Enabled(featuregate.ClusterWideCertRotation)
+			assert.Equal(t, tc.expected, actual,
+				"ClusterWideCertRotation feature gate enabled state should match expected value for feature set %s", tc.featureSet)
+		})
+	}
+}
+
 //nolint:hypershiftlinter // testfuncstructure: behavioral test of the IgnitionPayloadSystem gate wiring across ConfigureFeatureSet/Gate, not one production function
 func TestIgnitionPayloadSystemFeatureGate(t *testing.T) {
 	testcases := []struct {
@@ -55,7 +123,7 @@ func TestIgnitionPayloadSystemFeatureGate(t *testing.T) {
 		expected   bool
 	}{
 		{name: "When the feature set is Default, it should disable IgnitionPayloadSystem", featureSet: configv1.Default, expected: false},
-		{name: "When the feature set is TechPreviewNoUpgrade, it should enable IgnitionPayloadSystem", featureSet: configv1.TechPreviewNoUpgrade, expected: true},
+		{name: "When the feature set is TechPreviewNoUpgrade, it should disable IgnitionPayloadSystem", featureSet: configv1.TechPreviewNoUpgrade, expected: false},
 		{name: "When the feature set is DevPreviewNoUpgrade, it should disable IgnitionPayloadSystem", featureSet: configv1.DevPreviewNoUpgrade, expected: false},
 	}
 
@@ -127,6 +195,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               true,
 				"DeterministicLBIP":       false,
 				"KubeletHAProxyRouting":   false,
+				"AWSEFA":                  false,
 			},
 		},
 		{
@@ -141,6 +210,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               true,
 				"DeterministicLBIP":       true,
 				"KubeletHAProxyRouting":   true,
+				"AWSEFA":                  true,
 			},
 		},
 		{
@@ -155,6 +225,7 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 				"OSStreams":               false,
 				"DeterministicLBIP":       false,
 				"KubeletHAProxyRouting":   false,
+				"AWSEFA":                  false,
 			},
 		},
 	}
@@ -211,6 +282,12 @@ func TestAllHypershiftOperatorFeatureGates(t *testing.T) {
 			assert.Equal(t, tc.expected["KubeletHAProxyRouting"], actualKubeletHAProxyRouting,
 				"KubeletHAProxyRouting should be %v for feature set %s",
 				tc.expected["KubeletHAProxyRouting"], tc.featureSet)
+
+			// Test AWSEFA
+			actualAWSEFA := featuregate.Gate().Enabled(featuregate.AWSEFA)
+			assert.Equal(t, tc.expected["AWSEFA"], actualAWSEFA,
+				"AWSEFA should be %v for feature set %s",
+				tc.expected["AWSEFA"], tc.featureSet)
 		})
 	}
 }
@@ -225,4 +302,5 @@ func TestFeatureGateConstants(t *testing.T) {
 	assert.Equal(t, "OSStreams", string(featuregate.OSStreams))
 	assert.Equal(t, "DeterministicLBIP", string(featuregate.DeterministicLBIP))
 	assert.Equal(t, "KubeletHAProxyRouting", string(featuregate.KubeletHAProxyRouting))
+	assert.Equal(t, "AWSEFA", string(featuregate.AWSEFA))
 }

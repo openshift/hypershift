@@ -10,7 +10,7 @@ inputs:
 
 runs:
   using: "docker"
-  image: "docker://ghcr.io/securego/gosec:2.24.7"
+  image: "docker://ghcr.io/securego/gosec@sha256:a6cd2f302b5f692e0b77b25751b299ddfbc0763a9711fa36e5a6bccd5292b0e8" # 2.29.0
   args:
     - ${{ inputs.args }}
 

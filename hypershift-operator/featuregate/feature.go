@@ -80,32 +80,72 @@ const (
 	// owner: @jparrill
 	// alpha: v0.1.84
 	KubeletHAProxyRouting featuregate.Feature = "KubeletHAProxyRouting"
-	// IgnitionPayloadSystem gates the re-architected ignition system. In this phase, enabling it
-	// (through the TechPreviewNoUpgrade feature set) only installs the IgnitionPayload CRD —
-	// nothing consumes the gate at runtime yet. Later phases wire it up so the HO deploys the
-	// split ignition-payload-controller + ignition-payload-server (+ proxy) from the HO image and
-	// switches the NodePool controller onto the IgnitionPayload path in place of the legacy
-	// ignition-server. Fleet-wide selector (no per-HostedCluster opt-in).
+	// IgnitionPayloadSystem gates the re-architected ignition system: when enabled, the HO deploys
+	// the split ignition generator + serving tier from the HO image and the NodePool controller takes
+	// the IgnitionPayload path in place of the legacy ignition-server. Fleet-wide selector (no
+	// per-HostedCluster opt-in).
+	//
+	// It is not enabled in any feature set yet. The control-plane-operator stands its own ignition
+	// components down under its own IgnitionPayloadSystem gate, which is also not enabled in any
+	// feature set, and the CPO only inherits the feature-set name (not per-gate overrides). Enabling
+	// the HO gate on its own would have the HO and the CPO both reconcile the same-named ignition
+	// components, so both gates are enabled together in a later change. The IgnitionPayload CRD
+	// install is gated separately (by the TechPreviewNoUpgrade feature-gate payloads) and is unaffected.
 	// owner: @muraee
 	// alpha: v0.1.84
 	IgnitionPayloadSystem featuregate.Feature = "IgnitionPayloadSystem"
+
+	// ConfigurablePKI gates the configurable PKI feature for hosted clusters.
+	// When enabled, the PKI field is available on HostedCluster and HostedControlPlane.
+	// owner: @sanchezl
+	// alpha: v0.1.84
+	ConfigurablePKI featuregate.Feature = "ConfigurablePKI"
+
+	// HostedClusterAutoscalerConfiguration enables additional HostedCluster.spec.autoscaling
+	// fields for configuring the per-hosted-cluster cluster-autoscaler, including node/pod
+	// behavior, resource limits, cordoning, and new-pod scale-up delay.
+	// owner: @georgelipceanu
+	// alpha: v0.1.79
+	// beta: x.y.z
+	HostedClusterAutoscalerConfiguration featuregate.Feature = "HostedClusterAutoscalerConfiguration"
+
+	// ClusterWideCertRotation gates the PKI state observability API for hosted clusters,
+	// the pki.hypershift.openshift.io copies of the upstream pki.openshift.io kinds.
+	// The gate name matches upstream, where it enables the same API. Nothing consumes
+	// the gate at runtime yet: the CRDs it will gate land with the copies, and once
+	// they do, the TechPreviewNoUpgrade feature set installs them. Later phases make
+	// the control plane operator reconcile the PKI objects only when the gate is
+	// enabled.
+	// owner: @csrwng
+	// alpha: v0.1.84
+	ClusterWideCertRotation featuregate.Feature = "ClusterWideCertRotation"
+
+	// AWSEFA enables configuring AWS Elastic Fabric Adapter (EFA) primary network interfaces
+	// on NodePool machines via AWSNodePoolPlatform.networkInterfaceType.
+	// owner: @cuppett
+	// alpha: v0.1.85
+	AWSEFA featuregate.Feature = "AWSEFA"
 )
 
 // Initialize new features here
 var (
 	allFeatures = featuregates.NewFeatureSetAwareFeatures()
 
-	aroHCPManagedIdentitiesFeature = featuregates.NewFeature(AROHCPManagedIdentities, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	openStackFeature               = featuregates.NewFeature(OpenStack, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	gcpHCPFeature                  = featuregates.NewFeature(GCPPlatform, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	hcpEtcdBackupFeature           = featuregates.NewFeature(HCPEtcdBackup, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	karpenterOperatorFeature       = featuregates.NewFeature(KarpenterOperator, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade, configv1.Default))
-	etcdShardingFeature            = featuregates.NewFeature(EtcdSharding, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	osStreamsFeature               = featuregates.NewFeature(OSStreams, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade, configv1.Default))
-	deterministicLBIPFeature       = featuregates.NewFeature(DeterministicLBIP, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	awsManagedDNSFeature           = featuregates.NewFeature(AWSManagedDNS, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	kubeletHAProxyRoutingFeature   = featuregates.NewFeature(KubeletHAProxyRouting, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
-	ignitionPayloadSystemFeature   = featuregates.NewFeature(IgnitionPayloadSystem, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	aroHCPManagedIdentitiesFeature              = featuregates.NewFeature(AROHCPManagedIdentities, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	openStackFeature                            = featuregates.NewFeature(OpenStack, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	gcpHCPFeature                               = featuregates.NewFeature(GCPPlatform, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	hcpEtcdBackupFeature                        = featuregates.NewFeature(HCPEtcdBackup, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	karpenterOperatorFeature                    = featuregates.NewFeature(KarpenterOperator, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade, configv1.Default))
+	etcdShardingFeature                         = featuregates.NewFeature(EtcdSharding, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	osStreamsFeature                            = featuregates.NewFeature(OSStreams, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade, configv1.Default))
+	deterministicLBIPFeature                    = featuregates.NewFeature(DeterministicLBIP, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	awsManagedDNSFeature                        = featuregates.NewFeature(AWSManagedDNS, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	kubeletHAProxyRoutingFeature                = featuregates.NewFeature(KubeletHAProxyRouting, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	ignitionPayloadSystemFeature                = featuregates.NewFeature(IgnitionPayloadSystem)
+	configurablePKIFeature                      = featuregates.NewFeature(ConfigurablePKI, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	hostedClusterAutoscalerConfigurationFeature = featuregates.NewFeature(HostedClusterAutoscalerConfiguration, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	clusterWideCertRotationFeature              = featuregates.NewFeature(ClusterWideCertRotation, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
+	awsEFAFeature                               = featuregates.NewFeature(AWSEFA, featuregates.WithEnableForFeatureSets(configv1.TechPreviewNoUpgrade))
 )
 
 func init() {
@@ -121,6 +161,10 @@ func init() {
 	allFeatures.AddFeature(awsManagedDNSFeature)
 	allFeatures.AddFeature(kubeletHAProxyRoutingFeature)
 	allFeatures.AddFeature(ignitionPayloadSystemFeature)
+	allFeatures.AddFeature(configurablePKIFeature)
+	allFeatures.AddFeature(hostedClusterAutoscalerConfigurationFeature)
+	allFeatures.AddFeature(clusterWideCertRotationFeature)
+	allFeatures.AddFeature(awsEFAFeature)
 
 	// Default to configuring the Default featureset
 	ConfigureFeatureSet(string(configv1.Default))

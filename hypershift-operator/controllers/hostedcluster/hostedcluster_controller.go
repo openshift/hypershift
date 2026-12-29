@@ -50,6 +50,7 @@ import (
 	controlplanepkioperatormanifests "github.com/openshift/hypershift/hypershift-operator/controllers/manifests/controlplanepkioperator"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/sharedingress"
+	"github.com/openshift/hypershift/hypershift-operator/featuregate"
 	kvinfra "github.com/openshift/hypershift/kubevirtexternalinfra"
 	cpconst "github.com/openshift/hypershift/pkg/controlplane"
 	pkgmanifests "github.com/openshift/hypershift/pkg/manifests"
@@ -153,6 +154,12 @@ const (
 	useRestrictedPodSecurityLabel                              = "io.openshift.hypershift.restricted-psa"
 	defaultToControlPlaneV2Label                               = "io.openshift.hypershift.control-plane-operator.v2-isdefault"
 	controlPlaneOperatorSupportsDeterministicLBLabel           = "io.openshift.hypershift.control-plane-operator-supports-deterministic-lb"
+	// controlPlaneOperatorSupportsIgnitionPayloadSystemLabel marks a CPO image whose control plane
+	// stands its ignition-server/-proxy components down so the HyperShift Operator can own the
+	// re-architected (split) ignition system. The HO only deploys the HO-side ignition components for a
+	// HostedCluster whose CPO advertises this, so enabling the gate on a fleet with older control planes
+	// does not double-run ignition or strand clusters whose CPO cannot stand down.
+	controlPlaneOperatorSupportsIgnitionPayloadSystemLabel = "io.openshift.hypershift.control-plane-operator-supports-ignition-payload-system"
 
 	apiOpenShiftComLabelPrefix = "api.openshift.com/"
 
@@ -178,6 +185,7 @@ var (
 // HostedClusterReconciler reconciles a HostedCluster object
 type HostedClusterReconciler struct {
 	client.Client
+	apiReader client.Reader
 
 	// ManagementClusterCapabilities can be asked for support of optional management cluster capabilities
 	ManagementClusterCapabilities capabilities.CapabiltyChecker
@@ -260,6 +268,7 @@ type HostedClusterReconciler struct {
 // +kubebuilder:rbac:groups=hypershift.openshift.io,resources=hostedclusters/status,verbs=get;update;patch
 
 func (r *HostedClusterReconciler) SetupWithManager(mgr ctrl.Manager, createOrUpdate upsert.CreateOrUpdateProvider, metricsSet metrics.MetricsSet, operatorNamespace string) error {
+	r.apiReader = mgr.GetAPIReader()
 	if r.Clock == nil {
 		r.Clock = clock.RealClock{}
 	}
@@ -301,6 +310,9 @@ func (r *HostedClusterReconciler) SetupWithManager(mgr ctrl.Manager, createOrUpd
 		handler.EnqueueRequestsFromMapFunc(enqueueHostedClustersPinningControlPlaneRelease(mgr.GetClient())),
 		builder.WithPredicates(controlPlaneReleasePullSecretPredicate(pullsecret.SourceSecretKey(operatorNamespace, r.ControlPlaneReleasePullSecretName))),
 	)
+
+	// CPO-issued and externally managed PKI Secrets can lack the HostedCluster annotation.
+	bldr.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(enqueueHostedClusterForCAPIMetricsPKI(mgr.GetClient())))
 
 	// Watch ControlPlaneComponents separately with a predicate that filters
 	// update events to only enqueue when Available or RolloutComplete conditions
@@ -1828,7 +1840,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	report.executeOrBlock("OperatorDeployments", func() error {
 		return r.reconcileOperatorDeployments(ctx, createOrUpdate, hcluster, hcp, controlPlaneNamespace, p,
 			controlPlaneOperatorImage, utilitiesImage,
-			cpoHasUtilities, enableGMPMonitoring, r.CertRotationScale, releaseImage, releaseImageVersion, releaseProvider)
+			cpoHasUtilities, enableGMPMonitoring, r.CertRotationScale, releaseImage, releaseImageVersion, releaseProvider, controlPlaneOperatorImageLabels)
 	})
 
 	report.executeOrBlock("RBACAndPolicies", func() error {
@@ -2010,6 +2022,7 @@ func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Conte
 	releaseImage *releaseinfo.ReleaseImage,
 	releaseImageVersion semver.Version,
 	releaseProvider releaseinfo.ProviderWithOpenShiftImageRegistryOverrides,
+	controlPlaneOperatorImageLabels map[string]string,
 ) error {
 	var errs []error
 
@@ -2053,8 +2066,20 @@ func (r *HostedClusterReconciler) reconcileOperatorDeployments(ctx context.Conte
 		errs = append(errs, fmt.Errorf("failed to reconcile CAPI provider: %w", err))
 	}
 	if err := r.reconcileKarpenterOperator(cpContext, hcluster,
-		r.HypershiftOperatorImage, controlPlaneOperatorImage); err != nil {
+		r.HypershiftOperatorImage, controlPlaneOperatorImage, releaseProvider); err != nil {
 		errs = append(errs, fmt.Errorf("failed to reconcile karpenter operator: %w", err))
+	}
+	// When the re-architected ignition system is enabled, the HO owns the ignition components (the CPO
+	// stands them down via feature-set mutual exclusion). Gate the call so legacy clusters are untouched,
+	// and additionally require the CPO to advertise support for the split system (via its image label):
+	// a HostedCluster on an older control plane whose CPO cannot stand ignition down must keep the
+	// CPO-managed components, so the HO must not also deploy its own.
+	_, cpoSupportsIgnitionPayloadSystem := controlPlaneOperatorImageLabels[controlPlaneOperatorSupportsIgnitionPayloadSystemLabel]
+	if featuregate.Gate().Enabled(featuregate.IgnitionPayloadSystem) && cpoSupportsIgnitionPayloadSystem {
+		if err := r.reconcileIgnitionPayloadComponents(cpContext,
+			r.HypershiftOperatorImage, releaseProvider); err != nil {
+			errs = append(errs, fmt.Errorf("failed to reconcile ignition payload components: %w", err))
+		}
 	}
 	return utilerrors.NewAggregate(errs)
 }
@@ -3662,6 +3687,7 @@ func (r *HostedClusterReconciler) reconcileCAPIProvider(cpContext controlplaneco
 	cpContext.NativeSidecarContainersEnabled = r.ManagementClusterCapabilities.Has(capabilities.CapabilityNativeSidecarContainers)
 
 	capi := capiproviderv2.NewComponent(capiProviderDeploymentSpec, p.CAPIProviderPolicyRules(), hcluster.Spec.Platform.Type)
+	cpContext.RolloutReader = r.apiReader
 	if err := capi.Reconcile(cpContext); err != nil {
 		return fmt.Errorf("failed to reconcile capi provider component: %w", err)
 	}
@@ -4881,6 +4907,25 @@ func hostedControlPlaneMayApplyControlPlaneRelease(ctx context.Context, c client
 		return true
 	}
 	return isControlPlaneReleasePinned(hc, hcp)
+}
+
+func enqueueHostedClusterForCAPIMetricsPKI(c client.Client) handler.MapFunc {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		switch obj.GetName() {
+		case cpomanifests.RootCASecret("").Name, cpomanifests.MetricsClientCertSecret("").Name, config.CAPIMetricsServingSecretName:
+		default:
+			return nil
+		}
+		requests := hostedClusterRequestFromHCPNamespace(ctx, c, obj.GetNamespace())
+		if len(requests) == 0 {
+			return nil
+		}
+		hc := &hyperv1.HostedCluster{}
+		if err := c.Get(ctx, requests[0].NamespacedName, hc); err != nil || !reconcilerpolicy.HostedClusterIsInScope(hc) {
+			return nil
+		}
+		return requests
+	}
 }
 
 func enqueueHostedClustersFunc(metricsSet metrics.MetricsSet, operatorNamespace string, c client.Client) handler.MapFunc {
@@ -6288,11 +6333,30 @@ func (r *HostedClusterReconciler) serviceAccountSigningKeyBytes(ctx context.Cont
 	if !hasKey {
 		return nil, nil, fmt.Errorf("cannot find service account key %q in secret %s", hyperv1.ServiceAccountSigningKeySecretKey, signingKeySecret.Name)
 	}
-	privateKey, err := certs.PemToPrivateKey(privateKeyPEMBytes)
+	signer, err := certs.PemToPrivateKey(privateKeyPEMBytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot decode private key in secret %s: %w", signingKeySecret.Name, err)
 	}
-	publicKeyPEMBytes, err := certs.PublicKeyToPem(&privateKey.PublicKey)
+	// kube-apiserver can only sign service account tokens with RSA keys of at
+	// least 2048 bits and ECDSA keys on P-256/P-384/P-521, and the OIDC
+	// documents can only advertise those algorithms. Reject anything else
+	// here so an unusable key never reaches the control plane.
+	if err := certs.ValidateServiceAccountSigningKey(signer); err != nil {
+		return nil, nil, fmt.Errorf("invalid service account signing key in secret %s: %w", signingKeySecret.Name, err)
+	}
+	// Re-encode the validated signer so service-account.key is always in a
+	// format kube-apiserver parses: its keyutil.ParsePrivateKeyPEM accepts
+	// only PKCS#8 under "PRIVATE KEY", not the legacy PKCS#1 RSA DER that
+	// certs.PemToPrivateKey tolerates under that header for backward
+	// compatibility. The re-encoding is byte-identical when the input is
+	// exactly the key's canonical encoding (PKCS#1 RSA, PKCS#8 ECDSA); an RSA
+	// key in PKCS#8 is re-encoded as PKCS#1 (same key material, one-time byte
+	// change of the control-plane secret).
+	normalizedPrivateKeyPEMBytes, err := certs.PrivateKeyToPem(signer)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot encode private key from secret %s: %w", signingKeySecret.Name, err)
+	}
+	publicKeyPEMBytes, err := certs.PublicKeyToPem(signer.Public())
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot serialize public key from private key %s: %w", signingKeySecret.Name, err)
 	}
@@ -6302,10 +6366,16 @@ func (r *HostedClusterReconciler) serviceAccountSigningKeyBytes(ctx context.Cont
 	// which enables key rotation by allowing tokens signed with the old key to still validate.
 	combinedPublicKeys := publicKeyPEMBytes
 	if oldPublicKeyPEMBytes, hasOldPublicKey := signingKeySecret.Data[hyperv1.ServiceAccountOldPublicKeySecretKey]; hasOldPublicKey {
+		// Fail fast on an old public key kube-apiserver cannot parse, so a
+		// rotation mistake surfaces in the HostedCluster conditions instead
+		// of silently skipping verification of tokens signed with the old key.
+		if _, err := certs.PemToPublicKeys(oldPublicKeyPEMBytes); err != nil {
+			return nil, nil, fmt.Errorf("invalid %s in secret %s: %w", hyperv1.ServiceAccountOldPublicKeySecretKey, signingKeySecret.Name, err)
+		}
 		combinedPublicKeys = append(combinedPublicKeys, oldPublicKeyPEMBytes...)
 	}
 
-	return privateKeyPEMBytes, combinedPublicKeys, nil
+	return normalizedPrivateKeyPEMBytes, combinedPublicKeys, nil
 }
 
 func (r *HostedClusterReconciler) reconcileKubevirtPlatformDefaultSettings(ctx context.Context, hc *hyperv1.HostedCluster, createOrUpdate upsert.CreateOrUpdateFN, logger logr.Logger) error {

@@ -20,6 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 
 	"github.com/spf13/cobra"
 )
@@ -117,9 +118,20 @@ func run(ctx context.Context, opts Options) error {
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{namespace: {}},
 		},
+		// The generator Deployment's liveness and readiness probes target the /healthz and /readyz
+		// endpoints this address serves; a hung process can otherwise never self-heal: it is a single
+		// replica under Recreate, so an expired leader-election lease has no other replica to fail
+		// over to.
+		HealthProbeBindAddress: ":8081",
 	})
 	if err != nil {
 		return fmt.Errorf("unable to start manager: %w", err)
+	}
+	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
+		return fmt.Errorf("unable to register the healthz check: %w", err)
+	}
+	if err := mgr.AddReadyzCheck("ping", healthz.Ping); err != nil {
+		return fmt.Errorf("unable to register the readyz check: %w", err)
 	}
 
 	imageFileCache, err := ignserver.NewImageFileCache(opts.WorkDir)

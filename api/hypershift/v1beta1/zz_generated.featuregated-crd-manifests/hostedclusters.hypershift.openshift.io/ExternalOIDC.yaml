@@ -457,6 +457,10 @@ spec:
                           It must be between 0 and 86400 (24 hours).
                           When set to 0, this means scale down evaluation will resume immediately after node deletion, without any delay.
                           When omitted, the autoscaler defaults to 0s.
+
+                          When scaling is set to ScaleUpAndScaleDown and resourceLimits configures a minimum greater than 0
+                          for any resource type, this field must be explicitly set to at least 60 seconds.
+                          This requirement does not apply when scaling is ScaleUpOnly.
                         format: int32
                         maximum: 86400
                         minimum: 0
@@ -6213,7 +6217,12 @@ spec:
                           securityGroupID is the ID of an existing security group on the SubnetID. This field is provided as part of the
                           configuration for the Azure cloud provider, aka Azure cloud controller manager (CCM). This security group is
                           expected to exist under the same subscription as SubscriptionID.
-                        maxLength: 255
+
+                          The length limit accounts for 82 fixed ARM path characters, 38 for a braced subscription UUID,
+                          90 for the resource group name, and 80 for the network security group name.
+                          See https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork.
+                          The API enforces the length of this ID without validating its format.
+                        maxLength: 290
                         type: string
                         x-kubernetes-validations:
                         - message: SecurityGroupID is immutable
@@ -6302,7 +6311,12 @@ spec:
                           In ARO HCP, this will be the ID of the customer provided VNET.
 
                           Example: /subscriptions/<subscriptionID>/resourceGroups/<resourceGroupName>/providers/Microsoft.Network/virtualNetworks/<vnetName>
-                        maxLength: 255
+
+                          The length limit accounts for 76 fixed ARM path characters, 38 for a braced subscription UUID,
+                          90 for the resource group name, and 64 for the virtual network name.
+                          See https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork.
+                          The API enforces the length of this ID without validating its format.
+                        maxLength: 268
                         type: string
                         x-kubernetes-validations:
                         - message: VnetID is immutable

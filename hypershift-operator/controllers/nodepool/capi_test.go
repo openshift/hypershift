@@ -886,7 +886,7 @@ func TestCleanupMachineTemplates(t *testing.T) {
 		},
 	}
 
-	err = capi.cleanupMachineTemplates(t.Context(), logr.Discard(), nodePool, "test")
+	err = capi.cleanupMachineTemplates(t.Context(), logr.Discard(), nodePool, "test", "")
 	g.Expect(err).ToNot(HaveOccurred())
 
 	templates, err := capi.listMachineTemplates()

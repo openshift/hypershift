@@ -226,7 +226,7 @@ func (ru *NodePoolUpgradeTest) Run(t *testing.T, nodePool hyperv1.NodePool, node
 			func(pool *hyperv1.NodePool) (done bool, reasons string, err error) {
 				for _, nv := range pool.Status.NodesInfo.NodeVersions {
 					if nv.OCPVersion == previousReleaseInfo.Version() && *nv.ReadyNodeCount > 0 {
-						return true, fmt.Sprintf("found version %s with %d ready nodes", nv.OCPVersion, nv.ReadyNodeCount), nil
+						return true, fmt.Sprintf("found version %s with %d ready nodes", nv.OCPVersion, *nv.ReadyNodeCount), nil
 					}
 				}
 				return false, fmt.Sprintf("no NodeVersion entry with ocpVersion %s and ready nodes found in %+v", previousReleaseInfo.Version(), pool.Status.NodesInfo.NodeVersions), nil
@@ -293,7 +293,7 @@ func (ru *NodePoolUpgradeTest) Run(t *testing.T, nodePool hyperv1.NodePool, node
 			func(pool *hyperv1.NodePool) (done bool, reasons string, err error) {
 				for _, nv := range pool.Status.NodesInfo.NodeVersions {
 					if nv.OCPVersion == latestReleaseInfo.Version() && *nv.ReadyNodeCount > 0 {
-						return true, fmt.Sprintf("found version %s with %d ready nodes", nv.OCPVersion, nv.ReadyNodeCount), nil
+						return true, fmt.Sprintf("found version %s with %d ready nodes", nv.OCPVersion, *nv.ReadyNodeCount), nil
 					}
 				}
 				return false, fmt.Sprintf("no NodeVersion entry with ocpVersion %s and ready nodes found in %+v", latestReleaseInfo.Version(), pool.Status.NodesInfo.NodeVersions), nil

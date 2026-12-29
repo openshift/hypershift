@@ -131,6 +131,11 @@ func (d *deploymentProvider) IsAvailable(object *appsv1.Deployment) (status meta
 // IsReady implements WorkloadProvider.
 func (d *deploymentProvider) IsReady(object *appsv1.Deployment) (status metav1.ConditionStatus, reason string, message string) {
 	if podspec.IsDeploymentReady(context.TODO(), object) {
+		// Other debug deployments may finish a rollout at zero replicas, but a
+		// provider version must not be published until that revision has run.
+		if object.Name == capiProviderComponentName && object.Status.AvailableReplicas == 0 {
+			return metav1.ConditionFalse, "WaitingForRolloutComplete", "Waiting for an available CAPI provider replica"
+		}
 		status = metav1.ConditionTrue
 		reason = hyperv1.AsExpectedReason
 		message = fmt.Sprintf("Deployment %s successfully rolled out", object.Name)

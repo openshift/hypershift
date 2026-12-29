@@ -65,6 +65,14 @@ The one-to-one rule applies to ordinary unit tests. It does not apply to `TestMa
 func TestSerializationCompatibility(t *testing.T) { ... }
 ```
 
+### Removing or Renaming Baselined Tests and Files
+
+Tests exempted from the one-to-one rule are listed as `"<path>_test.go|<TestName>"` in
+`hack/tools/hypershiftlinter/analyzers/testfuncstructure/legacy.go`. When you delete or rename one of these tests or
+its file, delete its entry there. Likewise, when you delete or move a `test/e2e/v2` file listed in
+`hack/tools/hypershiftlinter/analyzers/e2eutilallowlist/allowlist.go`, delete its entry. `make verify-linter-baselines`
+fails on stale entries.
+
 ## Test Placement
 
 - Place unit tests next to the code they test — in the same package directory, in a `_test.go` file.

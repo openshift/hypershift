@@ -1,0 +1,73 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ignition-server-generator
+rules:
+# Leader election: the generator is a singleton, so only one replica reconciles at a time. The lease
+# lock reads, creates, and updates its lock object; it never deletes or watches leases.
+- apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - get
+  - create
+  - update
+# The generator reconciles IgnitionPayload CRs and adds/removes the store-cleanup finalizer, which
+# is an update on the main resource.
+- apiGroups:
+  - hypershift.openshift.io
+  resources:
+  - ignitionpayloads
+  verbs:
+  - get
+  - list
+  - watch
+  - update
+# Every status write goes through statuspatching (merge patches with an optimistic lock).
+- apiGroups:
+  - hypershift.openshift.io
+  resources:
+  - ignitionpayloads/status
+  verbs:
+  - patch
+# The generator authors the userData and PayloadStore Secrets with an ownerReference back to the
+# IgnitionPayload (blockOwnerDeletion=true for cascade cleanup); the garbage-collection admission
+# plugin requires update on the owner's finalizers subresource to set blockOwnerDeletion.
+- apiGroups:
+  - hypershift.openshift.io
+  resources:
+  - ignitionpayloads/finalizers
+  verbs:
+  - update
+# Reads the pull-secret input and watches Secrets for input changes; writes the Secret-backed
+# PayloadStore, the authored userData Secrets, and the token-signing key (create/update, including
+# in-place refresh); lists and deletes to sweep and free reclaimed generations.
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - update
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  verbs:
+  - get
+  - list
+  - watch
+# Reads the HostedControlPlane for release/config inputs feeding the payload identity hash.
+- apiGroups:
+  - hypershift.openshift.io
+  resources:
+  - hostedcontrolplanes
+  verbs:
+  - get
+  - list
+  - watch

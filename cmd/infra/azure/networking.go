@@ -2,6 +2,7 @@ package azure
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -149,7 +150,11 @@ func (n *NetworkManager) CreateVirtualNetwork(ctx context.Context, resourceGroup
 		l.Info("Creating new subnet for vnet creation")
 	}
 
-	vnetName := name + "-" + infraID
+	requestedName := name + "-" + infraID
+	vnetName := shortenVirtualNetworkName(requestedName)
+	if vnetName != requestedName {
+		l.Info("Shortened virtual network name to fit the Azure limit", "requested", requestedName, "actual", vnetName)
+	}
 	vnetFuture, err := networksClient.BeginCreateOrUpdate(ctx, resourceGroupName, vnetName, vnetToCreate, nil)
 	if err != nil {
 		return armnetwork.VirtualNetworksClientCreateOrUpdateResponse{}, fmt.Errorf("failed to create vnet: %w", err)
@@ -172,6 +177,27 @@ func (n *NetworkManager) CreateVirtualNetwork(ctx context.Context, resourceGroup
 	}
 
 	return vnet, nil
+}
+
+// shortenVirtualNetworkName bounds the length of a generated VNet name. It
+// does not validate characters or enforce the minimum length. Using
+// netutil.ShortenName with an empty suffix would leave a trailing dash, which
+// Azure rejects.
+func shortenVirtualNetworkName(name string) string {
+	const (
+		// https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules#microsoftnetwork
+		maxNameLength = 64
+		digestBytes   = 8
+		// Leave room for the separator and two hex characters per digest byte.
+		prefixLength = maxNameLength - 1 - 2*digestBytes
+	)
+	if len(name) <= maxNameLength {
+		return name
+	}
+
+	// Hash the full name so cluster identities with the same prefix remain distinct.
+	digest := sha256.Sum256([]byte(name))
+	return fmt.Sprintf("%s-%x", name[:prefixLength], digest[:digestBytes])
 }
 
 // CreatePrivateDNSZone creates the private DNS zone

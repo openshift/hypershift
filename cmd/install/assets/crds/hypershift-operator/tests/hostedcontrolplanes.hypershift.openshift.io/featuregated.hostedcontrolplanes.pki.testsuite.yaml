@@ -1,0 +1,2853 @@
+apiVersion: apiextensions.k8s.io/v1
+name: "HostedControlPlane configurable PKI"
+crdName: hostedcontrolplanes.hypershift.openshift.io
+featureGates:
+  - ConfigurablePKI
+version: v1beta1
+tests:
+  onCreate:
+  - name: When pki is omitted it should pass
+    initial: &hcp-pki-omit |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-omit
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expected: *hcp-pki-omit
+
+  - name: When pki with RSA defaults is set it should pass
+    initial: &hcp-pki-rsa |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-rsa
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expected: *hcp-pki-rsa
+
+  - name: When pki RSA keySize is invalid it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-bad
+        namespace: default
+      spec:
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 1024
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'spec.configuration.pki.certificates.defaults.key.rsa.keySize in body should be greater than or equal to 2048'
+
+  - name: When pki is an empty object it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-empty
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'exactly one of the fields in [certificates certificateManagement] must be set'
+
+  - name: When pki sets both certificates and certificateManagement it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-both
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+            certificateManagement:
+              mode: Default
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'exactly one of the fields in [certificates certificateManagement] must be set'
+
+  - name: When pki sets keys without certificates or certificateManagement it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-keys-only
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            keys:
+              namedKeys:
+              - key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 4096
+                name: openshift.io/kube-apiserver.bound-service-account-token-signer
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'exactly one of the fields in [certificates certificateManagement] must be set'
+
+  - name: When a named certificate has a prefixed qualified name it should pass
+    initial: &hcp-pki-cel-cert-name |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-cert-name
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+              namedCertificates:
+              - key:
+                  algorithm: ECDSA
+                  ecdsa:
+                    curve: P384
+                name: openshift.io/service-ca.service-serving-signer
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expected: *hcp-pki-cel-cert-name
+
+  - name: When a named certificate prefix has a label longer than 63 characters it should pass like a Kubernetes qualified name
+    initial: &hcp-pki-cel-cert-long-label |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-cert-long-label
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+              namedCertificates:
+              - key:
+                  algorithm: ECDSA
+                  ecdsa:
+                    curve: P384
+                name: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.openshift.io/etcd.signer
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expected: *hcp-pki-cel-cert-long-label
+
+  - name: When a named certificate name has no prefix it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-cert-no-prefix
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+              namedCertificates:
+              - key:
+                  algorithm: ECDSA
+                  ecdsa:
+                    curve: P384
+                name: etcd.signer
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'name must be a prefixed qualified name, for example openshift.io/etcd.signer'
+
+  - name: When a named certificate prefix has uppercase characters it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-cert-upper-prefix
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+              namedCertificates:
+              - key:
+                  algorithm: ECDSA
+                  ecdsa:
+                    curve: P384
+                name: OpenShift.io/etcd.signer
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'name must be a prefixed qualified name, for example openshift.io/etcd.signer'
+
+  - name: When a named certificate name has more than one slash it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-cert-two-slashes
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+              namedCertificates:
+              - key:
+                  algorithm: ECDSA
+                  ecdsa:
+                    curve: P384
+                name: openshift.io/etcd/signer
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'name must be a prefixed qualified name, for example openshift.io/etcd.signer'
+
+  - name: When a named certificate name after the prefix is longer than 63 characters it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-cert-long-name
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+              namedCertificates:
+              - key:
+                  algorithm: ECDSA
+                  ecdsa:
+                    curve: P384
+                name: openshift.io/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'name must be a prefixed qualified name, for example openshift.io/etcd.signer'
+
+  - name: When a named key has a prefixed qualified name it should pass
+    initial: &hcp-pki-cel-key-name |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-key-name
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+            keys:
+              namedKeys:
+              - key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 4096
+                name: openshift.io/kube-apiserver.bound-service-account-token-signer
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expected: *hcp-pki-cel-key-name
+
+  - name: When a named key name has no prefix it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-key-no-prefix
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+            keys:
+              namedKeys:
+              - key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 4096
+                name: bound-service-account-token-signer
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'name must be a prefixed qualified name, for example openshift.io/etcd.signer'
+
+  - name: When a named key name does not end with an alphanumeric character it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-key-bad-end
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 2048
+            keys:
+              namedKeys:
+              - key:
+                  algorithm: RSA
+                  rsa:
+                    keySize: 4096
+                name: openshift.io/signer-
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'name must be a prefixed qualified name, for example openshift.io/etcd.signer'
+
+  - name: When algorithm is RSA and rsa is not set it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-rsa-missing
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'rsa is required when algorithm is RSA, and forbidden otherwise'
+
+  - name: When algorithm is RSA and ecdsa is set it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-rsa-with-ecdsa
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: RSA
+                  ecdsa:
+                    curve: P256
+                  rsa:
+                    keySize: 2048
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'ecdsa is required when algorithm is ECDSA, and forbidden otherwise'
+
+  - name: When algorithm is ECDSA and ecdsa is not set it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-ecdsa-missing
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: ECDSA
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'ecdsa is required when algorithm is ECDSA, and forbidden otherwise'
+
+  - name: When algorithm is ECDSA and rsa is set it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-ecdsa-with-rsa
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificates:
+              defaults:
+                key:
+                  algorithm: ECDSA
+                  ecdsa:
+                    curve: P256
+                  rsa:
+                    keySize: 2048
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'rsa is required when algorithm is RSA, and forbidden otherwise'
+
+  - name: When certificateManagement has mode Default it should pass
+    initial: &hcp-pki-cel-mgmt-default |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-mgmt-default
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificateManagement:
+              mode: Default
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expected: *hcp-pki-cel-mgmt-default
+
+  - name: When certificateManagement has mode Custom and custom is set it should pass
+    initial: &hcp-pki-cel-mgmt-custom |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-mgmt-custom
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificateManagement:
+              custom:
+                defaults:
+                  key:
+                    algorithm: RSA
+                    rsa:
+                      keySize: 2048
+              mode: Custom
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expected: *hcp-pki-cel-mgmt-custom
+
+  - name: When certificateManagement has mode Custom and custom is not set it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-mgmt-custom-missing
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificateManagement:
+              mode: Custom
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'custom is required when mode is Custom, and forbidden otherwise'
+
+  - name: When certificateManagement has mode Default and custom is set it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: hcp-pki-cel-mgmt-default-custom
+        namespace: default
+      spec:
+        capabilities: {}
+        configuration:
+          pki:
+            certificateManagement:
+              custom:
+                defaults:
+                  key:
+                    algorithm: RSA
+                    rsa:
+                      keySize: 2048
+              mode: Default
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infraID: hcp-pki-test
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+    expectedError: 'custom is required when mode is Custom, and forbidden otherwise'
+
+  - name: When pki managed with configuration is set it should pass
+    initial: &pki-union-cfg |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-cfg
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+          managed:
+            configuration:
+              certificates:
+                defaults:
+                  key:
+                    algorithm: RSA
+                    rsa:
+                      keySize: 2048
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: *pki-union-cfg
+
+  - name: When managed is set with managementType Unmanaged it should fail
+    initial: &pki-union-managed-unmanaged |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-managed-unmanaged
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Unmanaged
+          managed:
+            configuration:
+              certificates:
+                defaults:
+                  key:
+                    algorithm: RSA
+                    rsa:
+                      keySize: 2048
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'managed may only be set when managementType is Managed'
+
+  - name: When spec.pki is omitted it should pass
+    initial: &pki-union-omit |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-omit
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: *pki-union-omit
+  - name: When spec.pki is an empty object it should pass
+    initial: &pki-union-empty |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-empty
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: &pki-union-empty-defaulted |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-empty
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+  - name: When managementType is Managed without managed it should pass
+    initial: &pki-union-managed |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-managed
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: *pki-union-managed
+  - name: When managementType is Unmanaged with the marker set it should pass
+    initial: &pki-union-unmanaged |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-unmanaged
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Unmanaged
+          unmanaged: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: *pki-union-unmanaged
+  - name: When managementType is Unmanaged without the marker it should pass
+    initial: &pki-union-unmanaged-nomarker |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-unmanaged-nomarker
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Unmanaged
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: *pki-union-unmanaged-nomarker
+  - name: When unmanaged is set with managementType Managed it should fail
+    initial: &pki-union-unmanaged-managed |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-unmanaged-managed
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+          unmanaged: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'unmanaged may only be set when managementType is Unmanaged'
+  - name: When managementType is not a valid value it should fail
+    initial: &pki-union-enum |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-enum
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: FooBar
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'Unsupported value'
+
+  - name: When managed is empty it should fail
+    initial: &pki-union-managed-empty |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-managed-empty
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+          managed: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'should have at least 1 properties'
+
+  onUpdate:
+  - name: When managed.configuration is changed it should pass
+    initial: &pki-union-cfg-change-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-cfg-change
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+          managed:
+            configuration:
+              certificates:
+                defaults:
+                  key:
+                    algorithm: RSA
+                    rsa:
+                      keySize: 2048
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-cfg-change-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-cfg-change
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+          managed:
+            configuration:
+              certificates:
+                defaults:
+                  key:
+                    algorithm: ECDSA
+                    ecdsa:
+                      curve: P384
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: *pki-union-cfg-change-upd
+  - name: When managementType is changed it should fail
+    initial: &pki-union-flip-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-flip
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-flip-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-flip
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Unmanaged
+          unmanaged: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'managementType is immutable'
+  - name: When spec.pki is removed it should fail
+    initial: &pki-union-remove-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-remove
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Unmanaged
+          unmanaged: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-remove-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-remove
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'pki cannot be removed once set'
+  - name: When spec.pki is added after creation it should pass
+    initial: &pki-union-add-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-add
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-add-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-add
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: *pki-union-add-upd
+  - name: When spec.pki is unchanged it should pass
+    initial: &pki-union-noop-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-noop
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-noop-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-noop
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expected: *pki-union-noop-upd
+  - name: When Unmanaged is changed to Managed it should fail
+    initial: &pki-union-unmanaged-to-managed-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-unmanaged-to-managed
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Unmanaged
+          unmanaged: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-unmanaged-to-managed-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-unmanaged-to-managed
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'managementType is immutable'
+  - name: When default Managed is changed to Unmanaged it should fail
+    initial: &pki-union-empty-to-unmanaged-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-empty-to-unmanaged
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-empty-to-unmanaged-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-empty-to-unmanaged
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Unmanaged
+          unmanaged: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'managementType is immutable'
+  - name: When Unmanaged is changed to an empty object it should fail
+    initial: &pki-union-unmanaged-to-empty-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-unmanaged-to-empty
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Unmanaged
+          unmanaged: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-unmanaged-to-empty-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-unmanaged-to-empty
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki: {}
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'managementType is immutable'
+  - name: When Managed is removed it should fail
+    initial: &pki-union-managed-remove-init |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-managed-remove
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        pki:
+          managementType: Managed
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    updated: &pki-union-managed-remove-upd |-
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: HostedControlPlane
+      metadata:
+        name: pki-union-managed-remove
+        namespace: default
+      spec:
+        capabilities: {}
+        controllerAvailabilityPolicy: HighlyAvailable
+        dns:
+          baseDomain: example.com
+        etcd:
+          managed:
+            storage:
+              persistentVolume:
+                size: 8Gi
+              type: PersistentVolume
+          managementType: Managed
+        infrastructureAvailabilityPolicy: SingleReplica
+        issuerURL: https://kubernetes.default.svc
+        infraID: hcp-pki-test
+        olmCatalogPlacement: management
+        platform:
+          type: AWS
+        pullSecret:
+          name: secret
+        releaseImage: quay.io/openshift-release-dev/ocp-release:4.15.11-x86_64
+        services:
+        - service: APIServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: OAuthServer
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Konnectivity
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        - service: Ignition
+          servicePublishingStrategy:
+            type: Route
+            route: {}
+        sshKey:
+          name: ssh-key
+
+    expectedError: 'pki cannot be removed once set'

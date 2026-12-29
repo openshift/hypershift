@@ -17,6 +17,7 @@ limitations under the License.
 package tests
 
 import (
+	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -29,11 +30,14 @@ import (
 	hyperutil "github.com/openshift/hypershift/support/util"
 	e2eutil "github.com/openshift/hypershift/test/e2e/util"
 	"github.com/openshift/hypershift/test/e2e/v2/internal"
+	v2util "github.com/openshift/hypershift/test/e2e/v2/util"
 
 	configv1 "github.com/openshift/api/config/v1"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/client-go/kubernetes"
 
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -46,6 +50,8 @@ func RegisterHostedClusterHealthTests(getTestCtx internal.TestContextGetter) {
 	EnsureFeatureGateStatusTest(getTestCtx)
 	EnsurePayloadArchSetCorrectlyTest(getTestCtx)
 	ValidateConfigurationStatusTest(getTestCtx)
+	EnsureNodeCountMatchesNodePoolReplicasTest(getTestCtx)
+	EnsureOAPIMountsTrustBundleTest(getTestCtx)
 }
 
 func ValidateHostedClusterConditionsTest(getTestCtx internal.TestContextGetter) {
@@ -190,6 +196,122 @@ func ValidateConfigurationStatusTest(getTestCtx internal.TestContextGetter) {
 				g.Expect(hcp.Status.Configuration.Authentication).To(Equal(hc.Status.Configuration.Authentication),
 					"HCP and HC authentication status should be consistent")
 			}, 10*time.Minute, 10*time.Second).Should(Succeed())
+		})
+	})
+}
+
+func EnsureNodeCountMatchesNodePoolReplicasTest(getTestCtx internal.TestContextGetter) {
+	When("a HostedCluster has ready NodePools", func() {
+		BeforeEach(func() {
+			getTestCtx().SkipIfPlatform(hyperv1.NonePlatform)
+		})
+
+		It("should have one ready guest node per NodePool replica", Label(internal.InformingLabel), func() {
+			tc := getTestCtx()
+			hc, err := tc.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "failed to get HostedCluster for node-count validation")
+
+			guestClient, err := tc.GetHostedClusterClientWithContext(tc.Context, hc)
+			Expect(err).NotTo(HaveOccurred(), "failed to create the guest client for node-count validation")
+
+			nodePools := &hyperv1.NodePoolList{}
+			Expect(tc.MgmtClient.List(tc.Context, nodePools, crclient.InNamespace(hc.Namespace))).To(Succeed(),
+				"failed to list NodePools for HostedCluster %s/%s", hc.Namespace, hc.Name)
+
+			clusterNodePools := make([]hyperv1.NodePool, 0, len(nodePools.Items))
+			for _, nodePool := range nodePools.Items {
+				if nodePool.Spec.ClusterName == hc.Name && nodePool.DeletionTimestamp.IsZero() {
+					clusterNodePools = append(clusterNodePools, nodePool)
+				}
+			}
+			if len(clusterNodePools) == 0 {
+				Skip(fmt.Sprintf("HostedCluster %s/%s has no matching NodePools", hc.Namespace, hc.Name))
+			}
+
+			for _, nodePool := range clusterNodePools {
+				guestNodes := &corev1.NodeList{}
+				Expect(guestClient.List(tc.Context, guestNodes, crclient.MatchingLabels{
+					hyperv1.NodePoolLabel: nodePool.Name,
+				})).To(Succeed(), "failed to list guest nodes for NodePool %s/%s", nodePool.Namespace, nodePool.Name)
+
+				readyNodes := 0
+				for _, node := range guestNodes.Items {
+					isReady := false
+					for _, condition := range node.Status.Conditions {
+						if condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue {
+							isReady = true
+							break
+						}
+					}
+					Expect(isReady).To(BeTrue(), "guest node %s for NodePool %s/%s should be Ready", node.Name, nodePool.Namespace, nodePool.Name)
+					if isReady {
+						readyNodes++
+					}
+				}
+
+				if nodePool.Spec.AutoScaling != nil {
+					minReplicas := 0
+					if nodePool.Spec.AutoScaling.Min != nil {
+						minReplicas = int(*nodePool.Spec.AutoScaling.Min)
+					}
+					Expect(readyNodes).To(BeNumerically(">=", minReplicas),
+						"autoscaled NodePool %s/%s should have at least its minimum ready nodes", nodePool.Namespace, nodePool.Name)
+					Expect(readyNodes).To(BeNumerically("<=", int(nodePool.Spec.AutoScaling.Max)),
+						"autoscaled NodePool %s/%s should not exceed its maximum ready nodes", nodePool.Namespace, nodePool.Name)
+					continue
+				}
+
+				expectedReplicas := 0
+				if nodePool.Spec.Replicas != nil {
+					expectedReplicas = int(*nodePool.Spec.Replicas)
+				}
+				Expect(readyNodes).To(Equal(expectedReplicas),
+					"NodePool %s/%s should have one ready guest node per replica", nodePool.Namespace, nodePool.Name)
+			}
+		})
+	})
+}
+
+func EnsureOAPIMountsTrustBundleTest(getTestCtx internal.TestContextGetter) {
+	When("the hosted control plane runs OpenShift API pods", func() {
+		It("should mount the expected CA bundle in OpenShift API pods", Label(internal.InformingLabel), func() {
+			tc := getTestCtx()
+			hc, err := tc.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "failed to get HostedCluster for OpenShift API trust validation")
+			mgmtClientset, err := kubernetes.NewForConfig(tc.MgmtRESTConfig)
+			Expect(err).NotTo(HaveOccurred(), "failed to create management clientset for OpenShift API trust validation")
+
+			podList := &corev1.PodList{}
+			Expect(tc.MgmtClient.List(tc.Context, podList,
+				crclient.InNamespace(tc.ControlPlaneNamespace),
+				crclient.MatchingLabels{"app": "openshift-apiserver"},
+			)).To(Succeed(), "failed to list OpenShift API pods")
+
+			runningPods := make([]corev1.Pod, 0, len(podList.Items))
+			for _, pod := range podList.Items {
+				if pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp.IsZero() {
+					runningPods = append(runningPods, pod)
+				}
+			}
+			Expect(runningPods).NotTo(BeEmpty(), "running OpenShift API pods should exist in %s", tc.ControlPlaneNamespace)
+
+			for _, pod := range runningPods {
+				volumeNames := make(map[string]struct{}, len(pod.Spec.Volumes))
+				for _, volume := range pod.Spec.Volumes {
+					volumeNames[volume.Name] = struct{}{}
+				}
+				if hc.Spec.AdditionalTrustBundle != nil && hc.Spec.AdditionalTrustBundle.Name != "" {
+					Expect(volumeNames).To(HaveKey("additional-trust-bundle"),
+						"OpenShift API pod %s should mount the additional trust bundle", pod.Name)
+				}
+				if hc.Spec.Configuration != nil && hc.Spec.Configuration.Proxy != nil && hc.Spec.Configuration.Proxy.TrustedCA.Name != "" {
+					Expect(volumeNames).To(HaveKey("proxy-additional-trust-bundle"),
+						"OpenShift API pod %s should mount the proxy trust bundle", pod.Name)
+				}
+				_, err := v2util.RunCommandInPod(tc.Context, mgmtClientset, tc.MgmtRESTConfig,
+					tc.ControlPlaneNamespace, pod.Name, "openshift-apiserver", "test", "-f", "/etc/pki/tls/certs/ca-bundle.crt")
+				Expect(err).NotTo(HaveOccurred(), "OpenShift API pod %s should contain the system CA bundle", pod.Name)
+			}
 		})
 	})
 }

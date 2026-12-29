@@ -363,6 +363,40 @@ func TestAWSNodePoolPlatformSerializationCompatibility(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "When networkInterfaceType is EFA it should round-trip to N-1",
+			current: AWSNodePoolPlatform{
+				InstanceType: "c5n.9xlarge",
+				Subnet: AWSResourceReference{
+					ID: ptr.To("subnet-1234567890abcdef0"),
+				},
+				NetworkInterfaceType: AWSNetworkInterfaceTypeEFA,
+			},
+			expectedJSON: `{"instanceType":"c5n.9xlarge","subnet":{"id":"subnet-1234567890abcdef0"},"networkInterfaceType":"EFA"}`,
+			nMinus1Result: awsNodePoolPlatformNMinus1{
+				InstanceType: "c5n.9xlarge",
+				Subnet: AWSResourceReference{
+					ID: ptr.To("subnet-1234567890abcdef0"),
+				},
+			},
+		},
+		{
+			name: "When networkInterfaceType is ENA it should round-trip to N-1",
+			current: AWSNodePoolPlatform{
+				InstanceType: "m6i.large",
+				Subnet: AWSResourceReference{
+					ID: ptr.To("subnet-1234567890abcdef0"),
+				},
+				NetworkInterfaceType: AWSNetworkInterfaceTypeENA,
+			},
+			expectedJSON: `{"instanceType":"m6i.large","subnet":{"id":"subnet-1234567890abcdef0"},"networkInterfaceType":"ENA"}`,
+			nMinus1Result: awsNodePoolPlatformNMinus1{
+				InstanceType: "m6i.large",
+				Subnet: AWSResourceReference{
+					ID: ptr.To("subnet-1234567890abcdef0"),
+				},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -402,6 +436,9 @@ func TestAWSNodePoolPlatformSerializationCompatibility(t *testing.T) {
 			}
 			if roundTripped.CPUOptions != (CPUOptions{}) {
 				t.Errorf("CPUOptions mismatch after N-1 round-trip: got %+v, want zero value", roundTripped.CPUOptions)
+			}
+			if roundTripped.NetworkInterfaceType != "" {
+				t.Errorf("NetworkInterfaceType mismatch after N-1 round-trip: got %q, want empty", roundTripped.NetworkInterfaceType)
 			}
 		})
 	}

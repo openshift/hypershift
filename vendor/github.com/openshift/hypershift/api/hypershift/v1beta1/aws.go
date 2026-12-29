@@ -84,6 +84,44 @@ type AWSNodePoolPlatform struct {
 	//
 	// +optional
 	CPUOptions CPUOptions `json:"cpuOptions,omitzero"`
+
+	// networkInterfaceType specifies the type of network interface to be used for the primary
+	// network interface on EC2 instances in the NodePool.
+	// Valid values are "ENA", "EFA", or omitted.
+	// When omitted, this means no opinion and the platform chooses a reasonable default,
+	// which is subject to change over time. The current default is "ENA".
+	// Set this to "ENA" to explicitly select the standard Elastic Network Adapter interface.
+	// Set this to "EFA" to attach an Elastic Fabric Adapter (with Elastic Network Adapter) for
+	// low-latency, high-throughput inter-node networking, such as distributed AI/ML or HPC
+	// workloads.
+	// EFA requires an EC2 instance type that supports it. See
+	// https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa.html for the supported instance
+	// types. The instance type is not checked against EFA support: EC2 rejects the launch, and the
+	// error is reported only in the NodePool AllMachinesReady condition.
+	// EFA also requires a security group that allows all inbound and outbound traffic to and from
+	// itself. Add that security group to securityGroups.
+	// This field requires a HostedCluster control plane release of OpenShift 4.19 or later. The
+	// control plane release is spec.controlPlaneRelease when set, and spec.release otherwise; it
+	// supplies the CAPI provider that applies this field. When upgrading from an older release,
+	// changes to this field take effect only after the 4.19 or later provider has rolled out.
+	// An upgrade between supported releases does not by itself delay changes. If the running
+	// or target provider release is below 4.19, or support cannot be confirmed, the NodePool
+	// reports ValidPlatformConfig=False and keeps the current interface type (ENA by default).
+	// A provider image override does not change this requirement.
+	// Changing this value, or the field taking effect, requires new EC2 instances. With the Replace
+	// upgrade type and the RollingUpdate strategy, existing instances are replaced automatically.
+	// With the Replace upgrade type and the OnDelete strategy, existing instances keep their
+	// current interface type until their Machine is deleted. With the InPlace upgrade type, only
+	// instances created after the change use the new interface type.
+	// This field is gated by the AWSEFA feature gate (TechPreviewNoUpgrade). Disabling the gate
+	// while a NodePool sets this field removes it from the rendered AWSMachineTemplate, which
+	// replaces existing instances back to the default interface type (ENA) according to the
+	// NodePool's upgrade type and strategy.
+	//
+	// +optional
+	// +kubebuilder:validation:Enum=ENA;EFA
+	// +openshift:enable:FeatureGate=AWSEFA
+	NetworkInterfaceType AWSNetworkInterfaceType `json:"networkInterfaceType,omitempty"`
 }
 
 // PlacementOptions specifies the placement options for the EC2 instances.
@@ -208,6 +246,19 @@ const (
 
 	// NestedVirtualizationDisabled disables nested virtualization on the instance.
 	NestedVirtualizationDisabled NestedVirtualizationPolicy = "Disabled"
+)
+
+// AWSNetworkInterfaceType specifies the type of primary network interface for EC2 instances.
+type AWSNetworkInterfaceType string
+
+const (
+	// AWSNetworkInterfaceTypeENA selects the standard Elastic Network Adapter (AWS "interface")
+	// network interface type.
+	AWSNetworkInterfaceTypeENA AWSNetworkInterfaceType = "ENA"
+
+	// AWSNetworkInterfaceTypeEFA selects the Elastic Fabric Adapter with Elastic Network Adapter
+	// (AWS "efa") network interface type.
+	AWSNetworkInterfaceTypeEFA AWSNetworkInterfaceType = "EFA"
 )
 
 // MarketType describes the market type for EC2 instances.

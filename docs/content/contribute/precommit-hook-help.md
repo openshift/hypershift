@@ -29,6 +29,7 @@ These are lightweight checks that run in ~10-30 seconds during the `pre-commit` 
 - **cpo-containerfiles-in-sync** — ensures CPO container files stay in sync
 - **api-lint-fix** — auto-fixes import ordering in `api/` Go files
 - **main-lint-fix** — auto-fixes import ordering in root module Go files
+- **verify-linter-baselines** — fails when the `testfuncstructure` baseline names a removed test or the `e2eutilallowlist` allowlist names a removed file
 
 - **run-gitlint** — validates commit messages follow conventional commit format
 

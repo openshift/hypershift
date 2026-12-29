@@ -212,8 +212,7 @@ type PlatformConfig interface {
 	PostVersionRollout(ctx context.Context, cl crclient.WithWatch, namespace string, clusterNames map[string]string) error
 
 	// DefaultTestPlan returns the full test plan for this platform,
-	// selecting all variants returned by ClusterSpecs and the complete
-	// test matrix using those variants.
+	// selecting the variants referenced by its test matrix.
 	DefaultTestPlan() TestPlan
 
 	// TestMatrix returns the test groups for this platform.

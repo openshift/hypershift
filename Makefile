@@ -175,6 +175,26 @@ verify-codecov: ## Validate codecov.yml against Codecov's API.
 		--data-binary @codecov.yml https://codecov.io/validate \
 		| tee /dev/stderr | grep -q "^Valid!"
 
+LINTER_BASELINE_PKGS := ./hypershiftlinter/analyzers/testfuncstructure ./hypershiftlinter/analyzers/e2eutilallowlist
+LINTER_BASELINE_TESTS := ^(TestLegacyExceptions|TestAllowlist)$$
+
+.PHONY: verify-linter-baselines
+verify-linter-baselines: ## Verify hypershiftlinter baselines and allowlists only name existing tests and files.
+	@# go test passes when -run matches nothing, so first check that both tests still exist.
+	@cd $(TOOLS_DIR) && \
+	listed=$$($(GO) test -list '$(LINTER_BASELINE_TESTS)' $(LINTER_BASELINE_PKGS)) || { echo "$$listed"; exit 1; }; \
+	if [ "$$(echo "$$listed" | grep -c '^Test')" -ne 2 ]; then \
+		echo "verify-linter-baselines: expected TestLegacyExceptions and TestAllowlist, found:"; \
+		echo "$$listed"; \
+		echo "Update LINTER_BASELINE_PKGS and LINTER_BASELINE_TESTS in the Makefile."; \
+		exit 1; \
+	fi; \
+	$(GO) test $(LINTER_BASELINE_PKGS) -run '$(LINTER_BASELINE_TESTS)' -count=1 || { \
+		echo "If the failure above names a baselined test or file that no longer exists, remove its entry from" \
+			"hack/tools/hypershiftlinter/analyzers/testfuncstructure/legacy.go or" \
+			"hack/tools/hypershiftlinter/analyzers/e2eutilallowlist/allowlist.go."; \
+		exit 1; }
+
 .PHONY: verify-crd-schema
 verify-crd-schema: $(CRD_SCHEMA_CHECK) ## Verify CRD schemas for breaking changes against base branch.
 	$(CRD_SCHEMA_CHECK) --comparison-base=$(PULL_BASE_SHA) \
@@ -185,7 +205,7 @@ verify-crd-schema: $(CRD_SCHEMA_CHECK) ## Verify CRD schemas for breaking change
 # Targets that conflict, such as deleting or mutating a directory another target
 # reads, must move to verify-serial-targets instead of running in parallel here.
 .PHONY: verify-parallel-targets
-verify-parallel-targets: verify-codespell verify-codecov verify-api-deps verify-crd-schema lint cpo-container-sync run-gitlint verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health
+verify-parallel-targets: verify-linter-baselines verify-codespell verify-codecov verify-api-deps verify-crd-schema lint cpo-container-sync run-gitlint verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health
 
 # Run target checks sequentially after preparation.
 .PHONY: verify-serial-targets
@@ -195,7 +215,7 @@ verify-serial-targets:
 	$(MAKE) verify-capi-decoupling
 
 .PHONY: verify-ci
-verify-ci: generate update staticcheck fmt vet verify-api-deps verify-crd-schema verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health ## Run the same checks as the GHA verify workflow.
+verify-ci: verify-linter-baselines generate update staticcheck fmt vet verify-api-deps verify-crd-schema verify-docs-nav verify-tekton-pipeline-pairs verify-hypershift-ci-daily-health ## Run the same checks as the GHA verify workflow.
 	$(MAKE) verify-serial-targets
 	$(MAKE) lint
 	$(MAKE) verify-git-clean
@@ -330,6 +350,20 @@ product-cli-release:
 		done; \
 	done
 
+# Types copied from the openshift/api vendored by the api module. hack/ocp-api-gen/types.yaml lists them and
+# hack/ocp-api-gen/main.go documents the tool. hypershift-api also regenerates them.
+.PHONY: ocp-api-types
+ocp-api-types: ## Regenerate the types copied from openshift/api, with their HyperShift patches applied.
+	$(GO) run ./hack/ocp-api-gen
+
+.PHONY: ocp-api-types-patches
+ocp-api-types-patches: ## Record hand edits to the types copied from openshift/api as their HyperShift patches.
+	$(GO) run ./hack/ocp-api-gen --update-patches
+
+.PHONY: ocp-api-types-upstream
+ocp-api-types-upstream: ## Write the types copied from openshift/api without their HyperShift patches.
+	$(GO) run ./hack/ocp-api-gen --write-upstream
+
 # Run this when updating any of the types in the api package to regenerate the
 # deepcopy code and CRD manifest files.
 .PHONY: api
@@ -342,6 +376,9 @@ hypershift-api: workspace-sync $(CONTROLLER_GEN) $(CODE_GEN)
 	rm -rf ./api/hypershift/v1beta1/zz_generated.featuregated-crd-manifests.yaml
 	# Clean generated assets but preserve tests/ (envtest suites).
 	find cmd/install/assets/crds/hypershift-operator/ -maxdepth 1 -not -name 'hypershift-operator' -not -name 'tests' -not -name 'doc.go' | xargs rm -rf
+
+	# Refresh the types copied from the vendored openshift/api, before generating from them.
+	$(GO) run ./hack/ocp-api-gen
 
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./api/..."
 
@@ -460,9 +497,15 @@ setup-envtest: $(SETUP_ENVTEST) ## Setup envtest binaries (etcd, kube-apiserver)
 NUM_CORES := $(shell getconf _NPROCESSORS_ONLN || echo 1)
 GO_TEST_FLAGS ?= -race
 
-test: generate test-e2ev2-unit
+test: generate test-e2ev2-unit test-api
 	@echo "Running tests with $(NUM_CORES) parallel jobs..."
 	$(GO) test $(GO_TEST_FLAGS) -parallel=$(NUM_CORES) -count=1 -timeout=30m ./... -coverprofile cover.out
+
+# Unit tests of the api module. api/ is a separate Go module, so the plain
+# `go test ./...` in `test` does not reach it.
+.PHONY: test-api
+test-api:
+	cd api && $(GO) test $(GO_TEST_FLAGS) -count=1 -timeout=10m ./...
 
 # Unit tests for the v2 e2e framework itself. These packages are entirely
 # behind the e2ev2 build tag, so the plain `go test ./...` in `test` skips
@@ -471,7 +514,7 @@ test: generate test-e2ev2-unit
 .PHONY: test-e2ev2-unit
 test-e2ev2-unit:
 	$(GO) test $(GO_TEST_FLAGS) -tags=e2ev2 -count=1 -timeout=10m ./test/e2e/v2/internal ./test/e2e/v2/cmd/... ./test/e2e/v2/lifecycle ./test/e2e/v2/tests/azureperformance ./test/e2e/v2/util ./test/e2e/v2/util/deterministiclb
-	$(GO) test $(GO_TEST_FLAGS) -tags=e2ev2 -count=1 -timeout=10m -run '^(TestComponentSupportsTLSConfig|TestVerifyIntermediateTLSConnectivityAfterDowngrade|TestImageMirroring.*|TestRequiredGCPFile|TestMatchesRouterForwardingRule|TestEventTTLMatches)$$' ./test/e2e/v2/tests
+	$(GO) test $(GO_TEST_FLAGS) -tags=e2ev2 -count=1 -timeout=10m -run '^(TestComponentSupportsTLSConfig|TestVerifyIntermediateTLSConnectivityAfterDowngrade|TestImageMirroring.*|TestRequiredGCPFile|TestMatchesRouterForwardingRule|TestEventTTLMatches|TestRegistryOverrides.*|TestEfaDesiredProviderVersion|TestEfaProviderSkipReason|TestBuildEFANodePool|TestDeleteEFAWorkloadObject|TestDeleteEFANodePool)$$' ./test/e2e/v2/tests
 
 # Run tests only for Go packages with changes relative to PULL_BASE_SHA.
 # Skips entirely if no .go files changed. No generate dependency (verify-quick handles it).

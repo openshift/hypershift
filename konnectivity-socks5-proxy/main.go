@@ -76,9 +76,7 @@ func NewStartCommand() *cobra.Command {
 			panic(err)
 		}
 
-		if err := server.ListenAndServe("tcp", fmt.Sprintf(":%d", servingPort)); err != nil {
-			panic(err)
-		}
+		panic(server.ListenAndServe("tcp", fmt.Sprintf(":%d", servingPort)))
 	}
 
 	return cmd

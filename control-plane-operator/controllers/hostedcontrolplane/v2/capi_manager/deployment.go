@@ -2,6 +2,7 @@ package capimanager
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
@@ -31,6 +32,11 @@ var clientRateLimitArgs = []string{
 	"--clustercache-client-burst=200",
 }
 
+var diagnosticsArgs = []string{
+	"--diagnostics-address=127.0.0.1:8080",
+	"--insecure-diagnostics",
+}
+
 func (capi *CAPIManagerOptions) adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Deployment) error {
 	versionStr := cpContext.ReleaseImageProvider.Version()
 	version, err := semver.Parse(versionStr)
@@ -57,7 +63,14 @@ func (capi *CAPIManagerOptions) adaptDeployment(cpContext component.WorkloadCont
 	usesBackwardCompatibleImage := capi.imageOverride != "" && capi.usesBackwardCompatibleImage
 	supportsClientRateLimitArgs := version.GE(config.Version419) || usesBackwardCompatibleImage
 
+	// CAPI v1.6 introduced these flags. OCP 4.16 registers them in its CAPI build.
+	// https://github.com/openshift/cluster-api/blob/5830a10a2f545dc25ff4ca4c4efd9005088676aa/util/flags/diagnostics.go#L48-L54
+	supportsDiagnosticsArgs := version.GE(config.Version416) || usesBackwardCompatibleImage
+
 	podspec.UpdateContainer("manager", deployment.Spec.Template.Spec.Containers, func(c *corev1.Container) {
+		if supportsDiagnosticsArgs {
+			c.Args = append(c.Args, diagnosticsArgs...)
+		}
 		if version.GE(config.Version419) {
 			c.Args = append(c.Args, "--feature-gates=MachineSetPreflightChecks=false")
 		}
@@ -82,6 +95,28 @@ func (capi *CAPIManagerOptions) adaptDeployment(cpContext component.WorkloadCont
 			c.Image = capi.imageOverride
 		}
 	})
+
+	proxyTLSReady, err := metricsProxyTLSReady(cpContext)
+	if err != nil {
+		return fmt.Errorf("failed to read CAPI metrics TLS credentials: %w", err)
+	}
+	pod := &deployment.Spec.Template.Spec
+	if proxyTLSReady {
+		podspec.UpdateContainer("kube-rbac-proxy", pod.Containers, func(c *corev1.Container) {
+			c.Args = append(c.Args, tlsArgs...)
+		})
+	} else {
+		// The proxy exits on missing TLS files, which blocks readiness of the manager pod.
+		podspec.RemoveContainer("kube-rbac-proxy", pod)
+		pod.Volumes = slices.DeleteFunc(pod.Volumes, func(volume corev1.Volume) bool {
+			switch volume.Name {
+			case "metrics-tls", "metrics-client-ca", "kube-rbac-proxy-config":
+				return true
+			default:
+				return false
+			}
+		})
+	}
 
 	if deployment.Annotations == nil {
 		deployment.Annotations = make(map[string]string)

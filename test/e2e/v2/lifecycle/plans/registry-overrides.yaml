@@ -1,0 +1,18 @@
+# Copy of the TEST_PLAN of the e2e-v2-aws-registry-overrides job in
+# openshift/release (ci-operator/config/openshift/hypershift). The code doesn't
+# read it: TestRegistryOverridesTestPlan validates it against the AWS variant
+# catalog, so renaming or removing a variant, or changing its required inputs,
+# fails here. It doesn't see changes made only in openshift/release: update it
+# together with the job.
+name: registry-overrides
+platform: aws
+testMatrix:
+  sequential:
+    - name: registry-overrides
+      steps:
+        - name: registry-overrides
+          variant: registry-overrides
+          labelFilter: registry-overrides
+        - name: registry-overrides-smoke
+          variant: registry-overrides
+          labelFilter: hosted-cluster-health || control-plane-workloads

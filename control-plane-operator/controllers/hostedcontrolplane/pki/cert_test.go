@@ -24,10 +24,15 @@ func TestReconcileSignedCertWithKeysAndAddresses(t *testing.T) {
 		t.Fatalf("failed go generate CA: %v", err)
 	}
 
+	caKeyPEM, err := certs.PrivateKeyToPem(caKey)
+	if err != nil {
+		t.Fatalf("failed to encode CA key: %v", err)
+	}
+
 	caSecret := &corev1.Secret{
 		Data: map[string][]byte{
 			certs.CASignerCertMapKey: certs.CertToPem(caCert),
-			certs.CASignerKeyMapKey:  certs.PrivateKeyToPem(caKey),
+			certs.CASignerKeyMapKey:  caKeyPEM,
 		},
 	}
 
@@ -51,9 +56,13 @@ func TestReconcileSignedCertWithKeysAndAddresses(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
+				keyPEM, err := certs.PrivateKeyToPem(key)
+				if err != nil {
+					return nil, err
+				}
 				return &corev1.Secret{
 					Data: map[string][]byte{
-						corev1.TLSPrivateKeyKey: certs.PrivateKeyToPem(key),
+						corev1.TLSPrivateKeyKey: keyPEM,
 						corev1.TLSCertKey:       certs.CertToPem(cert),
 					},
 				}, nil
@@ -75,9 +84,13 @@ func TestReconcileSignedCertWithKeysAndAddresses(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
+				keyPEM, err := certs.PrivateKeyToPem(key)
+				if err != nil {
+					return nil, err
+				}
 				return &corev1.Secret{
 					Data: map[string][]byte{
-						corev1.TLSPrivateKeyKey: certs.PrivateKeyToPem(key),
+						corev1.TLSPrivateKeyKey: keyPEM,
 						corev1.TLSCertKey:       certs.CertToPem(cert),
 					},
 				}, nil

@@ -8,8 +8,10 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
+	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/metrics"
 	"github.com/openshift/hypershift/support/pullsecret"
+	"github.com/openshift/hypershift/support/reconcilerpolicy"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -77,6 +79,68 @@ func TestEnqueueHostedClustersForReferencedSecret(t *testing.T) {
 				return
 			}
 			g.Expect(requests).To(ConsistOf(tt.expected))
+		})
+	}
+}
+
+func TestEnqueueHostedClusterForCAPIMetricsPKI(t *testing.T) {
+	t.Setenv(reconcilerpolicy.EnableHostedClustersAnnotationScopingEnv, "true")
+	t.Setenv(reconcilerpolicy.HostedClustersScopeAnnotationEnv, "in-scope")
+
+	const controlPlaneNamespace = "clusters-example"
+	clusterKey := types.NamespacedName{Namespace: "clusters", Name: "example"}
+	testCases := []struct {
+		name         string
+		secret       string
+		clusterScope string
+		expected     []reconcile.Request
+	}{
+		{
+			name:         "When the control plane root CA changes, it should enqueue its in-scope HostedCluster",
+			secret:       "root-ca",
+			clusterScope: "in-scope",
+			expected:     []reconcile.Request{{NamespacedName: clusterKey}},
+		},
+		{
+			name:         "When the metrics client Secret changes, it should enqueue its in-scope HostedCluster",
+			secret:       "metrics-client",
+			clusterScope: "in-scope",
+			expected:     []reconcile.Request{{NamespacedName: clusterKey}},
+		},
+		{
+			name:         "When an external CAPI metrics TLS Secret appears, it should enqueue its in-scope HostedCluster",
+			secret:       "cluster-api-metrics-tls",
+			clusterScope: "in-scope",
+			expected:     []reconcile.Request{{NamespacedName: clusterKey}},
+		},
+		{
+			name:         "When the Secret belongs to an out-of-scope HostedCluster, it should skip reconciliation",
+			secret:       "cluster-api-metrics-tls",
+			clusterScope: "out-of-scope",
+		},
+		{
+			name:         "When an unrelated Secret changes, it should skip reconciliation",
+			secret:       "unrelated",
+			clusterScope: "in-scope",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			hc := &hyperv1.HostedCluster{ObjectMeta: metav1.ObjectMeta{
+				Name: clusterKey.Name, Namespace: clusterKey.Namespace,
+				Annotations: map[string]string{reconcilerpolicy.HostedClustersScopeAnnotation: tc.clusterScope},
+			}}
+			hcp := &hyperv1.HostedControlPlane{ObjectMeta: metav1.ObjectMeta{
+				Name: clusterKey.Name, Namespace: controlPlaneNamespace,
+				Annotations: map[string]string{k8sutil.HostedClusterAnnotation: "clusters/example"},
+			}}
+			c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hc, hcp).Build()
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: tc.secret, Namespace: controlPlaneNamespace}}
+
+			g.Expect(enqueueHostedClusterForCAPIMetricsPKI(c)(t.Context(), secret)).To(Equal(tc.expected))
 		})
 	}
 }

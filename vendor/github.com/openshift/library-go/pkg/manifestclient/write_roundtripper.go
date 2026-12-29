@@ -21,14 +21,6 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-var validHeaders = sets.New(
-	runtime.ContentTypeJSON,
-	string(types.ApplyPatchType),
-	string(types.JSONPatchType),
-	string(types.MergePatchType),
-	string(types.StrategicMergePatchType),
-)
-
 // Saves all mutations for later serialization and/or inspection.
 // In the case of updating the same thing multiple times, all mutations are stored and it's up to the caller to decide
 // what to do.
@@ -88,10 +80,15 @@ func (mrt *writeTrackingRoundTripper) roundTrip(req *http.Request) ([]byte, erro
 	if len(requestInfo.Subresource) != 0 && requestInfo.Subresource != "status" {
 		return nil, fmt.Errorf("subresource %v is not supported by this implementation", requestInfo.Subresource)
 	}
-	if contentType := req.Header.Get("Content-Type"); !validHeaders.Has(contentType) {
-		return nil, fmt.Errorf("incorrect Content-Type header, expected one of: [%s] but got: %s", strings.Join(validHeaders.UnsortedList(), ", "), contentType)
+	bodyContent := []byte{}
+	if req.Body != nil {
+		bodyContent, err = io.ReadAll(req.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read body: %w", err)
+		}
 	}
 
+	contentType := req.Header.Get("Content-Type")
 	patchType := ""
 	var action Action
 	switch {
@@ -101,20 +98,31 @@ func (mrt *writeTrackingRoundTripper) roundTrip(req *http.Request) ([]byte, erro
 		action = ActionUpdate
 	case requestInfo.Verb == "update" && requestInfo.Subresource == "status":
 		action = ActionUpdateStatus
-	case requestInfo.Verb == "patch" && req.Header.Get("Content-Type") == string(types.ApplyPatchType) && len(requestInfo.Subresource) == 0:
+	case requestInfo.Verb == "patch" && contentType == string(types.ApplyPatchType) && len(requestInfo.Subresource) == 0:
 		action = ActionApply
-	case requestInfo.Verb == "patch" && req.Header.Get("Content-Type") == string(types.ApplyPatchType) && requestInfo.Subresource == "status":
+	case requestInfo.Verb == "patch" && contentType == string(types.ApplyPatchType) && requestInfo.Subresource == "status":
 		action = ActionApplyStatus
-	case requestInfo.Verb == "patch" && len(requestInfo.Subresource) == 0:
+	case requestInfo.Verb == "patch" &&
+		(contentType == string(types.JSONPatchType) || contentType == string(types.MergePatchType) || contentType == string(types.StrategicMergePatchType)) &&
+		len(requestInfo.Subresource) == 0:
 		action = ActionPatch
-		patchType = req.Header.Get("Content-Type")
-	case requestInfo.Verb == "patch" && requestInfo.Subresource == "status":
+		patchType = contentType
+	case requestInfo.Verb == "patch" &&
+		(contentType == string(types.JSONPatchType) || contentType == string(types.MergePatchType) || contentType == string(types.StrategicMergePatchType)) &&
+		requestInfo.Subresource == "status":
 		action = ActionPatchStatus
-		patchType = req.Header.Get("Content-Type")
+		patchType = contentType
 	case requestInfo.Verb == "delete" && len(requestInfo.Subresource) == 0:
 		action = ActionDelete
 	default:
-		return nil, fmt.Errorf("verb %v is not supported by this implementation", requestInfo.Verb)
+		return nil, fmt.Errorf("verb %v (content-type %q) is not supported by this implementation", requestInfo.Verb, contentType)
+	}
+
+	// Non-patch verbs only accept JSON when a request body is present.  Empty bodies skip
+	// Content-Type validation: bodyless deletes are valid, while empty create/update bodies
+	// fail when decoding the resource object below.
+	if requestInfo.Verb != "patch" && len(bodyContent) > 0 && contentType != runtime.ContentTypeJSON {
+		return nil, fmt.Errorf("incorrect Content-Type header, expected one of: [%s] but got: %s", runtime.ContentTypeJSON, contentType)
 	}
 
 	var opts runtime.Object
@@ -130,8 +138,28 @@ func (mrt *writeTrackingRoundTripper) roundTrip(req *http.Request) ([]byte, erro
 	case ActionDelete:
 		opts = &metav1.DeleteOptions{}
 	}
-	if err := metainternalversionscheme.ParameterCodec.DecodeParameters(req.URL.Query(), metav1.SchemeGroupVersion, opts); err != nil {
-		return nil, fmt.Errorf("unable to parse query parameters: %w", err)
+
+	// A DELETE request may encode DeleteOptions either in the
+	// request body or as query parameters. Request body takes
+	// precedence.
+	if action == ActionDelete && len(bodyContent) > 0 {
+		deleteOptions := opts.(*metav1.DeleteOptions)
+		if err := json.Unmarshal(bodyContent, deleteOptions); err != nil {
+			return nil, fmt.Errorf("unable to decode delete options: %w", err)
+		}
+		if len(deleteOptions.Kind) > 0 && deleteOptions.Kind != "DeleteOptions" {
+			return nil, fmt.Errorf("unexpected kind %q in delete request body, expected DeleteOptions", deleteOptions.Kind)
+		}
+		// Drop TypeMeta so body-encoded and query-parameter-encoded DeleteOptions produce
+		// the same canonical recorded Options regardless of which encoding the client chose.
+		deleteOptions.TypeMeta = metav1.TypeMeta{}
+	} else {
+		if err := metainternalversionscheme.ParameterCodec.DecodeParameters(req.URL.Query(), metav1.SchemeGroupVersion, opts); err != nil {
+			return nil, fmt.Errorf("unable to parse query parameters: %w", err)
+		}
+		if deleteOptions, ok := opts.(*metav1.DeleteOptions); ok {
+			deleteOptions.TypeMeta = metav1.TypeMeta{}
+		}
 	}
 
 	optionsBytes, err := yaml.Marshal(opts)
@@ -142,17 +170,13 @@ func (mrt *writeTrackingRoundTripper) roundTrip(req *http.Request) ([]byte, erro
 		optionsBytes = nil
 	}
 
-	bodyContent := []byte{}
-	if req.Body != nil {
-		bodyContent, err = io.ReadAll(req.Body)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read body: %w", err)
-		}
-	}
-
 	var bodyObj runtime.Object
-	actionHasRuntimeObjectBody := action != ActionPatch && action != ActionPatchStatus
-	if actionHasRuntimeObjectBody {
+	// Only create/update (a resource object) and apply (an apply
+	// configuration) have a body shaped like the target resource.
+	// A patch body is patch content, and a delete body is
+	// options.
+	actionBodyIsResourceObject := action != ActionPatch && action != ActionPatchStatus && action != ActionDelete
+	if actionBodyIsResourceObject {
 		bodyObj, err = runtime.Decode(unstructured.UnstructuredJSONScheme, bodyContent)
 		if err != nil {
 			return nil, fmt.Errorf("unable to decode body: %w", err)
@@ -160,8 +184,8 @@ func (mrt *writeTrackingRoundTripper) roundTrip(req *http.Request) ([]byte, erro
 		if requestInfo.Namespace != bodyObj.(*unstructured.Unstructured).GetNamespace() {
 			return nil, fmt.Errorf("request namespace %q does not equal body namespace %q", requestInfo.Namespace, bodyObj.(*unstructured.Unstructured).GetNamespace())
 		}
-		if action != ActionCreate && action != ActionDelete && requestInfo.Name != bodyObj.(*unstructured.Unstructured).GetName() {
-			return nil, fmt.Errorf("request name %q does not equal body name %q", requestInfo.Namespace, bodyObj.(*unstructured.Unstructured).GetNamespace())
+		if action != ActionCreate && requestInfo.Name != bodyObj.(*unstructured.Unstructured).GetName() {
+			return nil, fmt.Errorf("request name %q does not equal body name %q", requestInfo.Name, bodyObj.(*unstructured.Unstructured).GetName())
 		}
 	}
 
@@ -177,9 +201,14 @@ func (mrt *writeTrackingRoundTripper) roundTrip(req *http.Request) ([]byte, erro
 	}
 
 	bodyOutputBytes := bodyContent
+	if action == ActionDelete {
+		// A DELETE has no resource object body; its DeleteOptions (whether sent in the body
+		// or via query parameters) are recorded canonically in Options above.
+		bodyOutputBytes = nil
+	}
 	generatedName := ""
 	kindType := schema.GroupVersionKind{}
-	if actionHasRuntimeObjectBody {
+	if actionBodyIsResourceObject {
 		bodyOutputBytes, err = yaml.Marshal(bodyObj.(*unstructured.Unstructured).Object)
 		if err != nil {
 			return nil, fmt.Errorf("unable to encode body: %w", err)
@@ -239,7 +268,7 @@ func (mrt *writeTrackingRoundTripper) roundTrip(req *http.Request) ([]byte, erro
 	ret := &unstructured.Unstructured{Object: map[string]interface{}{}}
 	ret.SetName(serializedRequest.ActionMetadata.Name)
 	ret.SetNamespace(serializedRequest.ActionMetadata.Namespace)
-	if actionHasRuntimeObjectBody {
+	if actionBodyIsResourceObject {
 		ret.SetGroupVersionKind(bodyObj.GetObjectKind().GroupVersionKind())
 	} else {
 		kindForResource, err := mrt.discoveryReader.getKindForResource(gvr)

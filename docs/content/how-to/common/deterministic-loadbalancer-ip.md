@@ -266,6 +266,71 @@ match what that controller expects.
     provision the Service, unless your provider requires a class (for example GKE's
     backend-service-based controller).
 
+#### Cilium: Agent registration through a host-networked router
+
+When the management cluster uses Cilium and the OpenShift ingress router runs on the host network,
+Agent workers can boot the discovery ISO but fail to register with Assisted Installer. If the
+router and the `assisted-service` backend are on different nodes, Cilium sees the connection from
+the router as `remote-node`. An ingress rule that selects pods in the ingress namespace does not
+match that identity. Router backend connection errors for the `assisted-service` Route are a symptom
+of this problem. ISO delivery, guest Ignition, and kube-apiserver address allocation use separate
+paths.
+
+If this applies to your management cluster, apply the following additive policy after creating
+the `AgentServiceConfig` and before booting the workers. Set `MANAGEMENT_KUBECONFIG` to the path to
+your management cluster kubeconfig. Confirm that the Route targets the `app: assisted-service` pods
+on TCP 8090. The policy selects that destination and port only. The `remote-node` entity includes
+other remote nodes and is not limited to the router process.
+
+```bash
+export MANAGEMENT_KUBECONFIG=/path/to/management-cluster/kubeconfig
+oc --kubeconfig "${MANAGEMENT_KUBECONFIG:?Set the management cluster kubeconfig path}" apply -f - <<'EOF'
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: assisted-service-from-remote-nodes
+  namespace: multicluster-engine
+spec:
+  endpointSelector:
+    matchLabels:
+      app: assisted-service
+  enableDefaultDeny:
+    ingress: false
+  ingress:
+  - fromEntities:
+    - remote-node
+    toPorts:
+    - ports:
+      - port: "8090"
+        protocol: TCP
+EOF
+```
+
+After booting the workers, check that an `Agent` object exists for each worker. Set `AGENT_NAMESPACE`
+to the namespace of the `InfraEnv`:
+
+```bash
+oc --kubeconfig "${MANAGEMENT_KUBECONFIG:?Set the management cluster kubeconfig path}" \
+  -n "${AGENT_NAMESPACE:?Set the InfraEnv namespace}" get agents.agent-install.openshift.io
+```
+
+Then [verify address assignment](#verify-the-configuration) on the management cluster Service. To
+check reachability, set `GUEST_KUBECONFIG` to the path to the HostedCluster's kubeconfig and check its
+server URL:
+
+```bash
+export GUEST_KUBECONFIG=/path/to/hosted-cluster/kubeconfig
+oc --kubeconfig "${GUEST_KUBECONFIG:?Set the hosted cluster kubeconfig path}" config view --minify \
+  -o jsonpath='{.clusters[0].cluster.server}{"\n"}'
+```
+
+Once the server URL shows the requested IPv4 address, send an authenticated API request from a
+client that can reach that address:
+
+```bash
+oc --kubeconfig "${GUEST_KUBECONFIG:?Set the hosted cluster kubeconfig path}" get namespace kube-system
+```
+
 ### Which Service receives the values
 
 The kube-apiserver can be exposed through a public Service, a private Service, or both,

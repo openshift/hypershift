@@ -24,6 +24,10 @@ const (
 	DefaultPriorityClass = "hypershift-control-plane"
 
 	DefaultServiceAccountIssuer = "https://kubernetes.default.svc"
+	// MetricsClientCommonName is the identity used by the management Prometheus client certificate.
+	MetricsClientCommonName = "system:serviceaccount:hypershift:prometheus"
+	// CAPIMetricsServingSecretName is the serving certificate Secret for the CAPI metrics proxy.
+	CAPIMetricsServingSecretName = "cluster-api-metrics-tls"
 	// KubeconfigKey is the key used for kubeconfig data in Secrets.
 	KubeconfigKey = "kubeconfig"
 	// AWSCloudProviderName is the cloud provider identifier for AWS.
@@ -156,6 +160,7 @@ const (
 )
 
 var (
+	Version416 = semver.MustParse("4.16.0-0")
 	Version419 = semver.MustParse("4.19.0")
 	Version420 = semver.MustParse("4.20.0")
 	Version510 = semver.MustParse("5.1.0")

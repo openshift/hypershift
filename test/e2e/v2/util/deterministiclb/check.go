@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -144,7 +145,7 @@ func Check(opts Options) error {
 		r.pass("primary KAS Service has an address (exact IP not asserted)")
 	}
 
-	if err := checkOtherLBServices(opts.Context, opts.Client, opts.ControlPlaneNamespace, primary.Name, strategy.LoadBalancer); err != nil {
+	if err := CheckOtherLBServices(opts.Context, opts.Client, opts.ControlPlaneNamespace, primary.Name, strategy.LoadBalancer); err != nil {
 		r.fail("other LoadBalancer Services: %v", err)
 		return err
 	}
@@ -164,7 +165,7 @@ func Check(opts Options) error {
 		r.skip("reconciliation check skipped")
 		return nil
 	}
-	if err := checkReconciliation(opts.Context, opts.Client, hc, primary, strategy.LoadBalancer, expectedIPs); err != nil {
+	if err := CheckReconciliation(opts.Context, opts.Client, hc, primary, strategy.LoadBalancer, expectedIPs); err != nil {
 		r.fail("reconciliation check: %v", err)
 		return err
 	}
@@ -195,11 +196,17 @@ func requestedLBIPs(annotations map[string]string) []string {
 	}
 	var ips []string
 	for _, key := range keys {
-		for _, candidate := range strings.Split(annotations[key], ",") {
-			candidate = strings.TrimSpace(candidate)
-			if ip := net.ParseIP(candidate); ip != nil {
-				ips = append(ips, ip.String())
-			}
+		ips = append(ips, AnnotationIPs(annotations[key])...)
+	}
+	return ips
+}
+
+// AnnotationIPs returns the canonical IP addresses in a comma-separated annotation value.
+func AnnotationIPs(value string) []string {
+	var ips []string
+	for _, candidate := range strings.Split(value, ",") {
+		if ip := net.ParseIP(strings.TrimSpace(candidate)); ip != nil {
+			ips = append(ips, ip.String())
 		}
 	}
 	return ips
@@ -232,6 +239,27 @@ func checkConditions(ctx context.Context, client crclient.Client, hc *hyperv1.Ho
 	})
 }
 
+// CheckServiceConfiguration verifies that a Service matches the requested
+// LoadBalancer type, annotations, and class without waiting for allocation.
+func CheckServiceConfiguration(svc *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy) error {
+	if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
+		return fmt.Errorf("service %s has type %s, expected LoadBalancer", svc.Name, svc.Spec.Type)
+	}
+	for key, value := range lb.ServiceAnnotations {
+		if svc.Annotations[key] != value {
+			return fmt.Errorf("service %s does not have the requested annotation %s", svc.Name, key)
+		}
+	}
+	if lb.LoadBalancerClass == "" {
+		if svc.Spec.LoadBalancerClass != nil {
+			return fmt.Errorf("service %s has loadBalancerClass %q, expected none", svc.Name, ptr.Deref(svc.Spec.LoadBalancerClass, ""))
+		}
+	} else if svc.Spec.LoadBalancerClass == nil || *svc.Spec.LoadBalancerClass != lb.LoadBalancerClass {
+		return fmt.Errorf("service %s loadBalancerClass is %q, expected %q", svc.Name, ptr.Deref(svc.Spec.LoadBalancerClass, ""), lb.LoadBalancerClass)
+	}
+	return nil
+}
+
 func waitForPrimaryService(ctx context.Context, client crclient.Client, svcRef *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy, expectedIPs []string, timeout time.Duration) (*corev1.Service, error) {
 	var last *corev1.Service
 	var lastAddresses []string
@@ -244,20 +272,8 @@ func waitForPrimaryService(ctx context.Context, client crclient.Client, svcRef *
 			}
 			return false, err
 		}
-		if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
-			return false, fmt.Errorf("service %s has type %s, expected LoadBalancer", svc.Name, svc.Spec.Type)
-		}
-		for key, value := range lb.ServiceAnnotations {
-			if svc.Annotations[key] != value {
-				return false, fmt.Errorf("service %s does not have the requested annotation %s", svc.Name, key)
-			}
-		}
-		if lb.LoadBalancerClass == "" {
-			if svc.Spec.LoadBalancerClass != nil {
-				return false, fmt.Errorf("service %s has loadBalancerClass %q, expected none", svc.Name, ptr.Deref(svc.Spec.LoadBalancerClass, ""))
-			}
-		} else if svc.Spec.LoadBalancerClass == nil || *svc.Spec.LoadBalancerClass != lb.LoadBalancerClass {
-			return false, fmt.Errorf("service %s loadBalancerClass is %q, expected %q", svc.Name, ptr.Deref(svc.Spec.LoadBalancerClass, ""), lb.LoadBalancerClass)
+		if err := CheckServiceConfiguration(svc, lb); err != nil {
+			return false, err
 		}
 
 		last = svc
@@ -352,7 +368,8 @@ func resolveIngressAddresses(ctx context.Context, ingresses []corev1.LoadBalance
 	return addresses, nil
 }
 
-func checkOtherLBServices(ctx context.Context, client crclient.Client, controlPlaneNamespace, primaryName string, lb *hyperv1.LoadBalancerPublishingStrategy) error {
+// CheckOtherLBServices verifies that no other LoadBalancer Service has primary endpoint annotations.
+func CheckOtherLBServices(ctx context.Context, client crclient.Client, controlPlaneNamespace, primaryName string, lb *hyperv1.LoadBalancerPublishingStrategy) error {
 	services := &corev1.ServiceList{}
 	if err := client.List(ctx, services, crclient.InNamespace(controlPlaneNamespace)); err != nil {
 		return err
@@ -392,7 +409,10 @@ func checkKASReachable(ctx context.Context, client crclient.Client, guestClient 
 	})
 }
 
-func checkReconciliation(ctx context.Context, client crclient.Client, hc *hyperv1.HostedCluster, primary *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy, expectedIPs []string) (err error) {
+// CheckReconciliation triggers reconciliation of an already-ready KAS Service
+// and checks that the Service keeps its address, class and annotations.
+// preservedAnnotations identifies provider-owned annotations to snapshot and check.
+func CheckReconciliation(ctx context.Context, client crclient.Client, hc *hyperv1.HostedCluster, primary *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy, expectedIPs []string, preservedAnnotations ...string) (err error) {
 	labelKey := hyperv1.ControlPlaneComponentLabel
 
 	before := &corev1.Service{}
@@ -402,6 +422,18 @@ func checkReconciliation(ctx context.Context, client crclient.Client, hc *hyperv
 	originalLabelValue, hasLabel := before.Labels[labelKey]
 	if !hasLabel {
 		return fmt.Errorf("service %s has no %s label to trigger reconciliation", before.Name, labelKey)
+	}
+	expected := *lb
+	if len(preservedAnnotations) > 0 {
+		expected.ServiceAnnotations = make(map[string]string, len(lb.ServiceAnnotations)+len(preservedAnnotations))
+		maps.Copy(expected.ServiceAnnotations, lb.ServiceAnnotations)
+		for _, key := range preservedAnnotations {
+			value := before.Annotations[key]
+			if value == "" {
+				return fmt.Errorf("service %s has no value for annotation %s before reconciliation", before.Name, key)
+			}
+			expected.ServiceAnnotations[key] = value
+		}
 	}
 
 	patched := before.DeepCopy()
@@ -424,14 +456,19 @@ func checkReconciliation(ctx context.Context, client crclient.Client, hc *hyperv
 		if err := client.Get(ctx, crclient.ObjectKeyFromObject(primary), current); err != nil {
 			return false, err
 		}
+		if len(preservedAnnotations) > 0 {
+			if err := compareServiceState(current, before, &expected); err != nil {
+				return false, err
+			}
+		}
 		return current.Labels[labelKey] == originalLabelValue, nil
 	}); err != nil {
-		return fmt.Errorf("the controller did not restore the %s label: %w", labelKey, err)
+		return fmt.Errorf("waiting for reconciliation to restore the %s label: %w", labelKey, err)
 	}
 
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := verifyServiceUnchanged(ctx, client, primary, before, lb); err != nil {
+		if err := verifyServiceUnchanged(ctx, client, primary, before, &expected); err != nil {
 			return err
 		}
 		select {
@@ -440,7 +477,7 @@ func checkReconciliation(ctx context.Context, client crclient.Client, hc *hyperv
 		case <-time.After(5 * time.Second):
 		}
 	}
-	if err := verifyServiceUnchanged(ctx, client, primary, before, lb); err != nil {
+	if err := verifyServiceUnchanged(ctx, client, primary, before, &expected); err != nil {
 		return err
 	}
 	if err := verifyExpectedIP(ctx, client, primary, expectedIPs, 2*time.Minute); err != nil {
@@ -457,6 +494,10 @@ func verifyServiceUnchanged(ctx context.Context, client crclient.Client, ref *co
 	if err := client.Get(ctx, crclient.ObjectKeyFromObject(ref), svc); err != nil {
 		return err
 	}
+	return compareServiceState(svc, before, lb)
+}
+
+func compareServiceState(svc, before *corev1.Service, lb *hyperv1.LoadBalancerPublishingStrategy) error {
 	if svc.UID != before.UID {
 		return fmt.Errorf("service %s was recreated (UID changed)", svc.Name)
 	}

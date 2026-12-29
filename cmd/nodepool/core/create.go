@@ -43,6 +43,14 @@ type PlatformOptions interface {
 	Type() hyperv1.PlatformType
 }
 
+// PlatformCreateOptionsProvider is optionally implemented by PlatformOptions that need extra
+// options on the NodePool create request. For example, a platform that sets a feature gated field
+// can request strict field validation, so that the API server rejects the request instead of
+// silently dropping a field that the installed NodePool CRD does not have.
+type PlatformCreateOptionsProvider interface {
+	CreateOptions() []crclient.CreateOption
+}
+
 // NodePoolPlatformValidator knows how to validate platform-specific nodepool options.
 // All nodepool platform implementations SHOULD use this exact signature for their Validate() method
 // to enable interface-based programming and easier maintenance across providers.
@@ -191,7 +199,11 @@ func (o *CreateNodePoolOptions) CreateNodePool(ctx context.Context, platformOpts
 		return nil
 	}
 
-	err = client.Create(ctx, nodePool)
+	var createOpts []crclient.CreateOption
+	if p, ok := platformOpts.(PlatformCreateOptionsProvider); ok {
+		createOpts = p.CreateOptions()
+	}
+	err = client.Create(ctx, nodePool, createOpts...)
 	if err != nil {
 		return err
 	}

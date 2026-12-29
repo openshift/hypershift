@@ -136,8 +136,14 @@ func serializedRequestFromFile(action Action, actionFS fs.FS, bodyFilename strin
 
 	// parse to discover bits of the serialized request
 	kindType := schema.GroupVersionKind{}
-	actionHasRuntimeObjectBody := action != ActionPatch && action != ActionPatchStatus
-	if actionHasRuntimeObjectBody {
+	// Only create/update (a resource object) and apply (an apply
+	// configuration) store a resource-shaped body with a GVK in
+	// the body file.  A patch body file holds patch content, and
+	// a delete body file is empty (its DeleteOptions, whether
+	// sent via body or query parameters, are recorded in the
+	// options file).
+	actionBodyIsResourceObject := action != ActionPatch && action != ActionPatchStatus && action != ActionDelete
+	if actionBodyIsResourceObject {
 		retObj, _, jsonErr := unstructured.UnstructuredJSONScheme.Decode(bodyContent, nil, &unstructured.Unstructured{})
 		if jsonErr != nil {
 			// try to see if it's yaml

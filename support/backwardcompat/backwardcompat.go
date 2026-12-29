@@ -31,6 +31,14 @@ func GetBackwardCompatibleConfigString(stringData string) string {
 // GetBackwardCompatibleConfigHash returns a hash of ClusterConfiguration which is backward-compatible with CPO versions that doesn't
 // hash the ImageSpec.
 func GetBackwardCompatibleConfigHash(config *v1beta1.ClusterConfiguration) (string, error) {
+	// Strip pki unconditionally — it is not part of the ignition payload identity
+	// and must not cause hash skew between new HO and older CPO. Do it on the
+	// struct (preserving field order) instead of via a JSON map which sorts keys.
+	if config != nil {
+		config = config.DeepCopy()
+		config.PKI = nil
+	}
+
 	// This PR https://github.com/openshift/api/pull/1928 introduced a string field which has no omitempty tag.
 	// This results in our mashaling transparently changing. This produces a different configuration Hash.
 	// We need to drop the field when it shows up as empty in the marshaled string to keep backward compatibility.

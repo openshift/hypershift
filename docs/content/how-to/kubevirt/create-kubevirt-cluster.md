@@ -53,11 +53,11 @@ places the cli tool within the /usr/local/bin directory.
 
     The command below is the same if you use docker. The container image tag
     matches the Go version required by the repository's `go.mod` at the time of
-    writing; replace `1.26.3` if the required version has changed.
+    writing; replace `1.27.5` if the required version has changed.
 
 ```shell
 podman run --rm --privileged -it -v \
-$PWD:/output docker.io/library/golang:1.26.3 /bin/bash -c \
+$PWD:/output docker.io/library/golang:1.27.5 /bin/bash -c \
 'git clone https://github.com/openshift/hypershift.git && \
 cd hypershift/ && \
 make hypershift product-cli && \

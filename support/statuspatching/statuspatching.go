@@ -24,20 +24,33 @@ import (
 // MergeFromWithOptimisticLock. On conflict the whole cycle is retried
 // automatically, so callers never need to handle 409s themselves.
 // mutate must only modify status fields on obj.
-func PatchStatus(ctx context.Context, c client.Client, obj client.Object, mutate func() error) error {
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+//
+// obj always ends up holding persisted state: the patched object on success, or
+// the last fetched object, without the mutation, when mutate or the patch fails.
+func PatchStatus[T any, PT interface {
+	*T
+	client.Object
+}](ctx context.Context, c client.Client, obj PT, mutate func() error) error {
+	var fetched PT
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
 			return err
 		}
-		original := obj.DeepCopyObject().(client.Object)
+		fetched = obj.DeepCopyObject().(PT)
 		if err := mutate(); err != nil {
 			return err
 		}
-		if equality.Semantic.DeepEqual(original, obj) {
+		if equality.Semantic.DeepEqual(fetched, obj) {
 			return nil
 		}
-		return c.Status().Patch(ctx, obj, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+		return c.Status().Patch(ctx, obj, client.MergeFromWithOptions(fetched, client.MergeFromWithOptimisticLock{}))
 	})
+	// On failure, overwrite the caller's object with the last fetched state. fetched is nil only if
+	// no Get succeeded, in which case obj was never mutated.
+	if err != nil && fetched != nil {
+		*obj = *fetched
+	}
+	return err
 }
 
 // PatchStatusCondition sets a single condition using optimistic-lock patching.
@@ -45,18 +58,30 @@ func PatchStatus(ctx context.Context, c client.Client, obj client.Object, mutate
 // avoiding false positives from LastTransitionTime being stamped with time.Now().
 // Pass a pointer to the object's conditions slice (e.g. &hcp.Status.Conditions)
 // since HCP types expose conditions as a bare field, not via getter/setter methods.
-func PatchStatusCondition(ctx context.Context, c client.Client, obj client.Object, conditions *[]metav1.Condition, condition metav1.Condition) error {
-	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+// Like PatchStatus, obj holds the last fetched object, without the condition,
+// when the patch fails.
+func PatchStatusCondition[T any, PT interface {
+	*T
+	client.Object
+}](ctx context.Context, c client.Client, obj PT, conditions *[]metav1.Condition, condition metav1.Condition) error {
+	var fetched PT
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
 			return err
 		}
-		original := obj.DeepCopyObject().(client.Object)
+		fetched = obj.DeepCopyObject().(PT)
 		changed := meta.SetStatusCondition(conditions, condition)
 		if !changed {
 			return nil
 		}
-		return c.Status().Patch(ctx, obj, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}))
+		return c.Status().Patch(ctx, obj, client.MergeFromWithOptions(fetched, client.MergeFromWithOptimisticLock{}))
 	})
+	// On failure, overwrite the caller's object with the last fetched state. fetched is nil only if
+	// no Get succeeded, in which case obj was never mutated.
+	if err != nil && fetched != nil {
+		*obj = *fetched
+	}
+	return err
 }
 
 // SyncCondition copies a single condition by type from src to dst: if present in

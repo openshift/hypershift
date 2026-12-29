@@ -1,0 +1,7 @@
+name: azure-deterministic-lb
+platform: azure
+testMatrix:
+  parallel:
+    - name: azure-deterministic-lb
+      variant: azure-deterministic-lb
+      labelFilter: azure-deterministic-lb-ip

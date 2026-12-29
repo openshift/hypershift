@@ -58,7 +58,7 @@ func TestRun(t *testing.T) {
 		g.Expect(string(text)).To(ContainSubstring("main.go:19:6: github.com/openshift/hypershift.DeadExported"))
 		summary, err := os.ReadFile(filepath.Join(artifacts, "deadcode-summary.txt"))
 		g.Expect(err).NotTo(HaveOccurred())
-		for _, expected := range []string{"v0.48.0", "GOOS=linux GOARCH=arm64 CGO_ENABLED=0", "envtest", "Reported candidates: 1", "Generated exclusions: 1", "Vendor exclusions: 1", "Copied-code exclusions: 1", "integration,e2e,reqserving,e2ev2,backuprestore"} {
+		for _, expected := range []string{"v0.53.0", "GOOS=linux GOARCH=arm64 CGO_ENABLED=0", "envtest", "Reported candidates: 1", "Generated exclusions: 1", "Vendor exclusions: 1", "Copied-code exclusions: 1", "integration,e2e,reqserving,e2ev2,backuprestore"} {
 			g.Expect(string(summary)).To(ContainSubstring(expected))
 		}
 		g.Expect(string(summary)).To(ContainSubstring("Tracked source dirty: false"))
@@ -104,7 +104,7 @@ func TestRun(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
 			root := t.TempDir()
-			writeTestFile(t, root, "go.mod", "module github.com/openshift/hypershift\n\ngo 1.26.0\n")
+			writeTestFile(t, root, "go.mod", "module github.com/openshift/hypershift\n\ngo 1.27.0\n")
 			artifacts := filepath.Join(t.TempDir(), "artifacts")
 			switch scenario {
 			case "invalid module":
@@ -137,7 +137,7 @@ func TestAnalyzerVersion(t *testing.T) {
 		g := NewWithT(t)
 		version, err := analyzerVersion(buildTestTool(t, "golang.org/x/tools/cmd/deadcode"))
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(version).To(Equal("v0.48.0"))
+		g.Expect(version).To(Equal("v0.53.0"))
 	})
 	t.Run("When the executable is not a Go analyzer, it should reject it", func(t *testing.T) {
 		t.Parallel()

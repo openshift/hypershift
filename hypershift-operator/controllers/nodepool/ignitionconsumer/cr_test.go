@@ -61,41 +61,74 @@ func TestIgnitionPayloadSpec(t *testing.T) {
 	g.Expect(spec.OSImageStream.Name).To(BeEmpty())
 }
 
-func TestReconcileIgnitionPayloadCR(t *testing.T) {
+func TestCreateIgnitionPayloadCR(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 	const hcpNS = "hcp"
 	nodePool := testNodePool("np-1")
-
 	c := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
 
 	spec := hyperv1.IgnitionPayloadSpec{ReleaseImage: "img-1", PullSecret: hyperv1.SecretReference{Name: "ps"}}
-	cr, err := reconcileIgnitionPayloadCR(ctx, c, hcpNS, nodePool, spec)
+	cr, err := createIgnitionPayloadCR(ctx, c, hcpNS, nodePool, spec, map[string]string{"extra": "v"})
 	g.Expect(err).ToNot(HaveOccurred())
 
-	// Created in the HCP namespace, named after the NodePool, with the back-reference annotation
-	// (ns/name) for the reverse watch, the NodePool label, and the consumer finalizer.
+	// Created paused in the HCP namespace, named after the NodePool, with the back-reference
+	// annotation (ns/name) for the reverse watch, the NodePool label, and the consumer finalizer.
 	g.Expect(cr.Name).To(Equal("np-1"))
 	g.Expect(cr.Namespace).To(Equal(hcpNS))
 	g.Expect(cr.Annotations[nodePoolAnnotation]).To(Equal("clusters/np-1"))
+	g.Expect(cr.Annotations["extra"]).To(Equal("v"))
 	g.Expect(cr.Labels[hyperv1.NodePoolLabel]).To(Equal("np-1"))
 	g.Expect(sets.New(cr.Finalizers...).Has(consumerFinalizer)).To(BeTrue())
 	g.Expect(cr.Spec.ReleaseImage).To(Equal("img-1"))
+	g.Expect(isPaused(cr)).To(BeTrue(), "a new CR starts paused until its ConfigMaps are written")
+}
 
-	// A second reconcile with a new spec updates in place (no duplicate) and must preserve
-	// retiredRolloutGeneration, which is owned by AdvanceRetiredRolloutGeneration, not the builder.
+func TestCompleteIgnitionPayloadCR(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	const hcpNS = "hcp"
+	nodePool := testNodePool("np-1")
+	existing := &hyperv1.IgnitionPayload{
+		ObjectMeta: metav1.ObjectMeta{Name: "np-1", Namespace: hcpNS, Annotations: map[string]string{"extra": "v"}},
+		Spec: hyperv1.IgnitionPayloadSpec{
+			ReleaseImage: "img-1", PullSecret: hyperv1.SecretReference{Name: "ps"},
+			RetiredRolloutGeneration: 3, Reconciliation: hyperv1.IgnitionPayloadReconciliationRolloutsPaused,
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(existing).Build()
 	fetched := &hyperv1.IgnitionPayload{}
-	g.Expect(c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: "np-1"}, fetched)).To(Succeed())
-	fetched.Spec.RetiredRolloutGeneration = 3
-	g.Expect(c.Update(ctx, fetched)).To(Succeed())
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(existing), fetched)).To(Succeed())
 
-	spec2 := hyperv1.IgnitionPayloadSpec{ReleaseImage: "img-2", PullSecret: hyperv1.SecretReference{Name: "ps"}}
-	cr2, err := reconcileIgnitionPayloadCR(ctx, c, hcpNS, nodePool, spec2)
-	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(cr2.Spec.ReleaseImage).To(Equal("img-2"))
-	g.Expect(cr2.Spec.RetiredRolloutGeneration).To(Equal(int64(3)))
+	// Completing a pass writes the new spec and metadata, unpauses, and preserves
+	// retiredRolloutGeneration, which is owned by AdvanceRetiredRolloutGeneration, not the builder.
+	spec := hyperv1.IgnitionPayloadSpec{ReleaseImage: "img-2", PullSecret: hyperv1.SecretReference{Name: "ps"}}
+	g.Expect(completeIgnitionPayloadCR(ctx, c, fetched, nodePool, spec, map[string]string{"adopted": "x"})).To(Succeed())
 
-	list := &hyperv1.IgnitionPayloadList{}
-	g.Expect(c.List(ctx, list, client.InNamespace(hcpNS))).To(Succeed())
-	g.Expect(list.Items).To(HaveLen(1))
+	got := &hyperv1.IgnitionPayload{}
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(existing), got)).To(Succeed())
+	g.Expect(got.Spec.ReleaseImage).To(Equal("img-2"))
+	g.Expect(got.Spec.RetiredRolloutGeneration).To(Equal(int64(3)))
+	g.Expect(got.Spec.Reconciliation).To(Equal(hyperv1.IgnitionPayloadReconciliationActive))
+	g.Expect(got.Annotations).To(HaveKeyWithValue("extra", "v"), "existing annotations are kept")
+	g.Expect(got.Annotations).To(HaveKeyWithValue("adopted", "x"))
+	g.Expect(sets.New(got.Finalizers...).Has(consumerFinalizer)).To(BeTrue())
+}
+
+func TestPauseIgnitionPayloadCR(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+	existing := &hyperv1.IgnitionPayload{ObjectMeta: metav1.ObjectMeta{Name: "np-1", Namespace: "hcp"}}
+	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(existing).Build()
+	fresh := &hyperv1.IgnitionPayload{}
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(existing), fresh)).To(Succeed())
+	stale := fresh.DeepCopy()
+
+	g.Expect(pauseIgnitionPayloadCR(ctx, c, fresh)).To(Succeed())
+	got := &hyperv1.IgnitionPayload{}
+	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(existing), got)).To(Succeed())
+	g.Expect(isPaused(got)).To(BeTrue())
+
+	// Pausing is an optimistic Update: it fails on a stale object instead of overwriting it.
+	g.Expect(pauseIgnitionPayloadCR(ctx, c, stale)).ToNot(Succeed())
 }

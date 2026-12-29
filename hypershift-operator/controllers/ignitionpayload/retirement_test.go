@@ -58,7 +58,9 @@ func scenarioDeletionFreesPayloadsAndRemovesFinalizer(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "CR gone after finalizer removed")
 }
 
-func scenarioRetirementClearsPrevious(t *testing.T) {
+// scenarioWatermarkRaisesFloor: raising spec.retiredRolloutGeneration commits a higher floor first,
+// and only the next reconcile frees the released payload and userData Secret.
+func scenarioWatermarkRaisesFloor(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 	r, c, _ := newTestReconciler(t, coreObjs()...)
@@ -66,9 +68,9 @@ func scenarioRetirementClearsPrevious(t *testing.T) {
 
 	reconcileCR(t, r) // gen 1
 	updateCM(t, c, "user-a", mc("00-user-a-v2"))
-	reconcileCR(t, r) // gen 2: previous = gen 1
+	reconcileCR(t, r) // gen 2: gen 1 still retained
 	cr := getCR(t, c)
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(1)))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 
 	// Signal that generation 1 has drained.
 	cr.Spec.RetiredRolloutGeneration = 1
@@ -76,13 +78,13 @@ func scenarioRetirementClearsPrevious(t *testing.T) {
 
 	reconcileCR(t, r)
 	cr = getCR(t, c)
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(0)), "previous cleared once retired")
-	g.Expect(cr.Status.Previous.UserDataSecret.Name).To(BeEmpty())
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(2)), "floor raised once retired")
+	g.Expect(userDataExists(t, c, "np-1-1")).To(BeTrue(), "commit-first: the floor commit frees nothing")
 	// The next reconcile frees the retired payload from the store (only current remains).
 	reconcileCR(t, r)
 	gens, _ := r.Store.ListByOwner(ctx, owner)
 	g.Expect(gens).To(ConsistOf(cr.Status.Current.RolloutGeneration))
-	g.Expect(gens).ToNot(ContainElement(int64(1)))
+	g.Expect(userDataExists(t, c, "np-1-1")).To(BeFalse())
 }
 
 // userDataExists reports whether the named userData Secret is present.
@@ -96,10 +98,10 @@ func userDataExists(t *testing.T, c client.Client, name string) bool {
 	return true
 }
 
-// scenarioRenderFailureKeepsPrevious: a rollout whose render fails must not touch the generations
-// status still advertises. Nodes booting on previous keep being served and the draining MachineSet's
-// userData Secret survives; the old previous is evicted only once the new generation is committed.
-func scenarioRenderFailureKeepsPrevious(t *testing.T) {
+// scenarioRenderFailureKeepsRetained: a rollout whose render fails must not touch the generations
+// status still advertises. Nodes booting on an older generation keep being served and the draining
+// MachineSet's userData Secret survives; nothing is released until the consumer's watermark says so.
+func scenarioRenderFailureKeepsRetained(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 	r, c, fp := newTestReconciler(t, coreObjs()...)
@@ -107,7 +109,7 @@ func scenarioRenderFailureKeepsPrevious(t *testing.T) {
 
 	reconcileCR(t, r) // gen 1
 	updateCM(t, c, "user-a", mc("00-user-a-v2"))
-	reconcileCR(t, r) // gen 2: previous = gen 1
+	reconcileCR(t, r) // gen 2: gen 1 still retained
 
 	// A rollout-triggering change whose render fails, repeatedly.
 	fp.err = errors.New("render failed")
@@ -119,24 +121,24 @@ func scenarioRenderFailureKeepsPrevious(t *testing.T) {
 
 	cr := getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(2)))
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(1)))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 	gens, err := r.Store.ListByOwner(ctx, owner)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(gens).To(ConsistOf(int64(1), int64(2)), "previous payload retained while the next render fails")
-	g.Expect(userDataExists(t, c, "np-1-1")).To(BeTrue(), "previous userData retained while the next render fails")
+	g.Expect(gens).To(ConsistOf(int64(1), int64(2)), "retained payloads kept while the next render fails")
+	g.Expect(userDataExists(t, c, "np-1-1")).To(BeTrue(), "retained userData kept while the next render fails")
 	g.Expect(userDataExists(t, c, "np-1-2")).To(BeTrue())
 
-	// Render recovers → gen 3 commits, and only then (on the next reconcile's reclaim) is gen 1 evicted.
+	// Render recovers → gen 3 commits; with no watermark every generation stays retained.
 	fp.err = nil
 	reconcileCR(t, r)
 	cr = getCR(t, c)
 	g.Expect(cr.Status.Current.RolloutGeneration).To(Equal(int64(3)))
-	g.Expect(cr.Status.Previous.RolloutGeneration).To(Equal(int64(2)))
+	g.Expect(cr.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 	reconcileCR(t, r)
 	gens, err = r.Store.ListByOwner(ctx, owner)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(gens).To(ConsistOf(int64(2), int64(3)))
-	g.Expect(userDataExists(t, c, "np-1-1")).To(BeFalse(), "evicted userData reclaimed after commit")
+	g.Expect(gens).To(ConsistOf(int64(1), int64(2), int64(3)))
+	g.Expect(userDataExists(t, c, "np-1-1")).To(BeTrue())
 	g.Expect(userDataExists(t, c, "np-1-2")).To(BeTrue())
 	g.Expect(userDataExists(t, c, "np-1-3")).To(BeTrue())
 }

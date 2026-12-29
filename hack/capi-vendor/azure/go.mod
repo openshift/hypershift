@@ -1,6 +1,6 @@
 module github.com/openshift/hypershift/hack/capi-vendor/azure
 
-go 1.26.0
+go 1.27.0
 
 require sigs.k8s.io/cluster-api-provider-azure v1.27.0
 

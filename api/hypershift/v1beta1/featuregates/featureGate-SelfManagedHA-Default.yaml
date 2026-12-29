@@ -47,6 +47,18 @@
                     },
                     {
                         "name": "IgnitionPayloadSystem"
+                    },
+                    {
+                        "name": "ConfigurablePKI"
+                    },
+                    {
+                        "name": "HostedClusterAutoscalerConfiguration"
+                    },
+                    {
+                        "name": "ClusterWideCertRotation"
+                    },
+                    {
+                        "name": "AWSEFA"
                     }
                 ],
                 "enabled": [

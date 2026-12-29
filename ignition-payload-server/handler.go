@@ -150,6 +150,15 @@ func (s *Server) HandleIgnition(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// HandleHealthz is the liveness/readiness probe endpoint. It returns 200 once the server process is
+// up and serving; the deployment's probes target it on the serving port.
+func (s *Server) HandleHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write([]byte("ok")); err != nil {
+		log.Printf("failed to write healthz response: %s", err)
+	}
+}
+
 // lookup resolves (owner, rolloutGeneration) with an authoritative API read, so a payload is servable
 // the instant the generator's Put returns, an in-place refresh is served immediately, and a deleted
 // generation is never served.
@@ -161,8 +170,10 @@ func (s *Server) lookup(ctx context.Context, owner payloadstore.OwnerRef, rollou
 // retainedGenerationBounds returns the owner's lowest retained ("floor") and current rollout
 // generations from the IgnitionPayload status, read authoritatively (uncached) so cache lag cannot
 // misclassify a live generation as retired. The status — not the store backend — is the source of truth
-// for which generations are live: the generator retains current + previous, so previous (when present)
-// is the floor, else current. ok is false when the CR is unreadable or nothing has been generated yet,
+// for which generations are live: the generator retains every generation from
+// status.oldestRetainedRolloutGeneration through current, so that is the floor. A zero floor (a CR
+// whose status predates the field) proves nothing is retired, so it is returned as 0 and no miss is
+// classified as permanent. ok is false when the CR is unreadable or nothing has been generated yet,
 // in which case the caller treats a miss as non-permanent (511) rather than failing a boot.
 func (s *Server) retainedGenerationBounds(ctx context.Context, owner payloadstore.OwnerRef) (floor, current int64, ok bool) {
 	cr := &hyperv1.IgnitionPayload{}
@@ -176,11 +187,7 @@ func (s *Server) retainedGenerationBounds(ctx context.Context, owner payloadstor
 	if current == 0 {
 		return 0, 0, false
 	}
-	floor = current
-	if cr.Status.Previous.RolloutGeneration > 0 {
-		floor = cr.Status.Previous.RolloutGeneration
-	}
-	return floor, current, true
+	return cr.Status.OldestRetainedRolloutGeneration, current, true
 }
 
 // bearerToken returns the signed JWT from the Authorization header. The token is used as presented

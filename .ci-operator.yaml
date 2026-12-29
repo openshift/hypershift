@@ -1,4 +1,4 @@
 build_root_image:
   name: release
   namespace: openshift
-  tag: rhel-9-release-golang-1.26-openshift-5.1
+  tag: rhel-9-release-golang-1.27-openshift-5.2

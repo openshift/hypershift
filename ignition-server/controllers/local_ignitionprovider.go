@@ -177,8 +177,13 @@ func (p *LocalIgnitionProvider) getOrGenerateMCSCert() (certPEM []byte, keyPEM [
 		return nil, nil, fmt.Errorf("failed to generate cert: %w", err)
 	}
 
+	keyPEM, err = certs.PrivateKeyToPem(key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to encode private key: %w", err)
+	}
+
 	p.mcsCertPEM = certs.CertToPem(crt)
-	p.mcsKeyPEM = certs.PrivateKeyToPem(key)
+	p.mcsKeyPEM = keyPEM
 	p.mcsCertExpiry = crt.NotAfter
 
 	ctrl.Log.WithName("get-payload").Info("regenerated MCS TLS certificate", "expiry", crt.NotAfter)

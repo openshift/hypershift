@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-api-kube-rbac-proxy
+data:
+  # The client CA also signs kubelet certificates. This rule authorizes only the metrics client.
+  config.yaml: |
+    authorization:
+      static:
+      - user:
+          name: "{{ .MetricsClientCommonName }}"
+        verb: get
+        path: /metrics
+        resourceRequest: false

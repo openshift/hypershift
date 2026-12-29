@@ -505,7 +505,7 @@ func NewCommand(clientProviders ...*util.ClientProvider) *cobra.Command {
 	cmd.PersistentFlags().StringVar(&opts.ExternalDNSTxtOwnerId, "external-dns-txt-owner-id", "", "external-dns TXT registry owner ID.")
 	cmd.PersistentFlags().StringVar(&opts.ExternalDNSImage, "external-dns-image", opts.ExternalDNSImage, "Image to use for external-dns")
 	cmd.PersistentFlags().StringVar(&opts.ExternalDNSGoogleProject, "external-dns-google-project", "", "Google Cloud project ID for DNS zone (optional for GCP provider; falls back to EXTERNAL_DNS_GOOGLE_PROJECT env var or GCP metadata server)")
-	cmd.PersistentFlags().StringVar(&opts.ExternalDNSInterval, "external-dns-interval", "", fmt.Sprintf("Polling interval for external-dns DNS record reconciliation (default: %s)", assets.DefaultExternalDNSInterval))
+	cmd.PersistentFlags().StringVar(&opts.ExternalDNSInterval, "external-dns-interval", "", fmt.Sprintf("Periodic resync interval for external-dns. Record changes also sync on Kubernetes events (default: %s)", assets.DefaultExternalDNSInterval))
 	cmd.PersistentFlags().StringVar(&opts.ExternalDNSAWSZonesCacheDuration, "external-dns-aws-zones-cache-duration", "", fmt.Sprintf("Cache duration for AWS Route53 hosted zones list; only effective with AWS provider (default: %s)", assets.DefaultExternalDNSAWSZonesCacheDuration))
 	cmd.PersistentFlags().BoolVar(&opts.EnableAdminRBACGeneration, "enable-admin-rbac-generation", opts.EnableAdminRBACGeneration, "Generate RBAC manifests for hosted cluster admins")
 	cmd.PersistentFlags().StringVar(&opts.ImageRefsFile, "image-refs", opts.ImageRefsFile, "Image references to user in Hypershift installation")

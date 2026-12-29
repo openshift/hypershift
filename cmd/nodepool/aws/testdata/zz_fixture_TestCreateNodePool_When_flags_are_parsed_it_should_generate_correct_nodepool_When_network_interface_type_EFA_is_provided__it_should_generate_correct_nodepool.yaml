@@ -1,0 +1,8 @@
+instanceProfile: test-infra-worker
+instanceType: c5n.9xlarge
+networkInterfaceType: EFA
+rootVolume:
+  size: 120
+  type: gp3
+subnet:
+  id: subnet-test123

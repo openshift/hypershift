@@ -99,7 +99,7 @@ var _ = Describe("IgnitionPayload IgnitionReached recording", Label("ignition-pa
 	})
 
 	// newCR creates an IgnitionPayload whose generator-owned status is mid-rollout: current gen 2,
-	// draining previous gen 1, IgnitionReached False, PayloadGenerated True.
+	// gen 1 still retained (draining), IgnitionReached False, PayloadGenerated True.
 	newCR := func() *hyperv1.IgnitionPayload {
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "ignition-reached-"}}
 		Expect(c.Create(ctx, ns)).To(Succeed())
@@ -120,7 +120,7 @@ var _ = Describe("IgnitionPayload IgnitionReached recording", Label("ignition-pa
 
 		Expect(statuspatching.PatchStatus(ctx, c, cr, func() error {
 			cr.Status.Current = payloadRef(2, "a2", "b2", "np-1-2")
-			cr.Status.Previous = payloadRef(1, "a1", "b1", "np-1-1")
+			cr.Status.OldestRetainedRolloutGeneration = 1
 			cr.Status.RolloutHashVersion = 1
 			apimeta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
 				Type: hyperv1.IgnitionPayloadIgnitionReachedCondition, Status: metav1.ConditionFalse,
@@ -139,12 +139,11 @@ var _ = Describe("IgnitionPayload IgnitionReached recording", Label("ignition-pa
 		cr := newCR()
 		owner := payloadstore.OwnerRef{Namespace: cr.Namespace, Name: cr.Name}
 
-		// The generator rolls out gen 3 in the window: gen 2 moves to previous, IgnitionReached resets.
+		// The generator rolls out gen 3 in the window (gens 1 and 2 stay retained), IgnitionReached resets.
 		reader := &racingReader{Reader: c, race: func() {
 			defer GinkgoRecover()
 			rollout := &hyperv1.IgnitionPayload{ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: cr.Name}}
 			Expect(statuspatching.PatchStatus(ctx, c, rollout, func() error {
-				rollout.Status.Previous = rollout.Status.Current
 				rollout.Status.Current = payloadRef(3, "a3", "b3", "np-1-3")
 				apimeta.SetStatusCondition(&rollout.Status.Conditions, metav1.Condition{
 					Type: hyperv1.IgnitionPayloadIgnitionReachedCondition, Status: metav1.ConditionFalse,
@@ -166,7 +165,7 @@ var _ = Describe("IgnitionPayload IgnitionReached recording", Label("ignition-pa
 		got := &hyperv1.IgnitionPayload{}
 		Expect(c.Get(ctx, crclient.ObjectKeyFromObject(cr), got)).To(Succeed())
 		Expect(got.Status.Current).To(Equal(payloadRef(3, "a3", "b3", "np-1-3")))
-		Expect(got.Status.Previous).To(Equal(payloadRef(2, "a2", "b2", "np-1-2")))
+		Expect(got.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 		reached := apimeta.FindStatusCondition(got.Status.Conditions, hyperv1.IgnitionPayloadIgnitionReachedCondition)
 		Expect(reached).NotTo(BeNil())
 		Expect(reached.Status).To(Equal(metav1.ConditionFalse), "a gen-2 serve must not mark gen 3 reached")
@@ -200,13 +199,13 @@ var _ = Describe("IgnitionPayload IgnitionReached recording", Label("ignition-pa
 		Expect(c.Get(ctx, crclient.ObjectKeyFromObject(cr), got)).To(Succeed())
 		Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, hyperv1.IgnitionPayloadIgnitionReachedCondition)).To(BeTrue())
 		Expect(got.Status.Current).To(Equal(payloadRef(2, "c2", "b2", "np-1-2")), "the concurrent refresh must survive")
-		Expect(got.Status.Previous).To(Equal(payloadRef(1, "a1", "b1", "np-1-1")))
+		Expect(got.Status.OldestRetainedRolloutGeneration).To(Equal(int64(1)))
 		Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)).To(BeTrue())
 
 		// Field ownership: the serving tier owns only the IgnitionReached condition.
 		owned := ignitionReachedFields(got)
 		Expect(owned).To(ContainSubstring(`k:{\"type\":\"IgnitionReached\"}`))
 		Expect(owned).NotTo(ContainSubstring(`PayloadGenerated`))
-		Expect(strings.Contains(owned, `"f:current"`) || strings.Contains(owned, `"f:previous"`)).To(BeFalse())
+		Expect(strings.Contains(owned, `"f:current"`) || strings.Contains(owned, `"f:oldestRetainedRolloutGeneration"`)).To(BeFalse())
 	})
 })

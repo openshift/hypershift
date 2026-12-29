@@ -89,6 +89,9 @@ func (a *AWSPlatformConfig) DefaultBaseDomain() string {
 //   - upgrade:           starts on n1Image, upgraded to releaseImage.
 //   - karpenter:         AutoNode/Karpenter node provisioning.
 //   - karpenter-upgrade: karpenter, starting on n1Image.
+//   - registry-overrides: public-only with one worker, trusting the CA of the
+//     mirror the CI job set up for the HyperShift operator
+//     --registry-overrides; requires E2E_REGISTRY_OVERRIDES.
 //
 // Environment inputs:
 //   - EXTRA_ARGS:                       whitespace-split, appended to every variant.
@@ -268,6 +271,23 @@ func (a *AWSPlatformConfig) ClusterSpecs(ctx context.Context, releaseImage, n1Im
 				"--image-content-sources="+filepath.Join(a.sharedDir, "mirror-registry-ics.yaml"),
 			),
 		},
+		{
+			// Created after the CI job deployed the registry overrides mirror
+			// and installed the HyperShift operator with --registry-overrides.
+			// The workers pull the HCCO image from that mirror, so the guest
+			// trusts the CA the job wrote to SHARED_DIR. The tests read the
+			// configured overrides from E2E_REGISTRY_OVERRIDES.
+			// One worker covers the ignition payload and the global pull
+			// secret syncer.
+			Variant:                 "registry-overrides",
+			RequiredEnv:             []string{"E2E_REGISTRY_OVERRIDES"},
+			DestroyArgs:             destroyArgs,
+			InitialNodePoolReplicas: &oneInitialReplica,
+			CreateArgs: clusterArgs(
+				"--public-only",
+				"--additional-trust-bundle="+filepath.Join(a.sharedDir, "mirror-registry-ho-ca.crt"),
+			),
+		},
 		// Etcd sharding can only be configured at creation time, so it needs a
 		// dedicated cluster rather than being layered onto an existing variant.
 		// The EtcdSharding feature gate is TechPreviewNoUpgrade and gates the
@@ -427,6 +447,13 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 							"hosted-cluster-health || hosted-cluster-metrics || hosted-cluster-image-registry || storage-kms || " +
 							"hosted-cluster-event-ttl || installation-diagnostics",
 					},
+					// Separate sequential step so the short-lived EFA NodePool does not
+					// race with the other public variant tests.
+					{
+						Name:        "public-nodepool-aws-efa",
+						Variant:     "public",
+						LabelFilter: "nodepool-aws-efa",
+					},
 				},
 			},
 			{
@@ -483,6 +510,22 @@ func (a *AWSPlatformConfig) TestMatrix() TestMatrix {
 						Name:        "upgrade",
 						Variant:     "upgrade",
 						LabelFilter: "control-plane-upgrade",
+					},
+					// Runs straight after the upgrade, before the steps below
+					// perturb the control plane, because the upgrade
+					// compatibility specs assert that nothing rolls the
+					// kube-apiserver once the upgrade has settled. This
+					// variant is HighlyAvailable, so its rollout spec covers
+					// the HighlyAvailable half of the rollout criterion while
+					// the public variant covers SingleReplica. Only the
+					// upgrade label is selected: hosted-cluster-event-ttl
+					// already runs on public, and Ginkgo randomizes top-level
+					// containers, so selecting both here would let its
+					// kube-apiserver rollouts land before these assertions.
+					{
+						Name:        "post-upgrade-event-ttl",
+						Variant:     "upgrade",
+						LabelFilter: "hosted-cluster-event-ttl-upgrade",
 					},
 					{
 						Name:        "post-upgrade-health",

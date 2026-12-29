@@ -1,0 +1,29 @@
+--- a/api/openshift/config/v1alpha1/pki_types.go
++++ b/api/openshift/config/v1alpha1/pki_types.go
+@@ -9,7 +9,7 @@
+ // PKISpec holds the specification for PKI configuration.
+ // Exactly one of certificates or certificateManagement must be set.
+ //
+-// +kubebuilder:validation:ExactlyOneOf=certificates;certificateManagement
++// +kubebuilder:validation:XValidation:rule="[has(self.certificates),has(self.certificateManagement)].filter(x,x==true).size() == 1",message="exactly one of the fields in [certificates certificateManagement] must be set"
+ type PKISpec struct {
+ 	// certificates specifies the cluster's certificate policy for internally-generated
+ 	// certificates, resolved most-specific-wins: a named certificate override, then a
+@@ -113,7 +113,7 @@
+ 	// +required
+ 	// +kubebuilder:validation:MinLength=1
+ 	// +kubebuilder:validation:MaxLength=317
+-	// +kubebuilder:validation:XValidation:rule="self.contains('/') && !format.qualifiedName().validate(self).hasValue()",message="name must be a prefixed qualified name, for example openshift.io/etcd.signer"
++	// +kubebuilder:validation:XValidation:rule=`self.matches('^[^/]{1,253}/[^/]{1,63}$') && self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]$')`,message="name must be a prefixed qualified name, for example openshift.io/etcd.signer"
+ 	Name string `json:"name,omitempty"`
+ 
+ 	// PKICertificateConfig holds the overridden parameters for this certificate.
+@@ -151,7 +151,7 @@
+ 	// +required
+ 	// +kubebuilder:validation:MinLength=1
+ 	// +kubebuilder:validation:MaxLength=317
+-	// +kubebuilder:validation:XValidation:rule="self.contains('/') && !format.qualifiedName().validate(self).hasValue()",message="name must be a prefixed qualified name, for example openshift.io/etcd.signer"
++	// +kubebuilder:validation:XValidation:rule=`self.matches('^[^/]{1,253}/[^/]{1,63}$') && self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]$')`,message="name must be a prefixed qualified name, for example openshift.io/etcd.signer"
+ 	Name string `json:"name,omitempty"`
+ 
+ 	// key specifies the cryptographic parameters for this key. It is required

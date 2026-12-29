@@ -184,8 +184,10 @@ func certificateInfraConfig(t *testing.T) *clientcmdapi.Config {
 	g.Expect(err).NotTo(HaveOccurred())
 	key, cert, err := certs.GenerateSignedCertificate(caKey, caCert, &certs.CertCfg{Subject: pkix.Name{CommonName: "infra-client", OrganizationalUnit: []string{"infra"}}, ExtKeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, Validity: certs.ValidityOneDay})
 	g.Expect(err).NotTo(HaveOccurred())
+	keyPEM, err := certs.PrivateKeyToPem(key)
+	g.Expect(err).NotTo(HaveOccurred())
 	config := validInfraConfig()
-	config.AuthInfos["infra"] = &clientcmdapi.AuthInfo{ClientCertificateData: certs.CertToPem(cert), ClientKeyData: certs.PrivateKeyToPem(key)}
+	config.AuthInfos["infra"] = &clientcmdapi.AuthInfo{ClientCertificateData: certs.CertToPem(cert), ClientKeyData: keyPEM}
 	config.Clusters["infra"].CertificateAuthorityData = certs.CertToPem(caCert)
 	return config
 }

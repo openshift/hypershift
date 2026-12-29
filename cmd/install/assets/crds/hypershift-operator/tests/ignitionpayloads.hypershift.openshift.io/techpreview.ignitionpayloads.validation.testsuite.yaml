@@ -241,6 +241,73 @@ tests:
           - name: "shared-cfg"
     expectedError: "a ConfigMap cannot be listed in both rolloutConfigMaps and managementConfigMaps"
 
+  - name: When retiredRolloutGeneration is at the maximum (2^53 - 1) it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-watermark-max
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        retiredRolloutGeneration: 9007199254740991
+
+  - name: When retiredRolloutGeneration exceeds the maximum (2^53 - 1) it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-watermark-over-max
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        retiredRolloutGeneration: 9007199254740992
+    expectedError: "should be less than or equal to 9007199254740991"
+
+  - name: When reconciliation is RolloutsPaused it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-reconciliation-paused
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: RolloutsPaused
+
+  - name: When reconciliation is Active it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-reconciliation-active
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: Active
+
+  - name: When reconciliation is not Active or RolloutsPaused it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-reconciliation-invalid
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: Stopped
+    expectedError: 'Unsupported value: "Stopped"'
+
   onUpdate:
   # --- Status minimum validation ---
   - name: When status.current.rolloutGeneration is 0 it should fail
@@ -273,7 +340,7 @@ tests:
           rolloutGeneration: 0
     expectedStatusError: "current.rolloutGeneration"
 
-  - name: When status.previous.rolloutGeneration is 0 it should fail
+  - name: When status.oldestRetainedRolloutGeneration is 0 it should fail
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
@@ -301,13 +368,8 @@ tests:
           userDataSecret:
             name: "np-status-test-2-1"
           rolloutGeneration: 1
-        previous:
-          configHash: "a0"
-          rolloutHash: "b0"
-          userDataSecret:
-            name: "np-status-test-2-0"
-          rolloutGeneration: 0
-    expectedStatusError: "previous.rolloutGeneration"
+        oldestRetainedRolloutGeneration: 0
+    expectedStatusError: "oldestRetainedRolloutGeneration"
 
   # --- PayloadReference required-field validation ---
   - name: When status.current.userDataSecret.name is empty it should fail
@@ -341,7 +403,7 @@ tests:
     expectedStatusError: "current.userDataSecret.name"
 
   # --- Status cross-field invariants ---
-  - name: When status has previous without current it should fail
+  - name: When status has oldestRetainedRolloutGeneration without current it should fail
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
@@ -363,15 +425,10 @@ tests:
         pullSecret:
           name: "pull-secret"
       status:
-        previous:
-          configHash: "a0"
-          rolloutHash: "b0"
-          userDataSecret:
-            name: "np-status-prev-no-current-1"
-          rolloutGeneration: 1
-    expectedStatusError: "previous requires current"
+        oldestRetainedRolloutGeneration: 1
+    expectedStatusError: "oldestRetainedRolloutGeneration requires current"
 
-  - name: When status.previous.rolloutGeneration is not lower than current it should fail
+  - name: When status.oldestRetainedRolloutGeneration exceeds current.rolloutGeneration it should fail
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
@@ -399,13 +456,8 @@ tests:
           userDataSecret:
             name: "np-status-prev-not-lower-1"
           rolloutGeneration: 1
-        previous:
-          configHash: "a0"
-          rolloutHash: "b0"
-          userDataSecret:
-            name: "np-status-prev-not-lower-1b"
-          rolloutGeneration: 1
-    expectedStatusError: "previous.rolloutGeneration must be lower than current.rolloutGeneration"
+        oldestRetainedRolloutGeneration: 2
+    expectedStatusError: "oldestRetainedRolloutGeneration must not exceed current.rolloutGeneration"
 
   # --- Status transition invariants (require an initial status) ---
   - name: When status.current.rolloutGeneration decreases it should fail
@@ -555,12 +607,7 @@ tests:
           userDataSecret:
             name: "np-status-test-3-2"
           rolloutGeneration: 2
-        previous:
-          configHash: "a0"
-          rolloutHash: "b0"
-          userDataSecret:
-            name: "np-status-test-3-1"
-          rolloutGeneration: 1
+        oldestRetainedRolloutGeneration: 1
         rolloutHashVersion: 1
     expected: |
       apiVersion: hypershift.openshift.io/v1beta1
@@ -579,16 +626,11 @@ tests:
           userDataSecret:
             name: "np-status-test-3-2"
           rolloutGeneration: 2
-        previous:
-          configHash: "a0"
-          rolloutHash: "b0"
-          userDataSecret:
-            name: "np-status-test-3-1"
-          rolloutGeneration: 1
+        oldestRetainedRolloutGeneration: 1
         rolloutHashVersion: 1
 
   # --- Valid status transitions from an existing status (exercise the oldSelf accept paths) ---
-  - name: When a rollout advances current and moves the old current to previous it should pass
+  - name: When a rollout advances current and keeps the oldest retained generation it should pass
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
@@ -624,12 +666,7 @@ tests:
           userDataSecret:
             name: "np-rollout-advance-2"
           rolloutGeneration: 2
-        previous:
-          configHash: "a1"
-          rolloutHash: "b1"
-          userDataSecret:
-            name: "np-rollout-advance-1"
-          rolloutGeneration: 1
+        oldestRetainedRolloutGeneration: 1
         rolloutHashVersion: 1
     expected: |
       apiVersion: hypershift.openshift.io/v1beta1
@@ -648,15 +685,10 @@ tests:
           userDataSecret:
             name: "np-rollout-advance-2"
           rolloutGeneration: 2
-        previous:
-          configHash: "a1"
-          rolloutHash: "b1"
-          userDataSecret:
-            name: "np-rollout-advance-1"
-          rolloutGeneration: 1
+        oldestRetainedRolloutGeneration: 1
         rolloutHashVersion: 1
 
-  - name: When a second rollout evicts the old previous it should pass
+  - name: When a rollout advances current and the oldest retained generation it should pass
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
@@ -674,12 +706,7 @@ tests:
           userDataSecret:
             name: "np-rollout-evict-2"
           rolloutGeneration: 2
-        previous:
-          configHash: "a1"
-          rolloutHash: "b1"
-          userDataSecret:
-            name: "np-rollout-evict-1"
-          rolloutGeneration: 1
+        oldestRetainedRolloutGeneration: 1
         rolloutHashVersion: 1
     updated: |
       apiVersion: hypershift.openshift.io/v1beta1
@@ -698,12 +725,7 @@ tests:
           userDataSecret:
             name: "np-rollout-evict-3"
           rolloutGeneration: 3
-        previous:
-          configHash: "a2"
-          rolloutHash: "b2"
-          userDataSecret:
-            name: "np-rollout-evict-2"
-          rolloutGeneration: 2
+        oldestRetainedRolloutGeneration: 2
         rolloutHashVersion: 1
     expected: |
       apiVersion: hypershift.openshift.io/v1beta1
@@ -722,12 +744,7 @@ tests:
           userDataSecret:
             name: "np-rollout-evict-3"
           rolloutGeneration: 3
-        previous:
-          configHash: "a2"
-          rolloutHash: "b2"
-          userDataSecret:
-            name: "np-rollout-evict-2"
-          rolloutGeneration: 2
+        oldestRetainedRolloutGeneration: 2
         rolloutHashVersion: 1
 
   - name: When a management-only refresh changes configHash at the same rolloutGeneration it should pass
@@ -786,12 +803,12 @@ tests:
           rolloutGeneration: 2
         rolloutHashVersion: 1
 
-  - name: When previous is dropped it should pass
+  - name: When the oldest retained generation advances to current it should pass
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
       metadata:
-        name: np-drop-previous
+        name: np-floor-advance
         namespace: hcp-ns
       spec:
         releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
@@ -802,20 +819,15 @@ tests:
           configHash: "a2"
           rolloutHash: "b2"
           userDataSecret:
-            name: "np-drop-previous-2"
+            name: "np-floor-advance-2"
           rolloutGeneration: 2
-        previous:
-          configHash: "a1"
-          rolloutHash: "b1"
-          userDataSecret:
-            name: "np-drop-previous-1"
-          rolloutGeneration: 1
+        oldestRetainedRolloutGeneration: 1
         rolloutHashVersion: 1
     updated: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
       metadata:
-        name: np-drop-previous
+        name: np-floor-advance
         namespace: hcp-ns
       spec:
         releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
@@ -826,14 +838,15 @@ tests:
           configHash: "a2"
           rolloutHash: "b2"
           userDataSecret:
-            name: "np-drop-previous-2"
+            name: "np-floor-advance-2"
           rolloutGeneration: 2
         rolloutHashVersion: 1
+        oldestRetainedRolloutGeneration: 2
     expected: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
       metadata:
-        name: np-drop-previous
+        name: np-floor-advance
         namespace: hcp-ns
       spec:
         releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
@@ -844,9 +857,10 @@ tests:
           configHash: "a2"
           rolloutHash: "b2"
           userDataSecret:
-            name: "np-drop-previous-2"
+            name: "np-floor-advance-2"
           rolloutGeneration: 2
         rolloutHashVersion: 1
+        oldestRetainedRolloutGeneration: 2
 
   - name: When spec.retiredRolloutGeneration increases it should pass
     initial: |
@@ -939,7 +953,7 @@ tests:
           rolloutGeneration: 1
     expectedStatusError: "configHash must consist of lowercase hexadecimal characters"
 
-  - name: When status.previous.rolloutHash is not lowercase hexadecimal it should fail
+  - name: When status.current.rolloutHash is not lowercase hexadecimal it should fail
     initial: |
       apiVersion: hypershift.openshift.io/v1beta1
       kind: IgnitionPayload
@@ -963,14 +977,120 @@ tests:
       status:
         current:
           configHash: "a2"
-          rolloutHash: "b2"
+          rolloutHash: "r 2"
           userDataSecret:
             name: "np-nonhex-rollouthash-2"
           rolloutGeneration: 2
-        previous:
-          configHash: "a1"
-          rolloutHash: "r 1"
-          userDataSecret:
-            name: "np-nonhex-rollouthash-1"
-          rolloutGeneration: 1
     expectedStatusError: "rolloutHash must consist of lowercase hexadecimal characters"
+
+  - name: When status.oldestRetainedRolloutGeneration decreases it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-floor-decrease
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+      status:
+        current:
+          configHash: "a3"
+          rolloutHash: "b3"
+          userDataSecret:
+            name: "np-floor-decrease-3"
+          rolloutGeneration: 3
+        oldestRetainedRolloutGeneration: 2
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-floor-decrease
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+      status:
+        current:
+          configHash: "a3"
+          rolloutHash: "b3"
+          userDataSecret:
+            name: "np-floor-decrease-3"
+          rolloutGeneration: 3
+        oldestRetainedRolloutGeneration: 1
+    expectedStatusError: "oldestRetainedRolloutGeneration cannot decrease or be removed"
+
+  - name: When status.oldestRetainedRolloutGeneration is removed it should fail
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-floor-removed
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+      status:
+        current:
+          configHash: "a3"
+          rolloutHash: "b3"
+          userDataSecret:
+            name: "np-floor-removed-3"
+          rolloutGeneration: 3
+        oldestRetainedRolloutGeneration: 2
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-floor-removed
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+      status:
+        current:
+          configHash: "a3"
+          rolloutHash: "b3"
+          userDataSecret:
+            name: "np-floor-removed-3"
+          rolloutGeneration: 3
+    expectedStatusError: "oldestRetainedRolloutGeneration cannot decrease or be removed"
+
+  - name: When reconciliation changes from RolloutsPaused to Active it should pass
+    initial: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: RolloutsPaused
+    updated: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: Active
+    expected: |
+      apiVersion: hypershift.openshift.io/v1beta1
+      kind: IgnitionPayload
+      metadata:
+        name: np-unpause
+        namespace: hcp-ns
+      spec:
+        releaseImage: "quay.io/openshift-release-dev/ocp-release@sha256:abc123"
+        pullSecret:
+          name: "pull-secret"
+        reconciliation: Active
