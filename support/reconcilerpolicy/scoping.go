@@ -46,6 +46,11 @@ func PredicatesForHostedClusterAnnotationScoping(r client.Reader) predicate.Pred
 	return predicate.NewPredicateFuncs(filter)
 }
 
+// IsAnnotationScopingEnabled reports whether annotation-based HostedCluster scoping is active.
+func IsAnnotationScopingEnabled() bool {
+	return os.Getenv(EnableHostedClustersAnnotationScopingEnv) == "true"
+}
+
 // HostedClusterIsInScope reports whether the given HostedCluster passes the
 // annotation scoping configured through the ENABLE_HOSTEDCLUSTERS_ANNOTATION_SCOPING
 // and HOSTEDCLUSTERS_SCOPE_ANNOTATION env vars. It is intended for watch mapping
