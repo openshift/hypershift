@@ -761,6 +761,17 @@ func TestReconcileHostedControlPlaneAnnotations(t *testing.T) {
 				"unrelated": "test",
 			},
 		},
+		{
+			name: "When the HostedCluster has a Swift attachment, it should copy it to the HostedControlPlane",
+			hcAnnotations: map[string]string{
+				hyperv1.SwiftPodNetworkInstanceAnnotation: "pni-example",
+			},
+			expectedAnnotations: map[string]string{
+				hyperutil.HostedClusterAnnotation:          hcKey,
+				hyperv1.DisableClusterAutoscalerAnnotation: "true",
+				hyperv1.SwiftPodNetworkInstanceAnnotation:  "pni-example",
+			},
+		},
 	}
 
 	for _, tc := range tests {
