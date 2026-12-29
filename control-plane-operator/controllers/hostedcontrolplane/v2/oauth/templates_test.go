@@ -40,17 +40,17 @@ func TestAdaptTemplateSecretsBranding(t *testing.T) {
 		expectedProduct string
 	}{
 		{
-			name:            "When the control plane release is OKD, it should serve OKD branded templates",
+			name:            "When the hosted cluster release is OKD, it should serve OKD branded templates",
 			releaseVersion:  "4.22.0-okd-scos.8",
 			expectedProduct: okdProductName,
 		},
 		{
-			name:            "When the control plane release is an OKD nightly, it should serve OKD branded templates",
+			name:            "When the hosted cluster release is an OKD nightly, it should serve OKD branded templates",
 			releaseVersion:  "4.12.0-0.okd-scos-2022-10-22-232744",
 			expectedProduct: okdProductName,
 		},
 		{
-			name:            "When the control plane release is OpenShift, it should serve OpenShift branded templates",
+			name:            "When the hosted cluster release is OpenShift, it should serve OpenShift branded templates",
 			releaseVersion:  "4.18.0",
 			expectedProduct: openshiftProductName,
 		},
@@ -85,8 +85,83 @@ func TestAdaptTemplateSecretsBranding(t *testing.T) {
 				HCP: &hyperv1.HostedControlPlane{},
 			}
 			if tt.releaseVersion != "" {
-				cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion(tt.releaseVersion))
+				cpContext.UserReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion(tt.releaseVersion))
 			}
+
+			for _, adapter := range adapters {
+				secret := &corev1.Secret{Data: map[string][]byte{}}
+				g.Expect(adapter.adapt(cpContext, secret)).To(Succeed())
+
+				content := string(secret.Data[adapter.dataKey])
+				g.Expect(content).To(ContainSubstring("· " + tt.expectedProduct))
+			}
+		})
+	}
+}
+
+func TestAdaptTemplateSecretsBrandingWithControlPlaneReleaseOverride(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                string
+		userReleaseVersion  string
+		controlPlaneVersion string
+		expectedProduct     string
+	}{
+		{
+			name:                "When hosted release is OKD and control-plane release is OpenShift, it should serve OKD branded templates",
+			userReleaseVersion:  "4.22.0-okd-scos.8",
+			controlPlaneVersion: "4.18.0",
+			expectedProduct:     okdProductName,
+		},
+		{
+			name:                "When hosted release is OpenShift and control-plane release is OKD, it should serve OpenShift branded templates",
+			userReleaseVersion:  "4.18.0",
+			controlPlaneVersion: "4.22.0-okd-scos.8",
+			expectedProduct:     openshiftProductName,
+		},
+		{
+			name:                "When both releases are OKD, it should serve OKD branded templates",
+			userReleaseVersion:  "4.22.0-okd-scos.8",
+			controlPlaneVersion: "4.22.0-okd-scos.8",
+			expectedProduct:     okdProductName,
+		},
+		{
+			name:                "When both releases are OpenShift, it should serve OpenShift branded templates",
+			userReleaseVersion:  "4.18.0",
+			controlPlaneVersion: "4.18.0",
+			expectedProduct:     openshiftProductName,
+		},
+		{
+			name:                "When user release metadata is missing, it should fall back to OpenShift branded templates",
+			userReleaseVersion:  "",
+			controlPlaneVersion: "4.22.0-okd-scos.8",
+			expectedProduct:     openshiftProductName,
+		},
+	}
+
+	adapters := []struct {
+		name    string
+		adapt   func(component.WorkloadContext, *corev1.Secret) error
+		dataKey string
+	}{
+		{name: "login template", adapt: adaptLoginTemplateSecret, dataKey: loginTemplateKey},
+		{name: "provider selection template", adapt: adaptProviderSelectionTemplateSecret, dataKey: providerSelectionTemplateKey},
+		{name: "error template", adapt: adaptErrorTemplateSecret, dataKey: errorsTemplateKey},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			cpContext := component.WorkloadContext{
+				HCP: &hyperv1.HostedControlPlane{},
+			}
+			if tt.userReleaseVersion != "" {
+				cpContext.UserReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion(tt.userReleaseVersion))
+			}
+			cpContext.ReleaseImageProvider = testutil.FakeImageProvider(testutil.WithVersion(tt.controlPlaneVersion))
 
 			for _, adapter := range adapters {
 				secret := &corev1.Secret{Data: map[string][]byte{}}
@@ -104,8 +179,8 @@ func TestTemplateBrandingConsistency(t *testing.T) {
 	g := NewWithT(t)
 
 	cpContext := component.WorkloadContext{
-		HCP:                  &hyperv1.HostedControlPlane{},
-		ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.22.0-okd-scos.8")),
+		HCP:                      &hyperv1.HostedControlPlane{},
+		UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.22.0-okd-scos.8")),
 	}
 
 	secrets := map[string]*corev1.Secret{
@@ -206,9 +281,9 @@ func TestCustomOAuthTemplatesPrecedence(t *testing.T) {
 	g.Expect(err).ToNot(HaveOccurred())
 
 	cpContext := component.WorkloadContext{
-		Client:               fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
-		HCP:                  hcp,
-		ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.22.0-okd-scos.8")),
+		Client:                   fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
+		HCP:                      hcp,
+		UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.22.0-okd-scos.8")),
 	}
 
 	g.Expect(adaptDeployment(cpContext, deployment)).To(Succeed())
@@ -241,13 +316,13 @@ func TestBrandingDoesNotChangeAuthenticationConfiguration(t *testing.T) {
 			HCP: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test"},
 			},
-			ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.18.0")),
+			UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.18.0")),
 		},
 		"okd": {
 			HCP: &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-hcp", Namespace: "test"},
 			},
-			ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.22.0-okd-scos.8")),
+			UserReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion("4.22.0-okd-scos.8")),
 		},
 	}
 

@@ -35,21 +35,24 @@ func readTemplate(dir, name string) ([]byte, error) {
 }
 
 // templateDirFor returns the embedded template directory matching the hosted
-// cluster's payload distribution. Custom templates configured through
-// spec.configuration.oauth.templates are applied later by adaptDeployment and
-// always take precedence over these defaults.
+// cluster's payload distribution. The branding follows the user-facing release
+// image (spec.releaseImage) carried by UserReleaseImageProvider, independently
+// of any spec.controlPlaneReleaseImage override. Custom templates configured
+// through spec.configuration.oauth.templates are applied later by
+// adaptDeployment and always take precedence over these defaults.
 func templateDirFor(cpContext component.WorkloadContext) string {
-	if isOKDPayload(cpContext.ReleaseImageProvider) {
+	if isOKDPayload(cpContext.UserReleaseImageProvider) {
 		return okdTemplatesDir
 	}
 	return openshiftTemplatesDir
 }
 
-// isOKDPayload reports whether the hosted cluster's control plane payload is an
-// OKD distribution. It inspects the release version carried by the release
-// image provider (for example "4.22.0-okd-scos.8" or
+// isOKDPayload reports whether the hosted cluster's user-facing release
+// (spec.releaseImage) is an OKD distribution. It inspects the release version
+// carried by the release image provider (for example "4.22.0-okd-scos.8" or
 // "4.12.0-0.okd-scos-2022-10-22-232744"). It deliberately does not use the
-// management cluster's distribution, registry hostnames, or image names.
+// management cluster's distribution, the control-plane release override
+// (spec.controlPlaneReleaseImage), registry hostnames, or image names.
 // Missing or unrecognized metadata returns false so callers fall back to the
 // default OpenShift branding, preserving the previous behavior.
 func isOKDPayload(provider imageprovider.ReleaseImageProvider) bool {
