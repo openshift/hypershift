@@ -321,6 +321,24 @@ const (
 	// **False** means all control plane pods are scheduled or running.
 	// **Unknown** means the pod status could not be determined.
 	ManagementClusterResourcePressure ConditionType = "ManagementClusterResourcePressure"
+
+	// OperatorConfigurationHonored indicates whether every setting configured under
+	// spec.operatorConfiguration is actually in effect on the hosted control plane.
+	// It is intentionally generic so that one condition covers the whole stanza and
+	// every setting added to it; the message names the specific settings at issue.
+	//
+	// A control plane operator older than the HyperShift operator accepts and persists
+	// a setting it predates, then ignores it. This condition is how that is reported.
+	//
+	// **True** (reason AsExpected) means no setting is configured, or every configured
+	// setting is honored by the reconciling control plane operator.
+	// **False** (reason OperatorConfigurationNotHonored) means at least one configured
+	// setting is not in effect, and the message names them.
+	// **Unknown** (reason UnsupportedControlPlaneVersion or StatusUnknown) means whether
+	// the configured settings are honored could not be determined, because the control
+	// plane operator predates this reporting, its version is unknown, or it has not yet
+	// observed the current spec.
+	OperatorConfigurationHonored ConditionType = "OperatorConfigurationHonored"
 )
 
 // Reasons for PublicEndpointExposed condition.
@@ -367,11 +385,22 @@ const (
 	// imply the mechanism is currently driving configuration, since a non-deprecated
 	// field may take precedence over it.
 	DeprecatedConfigurationInUseReason = "DeprecatedConfigurationInUse"
-	NotFoundReason                     = "NotFound"
-	WaitingForAvailableReason          = "WaitingForAvailable"
-	SecretNotFoundReason               = "SecretNotFound"
-	WaitingForGracePeriodReason        = "WaitingForGracePeriod"
-	BlockedReason                      = "Blocked"
+	// OperatorConfigurationNotHonoredReason is a negative-polarity reason: it states that
+	// at least one setting configured under spec.operatorConfiguration is known not to be
+	// in effect, because the reconciling control plane operator is known not to support
+	// it. The settings are named in the message.
+	OperatorConfigurationNotHonoredReason = "OperatorConfigurationNotHonored"
+	// UnsupportedControlPlaneVersionReason is an indeterminate reason: it states that the
+	// reconciling control plane operator is too old to report the information the
+	// condition is derived from, so whether the condition holds cannot be established
+	// either way. It is not a claim that anything is wrong, and unlike
+	// OperatorConfigurationNotHonoredReason it never accompanies a False status.
+	UnsupportedControlPlaneVersionReason = "UnsupportedControlPlaneVersion"
+	NotFoundReason                       = "NotFound"
+	WaitingForAvailableReason            = "WaitingForAvailable"
+	SecretNotFoundReason                 = "SecretNotFound"
+	WaitingForGracePeriodReason          = "WaitingForGracePeriod"
+	BlockedReason                        = "Blocked"
 	// UnsupportedControlPlaneOperatorReason is used with the
 	// DeterministicLBIPSupported condition when the control plane operator image
 	// does not implement a feature the HostedCluster has configured.
