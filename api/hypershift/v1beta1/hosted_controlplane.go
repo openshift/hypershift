@@ -468,12 +468,64 @@ type HostedControlPlaneStatus struct {
 	// +optional
 	Configuration *ConfigurationStatus `json:"configuration,omitempty"`
 
+	// operatorConfiguration reports which settings from spec.operatorConfiguration the
+	// reconciling control plane operator understands. It lets a newer HyperShift operator
+	// detect settings that an older control plane operator silently ignores.
+	// When omitted, the reconciling control plane operator has not reported anything,
+	// either because it predates this reporting or because it has not reconciled the
+	// hosted control plane yet. Omission must not be read as the configured settings
+	// being honored.
+	// +optional
+	OperatorConfiguration HonoredOperatorConfigurationStatus `json:"operatorConfiguration,omitzero"`
+
 	// secretEncryption tracks the state of secret encryption key rotation and re-encryption.
 	// +optional
 	SecretEncryption SecretEncryptionStatus `json:"secretEncryption,omitzero"`
 	// initialization contains fields that track the status of the initialization of the HostedControlPlane.
 	// +optional
 	Initialization HostedControlPlaneInitializationStatus `json:"initialization,omitzero"`
+}
+
+// HonoredOperatorConfigurationStatus reports which settings from
+// spec.operatorConfiguration the reconciling control plane operator honors. Unlike
+// ConfigurationStatus, it does not mirror the configuration itself; it only names the
+// settings that are in effect.
+//
+// A control plane operator only deserializes the spec fields its own build knows about;
+// the API server serves settings added in later releases, but they are dropped on decode
+// and silently ignored. Echoing back the settings that survived that decode lets the
+// HyperShift operator name the settings a lagging control plane operator does not honor,
+// without either side needing per-field knowledge of the other.
+// +kubebuilder:validation:MinProperties=1
+type HonoredOperatorConfigurationStatus struct {
+	// observedGeneration is the HostedControlPlane generation whose
+	// spec.operatorConfiguration produced honoredFields. A value lower than
+	// metadata.generation means the control plane operator has not yet observed the
+	// latest spec, so honoredFields is stale.
+	// When omitted, the control plane operator has not yet reported against any
+	// generation, and honoredFields carries no information.
+	// When set, it is at least 1 and at most 2^53.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=9007199254740992
+	ObservedGeneration int64 `json:"observedGeneration,omitempty,omitzero"`
+
+	// honoredFields lists the dot-separated paths of the settings that are both set in
+	// spec.operatorConfiguration and understood by the reconciling control plane operator,
+	// relative to spec.operatorConfiguration (for example "kubeAPIServer.eventTTLMinutes").
+	// A setting that is set in the spec but absent from this list is not in effect.
+	// When omitted, no configured setting is honored, which for an observedGeneration
+	// that is set means no setting is configured.
+	// When present, it contains between 1 and 200 entries sorted lexically and free of
+	// duplicates, and each entry is between 1 and 253 characters long.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=200
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:XValidation:rule="self.isSorted()",message="honoredFields must be sorted lexically"
+	HonoredFields []string `json:"honoredFields,omitempty"`
 }
 
 // HostedControlPlaneInitializationStatus provides observations of the HostedControlPlane initialization process.
