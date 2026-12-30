@@ -25,6 +25,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 
@@ -82,6 +83,9 @@ func VerifyRequestServingPodDistribution(ctx context.Context, hc *hyperv1.Hosted
 			if !requestServingNodeNames[pod.Spec.NodeName] {
 				errs = append(errs, fmt.Errorf("request serving pod %s is scheduled on non-request-serving node %s", pod.Name, pod.Spec.NodeName))
 			}
+			if err := verifyRequestServingPodNodeAffinity(&pod, expectedClusterIdentifier); err != nil {
+				errs = append(errs, err)
+			}
 			requiredLabels := map[string]string{
 				hyperv1.RequestServingComponentLabel:           "true",
 				"hypershift.openshift.io/hosted-control-plane": cpNamespace,
@@ -124,6 +128,52 @@ func VerifyRequestServingPodDistribution(ctx context.Context, hc *hyperv1.Hosted
 		return err
 	}
 	return nil
+}
+
+// verifyRequestServingPodNodeAffinity checks that a request serving pod is pinned, by required
+// node affinity, to the request serving nodes of its own HostedCluster. Without this the pod
+// could be scheduled onto another cluster's serving nodes or onto a non-serving node.
+// The scheduler may add further requirements (for example the node size selector), so the two
+// requirements below are a required subset rather than the complete list.
+func verifyRequestServingPodNodeAffinity(pod *corev1.Pod, clusterIdentifier string) error {
+	if pod.Spec.Affinity == nil || pod.Spec.Affinity.NodeAffinity == nil ||
+		pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return fmt.Errorf("request serving pod %s has no required node affinity", pod.Name)
+	}
+
+	terms := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) != 1 {
+		return fmt.Errorf("request serving pod %s has %d node selector terms, expected 1", pod.Name, len(terms))
+	}
+
+	expected := []corev1.NodeSelectorRequirement{
+		{
+			Key:      hyperv1.RequestServingComponentLabel,
+			Operator: corev1.NodeSelectorOpIn,
+			Values:   []string{"true"},
+		},
+		{
+			Key:      hyperv1.HostedClusterLabel,
+			Operator: corev1.NodeSelectorOpIn,
+			Values:   []string{clusterIdentifier},
+		},
+	}
+
+	var errs []error
+	for _, want := range expected {
+		found := false
+		for _, got := range terms[0].MatchExpressions {
+			if equality.Semantic.DeepEqual(got, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			errs = append(errs, fmt.Errorf("request serving pod %s is missing node affinity requirement %s %s %v, actual requirements: %v",
+				pod.Name, want.Key, want.Operator, want.Values, terms[0].MatchExpressions))
+		}
+	}
+	return utilerrors.NewAggregate(errs)
 }
 
 func valueOrZero(p *int32) int32 {
