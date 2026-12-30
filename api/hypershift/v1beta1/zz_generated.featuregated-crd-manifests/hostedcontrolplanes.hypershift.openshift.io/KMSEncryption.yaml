@@ -7493,6 +7493,52 @@ spec:
                   This is populated after the infrastructure is ready.
                 maxLength: 255
                 type: string
+              operatorConfiguration:
+                description: |-
+                  operatorConfiguration reports which settings from spec.operatorConfiguration the
+                  reconciling control plane operator understands. It lets a newer HyperShift operator
+                  detect settings that an older control plane operator silently ignores.
+                  When omitted, the reconciling control plane operator has not reported anything,
+                  either because it predates this reporting or because it has not reconciled the
+                  hosted control plane yet. Omission must not be read as the configured settings
+                  being honored.
+                minProperties: 1
+                properties:
+                  honoredFields:
+                    description: |-
+                      honoredFields lists the dot-separated paths of the settings that are both set in
+                      spec.operatorConfiguration and understood by the reconciling control plane operator,
+                      relative to spec.operatorConfiguration (for example "kubeAPIServer.eventTTLMinutes").
+                      A setting that is set in the spec but absent from this list is not in effect.
+                      When omitted, no configured setting is honored, which for an observedGeneration
+                      that is set means no setting is configured.
+                      When present, it contains between 1 and 200 entries sorted lexically and free of
+                      duplicates, and each entry is between 1 and 253 characters long.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 200
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                    x-kubernetes-validations:
+                    - message: honoredFields must be sorted lexically
+                      rule: self.isSorted()
+                  observedGeneration:
+                    description: |-
+                      observedGeneration is the HostedControlPlane generation whose
+                      spec.operatorConfiguration produced honoredFields. A value lower than
+                      metadata.generation means the control plane operator has not yet observed the
+                      latest spec, so honoredFields is stale.
+                      When omitted, the control plane operator has not yet reported against any
+                      generation, and honoredFields carries no information.
+                      When set, it is at least 1 and at most 2^53.
+                    format: int64
+                    maximum: 9007199254740992
+                    minimum: 1
+                    type: integer
+                type: object
               platform:
                 description: platform contains platform-specific status of the HostedCluster
                 properties:
