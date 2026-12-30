@@ -181,7 +181,16 @@ const (
 	// private router relay. These normally return from the informer cache
 	// immediately; the timeout only caps the first-sync case.
 	azureKMSRouterLookupTimeout = 10 * time.Second
+	// azureAPITimeout bounds Azure SDK GETs used outside KMS validation
+	// (VNET/NSG/RG). Without a deadline, a hung Azure endpoint stalls reconcile.
+	azureAPITimeout = 30 * time.Second
 )
+
+// azureCallContext returns a child context with azureAPITimeout. Callers must
+// invoke the returned cancel to release the timer.
+func azureCallContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, azureAPITimeout)
+}
 
 type HostedControlPlaneReconciler struct {
 	client.Client
@@ -4100,17 +4109,23 @@ func (r *HostedControlPlaneReconciler) verifyResourceGroupLocationsMatch(ctx con
 	}
 
 	// Retrieve full vnet information from the VNET ID
-	vnet, err := hyperazureutil.GetVnetInfoFromVnetID(ctx, hcp.Spec.Platform.Azure.VnetID, hcp.Spec.Platform.Azure.SubscriptionID, creds, cloudName)
+	vnetCtx, vnetCancel := azureCallContext(ctx)
+	defer vnetCancel()
+	vnet, err := hyperazureutil.GetVnetInfoFromVnetID(vnetCtx, hcp.Spec.Platform.Azure.VnetID, hcp.Spec.Platform.Azure.SubscriptionID, creds, cloudName)
 	if err != nil {
 		return fmt.Errorf("failed to get vnet info to verify its location: %w", err)
 	}
 	// Retrieve full network security group information from the network security group ID
-	nsg, err := hyperazureutil.GetNetworkSecurityGroupInfo(ctx, hcp.Spec.Platform.Azure.SecurityGroupID, hcp.Spec.Platform.Azure.SubscriptionID, creds, cloudName)
+	nsgCtx, nsgCancel := azureCallContext(ctx)
+	defer nsgCancel()
+	nsg, err := hyperazureutil.GetNetworkSecurityGroupInfo(nsgCtx, hcp.Spec.Platform.Azure.SecurityGroupID, hcp.Spec.Platform.Azure.SubscriptionID, creds, cloudName)
 	if err != nil {
 		return fmt.Errorf("failed to get network security group info to verify its location: %w", err)
 	}
 	// Retrieve full resource group information from the resource group name
-	rg, err := hyperazureutil.GetResourceGroupInfo(ctx, hcp.Spec.Platform.Azure.ResourceGroupName, hcp.Spec.Platform.Azure.SubscriptionID, creds, cloudName)
+	rgCtx, rgCancel := azureCallContext(ctx)
+	defer rgCancel()
+	rg, err := hyperazureutil.GetResourceGroupInfo(rgCtx, hcp.Spec.Platform.Azure.ResourceGroupName, hcp.Spec.Platform.Azure.SubscriptionID, creds, cloudName)
 	if err != nil {
 		return fmt.Errorf("failed to get resource group info to verify its location: %w", err)
 	}
