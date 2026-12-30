@@ -31,7 +31,8 @@ import (
 )
 
 // VerifyRequestServingNodeAllocation verifies that request serving nodes are properly allocated
-// to the HostedCluster with correct labels, taints, and cross-AZ distribution.
+// to the HostedCluster with correct labels, taints, and cross-AZ distribution, and that the
+// scheduler recorded the allocation on the HostedCluster itself.
 func VerifyRequestServingNodeAllocation(ctx context.Context, hc *hyperv1.HostedCluster) error {
 	client, err := e2eutil.GetClient()
 	if err != nil {
@@ -42,6 +43,19 @@ func VerifyRequestServingNodeAllocation(ctx context.Context, hc *hyperv1.HostedC
 	pollCtx, cancel := context.WithTimeout(ctx, ComplexVerificationTimeout)
 	defer cancel()
 	err = wait.PollUntilContextCancel(pollCtx, DefaultPollingInterval, true, func(pctx context.Context) (bool, error) {
+		// The scheduler sets the scheduled annotation once it has claimed a node pair, so read
+		// the live HostedCluster rather than the copy the caller started with.
+		liveHC := &hyperv1.HostedCluster{}
+		if err := client.Get(pctx, crclient.ObjectKeyFromObject(hc), liveHC); err != nil {
+			lastErr = fmt.Errorf("failed to get HostedCluster %s/%s: %w", hc.Namespace, hc.Name, err)
+			return false, nil
+		}
+		if scheduled := liveHC.Annotations[hyperv1.HostedClusterScheduledAnnotation]; scheduled != "true" {
+			lastErr = fmt.Errorf("HostedCluster %s/%s has annotation %s=%q, expected \"true\"",
+				hc.Namespace, hc.Name, hyperv1.HostedClusterScheduledAnnotation, scheduled)
+			return false, nil
+		}
+
 		// Get nodes with request-serving-component label
 		requestServingNodes := &corev1.NodeList{}
 		if err := client.List(pctx, requestServingNodes, crclient.MatchingLabels{

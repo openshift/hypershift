@@ -244,6 +244,21 @@ func TestHostedClusterScheduler(t *testing.T) {
 				node("n2", "zone-b", "id2")),
 			expectError: true,
 		},
+		{
+			// Migrated from OCP-68221: after both Nodes of a serving pair are gone, the
+			// request serving components must move onto the other serving pair, without
+			// stealing Nodes already claimed by another HostedCluster.
+			name: "When a scheduled HostedCluster lost both Nodes of its pair, it should move it onto a free pair",
+			hc:   hostedcluster(scheduledHC),
+			nodes: nodes(
+				node("n1", "zone-a", "id1", withCluster(hostedcluster(hcName("other")))),
+				node("n2", "zone-b", "id1", withCluster(hostedcluster(hcName("other")))),
+				node("n3", "zone-a", "id2"),
+				node("n4", "zone-b", "id2")),
+			checkScheduledNodes:   true,
+			checkScheduledCluster: true,
+			expectedPairLabel:     "id2",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -275,23 +290,26 @@ func TestHostedClusterScheduler(t *testing.T) {
 				nodeList := &corev1.NodeList{}
 				err := c.List(t.Context(), nodeList)
 				g.Expect(err).ToNot(HaveOccurred())
+				hcValue := fmt.Sprintf("%s-%s", hc.Namespace, hc.Name)
 				scheduledNodeIndices := []int{}
 				for i, node := range nodeList.Items {
-					if _, hasLabel := node.Labels[hyperv1.HostedClusterLabel]; hasLabel {
-						scheduledNodeIndices = append(scheduledNodeIndices, i)
-						g.Expect(node.Labels[hyperv1.HostedClusterLabel]).To(Equal(fmt.Sprintf("%s-%s", hc.Namespace, hc.Name)))
-						g.Expect(node.Labels[HostedClusterNameLabel]).To(Equal(hc.Name))
-						g.Expect(node.Labels[HostedClusterNamespaceLabel]).To(Equal(hc.Namespace))
-						g.Expect(node.Spec.Taints).To(ContainElement(corev1.Taint{
-							Key:    HostedClusterTaint,
-							Value:  fmt.Sprintf("%s-%s", hc.Namespace, hc.Name),
-							Effect: corev1.TaintEffectNoSchedule,
-						}))
+					// Nodes claimed by another hosted cluster must be left alone.
+					if node.Labels[hyperv1.HostedClusterLabel] != hcValue {
+						continue
 					}
+					scheduledNodeIndices = append(scheduledNodeIndices, i)
+					g.Expect(node.Labels[HostedClusterNameLabel]).To(Equal(hc.Name))
+					g.Expect(node.Labels[HostedClusterNamespaceLabel]).To(Equal(hc.Namespace))
+					g.Expect(node.Spec.Taints).To(ContainElement(corev1.Taint{
+						Key:    HostedClusterTaint,
+						Value:  hcValue,
+						Effect: corev1.TaintEffectNoSchedule,
+					}))
 				}
 				g.Expect(scheduledNodeIndices).To(HaveLen(2))
 				g.Expect(nodeZone(&nodeList.Items[scheduledNodeIndices[0]])).ToNot(Equal(nodeZone(&nodeList.Items[scheduledNodeIndices[1]])))
-				g.Expect(nodeList.Items[scheduledNodeIndices[0]].Labels[pkgscheduler.OSDFleetManagerPairedNodesLabel]).To(Equal(nodeList.Items[scheduledNodeIndices[1]].Labels[pkgscheduler.OSDFleetManagerPairedNodesLabel]))
+				g.Expect(nodeList.Items[scheduledNodeIndices[0]].Labels[pkgscheduler.OSDFleetManagerPairedNodesLabel]).To(Equal(test.expectedPairLabel))
+				g.Expect(nodeList.Items[scheduledNodeIndices[1]].Labels[pkgscheduler.OSDFleetManagerPairedNodesLabel]).To(Equal(test.expectedPairLabel))
 			}
 		})
 	}

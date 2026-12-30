@@ -521,7 +521,18 @@ func generateResources() (map[string]*corev1.Secret, map[string]*corev1.ConfigMa
 	return secrets, configMaps
 }
 
-func TestSetControlPlaneIsolationNodeFailureTolerations(t *testing.T) {
+// requestServingTestComponent is a ComponentOptions whose pods are request serving,
+// so setControlPlaneIsolation takes the dedicated request serving isolation path.
+type requestServingTestComponent struct{ testComponent }
+
+func (r *requestServingTestComponent) IsRequestServing() bool { return true }
+
+func TestSetControlPlaneIsolation(t *testing.T) {
+	testSetControlPlaneIsolationNodeFailureTolerations(t)
+	testSetControlPlaneIsolationRequestServing(t)
+}
+
+func testSetControlPlaneIsolationNodeFailureTolerations(t *testing.T) {
 	// expectNotReady and expectUnreachable capture the presence of the short default
 	// NoExecute toleration per taint key. They are separate because a user override for
 	// one key suppresses only that key's default, leaving the other key's default intact.
@@ -677,6 +688,135 @@ func TestSetControlPlaneIsolationNodeFailureTolerations(t *testing.T) {
 				g.Expect(podTemplate.Spec.Tolerations).To(ContainElement(expected),
 					"user toleration should be passed through unfiltered")
 			}
+		})
+	}
+}
+
+// testSetControlPlaneIsolationRequestServing covers the dedicated request serving isolation
+// that pins a hosted cluster's request serving pods to that cluster's own pair of request
+// serving Nodes. Migrated from OCP-68221 (openshift-tests-private), which asserted the same
+// node affinity on live request serving pods.
+func testSetControlPlaneIsolationRequestServing(t *testing.T) {
+	const (
+		hcpNamespace = "clusters-example"
+		clusterName  = "example"
+	)
+
+	requestServingRequirement := corev1.NodeSelectorRequirement{
+		Key:      hyperv1.RequestServingComponentLabel,
+		Operator: corev1.NodeSelectorOpIn,
+		Values:   []string{"true"},
+	}
+	hostedClusterRequirement := corev1.NodeSelectorRequirement{
+		Key:      hyperv1.HostedClusterLabel,
+		Operator: corev1.NodeSelectorOpIn,
+		Values:   []string{hcpNamespace},
+	}
+	requestServingToleration := corev1.Toleration{
+		Key:      hyperv1.RequestServingComponentLabel,
+		Operator: corev1.TolerationOpEqual,
+		Value:    "true",
+		Effect:   corev1.TaintEffectNoSchedule,
+	}
+
+	tests := []struct {
+		name             string
+		isRequestServing bool
+		annotations      map[string]string
+		// expectedRequirements is nil when no required node affinity is expected.
+		expectedRequirements []corev1.NodeSelectorRequirement
+	}{
+		{
+			name:             "When the component is request serving and the hosted cluster uses the dedicated topology, it should require the cluster's own request serving Nodes",
+			isRequestServing: true,
+			annotations: map[string]string{
+				hyperv1.TopologyAnnotation: hyperv1.DedicatedRequestServingComponentsTopology,
+			},
+			expectedRequirements: []corev1.NodeSelectorRequirement{
+				requestServingRequirement,
+				hostedClusterRequirement,
+			},
+		},
+		{
+			name:                 "When the hosted cluster does not use the dedicated topology, it should not require request serving Nodes",
+			isRequestServing:     true,
+			expectedRequirements: nil,
+		},
+		{
+			name:             "When the component is not request serving, it should not require request serving Nodes",
+			isRequestServing: false,
+			annotations: map[string]string{
+				hyperv1.TopologyAnnotation: hyperv1.DedicatedRequestServingComponentsTopology,
+			},
+			expectedRequirements: nil,
+		},
+		{
+			name:             "When an additional request serving Node selector is set, it should append it to the required Node affinity",
+			isRequestServing: true,
+			annotations: map[string]string{
+				hyperv1.TopologyAnnotation:                             hyperv1.DedicatedRequestServingComponentsTopology,
+				hyperv1.RequestServingNodeAdditionalSelectorAnnotation: hyperv1.NodeSizeLabel + "=medium",
+			},
+			expectedRequirements: []corev1.NodeSelectorRequirement{
+				requestServingRequirement,
+				hostedClusterRequirement,
+				{
+					Key:      hyperv1.NodeSizeLabel,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"medium"},
+				},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewGomegaWithT(t)
+
+			var options ComponentOptions = &testComponent{}
+			if test.isRequestServing {
+				options = &requestServingTestComponent{}
+			}
+			workload := &controlPlaneWorkload[*appsv1.Deployment]{
+				name:             "kube-apiserver",
+				workloadProvider: &deploymentProvider{},
+				ComponentOptions: options,
+			}
+
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:   hcpNamespace,
+					Name:        clusterName,
+					Annotations: test.annotations,
+				},
+			}
+
+			podTemplate := &corev1.PodTemplateSpec{}
+			workload.setControlPlaneIsolation(podTemplate, hcp)
+
+			nodeAffinity := podTemplate.Spec.Affinity.NodeAffinity
+			g.Expect(nodeAffinity).ToNot(BeNil())
+
+			// Every control plane pod prefers the control plane Nodes and its own cluster's Nodes,
+			// regardless of the topology in use.
+			g.Expect(nodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution).To(HaveLen(2))
+
+			if test.expectedRequirements == nil {
+				g.Expect(nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution).To(BeNil(),
+					"pod must stay schedulable on non request serving Nodes")
+				g.Expect(podTemplate.Spec.Tolerations).ToNot(ContainElement(requestServingToleration))
+				return
+			}
+
+			required := nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+			g.Expect(required).ToNot(BeNil())
+			g.Expect(required.NodeSelectorTerms).To(HaveLen(1))
+			// The additional selector comes from a map, so order is not guaranteed.
+			g.Expect(required.NodeSelectorTerms[0].MatchExpressions).To(ConsistOf(test.expectedRequirements))
+
+			// Without this toleration the pod could not land on the request serving Nodes it is pinned to.
+			g.Expect(podTemplate.Spec.Tolerations).To(ContainElement(requestServingToleration))
 		})
 	}
 }
