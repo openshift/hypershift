@@ -4926,11 +4926,14 @@ func TestComputeAWSDefaultSGDeletedCondition(t *testing.T) {
 	deletionTime := metav1.Now()
 
 	tests := []struct {
-		name        string
-		hcluster    *hyperv1.HostedCluster
-		hcp         *hyperv1.HostedControlPlane
-		wantChanged bool
-		wantStatus  metav1.ConditionStatus
+		name                   string
+		hcluster               *hyperv1.HostedCluster
+		hcp                    *hyperv1.HostedControlPlane
+		wantChanged            bool
+		wantStatus             metav1.ConditionStatus
+		wantReason             string
+		wantMessage            string
+		wantObservedGeneration int64
 	}{
 		{
 			name: "When platform is Azure, it should not set the condition",
@@ -4988,6 +4991,7 @@ func TestComputeAWSDefaultSGDeletedCondition(t *testing.T) {
 			},
 			wantChanged: true,
 			wantStatus:  metav1.ConditionUnknown,
+			wantReason:  hyperv1.StatusUnknownReason,
 		},
 		{
 			name: "When platform is AWS and HCP has SG deleted condition, it should propagate that condition",
@@ -5011,6 +5015,8 @@ func TestComputeAWSDefaultSGDeletedCondition(t *testing.T) {
 			},
 			wantChanged: true,
 			wantStatus:  metav1.ConditionTrue,
+			wantReason:  "Deleted",
+			wantMessage: "Security group deleted",
 		},
 		{
 			name: "When platform is AWS and HCP has SG deletion blocked, it should propagate the False condition",
@@ -5034,6 +5040,41 @@ func TestComputeAWSDefaultSGDeletedCondition(t *testing.T) {
 			},
 			wantChanged: true,
 			wantStatus:  metav1.ConditionFalse,
+			wantReason:  "DeletionBlocked",
+			wantMessage: "security group still in use",
+		},
+		{
+			// The AWS error raised while the default worker security group is still
+			// referenced by a dependent resource is what tells a user which cloud
+			// object is blocking deletion. It must reach the HostedCluster verbatim.
+			name: "When HCP reports a DependencyViolation, it should surface the AWS error verbatim on the HostedCluster",
+			hcluster: &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Generation: 7},
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform},
+				},
+			},
+			hcp: &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: &deletionTime},
+				Status: hyperv1.HostedControlPlaneStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:               string(hyperv1.AWSDefaultSecurityGroupDeleted),
+							Status:             metav1.ConditionFalse,
+							Reason:             hyperv1.AWSErrorReason,
+							Message:            "failed to delete security group sg-123: DependencyViolation",
+							ObservedGeneration: 3,
+						},
+					},
+				},
+			},
+			wantChanged: true,
+			wantStatus:  metav1.ConditionFalse,
+			wantReason:  hyperv1.AWSErrorReason,
+			wantMessage: "failed to delete security group sg-123: DependencyViolation",
+			// The bubbled-up condition is re-stamped with the HostedCluster's own
+			// generation, not the HostedControlPlane's.
+			wantObservedGeneration: 7,
 		},
 		{
 			name: "When HC already has the same condition message, it should not report a change",
@@ -5080,6 +5121,11 @@ func TestComputeAWSDefaultSGDeletedCondition(t *testing.T) {
 				g.Expect(condition).ToNot(BeNil())
 				g.Expect(condition.Type).To(Equal(string(hyperv1.AWSDefaultSecurityGroupDeleted)))
 				g.Expect(condition.Status).To(Equal(tt.wantStatus))
+				g.Expect(condition.Reason).To(Equal(tt.wantReason))
+				g.Expect(condition.Message).To(Equal(tt.wantMessage))
+				g.Expect(condition.ObservedGeneration).To(Equal(tt.wantObservedGeneration))
+			} else {
+				g.Expect(condition).To(BeNil())
 			}
 		})
 	}
