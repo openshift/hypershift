@@ -47,12 +47,257 @@ import (
 )
 
 func RegisterHostedClusterAWSTests(getTestCtx internal.TestContextGetter) {
+	EnsureDefaultWorkerSecurityGroupTest(getTestCtx)
 	EnsureDefaultSecurityGroupTagsTest(getTestCtx)
 	EnsureDefaultSecurityGroupTagsWithSpacesTest(getTestCtx)
 	EnsureInfrastructureResourceTagsTest(getTestCtx)
 	AWSCCMWithCustomizationsTest(getTestCtx)
 	AWSResourceTagOverridePolicyTest(getTestCtx)
 	NodePoolDay2TagsWithSpacesTest(getTestCtx)
+}
+
+// awsSecurityGroupRefIDs returns the IDs carried by a CAPI security group reference
+// list. Filter-only references identify a group indirectly and have no ID to compare,
+// so they are reported separately rather than silently dropped.
+func awsSecurityGroupRefIDs(refs []capiaws.AWSResourceReference) (ids []string, filterOnly int) {
+	for _, ref := range refs {
+		if id := aws.ToString(ref.ID); id != "" {
+			ids = append(ids, id)
+			continue
+		}
+		filterOnly++
+	}
+	return ids, filterOnly
+}
+
+// nodePoolDeclaredSecurityGroupIDs returns the security group IDs a NodePool declares in
+// its own spec, which the default worker group is added to rather than replacing.
+func nodePoolDeclaredSecurityGroupIDs(np *hyperv1.NodePool) []string {
+	if np.Spec.Platform.AWS == nil {
+		return nil
+	}
+	var ids []string
+	for _, sg := range np.Spec.Platform.AWS.SecurityGroups {
+		if id := aws.ToString(sg.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// EnsureDefaultWorkerSecurityGroupTest verifies that a HostedCluster gets a managed
+// default worker security group and that every NodePool ends up using it even though
+// none of them specify a security group of their own.
+//
+// The specs only inspect existing state: the HostedCluster under test already exercises
+// the scenario, because its NodePools are created without spec.platform.aws.securityGroups.
+func EnsureDefaultWorkerSecurityGroupTest(getTestCtx internal.TestContextGetter) {
+	When("[Feature:AWSSecurityGroups] no security group is specified on a NodePool", func() {
+		It("should create a dedicated default worker security group and record it in HostedCluster status", Label("AWS", internal.InformingLabel), func() {
+			tc := getTestCtx()
+			tc.SkipIfNotPlatform(hyperv1.AWSPlatform)
+
+			hc, err := tc.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "failed to get HostedCluster")
+
+			Expect(hc.Status.Platform).NotTo(BeNil(),
+				"HostedCluster %s/%s should have platform status", hc.Namespace, hc.Name)
+			Expect(hc.Status.Platform.AWS).NotTo(BeNil(),
+				"HostedCluster %s/%s should have AWS platform status", hc.Namespace, hc.Name)
+			sgID := hc.Status.Platform.AWS.DefaultWorkerSecurityGroupID
+			Expect(sgID).NotTo(BeEmpty(), "HostedCluster status should record a default worker security group ID")
+
+			Expect(hc.Spec.Platform.AWS).NotTo(BeNil(), "HostedCluster AWS platform spec should be set")
+			Expect(hc.Spec.Platform.AWS.CloudProviderConfig).NotTo(BeNil(),
+				"HostedCluster AWS cloudProviderConfig should be set")
+			vpcID := hc.Spec.Platform.AWS.CloudProviderConfig.VPC
+			Expect(vpcID).NotTo(BeEmpty(), "HostedCluster AWS VPC ID should be set")
+			region := hc.Spec.Platform.AWS.Region
+			Expect(region).NotTo(BeEmpty(), "HostedCluster AWS region should be set")
+			Expect(hc.Spec.InfraID).NotTo(BeEmpty(), "HostedCluster infraID should be set")
+
+			awsCredsFile := internal.GetEnvVarValue("AWS_GUEST_INFRA_CREDENTIALS_FILE")
+			Expect(awsCredsFile).NotTo(BeEmpty(), "AWS_GUEST_INFRA_CREDENTIALS_FILE must be set for AWS security group tests")
+
+			awsSession := awsutil.NewSession(tc.Context, "e2e-default-worker-sg", awsCredsFile, "", "", region)
+			Expect(awsSession).NotTo(BeNil(), "failed to create AWS session")
+			awsConfig := awsutil.NewConfig()
+			ec2Client := ec2.NewFromConfig(*awsSession, func(o *ec2.Options) {
+				o.Retryer = awsConfig()
+			})
+
+			describeOut, err := ec2Client.DescribeSecurityGroups(tc.Context, &ec2.DescribeSecurityGroupsInput{
+				GroupIds: []string{sgID},
+			})
+			Expect(err).NotTo(HaveOccurred(), "failed to describe default worker security group %s", sgID)
+			Expect(describeOut.SecurityGroups).To(HaveLen(1),
+				"expected exactly one security group for the ID recorded in HostedCluster status (%s)", sgID)
+			sg := describeOut.SecurityGroups[0]
+
+			Expect(aws.ToString(sg.VpcId)).To(Equal(vpcID),
+				"default worker security group %s should live in the HostedCluster VPC", sgID)
+			// The control plane operator creates a group of its own named
+			// <infraID>-default-sg; it must never hand back the VPC's own "default" group,
+			// which is shared with everything else in the VPC.
+			Expect(aws.ToString(sg.GroupName)).To(Equal(fmt.Sprintf("%s-default-sg", hc.Spec.InfraID)),
+				"default worker security group %s should be the managed group for infraID %s", sgID, hc.Spec.InfraID)
+			Expect(sg.Tags).To(ContainElement(ec2types.Tag{
+				Key:   aws.String(fmt.Sprintf("kubernetes.io/cluster/%s", hc.Spec.InfraID)),
+				Value: aws.String("owned"),
+			}), "default worker security group %s should be tagged as owned by the hosted cluster", sgID)
+		})
+
+		It("should inject the default worker security group into every NodePool's AWSMachineTemplate", Label("AWS", internal.InformingLabel), func() {
+			tc := getTestCtx()
+			tc.SkipIfNotPlatform(hyperv1.AWSPlatform)
+
+			hc, err := tc.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "failed to get HostedCluster")
+
+			Expect(hc.Status.Platform).NotTo(BeNil(),
+				"HostedCluster %s/%s should have platform status", hc.Namespace, hc.Name)
+			Expect(hc.Status.Platform.AWS).NotTo(BeNil(),
+				"HostedCluster %s/%s should have AWS platform status", hc.Namespace, hc.Name)
+			sgID := hc.Status.Platform.AWS.DefaultWorkerSecurityGroupID
+			Expect(sgID).NotTo(BeEmpty(), "HostedCluster status should record a default worker security group ID")
+
+			nodePools := &hyperv1.NodePoolList{}
+			Expect(tc.MgmtClient.List(tc.Context, nodePools, crclient.InNamespace(hc.Namespace))).To(Succeed(),
+				"failed to list NodePools in namespace %s", hc.Namespace)
+
+			// A NodePool being deleted may already have had its template removed, so it is
+			// not a subject for this check.
+			owned := map[string]*hyperv1.NodePool{}
+			for i := range nodePools.Items {
+				np := &nodePools.Items[i]
+				if np.Spec.ClusterName != hc.Name || !np.DeletionTimestamp.IsZero() {
+					continue
+				}
+				owned[crclient.ObjectKeyFromObject(np).String()] = np
+			}
+			Expect(owned).NotTo(BeEmpty(),
+				"HostedCluster %s/%s should have at least one NodePool to inspect", hc.Namespace, hc.Name)
+
+			templates := &capiaws.AWSMachineTemplateList{}
+			Expect(tc.MgmtClient.List(tc.Context, templates, crclient.InNamespace(tc.ControlPlaneNamespace))).To(Succeed(),
+				"failed to list AWSMachineTemplates in namespace %s", tc.ControlPlaneNamespace)
+			Expect(templates.Items).NotTo(BeEmpty(),
+				"expected at least one AWSMachineTemplate in namespace %s", tc.ControlPlaneNamespace)
+
+			covered := map[string]bool{}
+			for i := range templates.Items {
+				tmpl := &templates.Items[i]
+				npKey := tmpl.Annotations[hyperv1.NodePoolLabel]
+				np, ok := owned[npKey]
+				if !ok {
+					continue
+				}
+				covered[npKey] = true
+
+				ids, filterOnly := awsSecurityGroupRefIDs(tmpl.Spec.Template.Spec.AdditionalSecurityGroups)
+				Expect(ids).To(ContainElement(sgID),
+					"AWSMachineTemplate %s for NodePool %s should carry the hosted cluster's default worker security group %s, got %v",
+					tmpl.Name, npKey, sgID, tmpl.Spec.Template.Spec.AdditionalSecurityGroups)
+
+				declared := nodePoolDeclaredSecurityGroupIDs(np)
+				if len(declared) == 0 && filterOnly == 0 {
+					Expect(ids).To(ConsistOf(sgID),
+						"NodePool %s specifies no security group, so AWSMachineTemplate %s should carry only the default worker security group, got %v",
+						npKey, tmpl.Name, ids)
+					continue
+				}
+				// The default group is added alongside a NodePool's own groups, never
+				// instead of them.
+				Expect(ids).To(ContainElements(declared),
+					"AWSMachineTemplate %s should keep the security groups NodePool %s declares, got %v",
+					tmpl.Name, npKey, ids)
+			}
+
+			var missing []string
+			for npKey := range owned {
+				if !covered[npKey] {
+					missing = append(missing, npKey)
+				}
+			}
+			Expect(missing).To(BeEmpty(),
+				"every NodePool of HostedCluster %s/%s should have an AWSMachineTemplate in namespace %s",
+				hc.Namespace, hc.Name, tc.ControlPlaneNamespace)
+		})
+
+		It("should attach the default worker security group to the EC2 instances backing the NodePools", Label("AWS", internal.InformingLabel), func() {
+			tc := getTestCtx()
+			tc.SkipIfNotPlatform(hyperv1.AWSPlatform)
+
+			hc, err := tc.GetHostedCluster()
+			Expect(err).NotTo(HaveOccurred(), "failed to get HostedCluster")
+
+			Expect(hc.Status.Platform).NotTo(BeNil(),
+				"HostedCluster %s/%s should have platform status", hc.Namespace, hc.Name)
+			Expect(hc.Status.Platform.AWS).NotTo(BeNil(),
+				"HostedCluster %s/%s should have AWS platform status", hc.Namespace, hc.Name)
+			sgID := hc.Status.Platform.AWS.DefaultWorkerSecurityGroupID
+			Expect(sgID).NotTo(BeEmpty(), "HostedCluster status should record a default worker security group ID")
+
+			Expect(hc.Spec.Platform.AWS).NotTo(BeNil(), "HostedCluster AWS platform spec should be set")
+			region := hc.Spec.Platform.AWS.Region
+			Expect(region).NotTo(BeEmpty(), "HostedCluster AWS region should be set")
+
+			awsCredsFile := internal.GetEnvVarValue("AWS_GUEST_INFRA_CREDENTIALS_FILE")
+			Expect(awsCredsFile).NotTo(BeEmpty(), "AWS_GUEST_INFRA_CREDENTIALS_FILE must be set for AWS security group tests")
+
+			awsMachines := &capiaws.AWSMachineList{}
+			Expect(tc.MgmtClient.List(tc.Context, awsMachines, crclient.InNamespace(tc.ControlPlaneNamespace))).To(Succeed(),
+				"failed to list AWSMachines in namespace %s", tc.ControlPlaneNamespace)
+			Expect(awsMachines.Items).NotTo(BeEmpty(),
+				"expected at least one AWSMachine in namespace %s", tc.ControlPlaneNamespace)
+
+			var instanceIDs []string
+			for i := range awsMachines.Items {
+				if id := aws.ToString(awsMachines.Items[i].Spec.InstanceID); id != "" {
+					instanceIDs = append(instanceIDs, id)
+				}
+			}
+			Expect(instanceIDs).NotTo(BeEmpty(),
+				"expected at least one AWSMachine with a provisioned EC2 instance, all had an empty instanceID")
+
+			awsSession := awsutil.NewSession(tc.Context, "e2e-default-worker-sg", awsCredsFile, "", "", region)
+			Expect(awsSession).NotTo(BeNil(), "failed to create AWS session")
+			awsConfig := awsutil.NewConfig()
+			ec2Client := ec2.NewFromConfig(*awsSession, func(o *ec2.Options) {
+				o.Retryer = awsConfig()
+			})
+
+			// Select by filter rather than InstanceIds: a worker replaced between the
+			// List above and this call would make an InstanceIds lookup fail outright
+			// instead of reporting the instances that do still exist.
+			paginator := ec2.NewDescribeInstancesPaginator(ec2Client, &ec2.DescribeInstancesInput{
+				Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: instanceIDs}},
+			})
+			inspectedInstances := 0
+			for paginator.HasMorePages() {
+				page, err := paginator.NextPage(tc.Context)
+				Expect(err).NotTo(HaveOccurred(), "failed to describe the EC2 instances backing the hosted cluster workers")
+				for _, reservation := range page.Reservations {
+					for _, instance := range reservation.Instances {
+						if instance.State != nil && (instance.State.Name == ec2types.InstanceStateNameTerminated ||
+							instance.State.Name == ec2types.InstanceStateNameShuttingDown) {
+							continue
+						}
+						var attached []string
+						for _, group := range instance.SecurityGroups {
+							attached = append(attached, aws.ToString(group.GroupId))
+						}
+						Expect(attached).To(ContainElement(sgID),
+							"EC2 instance %s backing a hosted cluster worker should have the default worker security group %s attached, got %v",
+							aws.ToString(instance.InstanceId), sgID, attached)
+						inspectedInstances++
+					}
+				}
+			}
+			Expect(inspectedInstances).To(BeNumerically(">=", 1),
+				"expected to inspect at least one running EC2 instance out of %d AWSMachine instance IDs", len(instanceIDs))
+		})
+	})
 }
 
 func EnsureDefaultSecurityGroupTagsTest(getTestCtx internal.TestContextGetter) {
