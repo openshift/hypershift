@@ -865,7 +865,6 @@ var legacyExceptions = sets.Set[string]{
 	"support/config/resources_test.go|TestSetResources":                                                                                             {},
 	"support/controlplane-component/controlplane-component_test.go|TestReconcile":                                                                   {},
 	"support/controlplane-component/defaults_test.go|TestComputeResourceHashConsistency":                                                            {},
-	"support/controlplane-component/defaults_test.go|TestSetControlPlaneIsolationNodeFailureTolerations":                                            {},
 	"support/controlplane-component/generic-adapter_test.go|TestGenericAdapterReconcile":                                                            {},
 	"support/controlplane-component/gvk_cache_test.go|TestGVKAccessCache":                                                                           {},
 	"support/controlplane-component/konnectivity-container_test.go|TestBuildContainer":                                                              {},
