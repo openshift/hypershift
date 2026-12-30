@@ -3,6 +3,7 @@ package conditions
 import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/netutil"
+	"github.com/openshift/hypershift/support/operatorconfig"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -147,6 +148,8 @@ func ExpectedHCConditions(hostedCluster *hyperv1.HostedCluster) map[hyperv1.Cond
 		conditions[hyperv1.UnmanagedEtcdAvailable] = metav1.ConditionTrue
 	}
 
+	conditions[hyperv1.OperatorConfigurationHonored] = expectedOperatorConfigurationHonored(hostedCluster)
+
 	kasExternalHostname := netutil.ServiceExternalDNSHostnameByHC(hostedCluster, hyperv1.APIServer)
 	if kasExternalHostname == "" {
 		// ExternalDNS is not configured
@@ -156,6 +159,24 @@ func ExpectedHCConditions(hostedCluster *hyperv1.HostedCluster) map[hyperv1.Cond
 	}
 
 	return conditions
+}
+
+// expectedOperatorConfigurationHonored returns the OperatorConfigurationHonored status a
+// healthy cluster carries. A control plane operator that predates honoredFields reporting
+// cannot say which operatorConfiguration settings it honors, so the condition is
+// legitimately Unknown there. With nothing configured there is nothing to establish and it
+// is True.
+//
+// Kept out of ExpectedHCConditions because that function is already at the cyclomatic
+// complexity limit.
+func expectedOperatorConfigurationHonored(hostedCluster *hyperv1.HostedCluster) metav1.ConditionStatus {
+	if hostedCluster.Spec.OperatorConfiguration == nil {
+		return metav1.ConditionTrue
+	}
+	if supported, known := operatorconfig.SupportsHonoredFieldsReporting(hostedCluster.Status.ControlPlaneVersion.Desired.Version); known && supported {
+		return metav1.ConditionTrue
+	}
+	return metav1.ConditionUnknown
 }
 
 func ExpectedNodePoolConditions(nodePool *hyperv1.NodePool) map[string]corev1.ConditionStatus {
