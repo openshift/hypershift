@@ -7237,7 +7237,7 @@ func TestAzureCallContext(t *testing.T) {
 		g.Expect(elapsed).To(BeNumerically("<", 2*time.Second), "hung Azure call must not block reconcile for minutes")
 	})
 
-	t.Run("When parent is already cancelled, it should return immediately", func(t *testing.T) {
+	t.Run("When parent is already canceled, it should return immediately", func(t *testing.T) {
 		g := NewWithT(t)
 		parent, parentCancel := context.WithCancel(t.Context())
 		parentCancel()
