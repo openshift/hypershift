@@ -5692,10 +5692,15 @@ func TestReconcileControlPlaneVersionStatus(t *testing.T) {
 
 func TestReconcileDeletion(t *testing.T) {
 	tests := []struct {
-		name           string
-		setupEC2Mock   func(*gomock.Controller) *awsapi.MockEC2API
-		wantErr        bool
-		wantCondStatus metav1.ConditionStatus
+		name            string
+		setupEC2Mock    func(*gomock.Controller) *awsapi.MockEC2API
+		wantErr         bool
+		wantCondStatus  metav1.ConditionStatus
+		wantCondReason  string
+		wantCondMessage string
+		// wantFinalizer is true when the HCP finalizer must still be present after
+		// reconcileDeletion returns, i.e. deletion is expected to be retried.
+		wantFinalizer bool
 	}{
 		{
 			name: "When destroyAWSDefaultSecurityGroup returns UnauthorizedOperation, it should skip gracefully and not return error",
@@ -5710,8 +5715,10 @@ func TestReconcileDeletion(t *testing.T) {
 					&smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "not authorized"})
 				return m
 			},
-			wantErr:        false,
-			wantCondStatus: metav1.ConditionFalse,
+			wantErr:         false,
+			wantCondStatus:  metav1.ConditionFalse,
+			wantCondReason:  hyperv1.AWSErrorReason,
+			wantCondMessage: "failed to delete AWS default security group",
 		},
 		{
 			name: "When destroyAWSDefaultSecurityGroup returns DependencyViolation, it should skip gracefully and not return error",
@@ -5728,6 +5735,11 @@ func TestReconcileDeletion(t *testing.T) {
 			},
 			wantErr:        false,
 			wantCondStatus: metav1.ConditionFalse,
+			wantCondReason: hyperv1.AWSErrorReason,
+			// DependencyViolation is the one code whose underlying AWS error is surfaced
+			// verbatim, so users can tell which security group is still held by a
+			// dependent resource (e.g. a load balancer) instead of a generic failure.
+			wantCondMessage: "failed to delete security group sg-123: DependencyViolation",
 		},
 		{
 			name: "When DescribeSecurityGroups returns InvalidIdentityToken, it should extract the error code and skip gracefully",
@@ -5737,8 +5749,10 @@ func TestReconcileDeletion(t *testing.T) {
 					&smithy.GenericAPIError{Code: "InvalidIdentityToken", Message: "No OpenIDConnect provider found in your account"})
 				return m
 			},
-			wantErr:        false,
-			wantCondStatus: metav1.ConditionFalse,
+			wantErr:         false,
+			wantCondStatus:  metav1.ConditionFalse,
+			wantCondReason:  hyperv1.AWSErrorReason,
+			wantCondMessage: "failed to delete AWS default security group",
 		},
 		{
 			name: "When destroyAWSDefaultSecurityGroup returns unexpected error, it should propagate the error",
@@ -5753,8 +5767,11 @@ func TestReconcileDeletion(t *testing.T) {
 					&smithy.GenericAPIError{Code: "InternalError", Message: "something broke"})
 				return m
 			},
-			wantErr:        true,
-			wantCondStatus: metav1.ConditionFalse,
+			wantErr:         true,
+			wantCondStatus:  metav1.ConditionFalse,
+			wantCondReason:  hyperv1.AWSErrorReason,
+			wantCondMessage: "failed to delete AWS default security group",
+			wantFinalizer:   true,
 		},
 		{
 			name: "When destroyAWSDefaultSecurityGroup succeeds, it should set condition to true",
@@ -5773,8 +5790,10 @@ func TestReconcileDeletion(t *testing.T) {
 				}, nil)
 				return m
 			},
-			wantErr:        false,
-			wantCondStatus: metav1.ConditionTrue,
+			wantErr:         false,
+			wantCondStatus:  metav1.ConditionTrue,
+			wantCondReason:  hyperv1.AsExpectedReason,
+			wantCondMessage: hyperv1.AllIsWellMessage,
 		},
 	}
 
@@ -5791,6 +5810,7 @@ func TestReconcileDeletion(t *testing.T) {
 					Annotations: map[string]string{
 						hyperv1.CleanupCloudResourcesAnnotation: "true",
 					},
+					Finalizers: []string{finalizer},
 				},
 				Spec: hyperv1.HostedControlPlaneSpec{
 					InfraID: "test-infra",
@@ -5839,10 +5859,125 @@ func TestReconcileDeletion(t *testing.T) {
 			cond := meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.AWSDefaultSecurityGroupDeleted))
 			g.Expect(cond).ToNot(BeNil())
 			g.Expect(cond.Status).To(Equal(tt.wantCondStatus))
+			g.Expect(cond.Reason).To(Equal(tt.wantCondReason))
+			g.Expect(cond.Message).To(Equal(tt.wantCondMessage))
+
+			// A security group that cannot be deleted because a dependent cloud
+			// resource still references it must not pin the HostedControlPlane
+			// forever: the condition reports the problem while finalization
+			// continues. Only an unexpected AWS error retries.
+			g.Expect(controllerutil.ContainsFinalizer(updated, finalizer)).To(Equal(tt.wantFinalizer))
 		})
 	}
 
 	t.Run("managed ingress DNS zone cleanup", testReconcileDeletionManagedDNSZones)
+	t.Run("AWS default security group blocked then deleted", testReconcileDeletionAWSDefaultSecurityGroupBlockedThenDeleted)
+}
+
+// testReconcileDeletionAWSDefaultSecurityGroupBlockedThenDeleted covers the
+// AWSDefaultSecurityGroupDeleted lifecycle across successive reconciles: while a
+// dependent cloud resource (e.g. a load balancer) still references the default
+// worker security group, AWS answers DeleteSecurityGroup with DependencyViolation
+// and the condition must report False with the underlying AWS error. Once the
+// dependent resource is gone, the next reconcile must delete the security group
+// and flip the condition to True.
+func testReconcileDeletionAWSDefaultSecurityGroupBlockedThenDeleted(t *testing.T) {
+	g := NewWithT(t)
+	mockCtrl := gomock.NewController(t)
+
+	describeFound := func() *ec2.DescribeSecurityGroupsOutput {
+		return &ec2.DescribeSecurityGroupsOutput{
+			SecurityGroups: []ec2types.SecurityGroup{{GroupId: aws.String("sg-123")}},
+		}
+	}
+
+	mockEC2 := awsapi.NewMockEC2API(mockCtrl)
+	gomock.InOrder(
+		// First reconcile: the security group is still held by a dependent resource.
+		mockEC2.EXPECT().DescribeSecurityGroups(gomock.Any(), gomock.Any()).Return(describeFound(), nil),
+		mockEC2.EXPECT().DeleteSecurityGroup(gomock.Any(), gomock.Any()).Return(nil,
+			&smithy.GenericAPIError{Code: "DependencyViolation", Message: "resource sg-123 has a dependent object"}),
+		// Second reconcile: the dependent resource is gone, so the delete succeeds
+		// and the follow-up lookup no longer finds the security group.
+		mockEC2.EXPECT().DescribeSecurityGroups(gomock.Any(), gomock.Any()).Return(describeFound(), nil),
+		mockEC2.EXPECT().DeleteSecurityGroup(gomock.Any(), gomock.Any()).Return(&ec2.DeleteSecurityGroupOutput{}, nil),
+		mockEC2.EXPECT().DescribeSecurityGroups(gomock.Any(), gomock.Any()).Return(&ec2.DescribeSecurityGroupsOutput{
+			SecurityGroups: []ec2types.SecurityGroup{},
+		}, nil),
+	)
+
+	hcp := &hyperv1.HostedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-hcp",
+			Namespace: "test-ns",
+			Annotations: map[string]string{
+				hyperv1.CleanupCloudResourcesAnnotation: "true",
+			},
+			Finalizers: []string{finalizer},
+		},
+		Spec: hyperv1.HostedControlPlaneSpec{
+			InfraID: "test-infra",
+			Platform: hyperv1.PlatformSpec{
+				Type: hyperv1.AWSPlatform,
+				AWS:  &hyperv1.AWSPlatformSpec{},
+			},
+		},
+		Status: hyperv1.HostedControlPlaneStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:   string(hyperv1.CloudResourcesDestroyed),
+					Status: metav1.ConditionTrue,
+					Reason: hyperv1.AsExpectedReason,
+				},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(api.Scheme).
+		WithObjects(hcp).
+		WithStatusSubresource(&hyperv1.HostedControlPlane{}).
+		Build()
+
+	ctx := ctrl.LoggerInto(t.Context(), ctrl.Log.WithName("test"))
+
+	r := &HostedControlPlaneReconciler{
+		Client:    fakeClient,
+		Log:       ctrl.Log.WithName("test"),
+		ec2Client: mockEC2,
+	}
+
+	readCondition := func() *metav1.Condition {
+		t.Helper()
+		updated := &hyperv1.HostedControlPlane{}
+		g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(hcp), updated)).To(Succeed())
+		return meta.FindStatusCondition(updated.Status.Conditions, string(hyperv1.AWSDefaultSecurityGroupDeleted))
+	}
+
+	// Reconcile while the security group deletion is blocked.
+	blocked := &hyperv1.HostedControlPlane{}
+	g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(hcp), blocked)).To(Succeed())
+	_, err := r.reconcileDeletion(ctx, blocked)
+	g.Expect(err).ToNot(HaveOccurred())
+
+	cond := readCondition()
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(cond.Reason).To(Equal(hyperv1.AWSErrorReason))
+	g.Expect(cond.Message).To(Equal("failed to delete security group sg-123: DependencyViolation"))
+
+	// Reconcile again, now that the dependent resource no longer references the
+	// security group.
+	unblocked := &hyperv1.HostedControlPlane{}
+	g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(hcp), unblocked)).To(Succeed())
+	_, err = r.reconcileDeletion(ctx, unblocked)
+	g.Expect(err).ToNot(HaveOccurred())
+
+	cond = readCondition()
+	g.Expect(cond).ToNot(BeNil())
+	g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+	g.Expect(cond.Reason).To(Equal(hyperv1.AsExpectedReason))
+	g.Expect(cond.Message).To(Equal(hyperv1.AllIsWellMessage))
 }
 
 func TestReconcileDeletionAWSEndpointServices(t *testing.T) {
