@@ -1536,3 +1536,40 @@ spec:
 		})
 	}
 }
+
+func TestAppliedPerformanceProfileGeneration(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name       string
+		conditions []hyperv1.NodePoolCondition
+		want       int64
+	}{
+		{
+			name: "When the NodePool has no conditions, it should return 0",
+			want: 0,
+		},
+		{
+			name: "When the NodePool has no PerformanceProfile conditions, it should ignore other conditions and return 0",
+			conditions: []hyperv1.NodePoolCondition{
+				{Type: hyperv1.NodePoolValidTuningConfigConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 5},
+			},
+			want: 0,
+		},
+		{
+			name: "When PerformanceProfile conditions record different generations, it should return the highest of them",
+			conditions: []hyperv1.NodePoolCondition{
+				{Type: hyperv1.NodePoolPerformanceProfileTuningAvailableConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 2},
+				{Type: hyperv1.NodePoolPerformanceProfileTuningDegradedConditionType, Status: corev1.ConditionFalse, ObservedGeneration: 3},
+				{Type: hyperv1.NodePoolValidTuningConfigConditionType, Status: corev1.ConditionTrue, ObservedGeneration: 7},
+			},
+			want: 3,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			nodePool := &hyperv1.NodePool{Status: hyperv1.NodePoolStatus{Conditions: tc.conditions}}
+			NewWithT(t).Expect(appliedPerformanceProfileGeneration(nodePool)).To(Equal(tc.want))
+		})
+	}
+}

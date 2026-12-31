@@ -7,6 +7,7 @@ import (
 	coreerrors "errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,7 +16,6 @@ import (
 	npconstants "github.com/openshift/hypershift/pkg/nodepool"
 	"github.com/openshift/hypershift/support/backwardcompat"
 	"github.com/openshift/hypershift/support/k8sutil"
-	"github.com/openshift/hypershift/support/netutil"
 
 	configv1 "github.com/openshift/api/config/v1"
 	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
@@ -31,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	serializer "k8s.io/apimachinery/pkg/runtime/serializer/json"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/utils/ptr"
 	"k8s.io/utils/set"
@@ -64,7 +63,7 @@ func (r *NodePoolReconciler) reconcileMirroredConfigs(ctx context.Context, logr 
 
 	want := set.Set[string]{}
 	for _, mirroredConfig := range mirroredConfigs {
-		want.Insert(netutil.ShortenName(mirroredConfig.Name, nodePool.Name, validation.LabelValueMaxLength))
+		want.Insert(mirroredConfigMapName(mirroredConfig.Name, nodePool.Name))
 	}
 	have := set.Set[string]{}
 	for _, configMap := range existingConfigsList.Items {
@@ -114,7 +113,7 @@ func (r *NodePoolReconciler) reconcileMirroredConfigs(ctx context.Context, logr 
 	for _, mirroredConfig := range mirroredConfigs {
 		cm := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      netutil.ShortenName(mirroredConfig.Name, nodePool.Name, validation.LabelValueMaxLength),
+				Name:      mirroredConfigMapName(mirroredConfig.Name, nodePool.Name),
 				Namespace: controlPlaneNamespace},
 		}
 		if err := r.deleteImmutableConfigMapIfNeeded(ctx, logr, cm, nodePool.Name); err != nil {
@@ -359,6 +358,12 @@ func (r *NodePoolReconciler) SetPerformanceProfileConditions(ctx context.Context
 		}
 		return nil
 	}
+	return r.setObservedPerformanceProfileConditions(ctx, logger, nodePool, controlPlaneNamespace, nodePool.Generation)
+}
+
+// setObservedPerformanceProfileConditions reflects the PerformanceProfile status that NTO reports in the control
+// plane namespace in the NodePool conditions, recording observedGeneration as the generation they describe.
+func (r *NodePoolReconciler) setObservedPerformanceProfileConditions(ctx context.Context, logger logr.Logger, nodePool *hyperv1.NodePool, controlPlaneNamespace string, observedGeneration int64) error {
 	// Get performance profile status configmap
 	cmList := &corev1.ConfigMapList{}
 	if err := r.Client.List(ctx, cmList, &client.ListOptions{
@@ -396,7 +401,7 @@ func (r *NodePoolReconciler) SetPerformanceProfileConditions(ctx context.Context
 			Status:             performanceProfileCondition.Status,
 			Reason:             performanceProfileCondition.Reason,
 			Message:            performanceProfileCondition.Message,
-			ObservedGeneration: nodePool.Generation,
+			ObservedGeneration: observedGeneration,
 		}
 		SetStatusCondition(&nodePool.Status.Conditions, condition)
 	}
@@ -517,23 +522,10 @@ func (r *NodePoolReconciler) ntoReconcile(ctx context.Context, nodePool *hyperv1
 	}
 
 	// Validate tuningConfig input.
-	tunedConfig, performanceProfileConfig, performanceProfileConfigMapName, err := r.getTuningConfig(ctx, nodePool)
+	tunedConfig, performanceProfileConfig, performanceProfileConfigMapName, err := r.validateTuningConfig(ctx, nodePool)
 	if err != nil {
-		SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
-			Type:               hyperv1.NodePoolValidTuningConfigConditionType,
-			Status:             corev1.ConditionFalse,
-			Reason:             hyperv1.NodePoolValidationFailedReason,
-			Message:            err.Error(),
-			ObservedGeneration: nodePool.Generation,
-		})
 		return fmt.Errorf("failed to get tuningConfig: %w", err)
 	}
-	SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
-		Type:               hyperv1.NodePoolValidTuningConfigConditionType,
-		Status:             corev1.ConditionTrue,
-		Reason:             hyperv1.AsExpectedReason,
-		ObservedGeneration: nodePool.Generation,
-	})
 
 	tunedConfigMap := TunedConfigMap(controlPlaneNamespace, nodePool.Name)
 	if tunedConfig == "" {
@@ -553,10 +545,7 @@ func (r *NodePoolReconciler) ntoReconcile(ctx context.Context, nodePool *hyperv1
 	if performanceProfileConfig == "" {
 		// at this point in time, we no longer know the name of the ConfigMap in the HCP NS
 		// so, we remove it by listing by a label unique to PerformanceProfile
-		if err := deleteConfigByLabel(ctx, r.Client, map[string]string{
-			npconstants.PerformanceProfileConfigMapLabel: "true",
-			hyperv1.NodePoolLabel:                        nodePool.Name,
-		}, controlPlaneNamespace); err != nil {
+		if err := deleteConfigByLabel(ctx, r.Client, performanceProfileConfigMapLabels(nodePool.Name), controlPlaneNamespace); err != nil {
 			return fmt.Errorf("failed to delete performanceprofileConfig ConfigMap: %w", err)
 		}
 		if err := r.SetPerformanceProfileConditions(ctx, log, nodePool, controlPlaneNamespace, true); err != nil {
@@ -565,10 +554,8 @@ func (r *NodePoolReconciler) ntoReconcile(ctx context.Context, nodePool *hyperv1
 	} else {
 		existingPerformanceProfileConfigMapList := &corev1.ConfigMapList{}
 		if err := r.List(ctx, existingPerformanceProfileConfigMapList, &client.ListOptions{
-			Namespace: controlPlaneNamespace,
-			LabelSelector: labels.SelectorFromValidatedSet(labels.Set{
-				npconstants.PerformanceProfileConfigMapLabel: "true",
-				hyperv1.NodePoolLabel:                        nodePool.Name}),
+			Namespace:     controlPlaneNamespace,
+			LabelSelector: labels.SelectorFromValidatedSet(performanceProfileConfigMapLabels(nodePool.Name)),
 		}); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
@@ -594,4 +581,79 @@ func (r *NodePoolReconciler) ntoReconcile(ctx context.Context, nodePool *hyperv1
 	}
 
 	return nil
+}
+
+// validateTuningConfig validates spec.tuningConfig and reports the result in the ValidTuningConfig condition.
+// It only reads the referenced ConfigMaps.
+func (r *NodePoolReconciler) validateTuningConfig(ctx context.Context, nodePool *hyperv1.NodePool) (tunedConfig, performanceProfileConfig, performanceProfileConfigMapName string, err error) {
+	tunedConfig, performanceProfileConfig, performanceProfileConfigMapName, err = r.getTuningConfig(ctx, nodePool)
+	if err != nil {
+		SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
+			Type:               hyperv1.NodePoolValidTuningConfigConditionType,
+			Status:             corev1.ConditionFalse,
+			Reason:             hyperv1.NodePoolValidationFailedReason,
+			Message:            err.Error(),
+			ObservedGeneration: nodePool.Generation,
+		})
+		return "", "", "", err
+	}
+	SetStatusCondition(&nodePool.Status.Conditions, hyperv1.NodePoolCondition{
+		Type:               hyperv1.NodePoolValidTuningConfigConditionType,
+		Status:             corev1.ConditionTrue,
+		Reason:             hyperv1.AsExpectedReason,
+		ObservedGeneration: nodePool.Generation,
+	})
+	return tunedConfig, performanceProfileConfig, performanceProfileConfigMapName, nil
+}
+
+// reconcilePausedTuningStatus keeps the tuning status of a paused NodePool current without applying its tuning.
+// It validates spec.tuningConfig and reflects the status that NTO reports for the PerformanceProfile that is
+// already applied. It only reads ConfigMaps and updates NodePool conditions; NTO ConfigMaps in the control plane
+// namespace are reconciled once the pause ends. Errors are logged rather than returned so that status reporting
+// cannot prevent the NodePool from pausing.
+func (r *NodePoolReconciler) reconcilePausedTuningStatus(ctx context.Context, nodePool *hyperv1.NodePool, controlPlaneNamespace string) {
+	log := ctrl.LoggerFrom(ctx)
+
+	if _, _, _, err := r.validateTuningConfig(ctx, nodePool); err != nil {
+		log.Info("tuningConfig is not valid; it is reported in the ValidTuningConfig condition while the NodePool is paused", "error", err.Error())
+	}
+
+	// Desired PerformanceProfile changes made while paused are not applied, so only the profile that is already
+	// mirrored into the control plane namespace has a status to report. A PerformanceProfile ConfigMap that is being
+	// deleted, which NTO keeps with a finalizer while it removes the profile from the hosted cluster, is no longer
+	// applied.
+	performanceProfileConfigMaps := &corev1.ConfigMapList{}
+	if err := r.List(ctx, performanceProfileConfigMaps, client.InNamespace(controlPlaneNamespace), client.MatchingLabels(performanceProfileConfigMapLabels(nodePool.Name))); err != nil {
+		log.Error(err, "failed to list the applied PerformanceProfile ConfigMap while the NodePool is paused")
+		return
+	}
+	if !slices.ContainsFunc(performanceProfileConfigMaps.Items, func(cm corev1.ConfigMap) bool { return cm.DeletionTimestamp.IsZero() }) {
+		return
+	}
+	if err := r.setObservedPerformanceProfileConditions(ctx, log, nodePool, controlPlaneNamespace, appliedPerformanceProfileGeneration(nodePool)); err != nil {
+		log.Error(err, "failed to report PerformanceProfile status while the NodePool is paused")
+	}
+}
+
+// appliedPerformanceProfileGeneration returns the generation recorded on the NodePool PerformanceProfile conditions,
+// which is the last generation reconciled while unpaused with the profile mirrored. Status observed while paused is
+// recorded against it so that it is not attributed to changes made during the pause. It returns 0, meaning unknown
+// (the observedGeneration field is then omitted), when there is no such condition.
+func appliedPerformanceProfileGeneration(nodePool *hyperv1.NodePool) int64 {
+	var generation int64
+	prefix := hyperv1.NodePoolPerformanceProfileTuningConditionTypePrefix + "/"
+	for _, condition := range nodePool.Status.Conditions {
+		if strings.HasPrefix(condition.Type, prefix) && condition.ObservedGeneration > generation {
+			generation = condition.ObservedGeneration
+		}
+	}
+	return generation
+}
+
+// performanceProfileConfigMapLabels returns the labels of the PerformanceProfile ConfigMap mirrored for a NodePool.
+func performanceProfileConfigMapLabels(nodePoolName string) map[string]string {
+	return map[string]string{
+		npconstants.PerformanceProfileConfigMapLabel: "true",
+		hyperv1.NodePoolLabel:                        nodePoolName,
+	}
 }

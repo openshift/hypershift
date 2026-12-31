@@ -20,7 +20,6 @@ import (
 	npconstants "github.com/openshift/hypershift/pkg/nodepool"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/k8sutil"
-	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/releaseinfo"
 	fakereleaseprovider "github.com/openshift/hypershift/support/releaseinfo/fake"
 	"github.com/openshift/hypershift/support/releaseinfo/fixtures"
@@ -32,6 +31,7 @@ import (
 	docker10 "github.com/openshift/api/image/docker10"
 	imagev1 "github.com/openshift/api/image/v1"
 	mcfgv1 "github.com/openshift/api/machineconfiguration/v1"
+	crconditionsv1 "github.com/openshift/custom-resource-status/conditions/v1"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -39,7 +39,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 
@@ -52,6 +51,7 @@ import (
 
 	ignitionapi "github.com/coreos/ignition/v2/config/v3_2/types"
 	"github.com/coreos/stream-metadata-go/stream"
+	"github.com/go-logr/logr/funcr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/vincent-petithory/dataurl"
 )
@@ -4703,18 +4703,344 @@ func TestNodePoolReconciler_reconcile(t *testing.T) {
 		})
 	}
 
-	t.Run("When tuning inputs change while the NodePool is paused, it should defer NTO ConfigMap writes until the pause ends", func(t *testing.T) {
+	tunedConfigMapName := TunedConfigMap(ntoTestControlPlaneNamespace, ntoTestNodePoolName).Name
+	performanceProfileConfigMapName := PerformanceProfileConfigMap(ntoTestControlPlaneNamespace, ntoTestPerformanceSource, ntoTestNodePoolName).Name
+	mirroredName := mirroredConfigMapName(ntoTestRuntimeSource, ntoTestNodePoolName)
+	expectTunedDirtyRatio := func(value string) func(g Gomega, before, after map[string]ntoConfigMapState) {
+		return func(g Gomega, before, after map[string]ntoConfigMapState) {
+			g.Expect(after).To(HaveKey(tunedConfigMapName))
+			g.Expect(after[tunedConfigMapName].Data[tuningConfigKey]).To(ContainSubstring(fmt.Sprintf(`vm.dirty_ratio=%q`, value)))
+		}
+	}
+	futureDate := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	pastDate := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+
+	pauseTests := []struct {
+		name         string
+		capabilities *hyperv1.Capabilities
+		// pausedUntil is set together with the input changes. Nil keeps the NodePool unpaused.
+		pausedUntil      *string
+		wantRequeueAfter time.Duration
+		// resumedUntil ends the pause. Nil removes the field.
+		resumedUntil  *string
+		tuningConfig  []corev1.LocalObjectReference
+		sourceChanges map[string]string
+		// wantPausedTuningConfig is the ValidTuningConfig status while paused. Empty expects no condition.
+		wantPausedTuningConfig corev1.ConditionStatus
+		wantResumeErr          string
+		wantMirrored           func(g Gomega, before, after map[string]ntoConfigMapState)
+	}{
+		{
+			name:                   "When pausedUntil is true and the Tuned source changes, it should keep NTO ConfigMaps unchanged until the field is removed",
+			pausedUntil:            ptr.To("true"),
+			sourceChanges:          map[string]string{ntoTestTunedSource: ntoTestTunedManifest("60")},
+			wantPausedTuningConfig: corev1.ConditionTrue,
+			wantMirrored:           expectTunedDirtyRatio("60"),
+		},
+		{
+			name:                   "When pausedUntil is a future date and the Tuned source changes, it should keep NTO ConfigMaps unchanged until pausedUntil is in the past",
+			pausedUntil:            ptr.To(futureDate),
+			wantRequeueAfter:       time.Hour,
+			resumedUntil:           ptr.To(pastDate),
+			sourceChanges:          map[string]string{ntoTestTunedSource: ntoTestTunedManifest("60")},
+			wantPausedTuningConfig: corev1.ConditionTrue,
+			wantMirrored:           expectTunedDirtyRatio("60"),
+		},
+		{
+			name:                   "When pausedUntil is true and tuningConfig switches to a PerformanceProfile, it should not create or delete NTO ConfigMaps until pausedUntil is false",
+			pausedUntil:            ptr.To("true"),
+			resumedUntil:           ptr.To("false"),
+			tuningConfig:           []corev1.LocalObjectReference{{Name: ntoTestPerformanceSource}},
+			wantPausedTuningConfig: corev1.ConditionTrue,
+			wantMirrored: func(g Gomega, before, after map[string]ntoConfigMapState) {
+				g.Expect(after).ToNot(HaveKey(tunedConfigMapName))
+				g.Expect(after).To(HaveKey(performanceProfileConfigMapName))
+				g.Expect(after[performanceProfileConfigMapName].Data[tuningConfigKey]).To(ContainSubstring("cnf-performance"))
+			},
+		},
+		{
+			name:                   "When pausedUntil is true and a mirrored ContainerRuntimeConfig changes, it should keep the mirrored ConfigMap unchanged until the field is removed",
+			pausedUntil:            ptr.To("true"),
+			sourceChanges:          map[string]string{ntoTestRuntimeSource: ntoTestContainerRuntimeManifest(4096)},
+			wantPausedTuningConfig: corev1.ConditionTrue,
+			wantMirrored: func(g Gomega, before, after map[string]ntoConfigMapState) {
+				g.Expect(after).To(HaveKey(mirroredName))
+				g.Expect(after[mirroredName].Data[TokenSecretConfigKey]).To(ContainSubstring("pidsLimit: 4096"))
+			},
+		},
+		{
+			name:          "When the NodePool is not paused and the Tuned source changes, it should mirror the change on the next reconcile",
+			sourceChanges: map[string]string{ntoTestTunedSource: ntoTestTunedManifest("60")},
+			wantMirrored:  expectTunedDirtyRatio("60"),
+		},
+		{
+			name:          "When the NodeTuning capability is disabled, it should not create NTO ConfigMaps or tuning conditions while paused or after the pause ends",
+			capabilities:  &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.NodeTuningCapability}},
+			pausedUntil:   ptr.To("true"),
+			sourceChanges: map[string]string{ntoTestTunedSource: ntoTestTunedManifest("60")},
+			wantMirrored: func(g Gomega, before, after map[string]ntoConfigMapState) {
+				g.Expect(before).To(BeEmpty())
+				g.Expect(after).To(BeEmpty())
+			},
+		},
+		{
+			name:                   "When pausedUntil is true and the Tuned source becomes invalid, it should report ValidTuningConfig False while paused without blocking the pause",
+			pausedUntil:            ptr.To("true"),
+			sourceChanges:          map[string]string{ntoTestTunedSource: ntoTestInvalidTunedManifest},
+			wantPausedTuningConfig: corev1.ConditionFalse,
+			wantResumeErr:          "failed to reconcile NTO",
+			wantMirrored: func(g Gomega, before, after map[string]ntoConfigMapState) {
+				g.Expect(after).To(Equal(before))
+			},
+		},
+	}
+	for _, tc := range pauseTests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newNTOReconcileFixture(t, tc.capabilities, nil)
+			g := f.g
+
+			_, err := f.reconcile()
+			g.Expect(err).ToNot(HaveOccurred(), "the initial unpaused reconcile must mirror the tuning inputs")
+			before := f.snapshot()
+			if tc.capabilities == nil {
+				g.Expect(before).To(HaveKey(tunedConfigMapName))
+				g.Expect(before[tunedConfigMapName].Data[tuningConfigKey]).To(ContainSubstring(`vm.dirty_ratio="55"`))
+				g.Expect(before).To(HaveKey(mirroredName))
+			}
+
+			f.updateNodePool(func(np *hyperv1.NodePool) {
+				np.Spec.PausedUntil = tc.pausedUntil
+				if tc.tuningConfig != nil {
+					np.Spec.TuningConfig = tc.tuningConfig
+				}
+			})
+			for name, manifest := range tc.sourceChanges {
+				f.updateSource(name, manifest)
+			}
+
+			result, err := f.reconcile()
+			if tc.pausedUntil != nil {
+				g.Expect(err).ToNot(HaveOccurred(), "a paused reconcile must not reconcile NTO inputs")
+				if tc.wantRequeueAfter == 0 {
+					g.Expect(result).To(Equal(ctrl.Result{}))
+				} else {
+					g.Expect(result.RequeueAfter).To(And(BeNumerically(">", 0), BeNumerically("<=", tc.wantRequeueAfter)))
+				}
+				g.Expect(f.snapshot()).To(Equal(before), "NTO ConfigMaps in the control plane namespace must not change while paused")
+				f.expectCAPIPaused()
+
+				paused := f.nodePool()
+				g.Expect(FindStatusCondition(paused.Status.Conditions, hyperv1.NodePoolPerformanceProfileTuningAvailableConditionType)).To(BeNil(),
+					"a PerformanceProfile staged while paused must not be reported as applied")
+				validTuningConfig := FindStatusCondition(paused.Status.Conditions, hyperv1.NodePoolValidTuningConfigConditionType)
+				if tc.wantPausedTuningConfig == "" {
+					g.Expect(validTuningConfig).To(BeNil())
+				} else {
+					g.Expect(validTuningConfig).ToNot(BeNil())
+					g.Expect(validTuningConfig.Status).To(Equal(tc.wantPausedTuningConfig), "ValidTuningConfig must track the tuningConfig input while paused")
+				}
+				if tc.wantPausedTuningConfig == corev1.ConditionFalse {
+					g.Expect(validTuningConfig.Reason).To(Equal(hyperv1.NodePoolValidationFailedReason))
+					g.Expect(validTuningConfig.ObservedGeneration).To(Equal(paused.Generation))
+				}
+
+				f.updateNodePool(func(np *hyperv1.NodePool) {
+					np.Spec.PausedUntil = tc.resumedUntil
+				})
+				_, err = f.reconcile()
+			}
+			if tc.wantResumeErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantResumeErr)))
+				validTuningConfig := FindStatusCondition(f.nodePool().Status.Conditions, hyperv1.NodePoolValidTuningConfigConditionType)
+				g.Expect(validTuningConfig).ToNot(BeNil())
+				g.Expect(validTuningConfig.Status).To(Equal(corev1.ConditionFalse))
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+			}
+			tc.wantMirrored(g, before, f.snapshot())
+		})
+	}
+
+	t.Run("When the NodePool is paused at creation, it should report ValidTuningConfig without writing NTO ConfigMaps", func(t *testing.T) {
 		t.Parallel()
-		const (
-			releaseImage          = "quay.io/openshift-release-dev/ocp-release:4.22.15-x86_64"
-			nodePoolName          = "workers"
-			controlPlaneNamespace = "clusters-tuning"
-			tunedSource           = "tuned-dirty-ratio"
-			performanceSource     = "performance-profile"
-			runtimeSource         = "container-runtime-pids"
-		)
-		tunedManifest := func(dirtyRatio string) string {
-			return fmt.Sprintf(`apiVersion: tuned.openshift.io/v1
+		f := newNTOReconcileFixture(t, nil, func(np *hyperv1.NodePool) {
+			np.Spec.PausedUntil = ptr.To("true")
+		})
+		g := f.g
+		var logs []string
+		f.ctx = ctrl.LoggerInto(f.ctx, funcr.New(func(prefix, args string) {
+			logs = append(logs, args)
+		}, funcr.Options{}))
+
+		result, err := f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(f.snapshot()).To(BeEmpty(), "no NTO ConfigMaps may be created while paused")
+		err = f.c.Get(f.ctx, client.ObjectKey{Namespace: ntoTestControlPlaneNamespace, Name: ntoTestNodePoolName}, &capiv1.MachineDeployment{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "CAPI resources must not be created while paused")
+
+		paused := f.nodePool()
+		validTuningConfig := FindStatusCondition(paused.Status.Conditions, hyperv1.NodePoolValidTuningConfigConditionType)
+		g.Expect(validTuningConfig).ToNot(BeNil(), "a NodePool paused at creation must still report tuningConfig validation")
+		g.Expect(validTuningConfig.Status).To(Equal(corev1.ConditionTrue))
+		g.Expect(validTuningConfig.ObservedGeneration).To(Equal(paused.Generation))
+		g.Expect(FindStatusCondition(paused.Status.Conditions, hyperv1.NodePoolPerformanceProfileTuningAvailableConditionType)).To(BeNil())
+		g.Expect(logs).To(ContainElement(ContainSubstring("Reconciliation paused")), "the reconcile logs must be captured")
+		g.Expect(logs).ToNot(ContainElement(ContainSubstring("no PerformanceProfile ConfigMap status found")),
+			"a paused NodePool without an applied PerformanceProfile must not log a missing status")
+
+		f.updateNodePool(func(np *hyperv1.NodePool) {
+			np.Spec.PausedUntil = nil
+		})
+		_, err = f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(f.snapshot()).To(HaveKey(tunedConfigMapName))
+	})
+
+	t.Run("When a paused NodePool has an applied PerformanceProfile, it should refresh its observed conditions without applying desired changes", func(t *testing.T) {
+		t.Parallel()
+		f := newNTOReconcileFixture(t, nil, func(np *hyperv1.NodePool) {
+			np.Spec.TuningConfig = []corev1.LocalObjectReference{{Name: ntoTestPerformanceSource}}
+		}, ntoTestPerformanceProfileStatusConfigMap(corev1.ConditionFalse))
+		g := f.g
+
+		_, err := f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		before := f.snapshot()
+		g.Expect(before).To(HaveKey(performanceProfileConfigMapName))
+		applied := f.nodePool()
+		degraded := FindStatusCondition(applied.Status.Conditions, hyperv1.NodePoolPerformanceProfileTuningDegradedConditionType)
+		g.Expect(degraded).ToNot(BeNil())
+		g.Expect(degraded.Status).To(Equal(corev1.ConditionFalse))
+		g.Expect(degraded.ObservedGeneration).To(Equal(applied.Generation))
+
+		// Pause, stage a Tuned-only tuningConfig, and let NTO report the applied profile as degraded.
+		f.updateNodePool(func(np *hyperv1.NodePool) {
+			np.Spec.PausedUntil = ptr.To("true")
+			np.Spec.TuningConfig = []corev1.LocalObjectReference{{Name: ntoTestTunedSource}}
+		})
+		f.updatePerformanceProfileStatus(ntoTestPerformanceProfileStatusConfigMap(corev1.ConditionTrue).Data)
+
+		result, err := f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(f.snapshot()).To(Equal(before), "the applied PerformanceProfile must not be replaced or deleted while paused")
+		f.expectCAPIPaused()
+
+		paused := f.nodePool()
+		g.Expect(paused.Generation).To(BeNumerically(">", applied.Generation))
+		degraded = FindStatusCondition(paused.Status.Conditions, hyperv1.NodePoolPerformanceProfileTuningDegradedConditionType)
+		g.Expect(degraded).ToNot(BeNil(), "PerformanceProfile conditions must not be cleared because desired input changed while paused")
+		g.Expect(degraded.Status).To(Equal(corev1.ConditionTrue), "the observed PerformanceProfile status must be refreshed while paused")
+		g.Expect(degraded.ObservedGeneration).To(Equal(applied.Generation), "observed status describes the applied generation, not the staged one")
+		validTuningConfig := FindStatusCondition(paused.Status.Conditions, hyperv1.NodePoolValidTuningConfigConditionType)
+		g.Expect(validTuningConfig).ToNot(BeNil())
+		g.Expect(validTuningConfig.Status).To(Equal(corev1.ConditionTrue))
+		g.Expect(validTuningConfig.ObservedGeneration).To(Equal(paused.Generation))
+
+		// A PerformanceProfile status that cannot be read while paused is logged and does not stop the pause.
+		f.updatePerformanceProfileStatus(map[string]string{"status": "conditions: ["})
+		result, err = f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(f.snapshot()).To(Equal(before))
+		f.expectCAPIPaused()
+		degraded = FindStatusCondition(f.nodePool().Status.Conditions, hyperv1.NodePoolPerformanceProfileTuningDegradedConditionType)
+		g.Expect(degraded).ToNot(BeNil())
+		g.Expect(degraded.Status).To(Equal(corev1.ConditionTrue), "an unreadable status keeps the last observed conditions")
+
+		f.updateNodePool(func(np *hyperv1.NodePool) {
+			np.Spec.PausedUntil = nil
+		})
+		_, err = f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		after := f.snapshot()
+		g.Expect(after).To(HaveKey(tunedConfigMapName))
+		g.Expect(after).ToNot(HaveKey(performanceProfileConfigMapName))
+		g.Expect(FindStatusCondition(f.nodePool().Status.Conditions, hyperv1.NodePoolPerformanceProfileTuningDegradedConditionType)).To(BeNil())
+	})
+
+	t.Run("When the applied PerformanceProfile is being deleted as the NodePool pauses, it should not report its conditions while paused", func(t *testing.T) {
+		t.Parallel()
+		f := newNTOReconcileFixture(t, nil, func(np *hyperv1.NodePool) {
+			np.Spec.TuningConfig = []corev1.LocalObjectReference{{Name: ntoTestPerformanceSource}}
+		}, ntoTestPerformanceProfileStatusConfigMap(corev1.ConditionFalse))
+		g := f.g
+
+		_, err := f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		// NTO keeps the PerformanceProfile ConfigMap with a finalizer until the profile is removed from the hosted cluster.
+		performanceProfile := &corev1.ConfigMap{}
+		key := client.ObjectKey{Namespace: ntoTestControlPlaneNamespace, Name: performanceProfileConfigMapName}
+		g.Expect(f.c.Get(f.ctx, key, performanceProfile)).To(Succeed())
+		performanceProfile.Finalizers = append(performanceProfile.Finalizers, "hypershift.openshift.io/foreground-deletion")
+		g.Expect(f.c.Update(f.ctx, performanceProfile)).To(Succeed())
+
+		// Removing the profile while unpaused deletes its ConfigMap and clears its conditions.
+		f.updateNodePool(func(np *hyperv1.NodePool) {
+			np.Spec.TuningConfig = []corev1.LocalObjectReference{{Name: ntoTestTunedSource}}
+		})
+		_, err = f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(f.c.Get(f.ctx, key, performanceProfile)).To(Succeed())
+		g.Expect(performanceProfile.DeletionTimestamp.IsZero()).To(BeFalse(), "the PerformanceProfile ConfigMap must still be terminating")
+		g.Expect(FindStatusCondition(f.nodePool().Status.Conditions, hyperv1.NodePoolPerformanceProfileTuningDegradedConditionType)).To(BeNil())
+		before := f.snapshot()
+
+		f.updateNodePool(func(np *hyperv1.NodePool) {
+			np.Spec.PausedUntil = ptr.To("true")
+		})
+		result, err := f.reconcile()
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(f.snapshot()).To(Equal(before))
+		f.expectCAPIPaused()
+		g.Expect(FindStatusCondition(f.nodePool().Status.Conditions, hyperv1.NodePoolPerformanceProfileTuningDegradedConditionType)).To(BeNil(),
+			"a PerformanceProfile that is being deleted must not be reported as applied while paused")
+	})
+}
+
+const (
+	ntoTestReleaseImage          = "quay.io/openshift-release-dev/ocp-release:4.22.15-x86_64"
+	ntoTestNodePoolName          = "workers"
+	ntoTestControlPlaneNamespace = "clusters-tuning"
+	ntoTestTunedSource           = "tuned-dirty-ratio"
+	ntoTestPerformanceSource     = "performance-profile"
+	ntoTestRuntimeSource         = "container-runtime-pids"
+
+	ntoTestPerformanceProfileManifest = `apiVersion: performance.openshift.io/v2
+kind: PerformanceProfile
+metadata:
+  name: cnf-performance
+spec:
+  cpu:
+    isolated: 1,3-39,41,43-79
+    reserved: 0,2,40,42
+  machineConfigPoolSelector:
+    machineconfiguration.openshift.io/role: worker-cnf
+  nodeSelector:
+    node-role.kubernetes.io/worker-cnf: ""
+  numa:
+    topologyPolicy: restricted
+  realTimeKernel:
+    enabled: true
+  workloadHints:
+    highPowerConsumption: false
+    realTime: true
+`
+	ntoTestInvalidTunedManifest = `apiVersion: tuned.openshift.io/v1
+kind: Tuned
+metadata:
+  name: dirty-ratio
+spec:
+  unsupportedField: true
+`
+)
+
+// ntoTestTunedManifest returns a Tuned manifest that sets vm.dirty_ratio.
+func ntoTestTunedManifest(dirtyRatio string) string {
+	return fmt.Sprintf(`apiVersion: tuned.openshift.io/v1
 kind: Tuned
 metadata:
   name: dirty-ratio
@@ -4735,9 +5061,11 @@ spec:
     priority: 20
     profile: dirty-ratio-profile
 `, dirtyRatio)
-		}
-		containerRuntimeManifest := func(pidsLimit int) string {
-			return fmt.Sprintf(`apiVersion: machineconfiguration.openshift.io/v1
+}
+
+// ntoTestContainerRuntimeManifest returns a ContainerRuntimeConfig manifest that sets pidsLimit.
+func ntoTestContainerRuntimeManifest(pidsLimit int) string {
+	return fmt.Sprintf(`apiVersion: machineconfiguration.openshift.io/v1
 kind: ContainerRuntimeConfig
 metadata:
   name: set-pids-limit
@@ -4747,261 +5075,161 @@ spec:
     overlaySize: "0"
     pidsLimit: %d
 `, pidsLimit)
-		}
-		const performanceProfileManifest = `apiVersion: performance.openshift.io/v2
-kind: PerformanceProfile
-metadata:
-  name: cnf-performance
-spec:
-  cpu:
-    isolated: 1,3-39,41,43-79
-    reserved: 0,2,40,42
-  machineConfigPoolSelector:
-    machineconfiguration.openshift.io/role: worker-cnf
-  nodeSelector:
-    node-role.kubernetes.io/worker-cnf: ""
-  numa:
-    topologyPolicy: restricted
-  realTimeKernel:
-    enabled: true
-  workloadHints:
-    highPowerConsumption: false
-    realTime: true
-`
-		const invalidTunedManifest = `apiVersion: tuned.openshift.io/v1
-kind: Tuned
-metadata:
-  name: dirty-ratio
-spec:
-  unsupportedField: true
-`
-		sourceKeys := map[string]string{
-			tunedSource:       tuningConfigKey,
-			performanceSource: tuningConfigKey,
-			runtimeSource:     TokenSecretConfigKey,
-		}
-		tunedConfigMapName := TunedConfigMap(controlPlaneNamespace, nodePoolName).Name
-		performanceProfileConfigMapName := PerformanceProfileConfigMap(controlPlaneNamespace, performanceSource, nodePoolName).Name
-		mirroredConfigMapName := netutil.ShortenName(runtimeSource, nodePoolName, validation.LabelValueMaxLength)
-		futureDate := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-		pastDate := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+}
 
-		expectTunedDirtyRatio := func(value string) func(g Gomega, before, after map[string]ntoConfigMapState) {
-			return func(g Gomega, before, after map[string]ntoConfigMapState) {
-				g.Expect(after).To(HaveKey(tunedConfigMapName))
-				g.Expect(after[tunedConfigMapName].Data[tuningConfigKey]).To(ContainSubstring(fmt.Sprintf(`vm.dirty_ratio=%q`, value)))
-			}
-		}
+// ntoTestSourceKey returns the data key that holds the manifest of a tuning or config source ConfigMap.
+func ntoTestSourceKey(name string) string {
+	if name == ntoTestRuntimeSource {
+		return TokenSecretConfigKey
+	}
+	return tuningConfigKey
+}
 
-		testCases := []struct {
-			name         string
-			capabilities *hyperv1.Capabilities
-			// pausedUntil is set together with the input changes. Nil keeps the NodePool unpaused.
-			pausedUntil      *string
-			wantRequeueAfter time.Duration
-			// resumedUntil ends the pause. Nil removes the field.
-			resumedUntil  *string
-			tuningConfig  []corev1.LocalObjectReference
-			sourceChanges map[string]string
-			wantResumeErr string
-			// wantInvalidTuningConfig expects ValidTuningConfig=False once the pause ends.
-			wantInvalidTuningConfig bool
-			wantMirrored            func(g Gomega, before, after map[string]ntoConfigMapState)
-		}{
-			{
-				name:          "When pausedUntil is true and the Tuned source changes, it should keep NTO ConfigMaps unchanged until the field is removed",
-				pausedUntil:   ptr.To("true"),
-				sourceChanges: map[string]string{tunedSource: tunedManifest("60")},
-				wantMirrored:  expectTunedDirtyRatio("60"),
+// ntoTestPerformanceProfileStatusConfigMap returns the PerformanceProfile status ConfigMap that NTO generates for
+// the test NodePool, reporting the given Degraded status.
+func ntoTestPerformanceProfileStatusConfigMap(degraded corev1.ConditionStatus) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "perfprofile-" + ntoTestNodePoolName + "-status",
+			Namespace: ntoTestControlPlaneNamespace,
+			Labels: map[string]string{
+				npconstants.NodeTuningGeneratedPerformanceProfileStatusLabel: "true",
+				hyperv1.NodePoolLabel: ntoTestNodePoolName,
 			},
-			{
-				name:             "When pausedUntil is a future date and the Tuned source changes, it should keep NTO ConfigMaps unchanged until pausedUntil is in the past",
-				pausedUntil:      ptr.To(futureDate),
-				wantRequeueAfter: time.Hour,
-				resumedUntil:     ptr.To(pastDate),
-				sourceChanges:    map[string]string{tunedSource: tunedManifest("60")},
-				wantMirrored:     expectTunedDirtyRatio("60"),
-			},
-			{
-				name:         "When pausedUntil is true and tuningConfig switches to a PerformanceProfile, it should not create or delete NTO ConfigMaps until pausedUntil is false",
-				pausedUntil:  ptr.To("true"),
-				resumedUntil: ptr.To("false"),
-				tuningConfig: []corev1.LocalObjectReference{{Name: performanceSource}},
-				wantMirrored: func(g Gomega, before, after map[string]ntoConfigMapState) {
-					g.Expect(after).ToNot(HaveKey(tunedConfigMapName))
-					g.Expect(after).To(HaveKey(performanceProfileConfigMapName))
-					g.Expect(after[performanceProfileConfigMapName].Data[tuningConfigKey]).To(ContainSubstring("cnf-performance"))
-				},
-			},
-			{
-				name:          "When pausedUntil is true and a mirrored ContainerRuntimeConfig changes, it should keep the mirrored ConfigMap unchanged until the field is removed",
-				pausedUntil:   ptr.To("true"),
-				sourceChanges: map[string]string{runtimeSource: containerRuntimeManifest(4096)},
-				wantMirrored: func(g Gomega, before, after map[string]ntoConfigMapState) {
-					g.Expect(after).To(HaveKey(mirroredConfigMapName))
-					g.Expect(after[mirroredConfigMapName].Data[TokenSecretConfigKey]).To(ContainSubstring("pidsLimit: 4096"))
-				},
-			},
-			{
-				name:          "When the NodePool is not paused and the Tuned source changes, it should mirror the change on the next reconcile",
-				sourceChanges: map[string]string{tunedSource: tunedManifest("60")},
-				wantMirrored:  expectTunedDirtyRatio("60"),
-			},
-			{
-				name:          "When the NodeTuning capability is disabled, it should not create NTO ConfigMaps while paused or after the pause ends",
-				capabilities:  &hyperv1.Capabilities{Disabled: []hyperv1.OptionalCapability{hyperv1.NodeTuningCapability}},
-				pausedUntil:   ptr.To("true"),
-				sourceChanges: map[string]string{tunedSource: tunedManifest("60")},
-				wantMirrored: func(g Gomega, before, after map[string]ntoConfigMapState) {
-					g.Expect(before).To(BeEmpty())
-					g.Expect(after).To(BeEmpty())
-				},
-			},
-			{
-				name:                    "When pausedUntil is true and the Tuned source becomes invalid, it should pause without an NTO error and report it after the pause ends",
-				pausedUntil:             ptr.To("true"),
-				sourceChanges:           map[string]string{tunedSource: invalidTunedManifest},
-				wantResumeErr:           "failed to reconcile NTO",
-				wantInvalidTuningConfig: true,
-				wantMirrored: func(g Gomega, before, after map[string]ntoConfigMapState) {
-					g.Expect(after).To(Equal(before))
-				},
-			},
-		}
-		for _, tc := range testCases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				g := NewWithT(t)
-				ctx := t.Context()
+		},
+		Data: map[string]string{
+			"status": makePerformanceProfileStatusAsString(
+				withCondition(crconditionsv1.Condition{Type: crconditionsv1.ConditionAvailable, Status: corev1.ConditionTrue}),
+				withCondition(crconditionsv1.Condition{Type: crconditionsv1.ConditionDegraded, Status: degraded}),
+			),
+		},
+	}
+}
 
-				hc := &hyperv1.HostedCluster{
-					ObjectMeta: metav1.ObjectMeta{Name: "tuning", Namespace: "clusters"},
-					Spec: hyperv1.HostedClusterSpec{
-						InfraID: "tuning-infra", Release: hyperv1.Release{Image: releaseImage},
-						PullSecret:   corev1.LocalObjectReference{Name: "pull-secret"},
-						Platform:     hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform, AWS: &hyperv1.AWSPlatformSpec{Region: "eu-central-1"}},
-						Capabilities: tc.capabilities,
-					},
-					Status: hyperv1.HostedClusterStatus{
-						PayloadArch: hyperv1.AMD64, IgnitionEndpoint: "ignition.tuning.example:443",
-					},
-				}
-				np := &hyperv1.NodePool{
-					ObjectMeta: metav1.ObjectMeta{Name: nodePoolName, Namespace: hc.Namespace},
-					Spec: hyperv1.NodePoolSpec{
-						ClusterName: hc.Name, Release: hyperv1.Release{Image: releaseImage}, Arch: "amd64",
-						Replicas: ptr.To[int32](1),
-						Platform: hyperv1.NodePoolPlatform{Type: hyperv1.AWSPlatform, AWS: &hyperv1.AWSNodePoolPlatform{
-							InstanceType: "m5.large", AMI: "ami-0a1b2c3d4e5f67890", Subnet: hyperv1.AWSResourceReference{ID: ptr.To("subnet-0a1b2c3d4e5f67890")},
-						}},
-						Management:   hyperv1.NodePoolManagement{UpgradeType: hyperv1.UpgradeTypeReplace, Replace: &hyperv1.ReplaceUpgrade{Strategy: hyperv1.UpgradeStrategyOnDelete}},
-						TuningConfig: []corev1.LocalObjectReference{{Name: tunedSource}},
-						Config:       []corev1.LocalObjectReference{{Name: runtimeSource}},
-					},
-				}
-				ca := ignitionserver.IgnitionCACertSecret(controlPlaneNamespace)
-				ca.Data = map[string][]byte{corev1.TLSCertKey: []byte("unit-test-ca")}
-				pullSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: hc.Spec.PullSecret.Name, Namespace: hc.Namespace}, Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)}}
-				objects := []client.Object{hc, np, ca, pullSecret, withKubeconfig(hc)}
-				for name, manifest := range map[string]string{
-					tunedSource:       tunedManifest("55"),
-					performanceSource: performanceProfileManifest,
-					runtimeSource:     containerRuntimeManifest(2048),
-				} {
-					objects = append(objects, &corev1.ConfigMap{
-						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: hc.Namespace},
-						Data:       map[string]string{sourceKeys[name]: manifest},
-					})
-				}
-				for _, name := range []string{"fips", "ssh", "apiserver-haproxy"} {
-					objects = append(objects, &corev1.ConfigMap{
-						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: controlPlaneNamespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}},
-						Data:       map[string]string{TokenSecretConfigKey: fmt.Sprintf("apiVersion: machineconfiguration.openshift.io/v1\nkind: MachineConfig\nmetadata:\n  name: %s\nspec:\n  config:\n    ignition:\n      version: 3.2.0\n", name)},
-					})
-				}
-				c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).WithStatusSubresource(np).Build()
-				r := &NodePoolReconciler{
-					Client: c, recorder: record.NewFakeRecorder(10),
-					ReleaseProvider:         &fakereleaseprovider.FakeReleaseProvider{Version: "4.22.15"},
-					HypershiftOperatorImage: "quay.io/openshift/hypershift-operator:latest",
-					ImageMetadataProvider:   &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{Result: &dockerv1client.DockerImageConfig{Config: &docker10.DockerConfig{}}},
-					CreateOrUpdateProvider:  upsert.New(false),
-				}
-				request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(np)}
-				currentNodePool := func() *hyperv1.NodePool {
-					current := &hyperv1.NodePool{}
-					g.Expect(c.Get(ctx, request.NamespacedName, current)).To(Succeed())
-					return current
-				}
-				updateNodePool := func(mutate func(*hyperv1.NodePool)) {
-					current := currentNodePool()
-					mutate(current)
-					g.Expect(c.Update(ctx, current)).To(Succeed())
-				}
+// ntoReconcileFixture runs NodePoolReconciler.Reconcile against a fake client for an AWS NodePool with tuning inputs.
+type ntoReconcileFixture struct {
+	g       Gomega
+	ctx     context.Context
+	c       client.Client
+	r       *NodePoolReconciler
+	request ctrl.Request
+}
 
-				_, err := r.Reconcile(ctx, request)
-				g.Expect(err).ToNot(HaveOccurred(), "the initial unpaused reconcile must mirror the tuning inputs")
-				before := ntoConfigMapSnapshot(ctx, g, c, controlPlaneNamespace)
-				if tc.capabilities == nil {
-					g.Expect(before).To(HaveKey(tunedConfigMapName))
-					g.Expect(before[tunedConfigMapName].Data[tuningConfigKey]).To(ContainSubstring(`vm.dirty_ratio="55"`))
-					g.Expect(before).To(HaveKey(mirroredConfigMapName))
-				}
-				validTuningConfig := FindStatusCondition(currentNodePool().Status.Conditions, hyperv1.NodePoolValidTuningConfigConditionType)
+// newNTOReconcileFixture returns a fixture whose NodePool references the Tuned source in tuningConfig and the
+// ContainerRuntimeConfig source in config. mutate customizes the NodePool, and extra objects are added to the client.
+func newNTOReconcileFixture(t *testing.T, capabilities *hyperv1.Capabilities, mutate func(*hyperv1.NodePool), extra ...client.Object) *ntoReconcileFixture {
+	t.Helper()
+	hc := &hyperv1.HostedCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "tuning", Namespace: "clusters"},
+		Spec: hyperv1.HostedClusterSpec{
+			InfraID: "tuning-infra", Release: hyperv1.Release{Image: ntoTestReleaseImage},
+			PullSecret:   corev1.LocalObjectReference{Name: "pull-secret"},
+			Platform:     hyperv1.PlatformSpec{Type: hyperv1.AWSPlatform, AWS: &hyperv1.AWSPlatformSpec{Region: "eu-central-1"}},
+			Capabilities: capabilities,
+		},
+		Status: hyperv1.HostedClusterStatus{
+			PayloadArch: hyperv1.AMD64, IgnitionEndpoint: "ignition.tuning.example:443",
+		},
+	}
+	np := &hyperv1.NodePool{
+		ObjectMeta: metav1.ObjectMeta{Name: ntoTestNodePoolName, Namespace: hc.Namespace, Generation: 1},
+		Spec: hyperv1.NodePoolSpec{
+			ClusterName: hc.Name, Release: hyperv1.Release{Image: ntoTestReleaseImage}, Arch: "amd64",
+			Replicas: ptr.To[int32](1),
+			Platform: hyperv1.NodePoolPlatform{Type: hyperv1.AWSPlatform, AWS: &hyperv1.AWSNodePoolPlatform{
+				InstanceType: "m5.large", AMI: "ami-0a1b2c3d4e5f67890", Subnet: hyperv1.AWSResourceReference{ID: ptr.To("subnet-0a1b2c3d4e5f67890")},
+			}},
+			Management:   hyperv1.NodePoolManagement{UpgradeType: hyperv1.UpgradeTypeReplace, Replace: &hyperv1.ReplaceUpgrade{Strategy: hyperv1.UpgradeStrategyOnDelete}},
+			TuningConfig: []corev1.LocalObjectReference{{Name: ntoTestTunedSource}},
+			Config:       []corev1.LocalObjectReference{{Name: ntoTestRuntimeSource}},
+		},
+	}
+	if mutate != nil {
+		mutate(np)
+	}
+	ca := ignitionserver.IgnitionCACertSecret(ntoTestControlPlaneNamespace)
+	ca.Data = map[string][]byte{corev1.TLSCertKey: []byte("unit-test-ca")}
+	pullSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: hc.Spec.PullSecret.Name, Namespace: hc.Namespace}, Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)}}
+	objects := []client.Object{hc, np, ca, pullSecret, withKubeconfig(hc)}
+	for name, manifest := range map[string]string{
+		ntoTestTunedSource:       ntoTestTunedManifest("55"),
+		ntoTestPerformanceSource: ntoTestPerformanceProfileManifest,
+		ntoTestRuntimeSource:     ntoTestContainerRuntimeManifest(2048),
+	} {
+		objects = append(objects, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: hc.Namespace},
+			Data:       map[string]string{ntoTestSourceKey(name): manifest},
+		})
+	}
+	for _, name := range []string{"fips", "ssh", "apiserver-haproxy"} {
+		objects = append(objects, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ntoTestControlPlaneNamespace, Labels: map[string]string{nodePoolCoreIgnitionConfigLabel: "true"}},
+			Data:       map[string]string{TokenSecretConfigKey: fmt.Sprintf("apiVersion: machineconfiguration.openshift.io/v1\nkind: MachineConfig\nmetadata:\n  name: %s\nspec:\n  config:\n    ignition:\n      version: 3.2.0\n", name)},
+		})
+	}
+	objects = append(objects, extra...)
+	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).WithStatusSubresource(np).Build()
+	return &ntoReconcileFixture{
+		g:   NewWithT(t),
+		ctx: t.Context(),
+		c:   c,
+		r: &NodePoolReconciler{
+			Client: c, recorder: record.NewFakeRecorder(10),
+			ReleaseProvider:         &fakereleaseprovider.FakeReleaseProvider{Version: "4.22.15"},
+			HypershiftOperatorImage: "quay.io/openshift/hypershift-operator:latest",
+			ImageMetadataProvider:   &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{Result: &dockerv1client.DockerImageConfig{Config: &docker10.DockerConfig{}}},
+			CreateOrUpdateProvider:  upsert.New(false),
+		},
+		request: ctrl.Request{NamespacedName: client.ObjectKeyFromObject(np)},
+	}
+}
 
-				updateNodePool(func(current *hyperv1.NodePool) {
-					current.Spec.PausedUntil = tc.pausedUntil
-					if tc.tuningConfig != nil {
-						current.Spec.TuningConfig = tc.tuningConfig
-					}
-				})
-				for name, manifest := range tc.sourceChanges {
-					source := &corev1.ConfigMap{}
-					g.Expect(c.Get(ctx, client.ObjectKey{Namespace: hc.Namespace, Name: name}, source)).To(Succeed())
-					source.Data = map[string]string{sourceKeys[name]: manifest}
-					g.Expect(c.Update(ctx, source)).To(Succeed())
-				}
+func (f *ntoReconcileFixture) reconcile() (ctrl.Result, error) {
+	return f.r.Reconcile(f.ctx, f.request)
+}
 
-				result, err := r.Reconcile(ctx, request)
-				if tc.pausedUntil != nil {
-					g.Expect(err).ToNot(HaveOccurred(), "a paused reconcile must not reconcile NTO inputs")
-					if tc.wantRequeueAfter == 0 {
-						g.Expect(result).To(Equal(ctrl.Result{}))
-					} else {
-						g.Expect(result.RequeueAfter).To(And(BeNumerically(">", 0), BeNumerically("<=", tc.wantRequeueAfter)))
-					}
-					g.Expect(ntoConfigMapSnapshot(ctx, g, c, controlPlaneNamespace)).To(Equal(before), "NTO ConfigMaps in the control plane namespace must not change while paused")
+func (f *ntoReconcileFixture) nodePool() *hyperv1.NodePool {
+	np := &hyperv1.NodePool{}
+	f.g.ExpectWithOffset(1, f.c.Get(f.ctx, f.request.NamespacedName, np)).To(Succeed())
+	return np
+}
 
-					paused := currentNodePool()
-					reconciliationActive := FindStatusCondition(paused.Status.Conditions, hyperv1.NodePoolReconciliationActiveConditionType)
-					g.Expect(reconciliationActive).ToNot(BeNil())
-					g.Expect(reconciliationActive.Status).To(Equal(corev1.ConditionFalse))
-					g.Expect(FindStatusCondition(paused.Status.Conditions, hyperv1.NodePoolValidTuningConfigConditionType)).To(Equal(validTuningConfig),
-						"ValidTuningConfig must keep its pre-pause value while paused")
-					md := &capiv1.MachineDeployment{}
-					g.Expect(c.Get(ctx, client.ObjectKey{Namespace: controlPlaneNamespace, Name: nodePoolName}, md)).To(Succeed())
-					g.Expect(md.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"))
+// updateNodePool applies mutate to the stored NodePool and bumps its generation, as the API server does for
+// spec changes.
+func (f *ntoReconcileFixture) updateNodePool(mutate func(*hyperv1.NodePool)) {
+	np := &hyperv1.NodePool{}
+	f.g.ExpectWithOffset(1, f.c.Get(f.ctx, f.request.NamespacedName, np)).To(Succeed())
+	mutate(np)
+	np.Generation++
+	f.g.ExpectWithOffset(1, f.c.Update(f.ctx, np)).To(Succeed())
+}
 
-					updateNodePool(func(current *hyperv1.NodePool) {
-						current.Spec.PausedUntil = tc.resumedUntil
-					})
-					_, err = r.Reconcile(ctx, request)
-				}
-				if tc.wantResumeErr != "" {
-					g.Expect(err).To(MatchError(ContainSubstring(tc.wantResumeErr)))
-				} else {
-					g.Expect(err).ToNot(HaveOccurred())
-				}
-				if tc.wantInvalidTuningConfig {
-					resumedTuningConfig := FindStatusCondition(currentNodePool().Status.Conditions, hyperv1.NodePoolValidTuningConfigConditionType)
-					g.Expect(resumedTuningConfig).ToNot(BeNil())
-					g.Expect(resumedTuningConfig.Status).To(Equal(corev1.ConditionFalse))
-					g.Expect(resumedTuningConfig.Reason).To(Equal(hyperv1.NodePoolValidationFailedReason))
-				}
-				tc.wantMirrored(g, before, ntoConfigMapSnapshot(ctx, g, c, controlPlaneNamespace))
-			})
-		}
-	})
+// updateSource replaces the manifest held by a tuning or config source ConfigMap.
+func (f *ntoReconcileFixture) updateSource(name, manifest string) {
+	source := &corev1.ConfigMap{}
+	f.g.ExpectWithOffset(1, f.c.Get(f.ctx, client.ObjectKey{Namespace: f.request.Namespace, Name: name}, source)).To(Succeed())
+	source.Data = map[string]string{ntoTestSourceKey(name): manifest}
+	f.g.ExpectWithOffset(1, f.c.Update(f.ctx, source)).To(Succeed())
+}
+
+// updatePerformanceProfileStatus replaces the data of the NTO-generated PerformanceProfile status ConfigMap, as
+// NTO does when the status of the applied profile changes.
+func (f *ntoReconcileFixture) updatePerformanceProfileStatus(data map[string]string) {
+	status := &corev1.ConfigMap{}
+	key := client.ObjectKeyFromObject(ntoTestPerformanceProfileStatusConfigMap(corev1.ConditionFalse))
+	f.g.ExpectWithOffset(1, f.c.Get(f.ctx, key, status)).To(Succeed())
+	status.Data = data
+	f.g.ExpectWithOffset(1, f.c.Update(f.ctx, status)).To(Succeed())
+}
+
+// expectCAPIPaused asserts that the NodePool reports ReconciliationActive=False and its MachineDeployment is paused.
+func (f *ntoReconcileFixture) expectCAPIPaused() {
+	reconciliationActive := FindStatusCondition(f.nodePool().Status.Conditions, hyperv1.NodePoolReconciliationActiveConditionType)
+	f.g.ExpectWithOffset(1, reconciliationActive).ToNot(BeNil())
+	f.g.ExpectWithOffset(1, reconciliationActive.Status).To(Equal(corev1.ConditionFalse))
+	md := &capiv1.MachineDeployment{}
+	f.g.ExpectWithOffset(1, f.c.Get(f.ctx, client.ObjectKey{Namespace: ntoTestControlPlaneNamespace, Name: ntoTestNodePoolName}, md)).To(Succeed())
+	f.g.ExpectWithOffset(1, md.Annotations).To(HaveKeyWithValue(capiv1.PausedAnnotation, "true"))
 }
 
 // ntoConfigMapState is the observable state of a ConfigMap written by ntoReconcile.
@@ -5010,11 +5238,10 @@ type ntoConfigMapState struct {
 	Data            map[string]string
 }
 
-// ntoConfigMapSnapshot returns the Tuned, PerformanceProfile and mirrored ConfigMaps in the
-// control plane namespace, keyed by name.
-func ntoConfigMapSnapshot(ctx context.Context, g Gomega, c client.Client, namespace string) map[string]ntoConfigMapState {
+// snapshot returns the Tuned, PerformanceProfile and mirrored ConfigMaps in the control plane namespace, keyed by name.
+func (f *ntoReconcileFixture) snapshot() map[string]ntoConfigMapState {
 	configMaps := &corev1.ConfigMapList{}
-	g.ExpectWithOffset(1, c.List(ctx, configMaps, client.InNamespace(namespace))).To(Succeed())
+	f.g.ExpectWithOffset(1, f.c.List(f.ctx, configMaps, client.InNamespace(ntoTestControlPlaneNamespace))).To(Succeed())
 	snapshot := map[string]ntoConfigMapState{}
 	for _, cm := range configMaps.Items {
 		for _, label := range []string{tunedConfigMapLabel, npconstants.PerformanceProfileConfigMapLabel, hyperv1.NTOMirroredConfigLabel} {

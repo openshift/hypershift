@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -32,6 +33,12 @@ func PerformanceProfileConfigMap(namespace, name, nodePoolName string) *corev1.C
 			Name:      netutil.ShortenName(name, nodePoolName, npconstants.QualifiedNameMaxLength),
 		},
 	}
+}
+
+// mirroredConfigMapName returns the name of the ConfigMap that mirrors the NodePool config ConfigMap configName
+// into the control plane namespace.
+func mirroredConfigMapName(configName, nodePoolName string) string {
+	return netutil.ShortenName(configName, nodePoolName, validation.LabelValueMaxLength)
 }
 
 // TokenSecret delegates to support/manifests for backward compatibility.

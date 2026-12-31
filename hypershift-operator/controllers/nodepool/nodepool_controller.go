@@ -498,6 +498,11 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 	}
 	capi.scaleFromZeroPlatform = r.ScaleFromZeroPlatform
 	if isPaused, duration := reconcilerpolicy.IsReconciliationPaused(log, nodePool.Spec.PausedUntil); isPaused {
+		// Keep reporting tuning status while paused. This only reads inputs and updates NodePool conditions;
+		// NTO ConfigMaps are reconciled once the pause ends.
+		if capabilities.IsNodeTuningCapabilityEnabled(hcluster.Spec.Capabilities) {
+			r.reconcilePausedTuningStatus(ctx, nodePool, controlPlaneNamespace)
+		}
 		if err := capi.Pause(ctx); err != nil {
 			return ctrl.Result{}, fmt.Errorf("error pausing CAPI: %w", err)
 		}
