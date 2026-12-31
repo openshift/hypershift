@@ -26,6 +26,7 @@ import (
 	librarycrypto "github.com/openshift/library-go/pkg/crypto"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/tools/record"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -214,37 +215,18 @@ func setUpPayloadStoreReconciler(ctx context.Context, registryOverrides map[stri
 	return mgr, nil
 }
 
-func run(ctx context.Context, opts Options) error {
-	logger := zap.New(zap.JSONEncoder(func(o *zapcore.EncoderConfig) {
-		o.EncodeTime = zapcore.RFC3339TimeEncoder
-	}))
-	ctrl.SetLogger(logger)
-	logger.Info("Starting ignition-server", "version", supportedversion.String())
-
-	certWatcher, err := certwatcher.New(opts.CertFile, opts.KeyFile)
-	if err != nil {
-		return fmt.Errorf("failed to load serving cert: %w", err)
-	}
-
-	mgr, err := setUpPayloadStoreReconciler(ctx, opts.RegistryOverrides, hyperv1.PlatformType(opts.Platform), opts.WorkDir, opts.MetricsAddr, opts.FeatureGateManifest)
-	if err != nil {
-		return fmt.Errorf("error setting up manager: %w", err)
-	}
-	if err := mgr.Add(certWatcher); err != nil {
-		return fmt.Errorf("failed to add certWatcher to manager: %w", err)
-	}
-	go func() {
-		err := mgr.Start(ctx)
-		if err != nil {
-			logger.Error(err, "failed to start manager")
-		}
-	}()
-
-	mgr.GetLogger().Info("Using opts", "opts", fmt.Sprintf("%+v", opts))
-	eventRecorder := mgr.GetEventRecorderFor("ignition-server")
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+// ignitionPayloadHandler serves the ignition payload for a NodePool's Machines.
+// On a successful GET it records the ign_server_get_request metric for the
+// requesting NodePool and annotates the token Secret with
+// TokenSecretIgnitionReachedAnnotation, which is how the NodePool controller
+// learns that at least one Machine reached the ignition endpoint and reports the
+// ReachedIgnitionEndpoint condition. Both are the signal operators rely on to tell
+// a NodePool that cannot talk to the management side apart from a healthy one.
+//
+// ctx is the ignition-server root context and scopes the token Secret writes to the
+// process lifetime rather than to the inbound request.
+func ignitionPayloadHandler(ctx context.Context, c client.Client, eventRecorder record.EventRecorder, store *controllers.ExpiringCache) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("User Agent: %s. Requested: %s", r.Header.Get("User-Agent"), r.URL.Path)
 
 		tokenSecret := manifests.TokenSecret(os.Getenv(namespaceEnvVariableName),
@@ -277,7 +259,7 @@ func run(ctx context.Context, opts Options) error {
 			return
 		}
 
-		value, ok := payloadStore.Get(string(decodedToken))
+		value, ok := store.Get(string(decodedToken))
 		if !ok {
 			// We return a 5xx here to give ignition the chance to backoff and retry if the machine request happens
 			// before the content is cached for this token.
@@ -302,15 +284,48 @@ func run(ctx context.Context, opts Options) error {
 		getRequestsPerNodePool.WithLabelValues(r.Header.Get("NodePool")).Inc()
 
 		// Annotate tokenSecret so NodePool controller can set a conditions based on it.
-		if err := mgr.GetClient().Get(ctx, client.ObjectKeyFromObject(tokenSecret), tokenSecret); err != nil {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(tokenSecret), tokenSecret); err != nil {
 			log.Printf("Failed to get tokenSecret resource: %q: %s", client.ObjectKeyFromObject(tokenSecret).String(), err)
 		} else {
 			tokenSecret.Annotations[TokenSecretIgnitionReachedAnnotation] = "True"
-			if err := mgr.GetClient().Update(ctx, tokenSecret); err != nil {
+			if err := c.Update(ctx, tokenSecret); err != nil {
 				log.Printf("Failed to update tokenSecret: %q: %s", tokenSecret.Name, err)
 			}
 		}
-	})
+	}
+}
+
+func run(ctx context.Context, opts Options) error {
+	logger := zap.New(zap.JSONEncoder(func(o *zapcore.EncoderConfig) {
+		o.EncodeTime = zapcore.RFC3339TimeEncoder
+	}))
+	ctrl.SetLogger(logger)
+	logger.Info("Starting ignition-server", "version", supportedversion.String())
+
+	certWatcher, err := certwatcher.New(opts.CertFile, opts.KeyFile)
+	if err != nil {
+		return fmt.Errorf("failed to load serving cert: %w", err)
+	}
+
+	mgr, err := setUpPayloadStoreReconciler(ctx, opts.RegistryOverrides, hyperv1.PlatformType(opts.Platform), opts.WorkDir, opts.MetricsAddr, opts.FeatureGateManifest)
+	if err != nil {
+		return fmt.Errorf("error setting up manager: %w", err)
+	}
+	if err := mgr.Add(certWatcher); err != nil {
+		return fmt.Errorf("failed to add certWatcher to manager: %w", err)
+	}
+	go func() {
+		err := mgr.Start(ctx)
+		if err != nil {
+			logger.Error(err, "failed to start manager")
+		}
+	}()
+
+	mgr.GetLogger().Info("Using opts", "opts", fmt.Sprintf("%+v", opts))
+	eventRecorder := mgr.GetEventRecorderFor("ignition-server")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", ignitionPayloadHandler(ctx, mgr.GetClient(), eventRecorder, payloadStore))
 	mux.HandleFunc("/healthz", func(http.ResponseWriter, *http.Request) {})
 
 	server := http.Server{
