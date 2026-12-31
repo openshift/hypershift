@@ -190,6 +190,10 @@ type HostedClusterReconciler struct {
 	// ManagementClusterCapabilities can be asked for support of optional management cluster capabilities
 	ManagementClusterCapabilities capabilities.CapabiltyChecker
 
+	// ManagementClusterFIPS records whether the management cluster node has
+	// FIPS mode enabled. Evaluated once at operator startup.
+	ManagementClusterFIPS bool
+
 	// HypershiftOperatorImage is the image used to deploy the control plane operator if
 	// 1) There is no hypershift.openshift.io/control-plane-operator-image annotation on the HostedCluster and
 	// 2) The OCP version being deployed is the latest version supported by Hypershift
@@ -5083,6 +5087,21 @@ func (r *HostedClusterReconciler) reconcileClusterPrometheusRBAC(ctx context.Con
 
 func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx context.Context, hc *hyperv1.HostedCluster) error {
 	var errs []error
+
+	// Block FIPS hosted clusters on non-FIPS management clusters.
+	// Only new clusters are rejected (HCP not found). An existing
+	// HostedControlPlane means the cluster was already admitted, so an
+	// operator upgrade must not disrupt it.
+	if hc.Spec.FIPS && !r.ManagementClusterFIPS {
+		controlPlaneNamespace := manifests.HostedControlPlaneNamespaceObject(hc.Namespace, hc.Name)
+		hcpRef := controlplaneoperator.HostedControlPlane(controlPlaneNamespace.Name, hc.Name)
+		if err := r.Get(ctx, client.ObjectKeyFromObject(hcpRef), hcpRef); apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("spec.fips is true but the management cluster is not running in FIPS mode (/proc/sys/crypto/fips_enabled is not 1 on the hypershift-operator node); a FIPS HostedCluster requires a FIPS-enabled management cluster"))
+		} else if err != nil {
+			errs = append(errs, fmt.Errorf("cannot verify whether HostedControlPlane exists: %w", err))
+		}
+	}
+
 	for _, svc := range hc.Spec.Services {
 		if svc.Type == hyperv1.Route && !r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute) {
 			errs = append(errs, fmt.Errorf("cluster does not support Routes, but service %q is exposed via a Route", svc.Service))

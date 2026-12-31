@@ -2674,10 +2674,95 @@ func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 		hostedCluster                 *hyperv1.HostedCluster
 		other                         []crclient.Object
 		managementClusterCapabilities capabilities.CapabiltyChecker
+		managementClusterFIPS         bool
+		existingHCP                   bool
+		hcpGetError                   error
 		expectedResult                error
 		infraKubeVirtVersion          string
 		infraK8sVersion               string
 	}{
+		{
+			name: "When FIPS is enabled on a new cluster and the management cluster is not FIPS-enabled, it should return an error",
+			hostedCluster: &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "fips-test",
+					Namespace: "test-ns",
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					FIPS: true,
+					Networking: hyperv1.ClusterNetworking{
+						ClusterNetwork: clusterNet,
+					},
+				},
+			},
+			managementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+			expectedResult:                errors.New("spec.fips is true but the management cluster is not running in FIPS mode (/proc/sys/crypto/fips_enabled is not 1 on the hypershift-operator node); a FIPS HostedCluster requires a FIPS-enabled management cluster"),
+		},
+		{
+			name: "When FIPS is enabled and the management cluster is FIPS-enabled, it should succeed",
+			hostedCluster: &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-cluster",
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					FIPS: true,
+					Networking: hyperv1.ClusterNetworking{
+						ClusterNetwork: clusterNet,
+					},
+				},
+			},
+			managementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+			managementClusterFIPS:         true,
+		},
+		{
+			name: "When FIPS is disabled and the management cluster is not FIPS-enabled, it should succeed",
+			hostedCluster: &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-cluster",
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					Networking: hyperv1.ClusterNetworking{
+						ClusterNetwork: clusterNet,
+					},
+				},
+			},
+			managementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+		},
+		{
+			name: "When FIPS is enabled, the management cluster is not FIPS-enabled, and the HostedControlPlane already exists, it should succeed",
+			hostedCluster: &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "existing-fips",
+					Namespace: "test-ns",
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					FIPS: true,
+					Networking: hyperv1.ClusterNetworking{
+						ClusterNetwork: clusterNet,
+					},
+				},
+			},
+			managementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+			existingHCP:                   true,
+		},
+		{
+			name: "When FIPS is enabled on a new cluster and HCP lookup fails, it should return an error",
+			hostedCluster: &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "fips-test",
+					Namespace: "test-ns",
+				},
+				Spec: hyperv1.HostedClusterSpec{
+					FIPS: true,
+					Networking: hyperv1.ClusterNetworking{
+						ClusterNetwork: clusterNet,
+					},
+				},
+			},
+			managementClusterCapabilities: &fakecapabilities.FakeSupportAllCapabilities{},
+			hcpGetError:                   fmt.Errorf("connection refused"),
+			expectedResult:                errors.New("cannot verify whether HostedControlPlane exists: connection refused"),
+		},
 		{
 			name: "When cluster uses route but not supported it should return error",
 			hostedCluster: &hyperv1.HostedCluster{
@@ -2849,10 +2934,28 @@ func TestValidateConfigAndClusterCapabilities(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			objects := append([]crclient.Object{}, tc.other...)
+			if tc.existingHCP {
+				controlPlaneNamespace := hcpmanifests.HostedControlPlaneNamespace(tc.hostedCluster.Namespace, tc.hostedCluster.Name)
+				objects = append(objects, controlplaneoperator.HostedControlPlane(controlPlaneNamespace, tc.hostedCluster.Name))
+			}
+			baseClient := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(objects...).Build()
+			var c crclient.Client = baseClient
+			if tc.hcpGetError != nil {
+				c = interceptor.NewClient(baseClient, interceptor.Funcs{
+					Get: func(ctx context.Context, client crclient.WithWatch, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+						if _, ok := obj.(*hyperv1.HostedControlPlane); ok {
+							return tc.hcpGetError
+						}
+						return client.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
 			r := &HostedClusterReconciler{
 				CertRotationScale:             24 * time.Hour,
-				Client:                        fake.NewClientBuilder().WithObjects(tc.other...).Build(),
+				Client:                        c,
 				ManagementClusterCapabilities: tc.managementClusterCapabilities,
+				ManagementClusterFIPS:         tc.managementClusterFIPS,
 			}
 
 			r.KubevirtInfraClients = kvinfra.NewMockKubevirtInfraClientMap(r.Client, tc.infraKubeVirtVersion, tc.infraK8sVersion)

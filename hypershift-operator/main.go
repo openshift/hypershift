@@ -64,6 +64,7 @@ import (
 	"github.com/openshift/hypershift/support/capabilities"
 	capicrdmigrator "github.com/openshift/hypershift/support/capi-crdmigrator"
 	"github.com/openshift/hypershift/support/config"
+	"github.com/openshift/hypershift/support/fips"
 	"github.com/openshift/hypershift/support/gcpapi"
 	"github.com/openshift/hypershift/support/globalconfig"
 	"github.com/openshift/hypershift/support/metrics"
@@ -685,6 +686,7 @@ func setupHostedClusterController(ctx context.Context, mgr ctrl.Manager, opts *S
 	hostedClusterReconciler := &hostedcluster.HostedClusterReconciler{
 		Client:                                  mgr.GetClient(),
 		ManagementClusterCapabilities:           mgmtClusterCaps,
+		ManagementClusterFIPS:                   fips.HostKernelEnabled(),
 		HypershiftOperatorImage:                 operatorImage,
 		RegistryOverrides:                       opts.RegistryOverrides,
 		RegistryProvider:                        registryProvider,
