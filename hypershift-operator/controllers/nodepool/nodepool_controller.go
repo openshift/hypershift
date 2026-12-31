@@ -491,13 +491,6 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 		return ctrl.Result{}, fmt.Errorf("failed to create token: %w", err)
 	}
 
-	// Only reconcile NTO if NodeTuning capability is enabled
-	if capabilities.IsNodeTuningCapabilityEnabled(hcluster.Spec.Capabilities) {
-		if err := r.ntoReconcile(ctx, nodePool, configGenerator, controlPlaneNamespace); err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to reconcile NTO: %w", err)
-		}
-	}
-
 	// If reconciliation is paused we return before modifying any state
 	capi, err := newCAPI(token, infraID)
 	if err != nil {
@@ -519,6 +512,13 @@ func (r *NodePoolReconciler) reconcile(ctx context.Context, hcluster *hyperv1.Ho
 	}
 
 	// 2. - Reconcile towards expected state of the world.
+
+	// Only reconcile NTO if NodeTuning capability is enabled
+	if capabilities.IsNodeTuningCapabilityEnabled(hcluster.Spec.Capabilities) {
+		if err := r.ntoReconcile(ctx, nodePool, configGenerator, controlPlaneNamespace); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to reconcile NTO: %w", err)
+		}
+	}
 
 	// Look up the CAPI workload's current bootstrap hash before token
 	// reconciliation so effectiveSecrets() can maintain the in-progress
