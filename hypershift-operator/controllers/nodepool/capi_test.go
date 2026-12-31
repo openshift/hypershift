@@ -2021,6 +2021,227 @@ func TestCAPIReconcile(t *testing.T) {
 			}
 		})
 	}
+
+	// A NodePool whose Machines cannot reach the ignition endpoint on the management
+	// side must be signaled rather than silently auto-repaired: MachineHealthCheck
+	// creation is gated on ReachedIgnitionEndpoint being True, otherwise unbootstrapped
+	// Machines would be remediated in a loop. Covers the signaling asserted by the
+	// OCP-60744 e2e test (ReachedIgnitionEndpoint and AutorepairEnabled reported
+	// together when the ignition endpoint is unreachable).
+	ignitionGatingTests := []struct {
+		name string
+		// autoRepair sets NodePool.Spec.Management.AutoRepair.
+		autoRepair bool
+		// ignitionCondition is the ReachedIgnitionEndpoint condition pre-set on the
+		// NodePool status, or nil to leave the condition unset.
+		ignitionCondition *hyperv1.NodePoolCondition
+		// preCreateMHC pre-creates the MachineHealthCheck in the control plane namespace.
+		preCreateMHC bool
+		expectMHC    bool
+		// expectAutorepairStatus is the expected AutorepairEnabled condition status,
+		// or nil when the condition is expected to be absent.
+		expectAutorepairStatus *corev1.ConditionStatus
+	}{
+		{
+			name:       "When auto repair is enabled and ReachedIgnitionEndpoint is True, it should create the MachineHealthCheck and set AutorepairEnabled to True",
+			autoRepair: true,
+			ignitionCondition: &hyperv1.NodePoolCondition{
+				Type:   hyperv1.NodePoolReachedIgnitionEndpoint,
+				Status: corev1.ConditionTrue,
+				Reason: hyperv1.AsExpectedReason,
+			},
+			expectMHC:              true,
+			expectAutorepairStatus: ptr.To(corev1.ConditionTrue),
+		},
+		{
+			name:       "When auto repair is enabled but ReachedIgnitionEndpoint is False, it should not create the MachineHealthCheck nor set AutorepairEnabled",
+			autoRepair: true,
+			ignitionCondition: &hyperv1.NodePoolCondition{
+				Type:    hyperv1.NodePoolReachedIgnitionEndpoint,
+				Status:  corev1.ConditionFalse,
+				Reason:  hyperv1.IgnitionNotReached,
+				Message: "Nodes have not reached the ignition endpoint.",
+			},
+			expectMHC:              false,
+			expectAutorepairStatus: nil,
+		},
+		{
+			name:                   "When auto repair is enabled but ReachedIgnitionEndpoint is unset, it should not create the MachineHealthCheck nor set AutorepairEnabled",
+			autoRepair:             true,
+			ignitionCondition:      nil,
+			expectMHC:              false,
+			expectAutorepairStatus: nil,
+		},
+		{
+			name:       "When auto repair is enabled, ReachedIgnitionEndpoint is False and a MachineHealthCheck already exists, it should leave the MachineHealthCheck untouched",
+			autoRepair: true,
+			ignitionCondition: &hyperv1.NodePoolCondition{
+				Type:   hyperv1.NodePoolReachedIgnitionEndpoint,
+				Status: corev1.ConditionFalse,
+				Reason: hyperv1.IgnitionNotReached,
+			},
+			preCreateMHC:           true,
+			expectMHC:              true,
+			expectAutorepairStatus: nil,
+		},
+		{
+			name:       "When auto repair is disabled, it should delete the MachineHealthCheck and set AutorepairEnabled to False",
+			autoRepair: false,
+			ignitionCondition: &hyperv1.NodePoolCondition{
+				Type:   hyperv1.NodePoolReachedIgnitionEndpoint,
+				Status: corev1.ConditionTrue,
+				Reason: hyperv1.AsExpectedReason,
+			},
+			preCreateMHC:           true,
+			expectMHC:              false,
+			expectAutorepairStatus: ptr.To(corev1.ConditionFalse),
+		},
+	}
+
+	for _, tt := range ignitionGatingTests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			nodePool := &hyperv1.NodePool{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-nodepool",
+					Namespace: "test-namespace",
+				},
+				Spec: hyperv1.NodePoolSpec{
+					ClusterName: "test-cluster",
+					Management: hyperv1.NodePoolManagement{
+						UpgradeType: hyperv1.UpgradeTypeReplace,
+						Replace: &hyperv1.ReplaceUpgrade{
+							Strategy: hyperv1.UpgradeStrategyRollingUpdate,
+							RollingUpdate: &hyperv1.RollingUpdate{
+								MaxUnavailable: &maxUnavailable,
+								MaxSurge:       &maxSurge,
+							},
+						},
+						AutoRepair: tt.autoRepair,
+					},
+					Replicas: ptr.To[int32](3),
+					Platform: hyperv1.NodePoolPlatform{
+						Type: hyperv1.AWSPlatform,
+						AWS: &hyperv1.AWSNodePoolPlatform{
+							// Set an ami to avoid stub the defaultAMI func.
+							AMI: "an-ami",
+						},
+					},
+				},
+			}
+			if tt.ignitionCondition != nil {
+				nodePool.Status.Conditions = []hyperv1.NodePoolCondition{*tt.ignitionCondition}
+			}
+
+			hostedCluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "test-namespace"},
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS: &hyperv1.AWSPlatformSpec{
+							CloudProviderConfig:         &hyperv1.AWSCloudProviderConfig{},
+							ServiceEndpoints:            []hyperv1.AWSServiceEndpoint{},
+							RolesRef:                    hyperv1.AWSRolesRef{},
+							ResourceTags:                []hyperv1.AWSClusterResourceTag{},
+							AdditionalAllowedPrincipals: []string{},
+						},
+					},
+				},
+			}
+
+			controlplaneNamespace := manifests.HostedControlPlaneNamespace(hostedCluster.Namespace, hostedCluster.Name)
+
+			objects := []client.Object{
+				nodePool,
+				&capiv1.MachineSet{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-machineset",
+						Namespace: controlplaneNamespace,
+						Annotations: map[string]string{
+							nodePoolAnnotation: client.ObjectKeyFromObject(nodePool).String(),
+						},
+					},
+					Spec: capiv1.MachineSetSpec{
+						Template: capiv1.MachineTemplateSpec{
+							Spec: capiv1.MachineSpec{
+								InfrastructureRef: capiv1.ContractVersionedObjectReference{
+									Kind:     "AWSMachineTemplate",
+									APIGroup: "infrastructure.cluster.x-k8s.io",
+									Name:     awsMachineTemplateName,
+								},
+							},
+						},
+					},
+				},
+				&capiaws.AWSMachineTemplate{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      awsMachineTemplateName,
+						Namespace: controlplaneNamespace,
+						Annotations: map[string]string{
+							nodePoolAnnotation: client.ObjectKeyFromObject(nodePool).String(),
+						},
+					},
+				},
+			}
+			if tt.preCreateMHC {
+				objects = append(objects, &capiv1.MachineHealthCheck{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      nodePool.GetName(),
+						Namespace: controlplaneNamespace,
+					},
+				})
+			}
+
+			c := fake.NewClientBuilder().
+				WithScheme(api.Scheme).
+				WithObjects(objects...).
+				Build()
+
+			capi := &CAPI{
+				Token: &Token{
+					ConfigGenerator: &ConfigGenerator{
+						Client:                c,
+						hostedCluster:         hostedCluster,
+						nodePool:              nodePool,
+						controlplaneNamespace: controlplaneNamespace,
+						rolloutConfig: &rolloutConfig{
+							releaseImage: &releaseinfo.ReleaseImage{
+								ImageStream: &imageapi.ImageStream{
+									ObjectMeta: metav1.ObjectMeta{
+										Name: "target-version",
+									},
+								},
+							},
+						},
+					},
+					cpoCapabilities:        &CPOCapabilities{},
+					CreateOrUpdateProvider: upsert.New(false),
+				},
+				capiClusterName: capiClusterName,
+				ApplyProvider:   upsert.NewApplyProvider(false),
+			}
+
+			g.Expect(capi.Reconcile(t.Context())).To(Succeed())
+
+			mhc := &capiv1.MachineHealthCheck{}
+			err := capi.Client.Get(t.Context(), client.ObjectKey{Namespace: controlplaneNamespace, Name: nodePool.GetName()}, mhc)
+			if tt.expectMHC {
+				g.Expect(err).NotTo(HaveOccurred())
+			} else {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}
+
+			autorepairCondition := FindStatusCondition(nodePool.Status.Conditions, hyperv1.NodePoolAutorepairEnabledConditionType)
+			if tt.expectAutorepairStatus == nil {
+				g.Expect(autorepairCondition).To(BeNil())
+			} else {
+				g.Expect(autorepairCondition).NotTo(BeNil())
+				g.Expect(autorepairCondition.Status).To(Equal(*tt.expectAutorepairStatus))
+			}
+		})
+	}
 }
 
 // TestCAPIReconcile_machineset is specific for UpgradeTypeInPlace.
