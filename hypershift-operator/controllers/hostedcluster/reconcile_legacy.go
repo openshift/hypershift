@@ -361,18 +361,22 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		// Ensure even with a bad pull secret we process pod placement decisions
 		// before returning the pull secret error for requeue.
 		//
-		// Do not let a spec.pki rejected by validation reach the control plane
-		// through this recovery path: the adoption was not accepted, so the
-		// HostedControlPlane must not observe it. Nil out the field for this
-		// reconciliation only; the HostedCluster itself is unchanged and the
+		// A spec.pki rejected by validation must not reach the control plane
+		// through this recovery path: the adoption was not accepted. The
+		// recovery object keeps the HCP's persisted spec.pki (or none) so the
+		// HCP update never attempts to remove the field, which the HCP's CEL
+		// rules forbid. The HostedCluster itself is unchanged and the
 		// validation error is surfaced by the regular reconcile once the pull
 		// secret is fixed. hcp is still the Phase-0 observation here.
-		recoveryHC := hcluster
-		if pkiErr := validatePKI(hcluster, hcp); pkiErr != nil {
-			cp := hcluster.DeepCopy()
-			cp.Spec.PKI = nil
-			recoveryHC = cp
-		}
+		//
+		// If no HCP exists yet and the spec is rejected (only reachable when
+		// the operator gate and the installed CRDs disagree), the HCP is still
+		// created, without a record: once the gate and CRDs agree the adoption
+		// is rejected at validation and the cluster stays blocked until the
+		// spec is fixed or the cluster is recreated. Left as-is deliberately;
+		// creating the HCP here keeps this path's contract (control plane
+		// proceeds despite a broken pull secret) unchanged.
+		recoveryHC := hostedClusterForPKIRecovery(hcluster, hcp)
 		hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace.Name, hcluster.Name)
 		isAutoscalingNeeded, autoscaleErr := r.isAutoscalingNeeded(ctx, hcluster)
 		if autoscaleErr != nil {
@@ -1928,4 +1932,24 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		}
 	}
 	return result, nil
+}
+
+// hostedClusterForPKIRecovery returns the HostedCluster object to use for
+// reconciling the HostedControlPlane on the legacy pull-secret-recovery
+// path. When spec.pki is rejected by validation, the adoption was not
+// accepted, so the rejected spec must not reach the control plane: the
+// returned copy carries the HCP's currently persisted spec.pki instead of
+// the rejected value (which always passes the HCP's "pki cannot be removed
+// once set" CEL rule), or nil when no HCP existed yet. When validation
+// passes, the HostedCluster itself is returned unchanged.
+func hostedClusterForPKIRecovery(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) *hyperv1.HostedCluster {
+	if err := validatePKI(hc, hcp); err == nil {
+		return hc
+	}
+	cp := hc.DeepCopy()
+	cp.Spec.PKI = nil
+	if hcp != nil {
+		cp.Spec.PKI = hcp.Spec.PKI.DeepCopy()
+	}
+	return cp
 }

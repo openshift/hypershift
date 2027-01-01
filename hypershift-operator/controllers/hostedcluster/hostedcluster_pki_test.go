@@ -151,11 +151,18 @@ func TestEnsurePKIManagementTypeRecord(t *testing.T) {
 			expectedRecord: "Unmanaged",
 		},
 		{
-			name:           "When an existing cluster whose HostedControlPlane carries the disable annotation adopts an Unmanaged spec while its HC is clean, it should record Unmanaged",
-			hc:             hostedCluster(nil, unmanagedPKI, 5),
+			name:           "When an existing cluster whose HostedControlPlane carries a stale disable annotation adopts a Managed spec while its HC is clean, it should record Managed",
+			hc:             hostedCluster(nil, managedPKI, 5),
 			hcp:            hostedControlPlaneForPKITest(nil, legacyDisableAnnotation()),
 			featureSet:     "TechPreviewNoUpgrade",
-			expectedRecord: "Unmanaged",
+			expectedRecord: "Managed",
+		},
+		{
+			name:                "When an existing cluster whose HostedControlPlane carries a stale disable annotation adopts an Unmanaged spec while its HC is clean, it should not record it",
+			hc:                  hostedCluster(nil, unmanagedPKI, 5),
+			hcp:                 hostedControlPlaneForPKITest(nil, legacyDisableAnnotation()),
+			featureSet:          "TechPreviewNoUpgrade",
+			expectedHCUnchanged: true,
 		},
 		{
 			name:           "When an existing cluster whose HostedControlPlane carries an Unmanaged spec.pki adopts an Unmanaged spec while its HC is clean, it should record Unmanaged",
@@ -165,9 +172,9 @@ func TestEnsurePKIManagementTypeRecord(t *testing.T) {
 			expectedRecord: "Unmanaged",
 		},
 		{
-			name:                "When an existing cluster whose HostedControlPlane carries the disable annotation adopts a Managed spec, it should not record it",
+			name:                "When an existing cluster whose HostedControlPlane carries an Unmanaged spec.pki adopts a Managed spec, it should not record it",
 			hc:                  hostedCluster(nil, managedPKI, 5),
-			hcp:                 hostedControlPlaneForPKITest(nil, legacyDisableAnnotation()),
+			hcp:                 hostedControlPlaneForPKITest(unmanagedPKI, nil),
 			featureSet:          "TechPreviewNoUpgrade",
 			expectedHCUnchanged: true,
 		},
@@ -315,15 +322,15 @@ func TestValidatePKI(t *testing.T) {
 			expectError: "would change the control plane PKI management mode",
 		},
 		{
-			name:        "When an existing cluster whose HostedControlPlane carries the disable annotation adopts an Unmanaged spec while its HC is clean, it should pass",
-			hc:          hostedClusterForPKITest(unmanagedPKI()),
+			name:        "When an existing cluster whose HostedControlPlane carries a stale disable annotation adopts a Managed spec while its HC is clean, it should pass",
+			hc:          hostedClusterForPKITest(managedPKI()),
 			hcp:         hostedControlPlaneForPKITest(nil, legacyDisableAnnotation()),
 			featureSet:  "TechPreviewNoUpgrade",
 			expectError: "",
 		},
 		{
-			name:        "When an existing cluster whose HostedControlPlane carries the disable annotation adopts a Managed spec while its HC is clean, it should fail",
-			hc:          hostedClusterForPKITest(managedPKI()),
+			name:        "When an existing cluster whose HostedControlPlane carries a stale disable annotation adopts an Unmanaged spec while its HC is clean, it should fail",
+			hc:          hostedClusterForPKITest(unmanagedPKI()),
 			hcp:         hostedControlPlaneForPKITest(nil, legacyDisableAnnotation()),
 			featureSet:  "TechPreviewNoUpgrade",
 			expectError: "would change the control plane PKI management mode",
@@ -341,6 +348,26 @@ func TestValidatePKI(t *testing.T) {
 			hcp:         hostedControlPlaneForPKITest(managedPKI(), nil),
 			featureSet:  "TechPreviewNoUpgrade",
 			expectError: "would change the control plane PKI management mode",
+		},
+		{
+			name: "When spec.pki matches the recorded mode and the HostedControlPlane exists, it should pass",
+			hc: hostedClusterForPKIAnnotations(
+				unmanagedPKI(),
+				map[string]string{hyperv1.PKIManagementTypeRecordAnnotation: "Unmanaged"},
+			),
+			hcp:         hostedControlPlaneForPKITest(unmanagedPKI(), nil),
+			featureSet:  "TechPreviewNoUpgrade",
+			expectError: "",
+		},
+		{
+			name: "When spec.pki conflicts with the recorded mode and the HostedControlPlane exists, it should fail before the HostedControlPlane is consulted",
+			hc: hostedClusterForPKIAnnotations(
+				unmanagedPKI(),
+				map[string]string{hyperv1.PKIManagementTypeRecordAnnotation: "Managed"},
+			),
+			hcp:         hostedControlPlaneForPKITest(unmanagedPKI(), nil),
+			featureSet:  "TechPreviewNoUpgrade",
+			expectError: "conflicts with the adopted control plane PKI management mode",
 		},
 	}
 
@@ -397,4 +424,63 @@ func deepCopyStringMap(m map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// TestHostedClusterForPKIRecovery verifies that the legacy pull-secret
+// recovery path never propagates a spec.pki rejected by validation to the
+// HostedControlPlane, and that a valid adoption passes through unchanged.
+func TestHostedClusterForPKIRecovery(t *testing.T) {
+	testCases := []struct {
+		name         string
+		hc           *hyperv1.HostedCluster
+		hcp          *hyperv1.HostedControlPlane
+		featureSet   string
+		expectedName string
+		expectedPKI  string
+	}{
+		{
+			name:         "When spec.pki passes validation, it should return the HostedCluster unchanged",
+			hc:           hostedClusterForPKITest(managedPKISpec()),
+			hcp:          nil,
+			featureSet:   "TechPreviewNoUpgrade",
+			expectedName: "hc",
+			expectedPKI:  "Managed",
+		},
+		{
+			name: "When spec.pki is rejected and the HostedControlPlane already carries it, it should return a copy keeping the HCP's persisted spec.pki",
+			hc: hostedClusterForPKIAnnotations(
+				&hyperv1.PKIManagementSpec{ManagementType: hyperv1.UnmanagedPKI, Unmanaged: &hyperv1.UnmanagedPKISpec{}},
+				map[string]string{hyperv1.PKIManagementTypeRecordAnnotation: "Managed"},
+			),
+			hcp:          hostedControlPlaneForPKITest(managedPKISpec(), nil),
+			featureSet:   "TechPreviewNoUpgrade",
+			expectedName: "hc",
+			expectedPKI:  "Managed",
+		},
+		{
+			name:         "When spec.pki is rejected and no HostedControlPlane exists yet, it should return a copy without spec.pki",
+			hc:           hostedClusterForPKITest(managedPKISpec()),
+			hcp:          nil,
+			featureSet:   "Default",
+			expectedName: "hc",
+			expectedPKI:  "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			setFeatureSet(t, tc.featureSet)
+
+			out := hostedClusterForPKIRecovery(tc.hc, tc.hcp)
+
+			g.Expect(out.Name).To(Equal(tc.expectedName))
+			if tc.expectedPKI == "" {
+				g.Expect(out.Spec.PKI).To(BeNil())
+			} else {
+				g.Expect(out.Spec.PKI).NotTo(BeNil())
+				g.Expect(string(out.Spec.PKI.ManagementType)).To(Equal(tc.expectedPKI))
+			}
+		})
+	}
 }

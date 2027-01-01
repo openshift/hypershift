@@ -6372,10 +6372,18 @@ func validateClusterID(hc *hyperv1.HostedCluster) error {
 // existing cluster (its HostedControlPlane exists but the mode was never
 // recorded) must not change the effective mode: the only valid adoption is a
 // no-op that matches the mode the cluster runs in, resolved from the legacy
-// disable-pki-reconciliation annotation and from the HostedControlPlane as
-// observed at the start of the reconciliation. Switching an existing cluster
-// between Managed and Unmanaged is not supported; recreate the HostedCluster
-// to change modes.
+// disable-pki-reconciliation annotation on the HostedCluster and from the
+// managementType of spec.pki on the HostedControlPlane (an immutable copy of
+// the HostedCluster's spec.pki). The HostedControlPlane's annotations are
+// deliberately not consulted: they are a mirror refreshed only after this
+// validation runs, so they can be stale — using them could permanently wedge
+// a cluster whose annotation was removed (the HCP is never updated while the
+// reconciliation is blocked). Switching an existing cluster between Managed
+// and Unmanaged is not supported; recreate the HostedCluster to change modes.
+//
+// Deleting the HostedControlPlane while the HostedCluster remains is treated
+// as a re-creation: any spec.pki is then accepted. That requires manually
+// deleting the HCP and is intentionally not defended against.
 func validatePKI(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) error {
 	if hc.Spec.PKI == nil {
 		// The field may be absent because the feature gate is disabled and the
@@ -6399,11 +6407,15 @@ func validatePKI(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) err
 	}
 	// First sight of spec.pki on an existing cluster: reject an adoption
 	// that would change the effective mode rather than silently flip who
-	// reconciles the control plane PKI.
+	// reconciles the control plane PKI. The mode is resolved from the HC
+	// annotation (the source of truth) and from the immutable spec.pki of
+	// the HCP (a copy of the HC's, never stale in the Unmanaged direction).
+	// The HCP's annotations are deliberately not consulted — see the
+	// function comment.
 	base := hyperv1.ManagedPKI
 	if _, ok := hc.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; ok {
 		base = hyperv1.UnmanagedPKI
-	} else if supportpki.IsControlPlanePKIUnmanaged(hcp.Annotations, hcp.Spec.PKI) {
+	} else if hcp.Spec.PKI != nil && hcp.Spec.PKI.ManagementType == hyperv1.UnmanagedPKI {
 		base = hyperv1.UnmanagedPKI
 	}
 	desired := hc.Spec.PKI.ManagementType
@@ -6411,7 +6423,14 @@ func validatePKI(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) err
 		desired = hyperv1.ManagedPKI
 	}
 	if desired != base {
-		return fmt.Errorf("spec.pki.managementType %q would change the control plane PKI management mode %q this HostedCluster runs with; adoption cannot change the mode, so set managementType %q to adopt this cluster or recreate it to switch modes", desired, base, base)
+		// managementType cannot be changed once spec.pki is persisted, so the
+		// only fixes are toggling the legacy annotation to match the desired
+		// mode, or recreating the HostedCluster.
+		hint := "add the legacy disable-pki-reconciliation annotation (this disables PKI reconciliation entirely) or recreate the HostedCluster"
+		if base == hyperv1.UnmanagedPKI {
+			hint = "remove the legacy disable-pki-reconciliation annotation (if one is set) or recreate the HostedCluster"
+		}
+		return fmt.Errorf("spec.pki.managementType %q would change the control plane PKI management mode %q this HostedCluster runs with; adoption cannot change the mode — %s", desired, base, hint)
 	}
 	return nil
 }
