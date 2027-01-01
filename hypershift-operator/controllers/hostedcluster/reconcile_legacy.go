@@ -371,9 +371,11 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		//
 		// If no HCP exists yet and the spec is rejected (only reachable when
 		// the operator gate and the installed CRDs disagree), the HCP is still
-		// created, without a record: once the gate and CRDs agree the adoption
-		// is rejected at validation and the cluster stays blocked until the
-		// spec is fixed or the cluster is recreated. Left as-is deliberately;
+		// created, without a record: once the gate and CRDs agree, an adoption
+		// that does not match the mode the cluster runs in is rejected at
+		// validation (a matching adoption passes, even at creation) and the
+		// cluster stays blocked until the legacy annotation is toggled to
+		// match, or the cluster is recreated. Left as-is deliberately;
 		// creating the HCP here keeps this path's contract (control plane
 		// proceeds despite a broken pull secret) unchanged.
 		recoveryHC := hostedClusterForPKIRecovery(hcluster, hcp)

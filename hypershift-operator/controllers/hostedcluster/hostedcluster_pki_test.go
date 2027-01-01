@@ -431,20 +431,20 @@ func deepCopyStringMap(m map[string]string) map[string]string {
 // HostedControlPlane, and that a valid adoption passes through unchanged.
 func TestHostedClusterForPKIRecovery(t *testing.T) {
 	testCases := []struct {
-		name         string
-		hc           *hyperv1.HostedCluster
-		hcp          *hyperv1.HostedControlPlane
-		featureSet   string
-		expectedName string
-		expectedPKI  string
+		name             string
+		hc               *hyperv1.HostedCluster
+		hcp              *hyperv1.HostedControlPlane
+		featureSet       string
+		expectedPKI      string
+		expectSameObject bool
 	}{
 		{
-			name:         "When spec.pki passes validation, it should return the HostedCluster unchanged",
-			hc:           hostedClusterForPKITest(managedPKISpec()),
-			hcp:          nil,
-			featureSet:   "TechPreviewNoUpgrade",
-			expectedName: "hc",
-			expectedPKI:  "Managed",
+			name:             "When spec.pki passes validation, it should return the HostedCluster itself",
+			hc:               hostedClusterForPKITest(managedPKISpec()),
+			hcp:              nil,
+			featureSet:       "TechPreviewNoUpgrade",
+			expectedPKI:      "Managed",
+			expectSameObject: true,
 		},
 		{
 			name: "When spec.pki is rejected and the HostedControlPlane already carries it, it should return a copy keeping the HCP's persisted spec.pki",
@@ -452,18 +452,16 @@ func TestHostedClusterForPKIRecovery(t *testing.T) {
 				&hyperv1.PKIManagementSpec{ManagementType: hyperv1.UnmanagedPKI, Unmanaged: &hyperv1.UnmanagedPKISpec{}},
 				map[string]string{hyperv1.PKIManagementTypeRecordAnnotation: "Managed"},
 			),
-			hcp:          hostedControlPlaneForPKITest(managedPKISpec(), nil),
-			featureSet:   "TechPreviewNoUpgrade",
-			expectedName: "hc",
-			expectedPKI:  "Managed",
+			hcp:         hostedControlPlaneForPKITest(managedPKISpec(), nil),
+			featureSet:  "TechPreviewNoUpgrade",
+			expectedPKI: "Managed",
 		},
 		{
-			name:         "When spec.pki is rejected and no HostedControlPlane exists yet, it should return a copy without spec.pki",
-			hc:           hostedClusterForPKITest(managedPKISpec()),
-			hcp:          nil,
-			featureSet:   "Default",
-			expectedName: "hc",
-			expectedPKI:  "",
+			name:        "When spec.pki is rejected and no HostedControlPlane exists yet, it should return a copy without spec.pki",
+			hc:          hostedClusterForPKITest(managedPKISpec()),
+			hcp:         nil,
+			featureSet:  "Default",
+			expectedPKI: "",
 		},
 	}
 
@@ -472,9 +470,16 @@ func TestHostedClusterForPKIRecovery(t *testing.T) {
 			g := NewGomegaWithT(t)
 			setFeatureSet(t, tc.featureSet)
 
+			originalPKI := tc.hc.Spec.PKI.DeepCopy()
+
 			out := hostedClusterForPKIRecovery(tc.hc, tc.hcp)
 
-			g.Expect(out.Name).To(Equal(tc.expectedName))
+			if tc.expectSameObject {
+				g.Expect(out).To(BeIdenticalTo(tc.hc))
+			} else {
+				g.Expect(out).NotTo(BeIdenticalTo(tc.hc))
+				g.Expect(tc.hc.Spec.PKI).To(Equal(originalPKI), "the input HostedCluster must not be mutated")
+			}
 			if tc.expectedPKI == "" {
 				g.Expect(out.Spec.PKI).To(BeNil())
 			} else {
