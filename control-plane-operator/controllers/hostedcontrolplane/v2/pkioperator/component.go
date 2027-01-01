@@ -3,8 +3,8 @@ package pkioperator
 import (
 	"time"
 
-	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	supportpki "github.com/openshift/hypershift/support/pki"
 )
 
 const (
@@ -47,6 +47,5 @@ func NewComponent(certRotationScale time.Duration) component.ControlPlaneCompone
 }
 
 func predicate(cpContext component.WorkloadContext) (bool, error) {
-	_, disablePKI := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]
-	return !disablePKI, nil
+	return !supportpki.IsControlPlanePKIUnmanaged(cpContext.HCP.Annotations, cpContext.HCP.Spec.PKI), nil
 }

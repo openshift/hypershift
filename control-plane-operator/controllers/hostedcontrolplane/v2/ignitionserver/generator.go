@@ -12,7 +12,6 @@ import (
 	"math/big"
 	"time"
 
-	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/certs"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/imageregistry"
@@ -80,7 +79,7 @@ func NewGeneratorComponent(hypershiftOperatorImage string, releaseProvider relea
 		WithManifestAdapter(
 			"token-signing-key.yaml",
 			component.WithAdaptFunction(adaptTokenSigningKeySecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		Build()

@@ -21,6 +21,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
@@ -144,9 +145,15 @@ func TestReconcile(t *testing.T) {
 	}
 
 	scheme := runtime.NewScheme()
-	_ = hyperv1.AddToScheme(scheme)
-	_ = corev1.AddToScheme(scheme)
-	_ = appsv1.AddToScheme(scheme)
+	if err := hyperv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -547,4 +554,74 @@ func TestWorkloadContext(t *testing.T) {
 			g.Expect(cp.workloadContext().EnableGMPMonitoring).To(Equal(tc.enableGMPMonitoring))
 		})
 	}
+}
+
+// TestReconcileServiceAccountKubeConfigWhenPKIUnmanaged verifies that when
+// the control plane PKI is Unmanaged, the component skips creating the
+// service account kubeconfig secret (and does not mount it), for
+// compatibility with clusters managing certificates externally.
+//
+//nolint:hypershiftlinter // testfuncstructure: the SA kubeconfig skip is enforced inside controlPlaneWorkload.Reconcile, whose canonical test would conflict with the legacy baselined TestReconcile; a single top-level test for this scenario has no unambiguous canonical name
+func TestReconcileServiceAccountKubeConfigWhenPKIUnmanaged(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := hyperv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeObjects, err := componentsFakeObjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hcp := &hyperv1.HostedControlPlane{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testComponentNamespace,
+			Annotations: map[string]string{
+				"hypershift.openshift.io/cluster": "test-cluster",
+			},
+		},
+		Spec: hyperv1.HostedControlPlaneSpec{
+			PKI: &hyperv1.PKIManagementSpec{
+				ManagementType: hyperv1.UnmanagedPKI,
+				Unmanaged:      &hyperv1.UnmanagedPKISpec{},
+			},
+			Labels: map[string]string{
+				"test-label": "test",
+			},
+		},
+	}
+
+	cpContext := ControlPlaneContext{
+		Context:                  t.Context(),
+		ApplyProvider:            upsert.NewApplyProvider(false),
+		ReleaseImageProvider:     testutil.FakeImageProvider(),
+		UserReleaseImageProvider: testutil.FakeImageProvider(),
+		ImageMetadataProvider: &fakeimagemetadataprovider.FakeRegistryClientImageMetadataProvider{
+			Result:   &dockerv1client.DockerImageConfig{},
+			Manifest: fakeimagemetadataprovider.FakeManifest{},
+		},
+		HCP: hcp,
+		Client: fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(fakeObjects...).Build(),
+	}
+
+	g := NewWithT(t)
+	c := newDeploymentComponentForTest()
+	err = c.Reconcile(cpContext)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	kubeconfigSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      testComponentName + "-service-account-kubeconfig",
+			Namespace: testComponentNamespace,
+		},
+	}
+	err = cpContext.Client.Get(t.Context(), client.ObjectKeyFromObject(kubeconfigSecret), kubeconfigSecret)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "kubeconfig secret should not be created when the control plane PKI is Unmanaged")
 }

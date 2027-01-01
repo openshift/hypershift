@@ -71,6 +71,7 @@ import (
 	"github.com/openshift/hypershift/support/metrics"
 	"github.com/openshift/hypershift/support/netutil"
 	"github.com/openshift/hypershift/support/oidc"
+	supportpki "github.com/openshift/hypershift/support/pki"
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/pullsecret"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
@@ -1221,13 +1222,24 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
+	// Adopt the control plane PKI management mode on first sight of spec.pki by
+	// recording it in an annotation the operator never overwrites. This keeps the
+	// adopted mode durable if the feature gate is later disabled and the API
+	// server prunes spec.pki. hcp is the Phase-0 observation of the
+	// HostedControlPlane (nil when it does not exist yet).
+	{
+		if err := r.ensurePKIManagementTypeRecord(ctx, hcluster, hcp); err != nil {
+			return ctrl.Result{}, fmt.Errorf("cannot record the adopted control plane PKI management mode: %w", err)
+		}
+	}
+
 	// Set ValidConfiguration condition
 	{
 		condition := metav1.Condition{
 			Type:               string(hyperv1.ValidHostedClusterConfiguration),
 			ObservedGeneration: hcluster.Generation,
 		}
-		if err := r.validateConfigAndClusterCapabilities(ctx, hcluster); err != nil {
+		if err := r.validateConfigAndClusterCapabilities(ctx, hcluster, hcp); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Message = err.Error()
 			condition.Reason = hyperv1.InvalidConfigurationReason
@@ -2098,7 +2110,7 @@ func (r *HostedClusterReconciler) reconcileRBACAndPolicies(
 			errs = append(errs, fmt.Errorf("failed to reconcile cluster prometheus RBAC: %w", err))
 		}
 	}
-	if _, pkiDisabled := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; controlPlanePKIOperatorSignsCSRs && !pkiDisabled {
+	if !supportpki.IsControlPlanePKIUnmanaged(hcp.Annotations, hcp.Spec.PKI) && controlPlanePKIOperatorSignsCSRs {
 		if err := r.reconcileControlPlanePKIOperatorRBAC(ctx, createOrUpdate, hcluster); err != nil {
 			errs = append(errs, fmt.Errorf("failed to reconcile PKI operator RBAC: %w", err))
 		}
@@ -3311,9 +3323,40 @@ func (r *HostedClusterReconciler) kasServingCertHashFromEndpoint(ctx context.Con
 	}
 }
 
+// ensurePKIManagementTypeRecord records the management mode from spec.pki in
+// an annotation the operator never overwrites. This keeps the adopted mode
+// durable if spec.pki is later pruned by the API server (for example when the
+// ConfigurablePKI feature gate is disabled), so an Unmanaged cluster cannot
+// silently become Managed. It is a no-op when spec.pki is unset, the
+// annotation is already present, or spec.pki does not pass validation. hcp is
+// the Phase-0 observation of the HostedControlPlane (nil when it does not
+// exist yet) and is used to decide whether the cluster is being created.
+func (r *HostedClusterReconciler) ensurePKIManagementTypeRecord(ctx context.Context, hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) error {
+	if hc.Spec.PKI == nil {
+		return nil
+	}
+	if _, ok := hc.Annotations[hyperv1.PKIManagementTypeRecordAnnotation]; ok {
+		return nil
+	}
+	if err := validatePKI(hc, hcp); err != nil {
+		// Never record an adoption that fails validation: it would be persisted
+		// here and could take effect later (for example after spec.pki is removed).
+		// The error is surfaced through ValidHostedClusterConfiguration by the
+		// caller of validateConfigAndClusterCapabilities, so swallowing it here
+		// is safe; recording is best-effort.
+		return nil //nolint:nilerr
+	}
+	original := hc.DeepCopy()
+	if hc.Annotations == nil {
+		hc.Annotations = map[string]string{}
+	}
+	hc.Annotations[hyperv1.PKIManagementTypeRecordAnnotation] = string(hc.Spec.PKI.ManagementType)
+	return r.Patch(ctx, hc, client.MergeFromWithOptions(original))
+}
+
 // shouldCheckForStaleCerts returns true if a HostedCluster should be checked for stale certs
 // The following pre-conditions must be met:
-// - The HostedCluster must be managing its own PKI (the hyperv1.DisablePKIReconciliationAnnotation is not present)
+// - The HostedCluster must be managing its own PKI (the control plane PKI reconciliation is not disabled)
 // - The HostedCluster has been available once
 // - The cluster is using ControlPlaneOperator v2
 func shouldCheckForStaleCerts(hc *hyperv1.HostedCluster, defaultingToControlPlaneV2 bool) func() bool {
@@ -3321,7 +3364,7 @@ func shouldCheckForStaleCerts(hc *hyperv1.HostedCluster, defaultingToControlPlan
 		if hc.Annotations[hcmetrics.HasBeenAvailableAnnotation] != "true" {
 			return false
 		}
-		if hc.Annotations[hyperv1.DisablePKIReconciliationAnnotation] == "true" {
+		if supportpki.IsControlPlanePKIUnmanaged(hc.Annotations, hc.Spec.PKI) {
 			return false
 		}
 		if defaultingToControlPlaneV2 {
@@ -3399,6 +3442,20 @@ func reconcileHostedControlPlaneAnnotations(hcp *hyperv1.HostedControlPlane, hcl
 			hcp.Annotations[key] = val
 		} else {
 			delete(hcp.Annotations, key)
+		}
+	}
+
+	// Bridge the resolved PKI management mode onto the HCP annotation so control
+	// plane operators that do not know spec.pki (for example older operators)
+	// keep honoring a cluster whose PKI is Unmanaged. If the HostedCluster
+	// annotation is set the mirror loop above already copied its value, so this
+	// only writes the annotation when the HostedCluster does not carry it.
+	if supportpki.IsControlPlanePKIUnmanaged(hcluster.Annotations, hcluster.Spec.PKI) {
+		if hcp.Annotations == nil {
+			hcp.Annotations = map[string]string{}
+		}
+		if _, ok := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; !ok {
+			hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation] = "true"
 		}
 	}
 
@@ -3555,6 +3612,12 @@ func reconcileHostedControlPlane(hcp *hyperv1.HostedControlPlane, hcluster *hype
 		hcp.Spec.Configuration = hcluster.Spec.Configuration.DeepCopy()
 	} else {
 		hcp.Spec.Configuration = nil
+	}
+
+	if hcluster.Spec.PKI != nil {
+		hcp.Spec.PKI = hcluster.Spec.PKI.DeepCopy()
+	} else {
+		hcp.Spec.PKI = nil
 	}
 
 	hcp.Spec.Capabilities = hcluster.Spec.Capabilities
@@ -5081,7 +5144,12 @@ func (r *HostedClusterReconciler) reconcileClusterPrometheusRBAC(ctx context.Con
 	return nil
 }
 
-func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx context.Context, hc *hyperv1.HostedCluster) error {
+// validateConfigAndClusterCapabilities validates the cluster against the
+// management cluster's capabilities and the spec.pki rules. hcp is the
+// Phase-0 observation of the HostedControlPlane (nil when it does not
+// exist yet) and is used to decide whether the cluster is being created or
+// adopts spec.pki later.
+func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx context.Context, hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) error {
 	var errs []error
 	for _, svc := range hc.Spec.Services {
 		if svc.Type == hyperv1.Route && !r.ManagementClusterCapabilities.Has(capabilities.CapabilityRoute) {
@@ -5134,6 +5202,10 @@ func (r *HostedClusterReconciler) validateConfigAndClusterCapabilities(ctx conte
 	}
 
 	if err := r.validateOCPConfigurations(ctx, hc, r.Client); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := validatePKI(hc, hcp); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -6280,6 +6352,85 @@ func validateClusterID(hc *hyperv1.HostedCluster) error {
 		if err != nil {
 			return fmt.Errorf("cannot parse cluster ID %q: %w", hc.Spec.ClusterID, err)
 		}
+	}
+	return nil
+}
+
+// validatePKI validates the optional spec.pki field of the HostedCluster.
+// The field is gated on the ConfigurablePKI feature gate and adopts the
+// management mode the first time it is seen, recording it in the
+// hypershift.openshift.io/pki-management-type annotation (see
+// ensurePKIManagementTypeRecord). A cluster whose spec.pki managementType
+// conflicts with the recorded mode fails validation instead of silently
+// changing who reconciles the control plane PKI.
+//
+// Adopting the field at creation time is always valid: a cluster whose
+// HostedControlPlane does not exist yet adopts the mode it was created with,
+// regardless of generation (a Phase-3 reconciliation can bump generation
+// before the mode is ever recorded — for example a new KubeVirt cluster,
+// which defaults Spec.Platform.Kubevirt.GenerateID). Adopting the field on an
+// existing cluster (its HostedControlPlane exists but the mode was never
+// recorded) must not change the effective mode: the only valid adoption is a
+// no-op that matches the mode the cluster runs in, resolved from the legacy
+// disable-pki-reconciliation annotation on the HostedCluster and from the
+// managementType of spec.pki on the HostedControlPlane (an immutable copy of
+// the HostedCluster's spec.pki). The HostedControlPlane's annotations are
+// deliberately not consulted: they are a mirror refreshed only after this
+// validation runs, so they can be stale — using them could permanently wedge
+// a cluster whose annotation was removed (the HCP is never updated while the
+// reconciliation is blocked). Switching an existing cluster between Managed
+// and Unmanaged is not supported; recreate the HostedCluster to change modes.
+//
+// Deleting the HostedControlPlane while the HostedCluster remains is treated
+// as a re-creation: any spec.pki is then accepted. That requires manually
+// deleting the HCP and is intentionally not defended against.
+func validatePKI(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) error {
+	if hc.Spec.PKI == nil {
+		// The field may be absent because the feature gate is disabled and the
+		// API server pruned it; the adopted-mode record annotation keeps the
+		// adopted mode durable in that case, so there is nothing to validate.
+		return nil
+	}
+	if !featuregate.Gate().Enabled(featuregate.ConfigurablePKI) {
+		return fmt.Errorf("spec.pki is set but the ConfigurablePKI feature gate is disabled")
+	}
+	if record, ok := hc.Annotations[hyperv1.PKIManagementTypeRecordAnnotation]; ok {
+		if record != string(hc.Spec.PKI.ManagementType) {
+			return fmt.Errorf("spec.pki.managementType %q conflicts with the adopted control plane PKI management mode %q recorded by annotation %q; remove the annotation to re-adopt, or recreate the HostedCluster with the desired mode", hc.Spec.PKI.ManagementType, record, hyperv1.PKIManagementTypeRecordAnnotation)
+		}
+		return nil
+	}
+	if hcp == nil {
+		// The control plane was never provisioned: the cluster is being created
+		// and adopts spec.pki with the mode it is created with.
+		return nil
+	}
+	// First sight of spec.pki on an existing cluster: reject an adoption
+	// that would change the effective mode rather than silently flip who
+	// reconciles the control plane PKI. The mode is resolved from the HC
+	// annotation (the source of truth) and from the immutable spec.pki of
+	// the HCP (a copy of the HC's, never stale in the Unmanaged direction).
+	// The HCP's annotations are deliberately not consulted — see the
+	// function comment.
+	base := hyperv1.ManagedPKI
+	if _, ok := hc.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; ok {
+		base = hyperv1.UnmanagedPKI
+	} else if hcp.Spec.PKI != nil && hcp.Spec.PKI.ManagementType == hyperv1.UnmanagedPKI {
+		base = hyperv1.UnmanagedPKI
+	}
+	desired := hc.Spec.PKI.ManagementType
+	if desired == "" {
+		desired = hyperv1.ManagedPKI
+	}
+	if desired != base {
+		// managementType cannot be changed once spec.pki is persisted, so the
+		// only fixes are toggling the legacy annotation to match the desired
+		// mode, or recreating the HostedCluster.
+		hint := "add the legacy disable-pki-reconciliation annotation (this disables PKI reconciliation entirely) or recreate the HostedCluster"
+		if base == hyperv1.UnmanagedPKI {
+			hint = "remove the legacy disable-pki-reconciliation annotation (if one is set) or recreate the HostedCluster"
+		}
+		return fmt.Errorf("spec.pki.managementType %q would change the control plane PKI management mode %q this HostedCluster runs with; adoption cannot change the mode — %s", desired, base, hint)
 	}
 	return nil
 }

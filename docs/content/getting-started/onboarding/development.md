@@ -107,7 +107,8 @@ Some important annotations you'll encounter (defined in `api/hypershift/v1beta1/
 | `hypershift.openshift.io/control-plane-operator-image` | Override CPO image (dev/e2e) |
 | `hypershift.openshift.io/restart-date` | Triggers rolling restart of all components |
 | `hypershift.openshift.io/force-upgrade-to` | Force upgrade even if CVO says not upgradeable |
-| `hypershift.openshift.io/disable-pki-reconciliation` | Stops PKI cert regeneration |
+| `hypershift.openshift.io/disable-pki-reconciliation` | Stops PKI cert regeneration (equivalent to `spec.pki.managementType: Unmanaged`) |
+| `hypershift.openshift.io/pki-management-type` | Records the adopted `spec.pki.managementType` on first sight; never overwritten |
 | `resource-request-override.hypershift.openshift.io/<deploy>.<container>` | Override resource requests per container |
 | `hypershift.openshift.io/topology` | `dedicated-request-serving-components` for dedicated nodes |
 | `hypershift.openshift.io/cleanup-cloud-resources` | Controls cloud resource cleanup on deletion |

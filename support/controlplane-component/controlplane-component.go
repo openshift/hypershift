@@ -13,6 +13,7 @@ import (
 	"github.com/openshift/hypershift/support/imageregistry"
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/metrics"
+	supportpki "github.com/openshift/hypershift/support/pki"
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/upsert"
 
@@ -354,23 +355,20 @@ func (c *controlPlaneWorkload[T]) reconcileManifests(cpContext ControlPlaneConte
 		return err
 	}
 
-	if c.serviceAccountKubeConfigOpts != nil {
-		_, disablePKIReconciliationAnnotation := cpContext.HCP.Annotations[hyperv1.DisablePKIReconciliationAnnotation]
-		if !disablePKIReconciliationAnnotation {
-			kubeconfigSecret := c.serviceAccountKubeconfigSecret(cpContext.HCP.Namespace)
-			if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(kubeconfigSecret), kubeconfigSecret); err != nil {
-				if !apierrors.IsNotFound(err) {
-					return err
-				}
-			}
-			if !cpContext.SkipCertificateSigning {
-				if err := c.adaptServiceAccountKubeconfigSecret(cpContext.workloadContext(), kubeconfigSecret); err != nil {
-					return err
-				}
-			}
-			if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, kubeconfigSecret); err != nil {
+	if c.serviceAccountKubeConfigOpts != nil && !supportpki.IsControlPlanePKIUnmanaged(cpContext.HCP.Annotations, cpContext.HCP.Spec.PKI) {
+		kubeconfigSecret := c.serviceAccountKubeconfigSecret(cpContext.HCP.Namespace)
+		if err := cpContext.Client.Get(cpContext, client.ObjectKeyFromObject(kubeconfigSecret), kubeconfigSecret); err != nil {
+			if !apierrors.IsNotFound(err) {
 				return err
 			}
+		}
+		if !cpContext.SkipCertificateSigning {
+			if err := c.adaptServiceAccountKubeconfigSecret(cpContext.workloadContext(), kubeconfigSecret); err != nil {
+				return err
+			}
+		}
+		if _, err := cpContext.ApplyManifest(cpContext, cpContext.Client, kubeconfigSecret); err != nil {
+			return err
 		}
 	}
 

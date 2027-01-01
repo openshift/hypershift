@@ -75,13 +75,13 @@ func NewServerComponent(hypershiftOperatorImage, defaultIngressDomain string) co
 		WithManifestAdapter(
 			"ca-cert.yaml",
 			component.WithAdaptFunction(adaptCACertSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		WithManifestAdapter(
 			"serving-cert.yaml",
 			component.WithAdaptFunction(adaptServingCertSecret),
-			component.DisableIfAnnotationExist(hyperv1.DisablePKIReconciliationAnnotation),
+			component.DisableIfControlPlanePKIUnmanaged(),
 			component.ReconcileExisting(),
 		).
 		WithManifestAdapter(

@@ -179,3 +179,79 @@ func TestIsStorageAndCSIManaged(t *testing.T) {
 		})
 	}
 }
+
+func TestDisableIfControlPlanePKIUnmanaged(t *testing.T) {
+	testCases := []struct {
+		name        string
+		annotations map[string]string
+		spec        *hyperv1.PKIManagementSpec
+		want        bool
+	}{
+		{
+			name:        "When no annotation is set and spec is nil, it should return true",
+			annotations: map[string]string{},
+			spec:        nil,
+			want:        true,
+		},
+		{
+			name:        "When annotations are nil and spec is Managed, it should return true",
+			annotations: nil,
+			spec:        &hyperv1.PKIManagementSpec{ManagementType: hyperv1.ManagedPKI},
+			want:        true,
+		},
+		{
+			name:        "When spec is Unmanaged, it should return false",
+			annotations: nil,
+			spec:        &hyperv1.PKIManagementSpec{ManagementType: hyperv1.UnmanagedPKI, Unmanaged: &hyperv1.UnmanagedPKISpec{}},
+			want:        false,
+		},
+		{
+			name:        "When the reconciliation-disabling annotation is present, it should return false",
+			annotations: map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "true"},
+			spec:        nil,
+			want:        false,
+		},
+		{
+			name:        "When the reconciliation-disabling annotation is set to false, it should still return false",
+			annotations: map[string]string{hyperv1.DisablePKIReconciliationAnnotation: "false"},
+			spec:        nil,
+			want:        false,
+		},
+		{
+			name:        "When the adoption record annotation is Unmanaged, it should return false",
+			annotations: map[string]string{hyperv1.PKIManagementTypeRecordAnnotation: "Unmanaged"},
+			spec:        nil,
+			want:        false,
+		},
+		{
+			name:        "When the adoption record annotation is Managed, it should return true",
+			annotations: map[string]string{hyperv1.PKIManagementTypeRecordAnnotation: "Managed"},
+			spec:        nil,
+			want:        true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewGomegaWithT(t)
+
+			opt := DisableIfControlPlanePKIUnmanaged()
+			ga := &genericAdapter{}
+			opt(ga)
+			g.Expect(ga.predicate).ToNot(BeNil(), "DisableIfControlPlanePKIUnmanaged must configure a predicate")
+
+			cpContext := WorkloadContext{
+				HCP: &hyperv1.HostedControlPlane{
+					ObjectMeta: metav1.ObjectMeta{
+						Annotations: tc.annotations,
+					},
+					Spec: hyperv1.HostedControlPlaneSpec{
+						PKI: tc.spec,
+					},
+				},
+			}
+			g.Expect(ga.predicate(cpContext)).To(Equal(tc.want))
+		})
+	}
+}

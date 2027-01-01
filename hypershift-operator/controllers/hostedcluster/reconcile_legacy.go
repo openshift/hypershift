@@ -26,6 +26,7 @@ import (
 	"github.com/openshift/hypershift/support/k8sutil"
 	"github.com/openshift/hypershift/support/metrics"
 	"github.com/openshift/hypershift/support/netutil"
+	supportpki "github.com/openshift/hypershift/support/pki"
 	"github.com/openshift/hypershift/support/podspec"
 	"github.com/openshift/hypershift/support/pullsecret"
 	"github.com/openshift/hypershift/support/reconcilerpolicy"
@@ -351,8 +352,33 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 	pullSecretBytes, err := hyperutil.GetPullSecretBytes(ctx, r.Client, hcluster)
 	if err != nil {
 		log.Error(err, "failed to get pull secret")
+		// Record the adopted PKI management mode even on the recovery path so
+		// an Unmanaged cluster cannot silently flip to Managed if spec.pki is
+		// later pruned from the HostedCluster.
+		if recordErr := r.ensurePKIManagementTypeRecord(ctx, hcluster, hcp); recordErr != nil {
+			return ctrl.Result{}, fmt.Errorf("cannot record the adopted control plane PKI management mode: %w", recordErr)
+		}
 		// Ensure even with a bad pull secret we process pod placement decisions
 		// before returning the pull secret error for requeue.
+		//
+		// A spec.pki rejected by validation must not reach the control plane
+		// through this recovery path: the adoption was not accepted. The
+		// recovery object keeps the HCP's persisted spec.pki (or none) so the
+		// HCP update never attempts to remove the field, which the HCP's CEL
+		// rules forbid. The HostedCluster itself is unchanged and the
+		// validation error is surfaced by the regular reconcile once the pull
+		// secret is fixed. hcp is still the Phase-0 observation here.
+		//
+		// If no HCP exists yet and the spec is rejected (only reachable when
+		// the operator gate and the installed CRDs disagree), the HCP is still
+		// created, without a record: once the gate and CRDs agree, an adoption
+		// that does not match the mode the cluster runs in is rejected at
+		// validation (a matching adoption passes, even at creation) and the
+		// cluster stays blocked until the legacy annotation is toggled to
+		// match, or the cluster is recreated. Left as-is deliberately;
+		// creating the HCP here keeps this path's contract (control plane
+		// proceeds despite a broken pull secret) unchanged.
+		recoveryHC := hostedClusterForPKIRecovery(hcluster, hcp)
 		hcp = controlplaneoperator.HostedControlPlane(controlPlaneNamespace.Name, hcluster.Name)
 		isAutoscalingNeeded, autoscaleErr := r.isAutoscalingNeeded(ctx, hcluster)
 		if autoscaleErr != nil {
@@ -367,7 +393,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		_, hcpErr := createOrUpdate(ctx, r.Client, hcp, func() error {
 			// Skip cert annotation resolution during pull secret recovery — it requires
 			// the pull secret to resolve the CPO image, which is unavailable here.
-			return reconcileHostedControlPlane(hcp, hcluster, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded,
+			return reconcileHostedControlPlane(hcp, recoveryHC, isAutoscalingNeeded, isAWSNodeTerminationHandlerNeeded,
 				func() (map[string]string, error) { return nil, nil })
 		})
 		if hcpErr != nil {
@@ -739,13 +765,23 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		}
 	}
 
+	// Adopt the control plane PKI management mode on first sight of spec.pki by
+	// recording it in an annotation the operator never overwrites. This keeps the
+	// adopted mode durable if the feature gate is later disabled and the API
+	// server prunes spec.pki.
+	{
+		if err := r.ensurePKIManagementTypeRecord(ctx, hcluster, hcp); err != nil {
+			return ctrl.Result{}, fmt.Errorf("cannot record the adopted control plane PKI management mode: %w", err)
+		}
+	}
+
 	// Set ValidConfiguration condition
 	{
 		condition := metav1.Condition{
 			Type:               string(hyperv1.ValidHostedClusterConfiguration),
 			ObservedGeneration: hcluster.Generation,
 		}
-		if err := r.validateConfigAndClusterCapabilities(ctx, hcluster); err != nil {
+		if err := r.validateConfigAndClusterCapabilities(ctx, hcluster, hcp); err != nil {
 			condition.Status = metav1.ConditionFalse
 			condition.Message = err.Error()
 			condition.Reason = hyperv1.InvalidConfigurationReason
@@ -1801,7 +1837,7 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile capi provider: %w", err)
 	}
 
-	if _, pkiDisabled := hcp.Annotations[hyperv1.DisablePKIReconciliationAnnotation]; controlPlanePKIOperatorSignsCSRs && !pkiDisabled {
+	if !supportpki.IsControlPlanePKIUnmanaged(hcp.Annotations, hcp.Spec.PKI) && controlPlanePKIOperatorSignsCSRs {
 		// Reconcile the control plane PKI operator RBAC - the CPO does not have rights to do this itself
 		err = r.reconcileControlPlanePKIOperatorRBAC(ctx, createOrUpdate, hcluster)
 		if err != nil {
@@ -1898,4 +1934,24 @@ func (r *HostedClusterReconciler) reconcileLegacy(ctx context.Context, req ctrl.
 		}
 	}
 	return result, nil
+}
+
+// hostedClusterForPKIRecovery returns the HostedCluster object to use for
+// reconciling the HostedControlPlane on the legacy pull-secret-recovery
+// path. When spec.pki is rejected by validation, the adoption was not
+// accepted, so the rejected spec must not reach the control plane: the
+// returned copy carries the HCP's currently persisted spec.pki instead of
+// the rejected value (which always passes the HCP's "pki cannot be removed
+// once set" CEL rule), or nil when no HCP existed yet. When validation
+// passes, the HostedCluster itself is returned unchanged.
+func hostedClusterForPKIRecovery(hc *hyperv1.HostedCluster, hcp *hyperv1.HostedControlPlane) *hyperv1.HostedCluster {
+	if err := validatePKI(hc, hcp); err == nil {
+		return hc
+	}
+	cp := hc.DeepCopy()
+	cp.Spec.PKI = nil
+	if hcp != nil {
+		cp.Spec.PKI = hcp.Spec.PKI.DeepCopy()
+	}
+	return cp
 }
