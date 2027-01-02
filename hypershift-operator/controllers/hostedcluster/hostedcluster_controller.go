@@ -841,6 +841,9 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// Record the original private zone for clusters created before initialPrivateZoneID existed.
+	DefaultInitialPrivateZoneID(hcluster)
+
 	// Update fields if required.
 	if !equality.Semantic.DeepEqual(&hcluster.Spec, originalSpec) {
 		log.Info("Updating deprecated fields for hosted cluster")

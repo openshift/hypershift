@@ -376,9 +376,10 @@ func (o *ValidatedCreateOptions) Complete(ctx context.Context, opts *core.Create
 // ApplyPlatformSpecifics applies the Azure platform specific settings to the HostedCluster
 func (o *CreateOptions) ApplyPlatformSpecifics(cluster *hyperv1.HostedCluster) error {
 	cluster.Spec.DNS = hyperv1.DNSSpec{
-		BaseDomain:    o.infra.BaseDomain,
-		PublicZoneID:  o.infra.PublicZoneID,
-		PrivateZoneID: o.infra.PrivateZoneID,
+		BaseDomain:           o.infra.BaseDomain,
+		PublicZoneID:         o.infra.PublicZoneID,
+		PrivateZoneID:        o.infra.PrivateZoneID,
+		InitialPrivateZoneID: o.infra.PrivateZoneID,
 	}
 
 	cluster.Spec.InfraID = o.infra.InfraID

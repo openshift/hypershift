@@ -19,6 +19,11 @@ func DNSConfig() *configv1.DNS {
 	}
 }
 
+// ReconcileDNSConfig reconciles the guest DNS config from the HCP spec.
+// NOTE: The seeding guard below depends on `dns` being a live-read object.
+// Callers that pass a fresh DNSConfig() will always have PrivateZone == nil,
+// so the guard is a no-op for them (zone is written unconditionally, which
+// matches the legacy behavior).
 func ReconcileDNSConfig(dns *configv1.DNS, hcp *hyperv1.HostedControlPlane) {
 	dns.Spec.BaseDomain = BaseDomain(hcp)
 	if len(hcp.Spec.DNS.PublicZoneID) > 0 {
@@ -26,9 +31,14 @@ func ReconcileDNSConfig(dns *configv1.DNS, hcp *hyperv1.HostedControlPlane) {
 			ID: hcp.Spec.DNS.PublicZoneID,
 		}
 	}
-	if len(hcp.Spec.DNS.PrivateZoneID) > 0 {
-		dns.Spec.PrivateZone = &configv1.DNSZone{
-			ID: hcp.Spec.DNS.PrivateZoneID,
+	if privateZoneID := hcp.Spec.DNS.RecordedPrivateZoneID(); len(privateZoneID) > 0 {
+		// When the deprecated PrivateZoneID is set, always honor it (legacy behavior).
+		// When only InitialPrivateZoneID is set, seed the guest zone only once —
+		// if someone has already replaced it, don't overwrite it.
+		if len(hcp.Spec.DNS.PrivateZoneID) > 0 || dns.Spec.PrivateZone == nil {
+			dns.Spec.PrivateZone = &configv1.DNSZone{
+				ID: privateZoneID,
+			}
 		}
 	}
 	applyPlatformDNSConfig(dns, hcp)
@@ -75,14 +85,14 @@ func applyGCPDNSConfig(dns *configv1.DNS, hcp *hyperv1.HostedControlPlane) {
 		return
 	}
 	// Derive each zone ID only when it is not explicitly configured on the
-	// HostedControlPlane, so an operator-provided PublicZoneID/PrivateZoneID
-	// (already applied by ReconcileDNSConfig) is preserved.
+	// HostedControlPlane, so an operator-provided public zone or recorded
+	// private zone (already applied by ReconcileDNSConfig) is preserved.
 	if len(hcp.Spec.DNS.PublicZoneID) == 0 {
 		if publicZone, err := gcputil.PublicIngressZoneName(baseDomain); err == nil {
 			dns.Spec.PublicZone = &configv1.DNSZone{ID: publicZone}
 		}
 	}
-	if len(hcp.Spec.DNS.PrivateZoneID) == 0 {
+	if len(hcp.Spec.DNS.RecordedPrivateZoneID()) == 0 {
 		if privateZone, err := gcputil.PrivateIngressZoneName(baseDomain); err == nil {
 			dns.Spec.PrivateZone = &configv1.DNSZone{ID: privateZone}
 		}

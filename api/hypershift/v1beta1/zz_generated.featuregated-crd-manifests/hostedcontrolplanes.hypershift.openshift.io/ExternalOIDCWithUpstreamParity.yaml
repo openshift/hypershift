@@ -3132,10 +3132,31 @@ spec:
                       rule: self == "" || self.matches('^(?:(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,}|[a-zA-Z0-9-]+)$')
                     - message: baseDomainPrefix is immutable
                       rule: self == oldSelf
+                  initialPrivateZoneID:
+                    description: |-
+                      initialPrivateZoneID records the private hosted-zone identifier
+                      assigned at cluster creation. When both this field and privateZoneID
+                      are set, this field takes precedence.
+                      Once set, this value is immutable. It can be removed only while
+                      privateZoneID records the same zone.
+
+                      On Azure, this is a full Azure resource ID for a Private DNS Zone in the same format and
+                      with the same maximum length of 265 as privateZoneID.
+                    maxLength: 265
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: initialPrivateZoneID is immutable
+                      rule: oldSelf == "" || self == oldSelf
                   privateZoneID:
                     description: |-
-                      privateZoneID is the Hosted Zone ID where all the DNS records that are only available internally to the cluster exist.
-                      This field is optional and mainly leveraged in cloud environments where the DNS records for the .baseDomain are created by controllers in this zone.
+                      privateZoneID is the identifier of a private DNS hosted zone for
+                      the cluster's base domain within the customer's VPC.
+                      This field is optional and mainly leveraged in cloud environments
+                      that support private hosted zones (e.g. AWS Route 53, Azure Private DNS).
+
+                      Deprecated: Use initialPrivateZoneID instead. When both fields are set,
+                      initialPrivateZoneID takes precedence.
                       Once set, this value is immutable.
 
                       On Azure, this is a full Azure resource ID for a Private DNS Zone in the format:
@@ -3147,7 +3168,8 @@ spec:
                     minLength: 1
                     type: string
                     x-kubernetes-validations:
-                    - message: privateZoneID is immutable
+                    - message: privateZoneID is immutable; use initialPrivateZoneID
+                        for new clusters
                       rule: oldSelf == "" || self == oldSelf
                   publicZoneID:
                     description: |-
@@ -3169,6 +3191,12 @@ spec:
                 required:
                 - baseDomain
                 type: object
+                x-kubernetes-validations:
+                - message: initialPrivateZoneID can only be removed while privateZoneID
+                    records the same zone
+                  rule: 'has(oldSelf.initialPrivateZoneID) && !has(self.initialPrivateZoneID)
+                    ? has(self.privateZoneID) && self.privateZoneID == oldSelf.initialPrivateZoneID
+                    : true'
               etcd:
                 description: |-
                   etcd contains metadata about the etcd cluster the hypershift managed Openshift control plane components

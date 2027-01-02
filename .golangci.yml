@@ -134,6 +134,10 @@ linters:
       - linters:
           - staticcheck
         text: 'SA1019: \(github\.com/openshift/hypershift/api/hypershift/v1beta1\.(AESCBCSpec|AWSKMSSpec|AzureKMSSpec)\)\.BackupKey is deprecated'
+      # privateZoneID remains readable and writable for N-1 clusters. New clusters use initialPrivateZoneID.
+      - linters:
+          - staticcheck
+        text: 'SA1019: \(github\.com/openshift/hypershift/api/hypershift/v1beta1\.DNSSpec\)\.PrivateZoneID is deprecated'
       - linters:
           - staticcheck
         text: 'SA1019: \(github\.com/openshift/hypershift/api/hypershift/v1beta1\.CapacityReservationOptions\)\.MarketType is deprecated'

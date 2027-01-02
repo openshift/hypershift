@@ -57,6 +57,7 @@ spec:
   controllerAvailabilityPolicy: SingleReplica
   dns:
     baseDomain: fakeBaseDomain
+    initialPrivateZoneID: fakeCISDomainID
     privateZoneID: fakeCISDomainID
     publicZoneID: fakeCISDomainID
   etcd:

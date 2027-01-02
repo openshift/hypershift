@@ -32,6 +32,8 @@ type nodePoolDefaulter struct {
 }
 
 func (defaulter *hostedClusterDefaulter) Default(ctx context.Context, hcluster *hyperv1.HostedCluster) error {
+	DefaultInitialPrivateZoneID(hcluster)
+
 	if hcluster.Spec.Release.Image == "" {
 		pullSpec, err := supportedversion.LookupLatestSupportedRelease(ctx, hcluster)
 		if err != nil {
