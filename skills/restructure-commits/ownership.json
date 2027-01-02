@@ -21,6 +21,7 @@
     {"pattern": "**/CLAUDE.md", "group": "Docs", "why": "agent guidance"},
     {"pattern": "test/**", "group": "E2E", "why": "e2e, integration, and envtest suites"},
     {"pattern": "api/**/*_test.go", "group": "E2E", "why": "API validation tests"},
+    {"pattern": "contrib/hcp-plugins/**", "group": "CLI", "why": "hcp CLI plugins shipped in the hcp archives"},
     {"pattern": "cmd/install/assets/crds/hypershift-operator/tests/**", "group": "E2E", "why": "envtest suites"},
     {"pattern": "karpenter-operator/controllers/karpenter/assets/tests/**", "group": "E2E", "why": "envtest suites"},
     {"pattern": "**/zz_generated*", "group": "Vendor", "why": "zz_generated output"},

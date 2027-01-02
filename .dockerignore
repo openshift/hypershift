@@ -2,6 +2,7 @@ bin/
 hack/tools/bin/
 contrib/
 !contrib/ci/gocacheprog/
+!contrib/hcp-plugins/
 .github/
 .tekton/
 .ci-operator.yaml
